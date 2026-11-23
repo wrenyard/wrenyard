@@ -18,6 +18,11 @@ export const definition = defineProvider({
   // emits that documented Responses field and nothing for other protocols.
   models: [
     {
+      canonical: 'gpt-6.2-astra',
+      overrides: { contextWindow: 1_050_000, reasoningEfforts: REASONING_FULL, supportsFast: true },
+    },
+    { canonical: 'gpt-6.2-sol', overrides: { reasoningEfforts: REASONING_FULL, supportsFast: true } },
+    {
       canonical: 'gpt-6-astra',
       overrides: { contextWindow: 1_050_000, reasoningEfforts: REASONING_FULL, supportsFast: true },
     },
@@ -49,6 +54,8 @@ export const definition = defineProvider({
   // Native Codex wire identity effort: each declared level is sent as the exact
   // effort token; the public canonical model id is retained.
   reasoningEffortMappings: {
+    'gpt-6.2-astra': { codex: effortLadder(REASONING_FULL) },
+    'gpt-6.2-sol': { codex: effortLadder(REASONING_FULL) },
     'gpt-6-astra': { codex: effortLadder(REASONING_FULL) },
     'gpt-6.1-sol': { codex: effortLadder(REASONING_FULL) },
     'gpt-6.1-terra': { codex: effortLadder(REASONING_FULL) },

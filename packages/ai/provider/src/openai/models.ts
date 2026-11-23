@@ -5,6 +5,8 @@ export const definition = defineProvider({
   modelProtocols: ['openai_responses'],
   id: 'openai', displayName: 'OpenAI', credentialResolver: 'managed', defaultModel: 'gpt-6.1-sol',
   models: [
+    { canonical: 'gpt-6.2-astra', overrides: { reasoningEfforts: REASONING_FULL, supportsFast: true } },
+    { canonical: 'gpt-6.2-sol', overrides: { reasoningEfforts: REASONING_FULL, supportsFast: true } },
     { canonical: 'gpt-6-astra', overrides: { reasoningEfforts: REASONING_FULL, supportsFast: true } },
     { canonical: 'gpt-6.1-sol', overrides: { reasoningEfforts: REASONING_FULL, supportsFast: true } },
     { canonical: 'gpt-6-luna', overrides: { reasoningEfforts: REASONING_FULL, supportsFast: true } },
@@ -17,6 +19,8 @@ export const definition = defineProvider({
       : {},
   },
   reasoningEffortMappings: {
+    'gpt-6.2-astra': { codex: effortLadder(REASONING_FULL) },
+    'gpt-6.2-sol': { codex: effortLadder(REASONING_FULL) },
     'gpt-6-astra': { codex: effortLadder(REASONING_FULL) },
     'gpt-6.1-sol': { codex: effortLadder(REASONING_FULL) },
     'gpt-6-luna': { codex: effortLadder(REASONING_FULL) },

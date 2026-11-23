@@ -8,6 +8,14 @@ export const anthropicModels = [
     pricing: [1, 10, 50],
     speed: 63,
   }, { lab: 'anthropic', family: 'claude' }),
+  defineModel('claude-fable-5-2', 'Claude Fable 5.2', {
+    intelligence: 'premium',
+    capabilities: ['text', 'image'],
+    contextWindow: 1_000_000,
+    maxOutputTokens: 128_000,
+    pricing: [0.2, 8, 40],
+    speed: 40,
+  }, { lab: 'anthropic', family: 'claude' }),
   defineModel('claude-fable-5-1', 'Claude Fable 5.1', {
     intelligence: 'premium',
     capabilities: ['text', 'image'],

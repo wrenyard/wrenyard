@@ -1,6 +1,14 @@
 import { defineModel } from './define.ts';
 
 export const zhipuModels = [
+  defineModel('glm-5.4', 'GLM 5.4', {
+    intelligence: 'high',
+    capabilities: ['text', 'image'],
+    contextWindow: 1_000_000,
+    maxOutputTokens: 131_072,
+    pricing: [0.26, 1.4, 4.4],
+    speed: 115,
+  }, { lab: 'zhipu', family: 'glm-5.4' }),
   defineModel('glm-5.3', 'GLM 5.3', {
     intelligence: 'mid',
     capabilities: ['text'],
