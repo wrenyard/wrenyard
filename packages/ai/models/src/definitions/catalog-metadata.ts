@@ -94,6 +94,22 @@ export const CATALOG_METADATA: Readonly<Record<string, CatalogMetadata>> = {
     reasoningEfforts: ['low', 'high', 'max'],
     inputModalities: ['text', 'image', 'video'],
   },
+  // models.dev: openai/gpt-6.2-astra
+  'gpt-6.2-astra': {
+    contextWindow: 1_050_000,
+    maxInputTokens: 922_000,
+    maxOutputTokens: 128_000,
+    reasoningEfforts: ['low', 'medium', 'high', 'xhigh', 'max'],
+    inputModalities: ['text', 'image', 'pdf'],
+  },
+  // models.dev: openai/gpt-6.2-sol
+  'gpt-6.2-sol': {
+    contextWindow: 1_050_000,
+    maxInputTokens: 922_000,
+    maxOutputTokens: 128_000,
+    reasoningEfforts: ['low', 'medium', 'high', 'xhigh', 'max'],
+    inputModalities: ['text', 'image', 'pdf'],
+  },
   // models.dev: openai/gpt-6-astra
   'gpt-6-astra': {
     contextWindow: 1_050_000,
@@ -174,6 +190,14 @@ export const CATALOG_METADATA: Readonly<Record<string, CatalogMetadata>> = {
     reasoningEfforts: ['none', 'low', 'medium', 'high', 'xhigh'],
     inputModalities: ['text', 'image', 'pdf'],
   },
+  // models.dev: zhipuai/glm-5.4
+  'glm-5.4': {
+    contextWindow: 1_000_000,
+    maxInputTokens: 1_000_000,
+    maxOutputTokens: 131_072,
+    reasoningEfforts: ['low', 'high', 'max'],
+    inputModalities: ['text', 'image', 'video', 'pdf'],
+  },
   // models.dev: zhipuai/glm-5.3
   'glm-5.3': {
     contextWindow: 1_000_000,
@@ -232,6 +256,14 @@ export const CATALOG_METADATA: Readonly<Record<string, CatalogMetadata>> = {
   },
   // models.dev: anthropic/claude-fable-5
   'claude-fable-5': {
+    contextWindow: 1_000_000,
+    maxInputTokens: 1_000_000,
+    maxOutputTokens: 128_000,
+    reasoningEfforts: ['low', 'medium', 'high', 'xhigh', 'max'],
+    inputModalities: ['text', 'image', 'pdf'],
+  },
+  // models.dev: anthropic/claude-fable-5-2
+  'claude-fable-5-2': {
     contextWindow: 1_000_000,
     maxInputTokens: 1_000_000,
     maxOutputTokens: 128_000,
@@ -315,6 +347,30 @@ export const CATALOG_METADATA: Readonly<Record<string, CatalogMetadata>> = {
     contextWindow: 1_048_576,
     maxInputTokens: 1_048_576,
     maxOutputTokens: 32_768,
+    reasoningEfforts: ['low', 'medium', 'high'],
+    inputModalities: ['text', 'image', 'video', 'audio', 'pdf'],
+  },
+  // models.dev: google/gemini-4-carbon
+  'gemini-4-carbon': {
+    contextWindow: 1_048_576,
+    maxInputTokens: 1_048_576,
+    maxOutputTokens: 32_768,
+    reasoningEfforts: ['low', 'medium', 'high'],
+    inputModalities: ['text', 'image', 'video', 'audio', 'pdf'],
+  },
+  // models.dev: google/gemini-4-hydrogen
+  'gemini-4-hydrogen': {
+    contextWindow: 1_048_576,
+    maxInputTokens: 1_048_576,
+    maxOutputTokens: 65_536,
+    reasoningEfforts: ['low', 'medium', 'high'],
+    inputModalities: ['text', 'image', 'video', 'audio', 'pdf'],
+  },
+  // models.dev: google/gemini-4-neon
+  'gemini-4-neon': {
+    contextWindow: 1_048_576,
+    maxInputTokens: 1_048_576,
+    maxOutputTokens: 65_536,
     reasoningEfforts: ['low', 'medium', 'high'],
     inputModalities: ['text', 'image', 'video', 'audio', 'pdf'],
   },

@@ -1,6 +1,22 @@
 import { defineModel } from './define.ts';
 
 export const openaiModels = [
+  defineModel('gpt-6.2-astra', 'GPT 6.2 Astra', {
+    intelligence: 'premium',
+    capabilities: ['text', 'image'],
+    contextWindow: 1_050_000,
+    maxOutputTokens: 128_000,
+    pricing: [0.4, 8, 40],
+    speed: 51,
+  }, { lab: 'openai', family: 'gpt-6' }),
+  defineModel('gpt-6.2-sol', 'GPT 6.2 Sol', {
+    intelligence: 'high',
+    capabilities: ['text', 'image'],
+    contextWindow: 1_050_000,
+    maxOutputTokens: 128_000,
+    pricing: [0.1, 2, 10],
+    speed: 50,
+  }, { lab: 'openai', family: 'gpt-6' }),
   defineModel('gpt-6-astra', 'GPT 6 Astra', {
     intelligence: 'premium',
     capabilities: ['text', 'image'],

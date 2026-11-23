@@ -17,6 +17,7 @@ export const quota = {
   read: async (source: QuotaSource) => normalizeZhipuQuota(await source.read()),
   bindings: [
     // Zhipu coding preserves the proven 5h rolling / 7d full-cycle resets.
+    binding('zhipu-coding', 'glm-5.4', [ZHIPU_5H_POOL, ZHIPU_7D_POOL]),
     binding('zhipu-coding', 'glm-5.3', [ZHIPU_5H_POOL, ZHIPU_7D_POOL]),
     binding('zhipu-coding', 'glm-5.3-flash', [ZHIPU_5H_POOL, ZHIPU_7D_POOL]),
   ],

@@ -135,7 +135,7 @@ export const MODELS_DEV_CATALOG_SOURCE: ModelsDevCatalogSource = {
   fetchedAt: "2026-10-14T22:21:34Z",
   etag: "\"f3dbe7fd1f33c2ee78ea1606bf7f1958\"",
   includedProviderCount: 15,
-  includedModelCount: 68,
+  includedModelCount: 71,
 };
 
 export const MODELS_DEV_CATALOG_PROVIDERS: readonly ModelsDevCatalogProvider[] = [
@@ -154,6 +154,9 @@ export const MODELS_DEV_CATALOG_PROVIDERS: readonly ModelsDevCatalogProvider[] =
       { id: "gemini-3.1-flash-lite", canonicalId: "gemini-3.1-flash-lite", displayName: "Gemini 3.1 Flash Lite", contextWindow: 1048576, maxOutputTokens: 65536, capabilities: ["text", "image"], pricing: [0.025, 0.25, 1.5] },
       { id: "gemini-3.8-flash", canonicalId: "gemini-3.8-flash", displayName: "Gemini 3.8 Flash", contextWindow: 1048576, maxOutputTokens: 65536, capabilities: ["text", "image"], pricing: [0.075, 0.75, 3.75] },
       { id: "gemini-4-argon", canonicalId: "gemini-4-argon", displayName: "Gemini 4 Argon", contextWindow: 1048576, maxOutputTokens: 32768, capabilities: ["text", "image"], pricing: [0.1, 2, 10] },
+      { id: "gemini-4-carbon", canonicalId: "gemini-4-carbon", displayName: "Gemini 4 Carbon", contextWindow: 1048576, maxOutputTokens: 32768, capabilities: ["text", "image"], pricing: [0.1, 2, 10] },
+      { id: "gemini-4-hydrogen", canonicalId: "gemini-4-hydrogen", displayName: "Gemini 4 Hydrogen", contextWindow: 1048576, maxOutputTokens: 65536, capabilities: ["text", "image"], pricing: [0.075, 1.5, 7.5] },
+      { id: "gemini-4-neon", canonicalId: "gemini-4-neon", displayName: "Gemini 4 Neon", contextWindow: 1048576, maxOutputTokens: 65536, capabilities: ["text", "image"], pricing: [0.15, 3, 15] },
     ],
   },
   {

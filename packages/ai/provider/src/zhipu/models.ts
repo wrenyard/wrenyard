@@ -2,12 +2,13 @@ import { defineProvider, model, openAI, REASONING_LOW_HIGH_MAX } from '../base/m
 
 export const definition = defineProvider({
   modelProtocols: ['openai_chat'],
-  id: 'zhipu', displayName: 'Zhipu', credentialResolver: 'managed', defaultModel: 'glm-5.3',
+  id: 'zhipu', displayName: 'Zhipu', credentialResolver: 'managed', defaultModel: 'glm-5.4',
   // The open platform's current lineup, matching the vendor's own "Latest
   // Models" price table. GLM-5.2 stays because the open platform still sells
   // it after the Coding plan dropped it; GLM-5.3-FlashX is deliberately absent
   // until its throughput is measured rather than vendor-claimed.
   models: [
+    model('glm-5.4', 1_000_000, 131_072, undefined, REASONING_LOW_HIGH_MAX),
     model('glm-5.3', 1_048_576, 32_768, undefined, REASONING_LOW_HIGH_MAX),
     model('glm-5.3-flash', 1_048_576, 32_768, undefined, REASONING_LOW_HIGH_MAX),
     model('glm-5.2', 1_048_576, 32_768, undefined, ['none', 'high', 'max']),
