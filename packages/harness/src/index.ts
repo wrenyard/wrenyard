@@ -970,6 +970,7 @@ class HarnessEngine implements Session, SessionCallHost {
     }
 
     await this.manager.close();
+    peerManagers.delete(this.manager);
 
     this.runners.clear();
     this.recoveryWaits.clear();
