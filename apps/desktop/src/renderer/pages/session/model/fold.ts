@@ -231,7 +231,32 @@ function formatDocSearch(record: DocumentFoundEvent): string {
   return lines.join('\n');
 }
 
+const MAX_FOLD_CACHE_SESSIONS = 12;
 const turnCache = new Map<string, Map<number, { signature: string; model: TurnModel }>>();
+
+export function clearFoldCache(sessionId?: string): void {
+  if (sessionId !== undefined) {
+    turnCache.delete(sessionId);
+    return;
+  }
+  turnCache.clear();
+}
+
+function getOrCreateSessionTurnCache(sessionKey: string): Map<number, { signature: string; model: TurnModel }> {
+  const existing = turnCache.get(sessionKey);
+  if (existing) {
+    turnCache.delete(sessionKey);
+    turnCache.set(sessionKey, existing);
+    return existing;
+  }
+  if (turnCache.size >= MAX_FOLD_CACHE_SESSIONS) {
+    const oldest = turnCache.keys().next().value;
+    if (oldest !== undefined) turnCache.delete(oldest);
+  }
+  const created = new Map<number, { signature: string; model: TurnModel }>();
+  turnCache.set(sessionKey, created);
+  return created;
+}
 
 /**
  * Pure fold of the ledger, the live-call snapshot and task statuses into the

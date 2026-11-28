@@ -1228,7 +1228,7 @@ function RosterButton(props: {
 /** Private mode: one bot's own context ledger, folded as before. */
 function PrivateConversation(props: { id: string; botNames: ReadonlyMap<string, string> }) {
   const events = useAgentEvents(props.id);
-  const model = useMemo(() => fold(events, [], {}, {}), [events]);
+  const model = useMemo(() => fold(events, [], {}, { sessionId: `bot:${props.id}` }), [events, props.id]);
   const timeline = useMemo(() => buildMessageTimeline(model.turns, []), [model.turns]);
   const freshKeys = useMemo(() => new Set<string>(), []);
   if (timeline.length === 0) {

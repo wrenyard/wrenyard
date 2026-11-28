@@ -1,4 +1,4 @@
-import type { TimelineTone } from '@/renderer/components/timeline-bars';
+type TimelineTone = 'neutral' | 'info' | 'success' | 'warning' | 'danger' | 'muted' | 'primary';
 import type { ActionModel, ActivityItem, CallModel, ContextItem, Phase, TurnModel } from './types.js';
 
 /* Central product copy and mappings for the session page. */
