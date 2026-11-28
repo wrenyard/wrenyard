@@ -973,7 +973,7 @@ export function formatRunSyntax(target: RunSyntaxRef): string {
   if (target.provider.includes('/')) {
     throw new Error(`provider must not contain "/": ${JSON.stringify(target.provider)}`);
   }
-  if (target.provider.includes(':') || (target.model.includes(':') && !/^[^:]+:free$/.test(target.model))) {
+  if (target.provider.includes(':') || (target.provider !== 'wrenyard' && target.model.includes(':') && !/^[^:]+:free$/.test(target.model))) {
     throw new Error(
       `provider and model must not contain ":": ${JSON.stringify(target.provider)} / ${JSON.stringify(target.model)}`,
     );
