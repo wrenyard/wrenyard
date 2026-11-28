@@ -593,3 +593,13 @@ export function configFromPetSettings(
     windows: graphSlipGeometry ? { graphSlip: graphSlipGeometry } : {},
   });
 }
+
+let activeDesktopSettingsStore: DesktopSettingsStore | null = null;
+
+export function getDesktopSettingsStore(): DesktopSettingsStore | null {
+  return activeDesktopSettingsStore;
+}
+
+export function setDesktopSettingsStore(store: DesktopSettingsStore | null): void {
+  activeDesktopSettingsStore = store;
+}

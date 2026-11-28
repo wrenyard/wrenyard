@@ -14,7 +14,7 @@ import {
   createTaskGraphWindows,
   type TaskGraphWindowsHandle,
 } from './pet/main/controller.js';
-import { DesktopSettingsStore } from './main/settings/desktop-settings.js';
+import { DesktopSettingsStore, setDesktopSettingsStore } from './main/settings/desktop-settings.js';
 import { DesktopPreferencesController } from './main/settings/preferences.js';
 import { DesktopAppearanceController } from './main/appearance.js';
 import { WrenyardDaemonClient } from './main/daemon-client/client.js';
@@ -1432,6 +1432,7 @@ async function bootstrap(): Promise<void> {
   });
   appearanceController.init();
   desktopSettingsStore = settingsStore;
+  setDesktopSettingsStore(settingsStore);
   // Single writer for the version 3 preference partitions. Appearance
   // theme/colorMode/motion still flow through the appearance controller so
   // nativeTheme and the resolved push stay in one owner.

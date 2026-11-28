@@ -1,5 +1,12 @@
 import type { Session, TurnModel } from '@wrenyard/harness'
-import type { AgentModelRoute } from './bot-agents/tools.mts'
+
+export interface AgentModelRoute {
+  provider: string
+  model: string
+  reasoningEffort: NonNullable<TurnModel['reasoningEffort']>
+  contextWindow?: number
+  maxOutputTokens?: number
+}
 
 /** The model-route source both the bot session tools and session.send share. */
 export interface SessionModelRouteSource {

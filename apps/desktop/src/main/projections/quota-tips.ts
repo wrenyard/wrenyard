@@ -1,7 +1,7 @@
 import type { DisplayCurrency, QuotaBarRow, QuotaProviderState, QuotaTipLine, QuotaWindowRow } from '../../shell-contract.js';
 import { formatQuotaBalance } from '../../shell-contract.js';
 import { floorQuotaPercentage } from '../../pet/main/controller.js';
-import { getDesktopSettingsStore } from '../../main.js';
+import { getDesktopSettingsStore } from '../settings/desktop-settings.js';
 
 function truncateMessage(message: string, maxLength: number): string {
   if (message.length <= maxLength) return message;
