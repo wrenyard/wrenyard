@@ -14,6 +14,8 @@ const FOREMAN_EVENT_SCHEMA_VERSION = 'foreman.event.v1'
 const executionSequences = new WeakMap<ForemanDatabase, Map<string, number>>()
 const knownRowIds = new WeakMap<ForemanDatabase, Map<string, string | null>>()
 
+const MAX_EVENT_STORE_CACHE = 2048
+
 function cacheFor<K, V>(store: WeakMap<ForemanDatabase, Map<K, V>>, db: ForemanDatabase): Map<K, V> {
   let map = store.get(db)
   if (!map) {
@@ -21,6 +23,14 @@ function cacheFor<K, V>(store: WeakMap<ForemanDatabase, Map<K, V>>, db: ForemanD
     store.set(db, map)
   }
   return map
+}
+
+function setBounded<K, V>(map: Map<K, V>, key: K, value: V): void {
+  if (map.size >= MAX_EVENT_STORE_CACHE && !map.has(key)) {
+    const oldest = map.keys().next().value
+    if (oldest !== undefined) map.delete(oldest)
+  }
+  map.set(key, value)
 }
 
 export interface StoredForemanEvent {
@@ -109,7 +119,8 @@ export class ForemanEventStore {
     }
     params.push(limit)
 
-    const rows = this.db.prepare<unknown[], EventRow>(
+    const rows = cachedStatement<unknown[], EventRow>(
+      this.db,
       `SELECT id, execution_id, task_id, type, timestamp, data, is_error
       FROM events
       WHERE ${where}
@@ -151,7 +162,7 @@ export class ForemanEventStore {
       `SELECT COALESCE(MAX(seq), 0) + 1 AS seq FROM events WHERE execution_id = ?`,
     ).get(executionId)
     const next = row?.seq ?? 1
-    seqs.set(executionId, next)
+    setBounded(seqs, executionId, next)
     return next
   }
 
@@ -165,7 +176,7 @@ export class ForemanEventStore {
       `SELECT id FROM ${table} WHERE id = ?`,
     ).get(id)
     const value = row?.id ?? null
-    known.set(key, value)
+    if (value !== null) setBounded(known, key, value)
     return value
   }
 
