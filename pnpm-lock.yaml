@@ -131,9 +131,6 @@ importers:
       '@wrenyard/quota':
         specifier: workspace:*
         version: link:../../packages/features/quota
-      '@wrenyard/session':
-        specifier: workspace:*
-        version: link:../../packages/session/session
       '@wrenyard/session-jsonl':
         specifier: workspace:*
         version: link:../../packages/session/session-jsonl
@@ -247,9 +244,6 @@ importers:
       '@tanstack/react-query':
         specifier: ^5.62.0
         version: 5.104.0(react@19.3.0)
-      '@tanstack/react-virtual':
-        specifier: ^3.14.13
-        version: 3.14.13(react-dom@19.3.0(react@19.3.0))(react@19.3.0)
       '@types/node':
         specifier: ^22.15.0
         version: 22.20.1
@@ -647,27 +641,24 @@ importers:
       '@types/node':
         specifier: ^22.0.0
         version: 22.20.1
-      esbuild:
-        specifier: ^0.25.0
-        version: 0.25.12
-      tsx:
-        specifier: ^4.22.4
-        version: 4.23.12
       typescript:
         specifier: ^5.9.0
         version: 5.9.3
+      vitest:
+        specifier: ^4.1.11
+        version: 4.1.11(@opentelemetry/api@1.9.1)(@types/node@22.20.1)(vite@6.4.4(@types/node@22.20.1)(jiti@2.7.0)(lightningcss@1.32.0)(tsx@4.23.12)(yaml@2.9.0))
 
   packages/ai/models:
     devDependencies:
       '@types/node':
         specifier: ^22.0.0
         version: 22.20.1
-      esbuild:
-        specifier: ^0.25.0
-        version: 0.25.12
       typescript:
         specifier: ^5.9.0
         version: 5.9.3
+      vitest:
+        specifier: ^4.1.11
+        version: 4.1.11(@opentelemetry/api@1.9.1)(@types/node@22.20.1)(vite@6.4.4(@types/node@22.20.1)(jiti@2.7.0)(lightningcss@1.32.0)(tsx@4.23.12)(yaml@2.9.0))
 
   packages/ai/protocol:
     dependencies:
@@ -678,12 +669,6 @@ importers:
       '@types/node':
         specifier: ^22.0.0
         version: 22.20.1
-      esbuild:
-        specifier: ^0.25.0
-        version: 0.25.12
-      tsx:
-        specifier: ^4.22.4
-        version: 4.23.12
       typescript:
         specifier: ^5.9.0
         version: 5.9.3
@@ -703,12 +688,6 @@ importers:
       '@types/node':
         specifier: ^22.0.0
         version: 22.20.1
-      esbuild:
-        specifier: ^0.25.0
-        version: 0.25.12
-      tsx:
-        specifier: ^4.22.4
-        version: 4.23.12
       typescript:
         specifier: ^5.9.0
         version: 5.9.3
@@ -778,12 +757,6 @@ importers:
       '@types/node':
         specifier: ^22.0.0
         version: 22.20.1
-      esbuild:
-        specifier: ^0.25.0
-        version: 0.25.12
-      tsx:
-        specifier: ^4.22.4
-        version: 4.23.12
       typescript:
         specifier: ^5.9.0
         version: 5.9.3
@@ -803,12 +776,6 @@ importers:
       '@types/node':
         specifier: ^22.0.0
         version: 22.20.1
-      esbuild:
-        specifier: ^0.25.0
-        version: 0.25.12
-      tsx:
-        specifier: ^4.22.4
-        version: 4.23.12
       typescript:
         specifier: ^5.9.0
         version: 5.9.3
@@ -825,12 +792,6 @@ importers:
       '@types/node':
         specifier: ^22.0.0
         version: 22.20.1
-      esbuild:
-        specifier: ^0.25.0
-        version: 0.25.12
-      tsx:
-        specifier: ^4.22.4
-        version: 4.23.12
       typescript:
         specifier: ^5.9.0
         version: 5.9.3
@@ -850,12 +811,6 @@ importers:
       '@types/node':
         specifier: ^22.0.0
         version: 22.20.1
-      esbuild:
-        specifier: ^0.25.0
-        version: 0.25.12
-      tsx:
-        specifier: ^4.22.4
-        version: 4.23.12
       typescript:
         specifier: ^5.9.0
         version: 5.9.3
@@ -878,12 +833,6 @@ importers:
       '@types/node':
         specifier: ^22.0.0
         version: 22.20.1
-      esbuild:
-        specifier: ^0.25.0
-        version: 0.25.12
-      tsx:
-        specifier: ^4.22.4
-        version: 4.23.12
       typescript:
         specifier: ^5.9.0
         version: 5.9.3
@@ -893,9 +842,6 @@ importers:
       '@wrenyard/auto-routing':
         specifier: workspace:*
         version: link:../auto-routing
-      '@wrenyard/gateway':
-        specifier: workspace:*
-        version: link:../gateway
       '@wrenyard/loop':
         specifier: workspace:*
         version: link:../../agent/loop
@@ -921,12 +867,6 @@ importers:
       '@types/node':
         specifier: ^22.0.0
         version: 22.20.1
-      esbuild:
-        specifier: ^0.25.0
-        version: 0.25.12
-      tsx:
-        specifier: ^4.22.4
-        version: 4.23.12
       typescript:
         specifier: ^5.9.0
         version: 5.9.3
@@ -2403,15 +2343,6 @@ packages:
     resolution: {integrity: sha512-e1TZmDCQnWIfiDVryIHeA6Idj+Lfx1hORLOhXS/l5wcgvtVD4yYqbTDl378sGQKIi2cSgb0TEMC9cKK8GGoJEw==}
     peerDependencies:
       react: ^18 || ^19
-
-  '@tanstack/react-virtual@3.14.13':
-    resolution: {integrity: sha512-JbDTAwtzZ99aOeCrAfW5EsE5KSq5RWh6Af2dtFwyLIIk48Ja7vm6n4axu/43T3vfjFnEGJalxJ1wyYjSQD6bSg==}
-    peerDependencies:
-      react: ^16.8.0 || ^17.0.0 || ^18.0.0 || ^19.0.0
-      react-dom: ^16.8.0 || ^17.0.0 || ^18.0.0 || ^19.0.0
-
-  '@tanstack/virtual-core@3.17.11':
-    resolution: {integrity: sha512-+ILjvtHup6Y2hzQ6YzwMgX1Q+oQpxEGOXCEsCNaPoIP0VxMbizIBTmYTDtkerkIQS8/CbP1BRuyt8V/8BCsy1g==}
 
   '@types/babel__core@7.20.5':
     resolution: {integrity: sha512-qoQprZvz5wQFJwMDqeseRXWv3rqMvhgpbXFfVyWhbx9X47POIA6i/+dXefEmZKoAgOaTdaIgNSMqMIU61yRyzA==}
@@ -5888,14 +5819,6 @@ snapshots:
     dependencies:
       '@tanstack/query-core': 5.104.0
       react: 19.3.0
-
-  '@tanstack/react-virtual@3.14.13(react-dom@19.3.0(react@19.3.0))(react@19.3.0)':
-    dependencies:
-      '@tanstack/virtual-core': 3.17.11
-      react: 19.3.0
-      react-dom: 19.3.0(react@19.3.0)
-
-  '@tanstack/virtual-core@3.17.11': {}
 
   '@types/babel__core@7.20.5':
     dependencies:

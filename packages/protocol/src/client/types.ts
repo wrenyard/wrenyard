@@ -1,4 +1,4 @@
-import type { JsonSchema } from '../common/jsonrpc'
+import type { JsonSchema } from '../common/jsonrpc.ts'
 
 // ─── client.list ───────────────────────────────────────────────────
 

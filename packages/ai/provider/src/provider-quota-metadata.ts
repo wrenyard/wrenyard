@@ -1,4 +1,4 @@
-import { BUILTIN_PROVIDERS, resolveHistoricalOfferedModelId } from './catalog.js';
+import { BUILTIN_PROVIDERS, resolveHistoricalOfferedModelId } from './catalog.ts';
 import { providerQuotas } from './builtins.ts';
 import { binding, freeQuotaPool } from './base/quota-helpers.ts';
 import { codeBuddyDefaultPools } from './codebuddy/quota.ts';

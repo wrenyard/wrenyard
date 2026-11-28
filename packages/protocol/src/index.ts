@@ -18,6 +18,7 @@ import type { ComponentsMethods } from './components/methods.ts'
 import type { DaemonMethods } from './daemon/methods.ts'
 import type { EventMethods } from './event/methods.ts'
 import type { ExecMethods } from './exec/methods.ts'
+import type { GatewayMethods } from './gateway/methods.ts'
 import type { ProviderMethods } from './provider/methods.ts'
 import type { ProjectMethods } from './project/methods.ts'
 import type { RoutineMethods } from './routine/methods.ts'
@@ -36,6 +37,7 @@ export interface ProtocolMethods
     DaemonMethods,
     EventMethods,
     ExecMethods,
+    GatewayMethods,
     ProviderMethods,
     ProjectMethods,
     RoutineMethods,

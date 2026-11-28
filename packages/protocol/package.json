@@ -13,7 +13,6 @@
     "./taskgraph": "./src/taskgraph/index.ts",
     "./activity": "./src/activity/index.ts",
     "./agent": "./src/agent/index.ts",
-    "./bot": "./src/bot/index.ts",
     "./client": "./src/client/index.ts",
     "./components": "./src/components/index.ts",
     "./daemon": "./src/daemon/index.ts",
