@@ -50,7 +50,7 @@ import { desktopMenuTemplate } from './app-menu.js';
 import { packagedDaemonLaunch } from '../../daemon/lib/daemon/launch.mts';
 import { resolveWrenyardConfigPath as resolveForemanConfigPath, resolveWrenyardDesktopDataDir } from '@wrenyard/paths';
 import { getTheme } from '@wrenyard/themes';
-import { foremanStateRoot } from '../../daemon/lib/config/state.mts';
+import { resolveWrenyardStateRoot as foremanStateRoot } from '@wrenyard/paths';
 import {
   createMacQuitConfirmationGate,
   type QuitOrigin,

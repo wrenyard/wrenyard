@@ -13,7 +13,7 @@ import {
   resolveTaskTarget,
   type ListedDefinition,
   type LoadError,
-} from './task-loader.mts'
+} from './definition-registry.mts'
 import {
   compileSchema,
   generateInputExample,

@@ -126,7 +126,7 @@ for (const p of pkgs) {
 const tracked = execFileSync('git', ['ls-files'], { cwd: root, encoding: 'utf8' })
   .trim().split('\n').filter(Boolean);
 const trackedSet = new Set(tracked);
-const codeFiles = tracked.filter((f) => /\.(ts|tsx|mts|cts|js|mjs|cjs)$/.test(f) && !f.endsWith('.d.ts'));
+const codeFiles = tracked.filter((f) => /\.(ts|tsx|mts|cts|js|mjs|cjs)$/.test(f) && !f.endsWith('.d.ts') && existsSync(path.join(root, f)));
 
 function ownerPkg(relFile) {
   for (const p of pkgs) {

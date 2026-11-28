@@ -10,7 +10,9 @@
     "@wrenyard/models": "workspace:*",
     "@wrenyard/providers": "workspace:*",
     "@wrenyard/daemon": "workspace:*",
-    "tsx": "^4.22.4"
+    "tsx": "^4.22.4",
+    "@wrenyard/paths": "workspace:*",
+    "@wrenyard/protocol": "workspace:*"
   },
   "devDependencies": {
     "@types/node": "^22.0.0",

@@ -5,7 +5,7 @@ import { fileURLToPath } from 'node:url'
 import { bundledSuiteRoot, foremanPackageRoot } from '@wrenyard/daemon/layout/suite-root'
 import { connectIpcForemanClient } from '@wrenyard/daemon/control/ipc-client'
 import { resolveWrenyardIpcPath } from '@wrenyard/control'
-import { ProtocolError } from '@wrenyard/daemon/protocol/errors'
+import { ProtocolError } from '@wrenyard/protocol/common'
 import { protocolVersionMismatchMessage, WRENYARD_PROTOCOL_VERSION } from '@wrenyard/control/transport'
 import { loadForemanServiceConfig, loadForemanConfigData, resolveDefaultForemanConfigPath, resolveForemanConfigPath as configResolveForemanConfigPath, type ForemanServiceConfig } from '@wrenyard/daemon/config'
 

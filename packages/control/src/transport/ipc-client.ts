@@ -2,7 +2,7 @@ import { connect, type Socket } from 'node:net'
 import {
   DAEMON_UNAVAILABLE,
   ProtocolError,
-} from './errors.ts'
+} from '@wrenyard/protocol/common'
 import type { NdjsonChunk } from './types.ts'
 
 export interface IpcClientTransport {

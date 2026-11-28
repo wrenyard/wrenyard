@@ -3,7 +3,7 @@ import { basename, dirname, isAbsolute, relative, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { discoverProjects } from '../core/project/loader.mts'
 import { listAllManagedWorktreePaths } from '../core/project/manager.mts'
-import { foremanStateRoot } from '../config/state.mts'
+import { resolveWrenyardStateRoot as foremanStateRoot } from '@wrenyard/paths'
 import type {
   InheritanceChainEntry,
   RegisteredTask,

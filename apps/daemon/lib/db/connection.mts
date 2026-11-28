@@ -3,7 +3,7 @@ import type { Statement } from 'better-sqlite3'
 import { chmodSync, existsSync, mkdirSync } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
 
-import { foremanStateRoot } from '../config/state.mts'
+import { resolveWrenyardStateRoot as foremanStateRoot } from '@wrenyard/paths'
 import { bootstrapSchema } from './schema.mts'
 import type { ForemanDatabase, RunResult, TransactionCallback } from './types.mts'
 

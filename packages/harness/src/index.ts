@@ -239,7 +239,6 @@ export function createSession(host: SessionHost, options?: CreateSessionOptions)
 }
 
 /** Alias for {@link createSession}. */
-export const createHarnessSession = createSession;
 
 // ─── Harness Engine ─────────────────────────────────────────────────────────
 

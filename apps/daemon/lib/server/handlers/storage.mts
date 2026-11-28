@@ -1,6 +1,6 @@
 import { previewManagedCleanup, runManagedCleanup } from '../../core/storage/cleanup.mts'
 import { readStorageUsage } from '../../core/storage/usage.mts'
-import { INVALID_PARAMS, ProtocolError } from '../../protocol/errors.mts'
+import { INVALID_PARAMS, ProtocolError } from '@wrenyard/protocol/common'
 import type { StorageUsageResult } from '../../protocol/registry.mts'
 import type { RpcRouter } from '../rpc-router.mts'
 

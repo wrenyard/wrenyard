@@ -4,7 +4,7 @@ import {
   ProtocolError,
   protocolVersionMismatchMessage,
   type ProtocolErrorCode,
-} from './errors.ts'
+} from '@wrenyard/protocol/common'
 import {
   createFrameDecoder,
   encodeFrame,

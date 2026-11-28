@@ -1,7 +1,7 @@
 import { lstat, readdir, readFile, realpath, rm } from 'node:fs/promises'
 import { join, relative, resolve, sep } from 'node:path'
 import { parseArgs } from 'node:util'
-import { foremanStateRoot as resolveWrenyardStateRoot } from '@wrenyard/daemon/config/state'
+import { resolveWrenyardStateRoot } from '@wrenyard/paths'
 import { requireNoPositionals } from '../helpers.mts'
 import { connectConfiguredForemanClient, errorMessage } from '../shared.mts'
 

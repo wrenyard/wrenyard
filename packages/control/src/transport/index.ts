@@ -48,4 +48,4 @@ export {
   protocolVersionMismatchMessage,
   type ProtocolErrorCode,
   type ProtocolErrorDefinition,
-} from './errors.ts'
+} from '@wrenyard/protocol/common'

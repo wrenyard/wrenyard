@@ -64,6 +64,12 @@ importers:
       '@wrenyard/models':
         specifier: workspace:*
         version: link:../../packages/ai/models
+      '@wrenyard/paths':
+        specifier: workspace:*
+        version: link:../../packages/paths
+      '@wrenyard/protocol':
+        specifier: workspace:*
+        version: link:../../packages/protocol
       '@wrenyard/providers':
         specifier: workspace:*
         version: link:../../packages/ai/provider

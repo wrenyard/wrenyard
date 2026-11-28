@@ -1,31 +1,16 @@
 import type { PrimitiveSet } from '../../../types.mts'
-import {
-  isForemanOperationName,
-  listOperationDescriptors,
-  operationRegistry,
-} from '../registry.mts'
 import { agent } from './agent.mts'
 import { shell } from './shell.mts'
 import type {
-  ForemanPrimitiveName,
-  PrimitiveDescriptor,
   RuntimePrimitiveImplementations,
 } from './types.mts'
-
-export const primitiveRegistry = operationRegistry satisfies Record<ForemanPrimitiveName, PrimitiveDescriptor>
 
 export const defaultRuntimePrimitives = {
   agent,
   shell,
 } satisfies RuntimePrimitiveImplementations
 
-export function listPrimitiveDescriptors(): PrimitiveDescriptor[] {
-  return listOperationDescriptors()
-}
 
-export function isForemanPrimitiveName(value: string): value is ForemanPrimitiveName {
-  return isForemanOperationName(value)
-}
 
 export function createPrimitiveSet(
   overrides: Partial<PrimitiveSet> = {},
