@@ -14,6 +14,7 @@ const GATES = [
   ['commit metadata', join('tools', 'check-commit-metadata.mjs')],
   ['secrets', join('tools', 'check-secrets.mjs')],
   ['legal', join('tools', 'release', 'verify-legal.mjs')],
+  ['architecture', join('tools', 'check-architecture.mjs')],
 ];
 
 let failed = false;

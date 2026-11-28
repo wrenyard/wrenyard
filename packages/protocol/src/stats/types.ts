@@ -1,5 +1,5 @@
 import type { TaskResolvedDispatch, TaskUsage } from '../task/run-metadata.ts'
-import type { JsonSchema } from '../common/jsonrpc'
+import type { JsonSchema } from '../common/jsonrpc.ts'
 
 export interface StatsTodayParams {}
 

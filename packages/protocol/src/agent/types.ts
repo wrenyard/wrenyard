@@ -1,5 +1,5 @@
 import type { LedgerEvent, LiveCall } from '../session/ledger.ts'
-import type { JsonSchema } from '../common/jsonrpc'
+import type { JsonSchema } from '../common/jsonrpc.ts'
 
 interface SessionEventsResult {
   events: LedgerEvent[]

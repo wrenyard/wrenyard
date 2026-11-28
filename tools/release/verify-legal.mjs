@@ -44,13 +44,48 @@ export function findFirstPartyManifests(root) {
   const manifests = [];
   const rootPkg = path.join(root, 'package.json');
   if (existsSync(rootPkg)) manifests.push(rootPkg);
-  for (const area of ['apps', 'services', 'packages', 'packages/agent', 'packages/agent/clients', 'packages/session']) {
-    const dir = path.join(root, area);
-    if (!existsSync(dir)) continue;
-    for (const entry of readdirSync(dir, { withFileTypes: true })) {
-      if (!entry.isDirectory()) continue;
-      const pkg = path.join(dir, entry.name, 'package.json');
-      if (existsSync(pkg)) manifests.push(pkg);
+
+  const wsFile = path.join(root, 'pnpm-workspace.yaml');
+  if (!existsSync(wsFile)) return manifests;
+
+  const globs = [];
+  let inPackages = false;
+  for (const rawLine of readFileSync(wsFile, 'utf8').split(/\r?\n/)) {
+    const trimmed = rawLine.trim();
+    if (!trimmed || trimmed.startsWith('#')) continue;
+    if (/^packages:\s*$/.test(trimmed)) {
+      inPackages = true;
+      continue;
+    }
+    if (inPackages) {
+      if (!rawLine.startsWith(' ') && !rawLine.startsWith('\t') && !trimmed.startsWith('-')) {
+        break;
+      }
+      const m = trimmed.match(/^-\s*["']?([^"']+)["']?$/);
+      if (m) globs.push(m[1]);
+    }
+  }
+
+  const seen = new Set(manifests);
+  for (const pattern of globs) {
+    const clean = pattern.replace(/\/+$/, '');
+    if (clean.endsWith('/*')) {
+      const baseDir = path.join(root, clean.slice(0, -2));
+      if (!existsSync(baseDir)) continue;
+      for (const entry of readdirSync(baseDir, { withFileTypes: true })) {
+        if (!entry.isDirectory()) continue;
+        const pkg = path.join(baseDir, entry.name, 'package.json');
+        if (existsSync(pkg) && !seen.has(pkg)) {
+          seen.add(pkg);
+          manifests.push(pkg);
+        }
+      }
+    } else {
+      const pkg = path.join(root, clean, 'package.json');
+      if (existsSync(pkg) && !seen.has(pkg)) {
+        seen.add(pkg);
+        manifests.push(pkg);
+      }
     }
   }
   return manifests;

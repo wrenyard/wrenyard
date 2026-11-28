@@ -1,4 +1,4 @@
-import type { JsonSchema } from '../common/jsonrpc'
+import type { JsonSchema } from '../common/jsonrpc.ts'
 
 /** Which Wrenyard root a reported path is: the state root or the config root. */
 export type StorageRootKind = 'state' | 'config'

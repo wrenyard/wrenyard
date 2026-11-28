@@ -27,7 +27,7 @@ export { findProviderQuotaBinding, findProviderQuotaBindingForSupply, findProvid
 export type { ProviderQuotaBinding, ProviderQuotaPool, ProviderQuotaPoolWindow, QuotaEvidenceKind, QuotaPoolKind, QuotaResetKind } from './provider-quota-metadata.ts';
 export { resolveSubscriptionEconomics } from './subscription-economics.ts';
 export type { SubscriptionEconomicsInput, SubscriptionEconomicsResult, TokenCoefficients, AmortizedEstimate } from './subscription-economics.ts';
-export { resolveDeepSeekReferencePricing } from './deepseek/pricing.js';
+export { resolveDeepSeekReferencePricing } from './deepseek/pricing.ts';
 export type {
   DeepSeekPricingBasis,
   DeepSeekPricingCurrency,
@@ -36,6 +36,6 @@ export type {
   DeepSeekPricingTier,
   DeepSeekReferencePricing,
   ResolveDeepSeekReferencePricingInput,
-} from './deepseek/pricing.js';
+} from './deepseek/pricing.ts';
 export { providerQuotas } from './builtins.ts';
 export type { ProviderQuota, QuotaSource } from './base/provider-quota.ts';
