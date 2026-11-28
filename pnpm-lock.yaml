@@ -110,6 +110,9 @@ importers:
       '@wrenyard/exec':
         specifier: workspace:*
         version: link:../../packages/features/exec
+      '@wrenyard/execution':
+        specifier: workspace:*
+        version: link:../../packages/execution
       '@wrenyard/gateway':
         specifier: workspace:*
         version: link:../../packages/features/gateway

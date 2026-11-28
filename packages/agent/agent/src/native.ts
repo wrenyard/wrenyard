@@ -245,36 +245,46 @@ export function jsonStringValue(value: unknown): string {
 
 /** Keeps the leading bytes of a summary, never splitting a UTF-8 rune. */
 export function truncateHead(text: string, maxBytes = INPUT_SUMMARY_MAX_BYTES): string {
-    if (maxBytes <= 0 || Buffer.byteLength(text, 'utf8') <= maxBytes)
+    if (maxBytes <= 0)
+        return '';
+    if (Buffer.byteLength(text, 'utf8') <= maxBytes)
         return text;
-    let end = Math.min(maxBytes, text.length);
-    // A lone surrogate sits at the end of the slice when the cut split it.
-    while (end > 0) {
-        const slice = text.slice(0, end);
-        if (!/[\uD800-\uDBFF]$/u.test(slice))
-            return slice;
-        end--;
+    let bytes = 0;
+    let end = 0;
+    for (const ch of text) {
+        const chBytes = Buffer.byteLength(ch, 'utf8');
+        if (bytes + chBytes > maxBytes)
+            break;
+        bytes += chBytes;
+        end += ch.length;
     }
-    return '';
+    return text.slice(0, end);
 }
 
 /** Keeps the trailing bytes of an output tail, never splitting a UTF-8 rune. */
 export function truncateTail(text: string, maxBytes = OUTPUT_TAIL_MAX_BYTES): string {
-    if (maxBytes <= 0 || Buffer.byteLength(text, 'utf8') <= maxBytes)
+    if (maxBytes <= 0)
+        return '';
+    if (Buffer.byteLength(text, 'utf8') <= maxBytes)
         return text;
-    // Walk backward accumulating byte width until the tail fits, then step
-    // past any lead surrogate the cut would strand.
-    const encoder = Buffer.from(text, 'utf8');
-    let start = 0;
-    for (let cut = text.length - 1; cut >= 0; cut--) {
-        const width = Buffer.byteLength(text[cut]!, 'utf8');
-        if (encoder.length - width <= maxBytes)
+    let bytes = 0;
+    let start = text.length;
+    while (start > 0) {
+        let step = 1;
+        if (start >= 2) {
+            const low = text.charCodeAt(start - 1);
+            const high = text.charCodeAt(start - 2);
+            if (low >= 0xdc00 && low <= 0xdfff && high >= 0xd800 && high <= 0xdbff) {
+                step = 2;
+            }
+        }
+        const ch = text.slice(start - step, start);
+        const chBytes = Buffer.byteLength(ch, 'utf8');
+        if (bytes + chBytes > maxBytes)
             break;
-        start = cut;
+        bytes += chBytes;
+        start -= step;
     }
-    // A low surrogate at the front of the tail means the cut split a pair.
-    while (start < text.length && /^[\uDC00-\uDFFF]/u.test(text.slice(start)))
-        start++;
     return text.slice(start);
 }
 
@@ -409,6 +419,8 @@ export function clientStateDirForEnv(env: NodeJS.ProcessEnv, ...parts: string[])
 }
 
 /** Metadata contract for a small per-invocation client home owned by Wrenyard. */
+export const OWNED_RUN_HOME_FAMILIES = ['opencode', 'codebuddy', 'pi', 'grok', 'kimi'] as const;
+
 export interface OwnedClientRunHome {
     readonly path: string;
     readonly metadataPath: string;

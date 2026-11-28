@@ -61,7 +61,8 @@
     "@wrenyard/exec": "workspace:*",
     "@wrenyard/protocol": "workspace:*",
     "@wrenyard/provider-service": "workspace:*",
-    "@wrenyard/task": "workspace:*"
+    "@wrenyard/task": "workspace:*",
+    "@wrenyard/execution": "workspace:*"
   },
   "devDependencies": {
     "@types/better-sqlite3": "7.6.13",

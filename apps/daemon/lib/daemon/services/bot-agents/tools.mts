@@ -30,7 +30,8 @@ import {
 } from './config.mts'
 import { newRoutineId, readRoutines, removeRoutine, writeRoutine, type RoutineDefinition } from './routine-files.mts'
 import { resolveSessionModel } from '../session-model.mts'
-import { killProcessTree, spawnShellProcess } from '../../../adapters/shell/process.mts'
+import { killProcessTree } from '@wrenyard/execution'
+import { spawnShellProcess } from '../../../adapters/shell/process.mts'
 
 /** One ranked model route a bot may run a session on. */
 export interface AgentModelRoute {
