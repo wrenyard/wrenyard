@@ -47,7 +47,8 @@ const MANAGED_LOG_FILES: readonly string[] = [
 ]
 
 /** Client families that own per-run homes under `clients/<family>/runs/<id>`. */
-const RUN_HOME_FAMILIES = ['codebuddy', 'opencode', 'pi', 'kimi'] as const
+import { OWNED_RUN_HOME_FAMILIES } from '@wrenyard/agent/native'
+const RUN_HOME_FAMILIES = OWNED_RUN_HOME_FAMILIES
 
 /** Marker written inside an owned per-run client home. */
 const RUN_MARKER_FILE = '.wrenyard-run.json'
