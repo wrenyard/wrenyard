@@ -327,7 +327,7 @@ export async function createTaskDispatchResolver(deps: TaskDispatchResolverDeps)
 
     let plan: { client: string; provider: string; model: string; supportsWebSearch?: boolean }
     try {
-      plan = catalog.resolveRun(candidate.client, candidate.provider, candidate.model, requirements.expectedReasoningEffort, requirements.fast)
+      plan = catalog.resolveRun(candidate.client, candidate.provider, candidate.model, undefined, requirements.fast)
     } catch {
       // Unresolvable plan mirrors the authoritative continue: no truthful path.
       return { code: 'no_available_provider', detail: 'runtime_unresolved' }
@@ -339,6 +339,9 @@ export async function createTaskDispatchResolver(deps: TaskDispatchResolverDeps)
     if (!provider) return { code: 'no_available_provider', detail: 'runtime_unresolved' }
     const modelDef = provider.models.find((entry) => entry.id === plan.model)
     if (!modelDef) return { code: 'no_available_provider', detail: 'runtime_unresolved' }
+    if (requirements.fast === true && modelDef.supportsFast !== true) {
+      return { code: 'no_available_provider', detail: 'runtime_unresolved' }
+    }
     const referencePrice = routingReferencePriceOf(modelDef)
     // Routing-only reference price for diagnostics, explicit free vs priced: a
     // priced route and an explicitly free route that declares a reference both

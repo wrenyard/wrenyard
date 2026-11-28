@@ -6,7 +6,7 @@
 import type { GatewayRouteStatus } from '@wrenyard/providers/base';
 import { INTELLIGENCE_ORDER, resolveModelSpeed, resolveReasoningEffort, routingReferencePriceOf, explicitFreeAutoEligibility, type Catalog, type LocalSpeedSample } from '@wrenyard/providers/catalog';
 import type { IntelligenceTier } from '@wrenyard/providers/catalog';
-import { isMainstreamModelId, REASONING_EFFORTS, type ReasoningEffort } from '@wrenyard/models';
+import { isMainstreamModelId, reasoningEffortRank, type ReasoningEffort } from '@wrenyard/models';
 import type { CandidateInput, RequiredQuotaConstraint } from './types.ts';
 import { AutoRouter } from './auto-router.ts';
 import {
@@ -244,7 +244,9 @@ export interface AuxiliaryIntelligenceRequirements {
  */
 function lowestReasoningEffort(levels: readonly ReasoningEffort[]): ReasoningEffort {
   if (levels.length === 0) throw new Error('supported reasoning efforts must not be empty');
-  return [...levels].sort((a, b) => REASONING_EFFORTS.indexOf(a) - REASONING_EFFORTS.indexOf(b))[0]!;
+  const concrete = levels.filter((level) => level !== 'default');
+  if (concrete.length === 0) return 'default';
+  return [...concrete].sort((a, b) => reasoningEffortRank(a) - reasoningEffortRank(b))[0]!;
 }
 
 function createSelector(
