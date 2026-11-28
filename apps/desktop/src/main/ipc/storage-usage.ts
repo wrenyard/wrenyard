@@ -11,8 +11,10 @@ import type { ShellIpcDeps } from './deps.js';
 export function registerStorageUsageIpc(ipcMain: IpcMain, deps: ShellIpcDeps): () => void {
   const { request } = deps.options;
 
-  ipcMain.handle(SHELL_CHANNELS.storageUsage, (_event, refresh) =>
-    request('storage.usage', { refresh: refresh === true }) as Promise<StorageUsageSnapshot>);
+  ipcMain.handle(SHELL_CHANNELS.storageUsage, (event, refresh) => {
+    deps.assertShellSender(event.sender);
+    return request('storage.usage', { refresh: refresh === true }) as Promise<StorageUsageSnapshot>;
+  });
 
   return () => ipcMain.removeHandler(SHELL_CHANNELS.storageUsage);
 }
