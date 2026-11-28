@@ -1,6 +1,7 @@
 import { hostname } from 'node:os'
 import { readFileSync } from 'node:fs'
-import { execFileSync } from 'node:child_process'
+import { execFile } from 'node:child_process'
+import { promisify } from 'node:util'
 import type { WrenyardGatewayConnection } from '@wrenyard/control'
 import type { TaskRunFacts } from '@wrenyard/protocol/task'
 import { getAuxiliaryDefinition } from '@wrenyard/harness'
@@ -141,20 +142,23 @@ function resolveRouteMetadata(
   }
 }
 
-function readGitHead(checkoutPath: string): { branch?: string; head?: string } {
-  const read = (args: string[]): string =>
+const execFileAsync = promisify(execFile)
+
+async function readGitHead(checkoutPath: string): Promise<{ branch?: string; head?: string }> {
+  const read = async (args: string[]): Promise<string> => {
     // A hung git must not block IPC indefinitely; SIGKILL prevents ignoring the timeout.
-    execFileSync('git', ['rev-parse', ...args], {
+    const { stdout } = await execFileAsync('git', ['rev-parse', ...args], {
       cwd: checkoutPath,
       encoding: 'utf8',
       timeout: 1000,
       killSignal: 'SIGKILL',
       windowsHide: true,
       maxBuffer: 64 * 1024 * 1024,
-    }).trim()
+    })
+    return stdout.trim()
+  }
   try {
-    const branch = read(['--abbrev-ref', 'HEAD'])
-    const head = read(['--short', 'HEAD'])
+    const [branch, head] = await Promise.all([read(['--abbrev-ref', 'HEAD']), read(['--short', 'HEAD'])])
     return { ...(branch && branch !== 'HEAD' ? { branch } : {}), ...(head ? { head } : {}) }
   } catch {
     return {}
