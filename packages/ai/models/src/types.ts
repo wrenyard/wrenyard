@@ -12,6 +12,10 @@ export type ModelCapability = 'text' | 'image';
  */
 export type ReasoningEffort = (typeof REASONING_EFFORTS)[number];
 
+export function isReasoningEffort(value: unknown): value is ReasoningEffort {
+  return typeof value === 'string' && (REASONING_EFFORTS as readonly string[]).includes(value);
+}
+
 export const INTELLIGENCE_TIERS = ['low', 'mid', 'high', 'premium'] as const;
 
 /** The provider-default sentinel level: upstream-native behaviour with no explicit effort. */
