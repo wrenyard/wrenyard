@@ -1,9 +1,7 @@
-import type { ClientDefinition, GatewayProtocol, ProviderDefinition } from './contracts.ts';
+import type { ClientDefinition, GatewayProtocol, ProviderCredential, ProviderDefinition } from './contracts.ts';
 import type { ProviderQuota } from './provider-quota.ts';
 
-export interface ProviderCredential {
-  value: string;
-}
+export type { ProviderCredential };
 
 /** Privacy-safe free-supply evidence for an exact model and loaded credential.
  * CodeBuddy environment rules and verified managed free-model rules are separate.

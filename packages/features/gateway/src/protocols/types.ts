@@ -1,9 +1,8 @@
 import type { GatewayProtocol } from '@wrenyard/providers/catalog';
 import type { PublicGatewayModel } from '@wrenyard/providers/catalog';
 import type { ReasoningEffort } from '@wrenyard/providers/catalog';
-import type { GatewayUsage } from '../response-usage.ts';
 
-export type { GatewayUsage };
+export interface GatewayUsage { input?: number; output?: number; cachedInput?: number; reasoning?: number; }
 
 /**
  * A passive observer of one successful-status response body. Every protocol

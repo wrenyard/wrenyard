@@ -1,7 +1,7 @@
 import { createRequire } from 'node:module';
 import type { NativeImage } from 'electron';
 import { formatQuotaBalance, type DisplayCurrency, type QuotaProviderSnapshot } from './shell-contract.js';
-import { getDesktopSettingsStore } from './main.js';
+import { getDesktopSettingsStore } from './main/settings/desktop-settings.js';
 
 const require = createRequire(import.meta.url);
 

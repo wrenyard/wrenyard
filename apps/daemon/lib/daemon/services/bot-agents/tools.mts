@@ -29,21 +29,11 @@ import {
   type BotAgentIdentity,
 } from './config.mts'
 import { newRoutineId, readRoutines, removeRoutine, writeRoutine, type RoutineDefinition } from './routine-files.mts'
-import { resolveSessionModel } from '../session-model.mts'
+import { resolveSessionModel, type AgentModelRoute } from '../session-model.mts'
 import { killProcessTree } from '@wrenyard/execution'
 import { spawnShellProcess } from '../../../adapters/shell/process.mts'
 
-/** One ranked model route a bot may run a session on. */
-export interface AgentModelRoute {
-  provider: string
-  model: string
-  /** Explicit public reasoning level the route runs at. */
-  reasoningEffort: AuxiliaryRoute['reasoningEffort']
-  /** Smallest known context window of the route's model, when resolved. */
-  contextWindow?: number
-  /** Largest output the route's model may produce, when resolved. */
-  maxOutputTokens?: number
-}
+export type { AgentModelRoute }
 
 /**
  * The kernel surface the executors call back into. The kernel owns the wake

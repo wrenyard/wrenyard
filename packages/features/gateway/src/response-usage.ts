@@ -1,7 +1,7 @@
 import { SseDataReader } from './sse.ts';
-import type { ResponseObserver } from './protocols/types.ts';
+import type { GatewayUsage, ResponseObserver } from './protocols/types.ts';
 
-export interface GatewayUsage { input?: number; output?: number; cachedInput?: number; reasoning?: number; }
+export type { GatewayUsage };
 
 type Row = Record<string, unknown>;
 
