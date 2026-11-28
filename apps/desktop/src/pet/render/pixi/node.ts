@@ -1,12 +1,15 @@
 import { Container } from 'pixi.js';
 import { assertFiniteNumber, clampAlpha } from '../validation';
 import type { RenderNode } from '../types';
-import type { PixiRenderContainer } from './container';
+
+export interface PixiNodeOwner {
+  detachOwnedChild(child: PixiRenderNode): void;
+}
 
 export class PixiRenderNode implements RenderNode {
   public readonly container: Container;
   protected _destroyed = false;
-  private owner: PixiRenderContainer | null = null;
+  private owner: PixiNodeOwner | null = null;
 
   constructor(container: Container) {
     this.container = container;
@@ -51,11 +54,11 @@ export class PixiRenderNode implements RenderNode {
     this.container.destroy(false);
   }
 
-  attachToOwner(owner: PixiRenderContainer): void {
+  attachToOwner(owner: PixiNodeOwner): void {
     this.owner = owner;
   }
 
-  clearOwner(owner: PixiRenderContainer): void {
+  clearOwner(owner: PixiNodeOwner): void {
     if (this.owner === owner) {
       this.owner = null;
     }
