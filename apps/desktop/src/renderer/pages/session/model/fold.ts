@@ -297,8 +297,7 @@ export function fold(
     else turnEvents.set(event.turn, [event]);
   }
 
-  const perSession = turnCache.get(sessionKey) ?? new Map();
-  turnCache.set(sessionKey, perSession);
+  const perSession = getOrCreateSessionTurnCache(sessionKey);
 
   const turns: TurnModel[] = [];
   const allCalls: CallModel[] = [];
