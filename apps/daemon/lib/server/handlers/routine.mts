@@ -1,4 +1,4 @@
-import { INVALID_PARAMS, ProtocolError } from '../../protocol/errors.mts'
+import { INVALID_PARAMS, ProtocolError } from '@wrenyard/protocol/common'
 import type { Scheduler } from '../../daemon/services/scheduler.mts'
 import type { RpcRouter } from '../rpc-router.mts'
 

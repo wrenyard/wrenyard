@@ -8,7 +8,7 @@ import {
   ProtocolError,
   type ProtocolErrorInput,
   toJsonRpcErrorObject,
-} from './errors.mts'
+} from '@wrenyard/protocol/common'
 import type {
   JsonRpcErrorResponse,
   JsonRpcId,

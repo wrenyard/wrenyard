@@ -3,7 +3,7 @@ import {
   METHOD_NOT_FOUND,
   ProtocolError,
   type ProtocolErrorDefinition,
-} from '../protocol/errors.mts'
+} from '@wrenyard/protocol/common'
 import {
   createErrorResponse,
   createSuccessResponse,

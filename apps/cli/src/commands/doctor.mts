@@ -20,7 +20,7 @@ import {
 } from '../shared.mts'
 import { collectForemanStatus, formatStatusCheck } from './status.mts'
 import { loadForemanServiceConfig, type ForemanServiceConfig } from '@wrenyard/daemon/config'
-import { ensureDiscovered, listTasks } from '@wrenyard/daemon/workspace/task-loader'
+import { ensureDiscovered, listTasks } from '@wrenyard/daemon/workspace/definition-registry'
 
 export async function handleDoctor(args: string[] = []): Promise<number> {
   if (isHelpRequest(args)) {

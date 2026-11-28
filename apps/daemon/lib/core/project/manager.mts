@@ -4,7 +4,7 @@ import { rm } from 'node:fs/promises'
 import { hostname as osHostname } from 'node:os'
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { stringify } from 'yaml'
-import { foremanStateRoot } from '../../config/state.mts'
+import { resolveWrenyardStateRoot as foremanStateRoot } from '@wrenyard/paths'
 import { discoverProjects, findProject as findFmprojProject, invalidateProjectCache, resolveHostPath } from './loader.mts'
 import {
   GitRepository,

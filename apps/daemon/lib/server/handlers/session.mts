@@ -2,7 +2,7 @@ import {
   type LiveCall,
   type Session,
 } from '@wrenyard/harness'
-import { INVALID_PARAMS, ProtocolError } from '../../protocol/errors.mts'
+import { INVALID_PARAMS, ProtocolError } from '@wrenyard/protocol/common'
 import type {
   SessionEventsParams,
   SessionEventsResult,

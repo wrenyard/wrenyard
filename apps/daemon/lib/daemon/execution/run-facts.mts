@@ -2,7 +2,7 @@ import { readdir, stat, lstat, readlink } from 'node:fs/promises'
 import { createReadStream } from 'node:fs'
 import { createHash } from 'node:crypto'
 import { join, resolve } from 'node:path'
-import { foremanStateRoot } from '../../config/state.mts'
+import { resolveWrenyardStateRoot as foremanStateRoot } from '@wrenyard/paths'
 import { runGit } from '../../core/vcs/git.mts'
 import { get as dbGet } from '../../db/connection.mts'
 

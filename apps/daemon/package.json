@@ -15,13 +15,11 @@
     "./bootstrap": "./lib/server-bootstrap/service.mts",
     "./supervisor": "./lib/supervisor.mjs",
     "./protocol/registry": "./lib/protocol/registry.mts",
-    "./protocol/errors": "./lib/protocol/errors.mts",
     "./protocol/methods/exec": "./lib/protocol/methods/exec.mts",
     "./protocol/methods/session": "./lib/protocol/methods/session.mts",
     "./protocol/methods/task": "./lib/protocol/methods/task.mts",
     "./protocol/methods/taskgraph": "./lib/protocol/methods/taskgraph.mts",
     "./config": "./lib/config/index.mts",
-    "./config/state": "./lib/config/state.mts",
     "./layout/suite-root": "./lib/layout/suite-root.mts",
     "./control/client": "./lib/control/client.mts",
     "./control/ipc-client": "./lib/control/ipc-client.mts",
@@ -32,7 +30,7 @@
     "./core/taskgraph": "./lib/core/taskgraph/index.mts",
     "./core/taskgraph/compile": "./lib/core/taskgraph/compile.mts",
     "./core/taskgraph/templates": "./lib/core/taskgraph/templates.mts",
-    "./workspace/task-loader": "./lib/workspace/task-loader.mts"
+    "./workspace/definition-registry": "./lib/workspace/definition-registry.mts"
   },
   "scripts": {
     "build": "node tools/build.mjs",

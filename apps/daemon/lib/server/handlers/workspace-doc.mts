@@ -7,7 +7,7 @@
  */
 
 import type { DocumentCommitContext } from '@wrenyard/harness'
-import { INVALID_PARAMS, ProtocolError } from '../../protocol/errors.mts'
+import { INVALID_PARAMS, ProtocolError } from '@wrenyard/protocol/common'
 import type {
   WorkspaceDocListParams, WorkspaceDocListResult,
   WorkspaceDocReadParams, WorkspaceDocReadResult,

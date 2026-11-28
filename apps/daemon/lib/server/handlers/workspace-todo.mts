@@ -8,7 +8,7 @@
  * has no node:fs/node:path imports.
  */
 
-import { INVALID_PARAMS, ProtocolError } from '../../protocol/errors.mts'
+import { INVALID_PARAMS, ProtocolError } from '@wrenyard/protocol/common'
 import type {
   TodoListParams,
   TodoListResult,

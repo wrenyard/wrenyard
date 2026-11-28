@@ -17,9 +17,3 @@ export function createAgentClients(): ReadonlyMap<string, AgentClient> {
     const clients: AgentClient[] = [new CodexClient(), new ClaudeClient(), new CursorClient(), new GrokClient(), new CodeBuddyClient(), new OpenCodeClient(), new DshClient(), new PiClient(), new KimiClient()];
     return new Map(clients.map(client => [client.id, client]));
 }
-export function requireClient(id: string): AgentClient {
-    const client = createAgentClients().get(id);
-    if (!client)
-        throw new Error(`Unknown agent client '${id}'`);
-    return client;
-}

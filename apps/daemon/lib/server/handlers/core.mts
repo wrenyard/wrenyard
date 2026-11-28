@@ -23,7 +23,7 @@ import {
   ProtocolError,
   TASK_NOT_FOUND,
   type ProtocolErrorCode,
-} from '../../protocol/errors.mts'
+} from '@wrenyard/protocol/common'
 import type {
   ActivitySnapshotV1,
   DaemonShutdownResult,

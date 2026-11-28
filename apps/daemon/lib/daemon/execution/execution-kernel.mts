@@ -25,7 +25,7 @@ import type { ZodType } from 'zod'
 import {
   ensureDiscovered,
   resolveTaskTarget,
-} from '../../workspace/task-loader.mts'
+} from '../../workspace/definition-registry.mts'
 import { installRuntimeGlobals } from './runtime-globals.mts'
 import {
   compileSchema,

@@ -20,7 +20,7 @@ import type {
   TaskRunCompileResult,
   TaskSettingsLayer,
 } from '@wrenyard/daemon/protocol/methods/task'
-import { ensureDiscovered, getLoadErrors, type DuplicateDefinitionLoadError } from '@wrenyard/daemon/workspace/task-loader'
+import { ensureDiscovered, getLoadErrors, type DuplicateDefinitionLoadError } from '@wrenyard/daemon/workspace/definition-registry'
 
 export async function handleTaskList(args: string[]): Promise<number> {
   if (isHelpRequest(args)) {

@@ -62,7 +62,3 @@ export {
   type ForemanConfigDataUpdater,
   type ForemanGatewayConfigUpdater,
 } from './writer.mts'
-
-export {
-  resolveToken,
-} from './auth.mts'

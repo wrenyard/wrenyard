@@ -1,5 +1,5 @@
 import { join } from 'node:path'
-import { foremanStateRoot } from '@wrenyard/daemon/config/state'
+import { resolveWrenyardStateRoot as foremanStateRoot } from '@wrenyard/paths'
 import type { ForemanServiceConfig } from '@wrenyard/daemon/config'
 import { resolveWrenyardIpcPath } from '@wrenyard/control'
 import { readLiveInstanceLock } from '@wrenyard/daemon/daemon/instance-lock'

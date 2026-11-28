@@ -1,4 +1,4 @@
-import { INVALID_PARAMS, ProtocolError } from '../../protocol/errors.mts'
+import { INVALID_PARAMS, ProtocolError } from '@wrenyard/protocol/common'
 import { BotAgentError, type BotAgentKernel } from '../../daemon/services/bot-agents/kernel.mts'
 import type { SessionEventsResult } from '../../protocol/methods/session.mts'
 import type { RpcRouter } from '../rpc-router.mts'

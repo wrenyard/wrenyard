@@ -2,7 +2,7 @@ import { ProjectManager } from '../../core/project/manager.mts'
 import {
   INVALID_PARAMS,
   ProtocolError,
-} from '../../protocol/errors.mts'
+} from '@wrenyard/protocol/common'
 import type {
   ProjectCommitResult,
   ProjectDescribeResult,
