@@ -1,3 +1,4 @@
+import { discoverProjectsAsync } from '../../core/project/loader.mts'
 import { ProjectManager } from '../../core/project/manager.mts'
 import {
   INVALID_PARAMS,
@@ -23,19 +24,35 @@ import type { ProjectCommitLogResult } from '../../protocol/methods/project.mts'
 
 export interface ProjectRpcHandlerOptions {
   workspaceRoot: string
+  onProjectsChanged?: () => Promise<void>
 }
 
-export function registerProjectHandlers(router: RpcRouter, options: ProjectRpcHandlerOptions): void {
-  const manager = new ProjectManager({ workspaceRoot: options.workspaceRoot })
+export function registerProjectHandlers(router: RpcRouter, options: ProjectRpcHandlerOptions, manager = new ProjectManager({ workspaceRoot: options.workspaceRoot })): void {
 
+  const projects = () => discoverProjectsAsync(manager.workspaceRoot)
   router.register('project.list', async () => {
-    return projectJsonResult<ProjectListResult>(() => manager.listProjects())
+    return projectJsonResult<ProjectListResult>(async () => manager.listProjects(await projects()))
+  })
+  // Scope defaults to the projects registered on this device; `workspace` lists every project and marks the local ones.
+  router.register('project.catalog', async (params) => {
+    const nodes = await projects()
+    return manager.visibleProjectNodes(params.scope, nodes).map(({ id, config }) => ({
+      name: id, ...(config.displayName && { displayName: config.displayName }),
+      ...(params.scope === 'workspace' && { hostVisible: manager.isProjectOnHost(id, nodes) }),
+    }))
+  })
+  router.register('project.deliverySettings', async () => {
+    return Array.from(await projects(), ([name, { config }]) => ({
+      name,
+      defaultBranch: config.git?.default_branch ?? 'main',
+      autoPush: false,
+    }))
   })
   router.register('project.describe', async (params) => {
-    return projectJsonResult<ProjectDescribeResult>(() => manager.getProject(params.project))
+    return projectJsonResult<ProjectDescribeResult>(async () => manager.getProject(params.project, await projects()))
   })
-  router.register('project.status', async (params) => {
-    return projectJsonResult<ProjectStatusResult>(() => manager.status(params.project))
+  router.register('project.status', async (params, _message, context) => {
+    return projectJsonResult<ProjectStatusResult>(() => manager.status(params.project, requestSignal(context)))
   })
   router.register('project.pull', async (params) => {
     return projectJsonResult<ProjectPullResult>(() => manager.pullProject(params.project))
@@ -72,45 +89,47 @@ export function registerProjectHandlers(router: RpcRouter, options: ProjectRpcHa
       }
     })
   })
-  router.register('project.worktree.list', async (params) => {
-    return projectJsonResult<ProjectWorktreeListResult>(() => manager.listWorktrees(params.project))
-  })
-  router.register('project.worktree.create', async (params) => {
-    return projectJsonResult<ProjectWorktreeCreateResult>(() => {
-      const createManager = params.worktree_id
-        ? new ProjectManager({
-          workspaceRoot: options.workspaceRoot,
-          idGenerator: () => params.worktree_id as string,
-        })
-        : manager
-      return createManager.createWorktree(params.project, params.branch)
+  router.register('project.worktree.list', async (params, _message, context) => {
+    return projectJsonResult<ProjectWorktreeListResult>(async () => {
+      manager.assertWorktreeSupported(params.project, await projects())
+      return manager.listWorktrees(params.project, requestSignal(context))
     })
   })
-  router.register('project.worktree.remove', async (params) => {
-    return projectJsonResult<ProjectWorktreeRemoveResult>(() => {
-      if (params.project) manager.getProject(params.project)
-      return manager.removeWorktree(params.worktree_id)
+  router.register('project.worktree.create', async (params, _message, context) => {
+    return projectJsonResult<ProjectWorktreeCreateResult>(() => manager.createWorktree(params.project, params.branch, {
+      id: params.worktree_id, signal: requestSignal(context),
+    }))
+  })
+  router.register('project.worktree.remove', async (params, _message, context) => {
+    return projectJsonResult<ProjectWorktreeRemoveResult>(async () => {
+      if (params.project) {
+        const nodes = await projects()
+        manager.assertWorktreeSupported(params.project, nodes)
+        manager.getProject(params.project, nodes)
+      }
+      return manager.removeWorktree(params.worktree_id, requestSignal(context))
     })
   })
-  router.register('project.worktree.merge', async (params) => {
-    return projectJsonResult<ProjectWorktreeMergeResult>(() => manager.mergeWorktree(params.project, params.worktree_id))
+  router.register('project.worktree.merge', async (params, _message, context) => {
+    return projectJsonResult<ProjectWorktreeMergeResult>(() => manager.mergeWorktree(params.project, params.worktree_id, requestSignal(context)))
   })
-  router.register('project.worktree.rebase', async (params) => {
-    return projectJsonResult<ProjectWorktreeRebaseResult>(() => manager.rebaseWorktree(params.project, params.worktree_id))
+  router.register('project.worktree.rebase', async (params, _message, context) => {
+    return projectJsonResult<ProjectWorktreeRebaseResult>(() => manager.rebaseWorktree(params.project, params.worktree_id, requestSignal(context)))
   })
   router.register('project.commitLog', async (params) => {
     return projectJsonResult<ProjectCommitLogResult>(() => manager.commitLog(params.project, params.limit ?? 20))
   })
   router.register('project.register', async (params) => {
-    return projectJsonResult<ProjectRegisterResult>(() => manager.registerProject({
-      project: params.project,
-      description: params.description,
-      display_name: params.display_name,
-      checkout_path: params.checkout_path,
-      git_remote: params.git_remote,
-      default_branch: params.default_branch,
-    }))
+    return projectJsonResult<ProjectRegisterResult>(async () => {
+      const result = await manager.registerProject(params)
+      await options.onProjectsChanged?.()
+      return result
+    })
   })
+}
+
+function requestSignal(context: unknown): AbortSignal | undefined {
+  return (context as { signal?: AbortSignal } | undefined)?.signal
 }
 
 async function projectJsonResult<T>(operation: () => unknown | Promise<unknown>): Promise<T> {
@@ -132,6 +151,7 @@ export function mapServiceError(error: unknown, service: string, fallback: strin
     { code: INVALID_PARAMS.code, message: error instanceof Error ? error.message : String(error) },
     {
       service,
+      ...(error instanceof Error && 'story' in error && typeof error.story === 'string' && { story: error.story }),
       code: errorCode(error) ?? fallback,
     },
   )

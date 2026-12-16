@@ -4,22 +4,26 @@
  * Bots and the user share one transcript. This module owns the wire type of a
  * transcript entry, the stable source key that makes a bot reply publish
  * exactly once, the mention rules, and the guidance every bot is given about
- * the group. It holds no daemon state and imports no Desktop code, so the
+ * the group. It holds no daemon state and imports no UI code, so the
  * kernel and the protocol layer can share the same rules.
  */
 
-/** One entry of the shared group transcript, as Desktop reads it. */
-export interface GroupMessage {
-  /** Monotonic transcript sequence, starting at 1. */
-  seq: number
-  /** ISO 8601 time the entry was published. */
-  at: string
-  author: 'user' | 'bot'
-  /** Present on bot entries: the bot that spoke. */
-  botId?: string
-  /** Present on bot entries: the bot's display name at publish time. */
-  name?: string
-  text: string
+export type { GroupMessage } from '@wrenyard/protocol/agent'
+import type { ChannelMessage, ChannelRecord } from '@wrenyard/protocol/channel'
+
+/** Maximum number of bot-to-bot handoffs after the initial user wake. */
+export const MAX_RELAY_HOPS = 4
+
+export function channelTargets(channel: ChannelRecord, message: ChannelMessage, roster: readonly GroupBot[], hops: number): string[] {
+  if (message.authorKind === 'system' && (message.authorId === 'system' || message.authorId === 'ticket-board') &&
+    message.threadRootId && message.id === `${message.threadRootId}-result`) {
+    return roster.some(bot => bot.enabled && bot.id === channel.ownerBotId) ? [channel.ownerBotId] : []
+  }
+  if (message.authorKind === 'system' || hops > MAX_RELAY_HOPS) return []
+  const members = roster.filter(bot => channel.memberBotIds.includes(bot.id) || bot.id === channel.ownerBotId)
+  const mentioned = parseMentions(message.text, members, { selfId: message.authorKind === 'bot' ? message.authorId : undefined })
+  if (mentioned.length || message.authorKind === 'bot') return mentioned
+  return members.some(bot => bot.enabled && bot.id === channel.ownerBotId) ? [channel.ownerBotId] : []
 }
 
 /**

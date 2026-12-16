@@ -1,0 +1,2260 @@
+import { randomBytes, randomUUID } from 'node:crypto'
+import { isRequestedTicketReview, projectBotId, PROPOSAL_LABELS, rootProjectOf, type ProposalDecision } from '@wrenyard/protocol/channel'
+import { canPlanTicket, type TicketDeliveryTarget } from '@wrenyard/protocol/common'
+import { currentTicketLabels, normalizeLegacyDelivery } from './delivery-migration.mts'
+import { checkProposalCopy, guardIntent, proposalCard, proposalFields, proposalSpecs, requireHuman, requireUnlocked } from './proposals.mts'
+import { resolveEnvName } from '../../config/env-name.mts'
+import { orderSyncWork } from './sync-plan.mts'
+import { DEFAULT_PI_SESSION_TIMEOUT_MS, type WrenyardServiceConfig } from '../../config/types.mts'
+import type { IntentAuthority, IntentChanges, IntentChangeProposal, ProposalCopy, SyncIssue, SyncWorkInput } from './types.mts'
+import { existsSync, readdirSync, realpathSync, watch, type FSWatcher } from 'node:fs'
+import { realpath } from 'node:fs/promises'
+import { setImmediate as yieldToEventLoop } from 'node:timers/promises'
+import { fileIdentity } from '../file-identity.mts'
+import { dirname, join } from 'node:path'
+import { publishWrenyardEvent } from '../../events/event-bus.mts'
+import type { WrenyardEvent } from '../../events/event-types.mts'
+import { discoverProjects, hostDisplayName } from '../project/loader.mts'
+import { localBranch, localBranchAsync, type MissingTargetBranch } from '../project/local-branch.mts'
+import { resolveProject } from '../project/worktree-driver.mts'
+import { nativeRealpath, sameResolvedPath } from '../../config/worktree-roots.mts'
+import { runGit, runGitSync } from '../vcs/git.mts'
+import { gitOperationInProgress } from '../vcs/worktree-state.mts'
+import { hostVisibleProjects, isProjectVisible } from '../project/visibility.mts'
+import { isLocalPlanner, matchesTicketEnv } from './visibility.mts'
+import { selectTicketHost } from './environment.mts'
+import { resolveWrenyardAttachmentsDir } from '@wrenyard/paths'
+import { proposalResultMessageId, readChannelEvents, readChannelEventsAsync, ticketCard, type ChannelTicketEvent } from './channel-events.mts'
+import { acquireBoardLockAsync, boardHasLiveWriter, boardWriteInProgress, CHANNEL_EVENTS_FILE, KEY_PATTERN, persist, persistAsync, readJson, underLock } from './persistence.mts'
+import { commentEvent, escalationEvent, type TicketEvent, type TicketEventBus } from './event-bus.mts'
+import { editSpecs, specSummary } from './spec-items.mts'
+import { portableTicketText } from './portable-text.mts'
+import { checkDescriptionExpansion, checkTicketDescription, checkTicketTitle } from './authoring.mts'
+import { ticketAttachmentFor, validTicketAttachment, writeTicketAttachment, writeTicketAttachmentAsync, type AttachmentSource, type PreparedTicketUpload } from './attachments.mts'
+import { bindTicketE2EEvidence, migrateTicketE2E, portableE2ENote, pruneDanglingEvidence, resetTicketE2E, retainBoundEvidence, ticketE2EItems, validTicketE2E } from './e2e.mts'
+import { approvalMatches, buildIntentTree, intentHash, intentProgress, isArchivedTicket, isCancelledTicket, legacySnapshot, reviewIntentHash, storySyncState, syncIssue, syncRoundDeadline, testsPassed,
+  type IntentTreeFilter } from './intent-tree.mts'
+import { ancestors, executionUnitOf, isHumanActor, storyOf } from './intent.mts'
+import { exceptionalClose, initialStatus, reopen, transition } from './state-machine.mts'
+import type { CommitMessageRules } from '../project/commit-hygiene.mts'
+import {
+  type EscalationInput, type IntegrationFailure, type TicketCiRun, type TicketFailure, type TicketReviewSummary,
+  ACCEPTANCE_MODES, DEFAULT_TICKET_PREFIX, SPEC_TEST_STATUSES, TICKET_PRIORITIES, TICKET_REVIEW_FOCUSES, TICKET_SESSION_KINDS, TICKET_SESSION_STATUSES, TICKET_STATUSES, TICKET_TYPES, TicketError, logicalSessionId, mergeTicketSessions,
+  type AcceptanceArtifactMeta, type CreateInput, type DeliveryInput, type DeliveryResult, type PendingDeliveryCleanup, type ReopenTarget,
+  type SpecTestItem, type StoryWorkContext, type Ticket, type TicketAcceptanceSpec, type TicketDeliveryMeta, type TicketFilter, type TicketHistoryEntry, type TicketLinks, type TicketResolution,
+  type TicketInstruction, type TicketInstructionInput, type TicketSessionInput, type TicketSessionRef, type TicketStatus, type TicketSummary, type TicketType, type TicketView, type UpdateInput, type ReworkVerification,
+} from './types.mts'
+
+const WORKTREE_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/
+
+export function normalizeKey(input: string): string {
+  const key = input.trim()
+  if (!/^[a-zA-Z][a-zA-Z0-9]{1,9}-[1-9][0-9]*$/.test(key)) throw new TicketError('invalid_key', `Invalid ticket key '${input}'. Expected a key such as TKT-1.`)
+  return key.toUpperCase()
+}
+
+type StoredTicket = Ticket & { sync_plan?: { requested_at: string; sessionId?: string; result: TicketView }; worker_budget_message?: string }
+
+function rejectEpicLock(ticket: Ticket): void {
+  if (ticket.type === 'epic') throw new TicketError('invalid_argument', 'Epic 不可锁定，Epic 由你亲自编辑')
+}
+
+function syncRunning(): never {
+  throw new TicketError('sync_running', '规划员正在同步，请等待完成或中断后再提交意见。')
+}
+
+const summaries = new WeakMap<StoredTicket, Omit<TicketSummary, 'delivery_target' | 'syncState'>>()
+
+function summary(ticket: StoredTicket, delivery_target: TicketDeliveryTarget | null): TicketSummary {
+  let row = summaries.get(ticket)
+  if (!row) {
+    const { description, reporter, created_at, comments, history, spec_tests, sync_plan, worker_budget_message, ...fields } = ticket
+    const completed_at = ticket.status === 'done' ? history.findLast(entry => entry.to_status === 'done')?.timestamp : undefined
+    row = { ...fields, sessions: mergeTicketSessions(ticket.sessions ?? []), comment_count: comments.length, spec_summary: specSummary(spec_tests),
+      ...(completed_at && { completed_at }) }
+    if (committedTickets.has(ticket)) summaries.set(ticket, row)
+  }
+  return { ...structuredClone(row), delivery_target, ...(ticket.type === 'story' && { syncState: storySyncState(ticket, Date.now()) }) }
+}
+
+function storyTaskBrief({ key, parent, type, title, description, status }: Ticket) {
+  return { key, parent, type, title, description, status }
+}
+
+function syncTaskTitle(title: string): string {
+  return title.trim().replace(/\s+/g, ' ').toLowerCase()
+}
+
+function revisedList(current: string[], add: string[] = [], remove: string[] = []): string[] {
+  return [...new Set([...current, ...add])].filter(value => !remove.includes(value))
+}
+
+function validBotOrigin(origin: NonNullable<TicketSessionRef['origin']>): boolean {
+  return origin?.by === 'ticket-bot' && Array.isArray(origin.turns) && origin.turns.length > 0 &&
+    origin.turns.every(turn => typeof turn === 'string' && !!turn)
+}
+
+function validSession(ref: TicketSessionRef | null): boolean {
+  return !!ref && typeof ref === 'object' && typeof ref.sessionId === 'string' && (TICKET_SESSION_KINDS as readonly string[]).includes(ref.kind) &&
+    TICKET_SESSION_STATUSES.includes(ref.status) && typeof ref.model === 'string' && typeof ref.createdAt === 'string' &&
+    typeof ref.updatedAt === 'string' && (ref.piSessionId === undefined || typeof ref.piSessionId === 'string') &&
+    (ref.interrupt_reason === undefined || ref.interrupt_reason === 'daemon_restart' && ref.status === 'interrupted') &&
+    (ref.restart_count === undefined || Number.isSafeInteger(ref.restart_count) && ref.restart_count >= 0) &&
+    (ref.focus === undefined || (ref.kind === 'reviewer' && (TICKET_REVIEW_FOCUSES as readonly string[]).includes(ref.focus))) &&
+    (ref.origin === undefined || ref.origin?.by === 'router' || ref.origin?.by === 'user' || (ref.origin?.by === 'bot' && typeof ref.origin.id === 'string') || validBotOrigin(ref.origin)) &&
+    (ref.legacyStart === undefined || ref.legacyStart === true) &&
+    (ref.continuations === undefined || Array.isArray(ref.continuations) && ref.continuations.every(run =>
+      run && typeof run.runId === 'string' && typeof run.createdAt === 'string' && (run.origin === undefined || validBotOrigin(run.origin))))
+}
+
+function stripLegacySpecTimeouts(items: unknown): void {
+  if (!Array.isArray(items)) return
+  for (const item of items) {
+    if (item && typeof item === 'object') delete item.timeout_ms
+  }
+}
+
+function readTicket(dir: string, name: string): StoredTicket {
+  const path = join(dir, name)
+  const ticket = readJson(path) as StoredTicket | null
+  if (ticket?.key !== name.slice(0, -5) || !TICKET_TYPES.includes(ticket.type) || !TICKET_STATUSES.includes(ticket.status) ||
+      (ticket.project != null && typeof ticket.project !== 'string') ||
+      (ticket.env !== undefined && typeof ticket.env !== 'string') ||
+      (ticket.cancelled_reason !== undefined && ticket.cancelled_reason !== null && typeof ticket.cancelled_reason !== 'string') ||
+      (ticket.sessions !== undefined && !(Array.isArray(ticket.sessions) && ticket.sessions.every(validSession))) ||
+      (ticket.attachments !== undefined && !(Array.isArray(ticket.attachments) && ticket.attachments.every(item => validTicketAttachment(ticket.key, item)))) ||
+      [ticket.sourceChannelId, ticket.sourceThreadId].some(id => id !== undefined && typeof id !== 'string') ||
+      !TICKET_PRIORITIES.includes(ticket.priority) || typeof ticket.title !== 'string' || typeof ticket.description !== 'string' ||
+      !Array.isArray(ticket.history) || !Array.isArray(ticket.comments) || !Array.isArray(ticket.spec_tests) ||
+      (ticket.e2e !== undefined && !(Array.isArray(ticket.e2e) && ticket.e2e.every(validTicketE2E))) ||
+      !ticket.spec_tests.every(item => item && SPEC_TEST_STATUSES.includes(item.status)) ||
+      ![ticket.blocks, ticket.blocked_by, ticket.labels, ticket.spec_paths].every(list => Array.isArray(list) && list.every(value => typeof value === 'string'))) {
+    throw new TicketError('invalid_file', `Invalid ticket record in ${path}. Check its key and ticket fields.`)
+  }
+  // Normalize the in-memory ticket and any saved sync response without scheduling a write.
+  const result = ticket.sync_plan?.result
+  for (const child of result?.children ?? []) Reflect.deleteProperty(child, 'iteration')
+  for (const snapshot of [ticket, result]) {
+    if (!snapshot) continue
+    Reflect.deleteProperty(snapshot, 'iteration')
+    stripLegacySpecTimeouts(snapshot.spec_tests)
+    if (!Array.isArray(snapshot.proposals)) continue
+    for (const proposal of snapshot.proposals) {
+      stripLegacySpecTimeouts(proposal?.original?.spec_tests)
+      stripLegacySpecTimeouts(proposal?.changes?.spec_tests)
+    }
+  }
+  // Records written before schema V2 lack these fields.
+  ticket.project ??= null
+  ticket.sessions ??= []
+  ticket.e2e ??= []
+  ticket.acceptance ??= null
+  // Commands attached to the retired mode were never executable gates.
+  const acceptance: { mode: string } | null = ticket.acceptance
+  if (acceptance?.mode === 'manual') ticket.acceptance = { mode: 'cli-render', expect_output: [] }
+  ticket.meta ??= null
+  if (ticket.meta) {
+    const meta = ticket.meta as TicketDeliveryMeta & { auto_repair_attempts?: unknown; hygiene_repairs?: unknown }
+    delete meta.auto_repair_attempts
+    delete meta.hygiene_repairs
+    if (meta.last_failure) delete (meta.last_failure as TicketFailure & { hygiene_repair?: unknown }).hygiene_repair
+  }
+  if (ticket.type === 'story') {
+    if (ticket.status === 'in_review') restoreLegacyStorySync(ticket)
+    ticket.sync_snapshot ??= legacySnapshot(ticket) ?? null
+  }
+  if (canPlanTicket(ticket.type)) readPlanningStatus(ticket)
+  committedTickets.add(ticket)
+  if (ticket.deliver_to?.startsWith('origin/') || ticket.meta?.human_approval?.delivery_target?.push ||
+    Object.hasOwn(ticket, 'delivery') || ticket.labels.some(label => label.startsWith('delivery:')) ||
+    ticket.meta?.human_approval && Object.hasOwn(ticket.meta.human_approval, 'delivery')) legacyTickets.add(ticket)
+  return ticket
+}
+
+interface SnapshotEntry { identity: string; ticket: StoredTicket }
+type SnapshotFiles = ReadonlyMap<string, SnapshotEntry>
+interface BoardSnapshot {
+  files: SnapshotFiles
+  projects: ReturnType<typeof discoverProjects>
+}
+const snapshots = new Map<string, BoardSnapshot>()
+const refreshes = new Map<string, Promise<BoardSnapshot>>()
+const committedTickets = new WeakSet<StoredTicket>()
+const legacyTickets = new WeakSet<StoredTicket>()
+const batchSize = 64
+
+function* indexBoard(dir: string): Generator<undefined, Map<string, string>> {
+  const index = new Map<string, string>()
+  for (const name of readdirSync(dir)) {
+    if (!name.endsWith('.json') || !KEY_PATTERN.test(name.slice(0, -5))) continue
+    const identity = fileIdentity(join(dir, name))
+    if (identity !== undefined) index.set(name, identity)
+    if (index.size % batchSize === 0) yield
+  }
+  return index
+}
+
+function matchesIndex(files: SnapshotFiles, index: Map<string, string>): boolean {
+  return files.size === index.size && [...index].every(([name, identity]) => files.get(name)?.identity === identity)
+}
+
+function* loadSnapshot(dir: string, index: Iterable<[string, string]>): Generator<undefined, SnapshotFiles> {
+  const previous = snapshots.get(dir)?.files
+  const next = new Map<string, SnapshotEntry>()
+  let parsed = 0
+  for (const [name, identity] of index) {
+    const entry = previous?.get(name)
+    if (entry?.identity === identity) {
+      next.set(name, entry)
+    } else {
+      next.set(name, { identity, ticket: readTicket(dir, name) })
+      if (++parsed % batchSize === 0) yield
+    }
+  }
+  return next
+}
+
+function finishSync<T>(work: Generator<undefined, T>): T {
+  let step = work.next()
+  while (!step.done) step = work.next()
+  return step.value
+}
+
+function finishInBatches<T>(work: Generator<undefined, T>): T | Promise<T> {
+  const first = work.next()
+  return first.done ? first.value : continueInBatches(work)
+}
+
+async function continueInBatches<T>(work: Generator<undefined, T>): Promise<T> {
+  await yieldToEventLoop()
+  let step = work.next()
+  while (!step.done) {
+    await yieldToEventLoop()
+    step = work.next()
+  }
+  return step.value
+}
+
+function requireStableWorkspace(root: string): void {
+  if (gitOperationInProgress(root)) throw new TicketError('board_locked', 'Git is updating the workspace. Retry shortly.')
+}
+
+/** Recheck file identities after a batched parse, including edits made without the board lock. */
+async function loadStableSnapshot(dir: string, root: string, index: Map<string, string>): Promise<SnapshotFiles> {
+  const next = await finishInBatches(loadSnapshot(dir, index))
+  if (!matchesIndex(next, await finishInBatches(indexBoard(dir)))) {
+    throw new TicketError('board_locked', 'The ticket files changed during the read. Retry shortly.')
+  }
+  requireStableWorkspace(root)
+  return next
+}
+
+function buildSnapshot(root: string, files: SnapshotFiles): BoardSnapshot {
+  const snapshot = { files, projects: discoverProjects(root, true) }
+  requireStableWorkspace(root)
+  return snapshot
+}
+
+function publishSnapshot(dir: string, root: string, files: SnapshotFiles): BoardSnapshot {
+  const snapshot = buildSnapshot(root, files)
+  snapshots.set(dir, snapshot)
+  return snapshot
+}
+
+/** The board lock fences ticket transactions and replays an abandoned journal before the read. */
+function snapshotUnderLock(dir: string, root: string): BoardSnapshot | Promise<BoardSnapshot> {
+  requireStableWorkspace(root)
+  const index = finishSync(indexBoard(dir))
+  const previous = snapshots.get(dir)?.files
+  if (previous && matchesIndex(previous, index)) return buildSnapshot(root, previous)
+  if (index.size < batchSize) return buildSnapshot(root, finishSync(loadSnapshot(dir, index)))
+  return loadStableSnapshot(dir, root, index).then(files => buildSnapshot(root, files))
+}
+
+async function refreshSnapshot(dir: string, root: string): Promise<BoardSnapshot> {
+  if (!boardWriteInProgress(dir)) {
+    requireStableWorkspace(root)
+    const identity = fileIdentity(dir)
+    const unchanged = () => !boardWriteInProgress(dir) && fileIdentity(dir) === identity
+    try {
+      const scan = finishInBatches(indexBoard(dir))
+      const index = scan instanceof Promise ? await scan : scan
+      if (unchanged()) {
+        const previous = snapshots.get(dir)?.files
+        const files = previous && matchesIndex(previous, index) ? previous
+          : index.size < batchSize ? finishSync(loadSnapshot(dir, index)) : await loadStableSnapshot(dir, root, index)
+        if (unchanged()) return publishSnapshot(dir, root, files)
+      }
+    } catch (error) {
+      if (unchanged() && !(error instanceof TicketError && error.code === 'board_locked')) throw error
+    }
+  }
+  // A lock cycle can change the directory even when a concurrent command only read tickets.
+  const release = await acquireBoardLockAsync(dir, true, 'board.refresh')
+  let snapshot: BoardSnapshot | undefined
+  try {
+    snapshot = await snapshotUnderLock(dir, root)
+    return snapshot
+  } finally {
+    await release(() => { if (snapshot) snapshots.set(dir, snapshot) })
+  }
+}
+
+/** Records written before Epics and Stories had four states: todo and blocked meant planned, done as wontfix or duplicate meant cancelled. */
+function readPlanningStatus(ticket: Ticket): void {
+  if (ticket.status === 'todo' || ticket.status === 'blocked' || ticket.status === 'in_review') {
+    ticket.status = ticket.sync_round || ticket.status === 'in_review' ? 'in_progress' : 'backlog'
+    ticket.blocked_reason = null
+  }
+  if (ticket.status === 'done' && exceptionalClose(ticket.resolution)) {
+    ticket.status = 'cancelled'
+    ticket.cancelled_reason ??= ticket.history.findLast(entry => entry.to_status === 'done')?.reason ?? null
+  }
+}
+
+function restoreLegacyStorySync(story: Ticket): void {
+  // Only the old sync finalizer put an alignment digest on an uncommitted review.
+  const meta = story.meta
+  const digest = meta?.review_summary?.candidate_commit === '' ? meta.review_summary.intent_hash : undefined
+  story.status = digest ? 'done' : 'in_progress'
+  story.resolution = digest ? 'done' : null
+  if (digest) story.sync_snapshot = { intent_hash: digest, source: 'sync' }
+  if (meta) {
+    delete meta.review_summary
+    delete meta.review_reply
+    delete meta.escalation
+    delete meta.pending_instruction
+    delete meta.human_approval
+    delete meta.review_required
+  }
+}
+
+function bridgeId(value: string, field: string): string {
+  const id = value.trim()
+  if (!id) throw new TicketError('invalid_argument', `Supply a non-empty ${field} ID.`)
+  return id
+}
+
+function parseExternalSource(value: NonNullable<CreateInput['external_source']>): NonNullable<CreateInput['external_source']> {
+  const platform = value.platform.trim()
+  const submitter = value.submitter.trim()
+  if (!platform || /[\r\n\0]/.test(platform)) throw new TicketError('invalid_argument', 'Supply a valid external platform name.')
+  if (!submitter || /[\r\n\0]/.test(submitter)) throw new TicketError('invalid_argument', 'Supply a valid external submitter display name.')
+  return { platform, submitter }
+}
+
+function sessionFields(input: TicketSessionInput) {
+  const sessionId = input.sessionId.trim()
+  const model = input.model?.trim()
+  const piSessionId = input.piSessionId?.trim()
+  if (!sessionId) throw new TicketError('invalid_argument', 'Supply a non-empty session ID.')
+  if (input.model !== undefined && !model) throw new TicketError('invalid_argument', 'Supply a non-empty session model.')
+  if (input.piSessionId !== undefined && !piSessionId) throw new TicketError('invalid_argument', 'Supply a non-empty pi session ID.')
+  return { sessionId, model, piSessionId }
+}
+
+/** A ticket keeps its worktree until delivery cleans it up or the binding is released. */
+export function heldWorktree(ticket: Ticket): string | null {
+  return ticket.meta?.worktree_id != null && (ticket.meta.merged_branch == null || ticket.meta.worktree_retained) ? ticket.meta.worktree_id : null
+}
+
+export function assertTicketStarted(ticket: Ticket): void {
+  if (ticket.status === 'backlog' || ticket.status === 'todo') {
+    throw new TicketError('ticket_not_started', `Move ${ticket.key} to in_progress before starting a working session.`)
+  }
+}
+
+function acceptanceSpec(patch: Partial<TicketAcceptanceSpec>, current?: TicketAcceptanceSpec | null): TicketAcceptanceSpec {
+  if (patch.mode !== undefined && !ACCEPTANCE_MODES.includes(patch.mode)) throw new TicketError('invalid_argument', `Unknown acceptance mode '${patch.mode}'.`)
+  return { mode: 'cli-render', expect_output: [], ...current, ...patch }
+}
+
+function emptyMeta(): TicketDeliveryMeta {
+  return {
+    todo_id: null, worktree_id: null, branch: null, candidate_commit: null, commit: null, delivery_base: null,
+    merged_branch: null, remote_ref: null, pushed: false, merged_at: null, attempts: 0, acceptance_evidence: [],
+  }
+}
+
+function ticketBotActor(ticket: Ticket): 'ticket-bot' | `story-bot:${string}` {
+  return ticket.type === 'story' ? `story-bot:${ticket.key}` : 'ticket-bot'
+}
+
+/** The refusal names the exact project channel the ticket Bot reports to, or that there is none. */
+function workerRoundExhausted(ticket: Ticket, limit: number): TicketError {
+  const root = rootProjectOf(ticket.project)
+  return new TicketError('worker_round_limit', root
+    ? `Worker round budget exhausted (${limit}). Report to the project channel "#${root}" with message.`
+    : `Worker round budget exhausted (${limit}). This ticket has no project channel to report to.`)
+}
+
+type Entry = Omit<TicketHistoryEntry, 'id' | 'actor' | 'timestamp'>
+type DeviceConfig = Pick<WrenyardServiceConfig, 'envName'>
+
+/** Whether a ticket counts as started work for the Epics and Stories above it. */
+function hasStarted(ticket: Ticket): boolean {
+  return ticket.type !== 'epic' && !isCancelledTicket(ticket) &&
+    ['in_progress', 'in_review', 'done'].includes(ticket.status)
+}
+
+// Only executable checks with a bound worktree can wait for the pre-merge gate.
+function reviewSpecs(ticket: Ticket) {
+  return ticket.meta?.worktree_id ? ticket.spec_tests.filter(test => test.status !== 'pending' || !test.command?.trim()) : ticket.spec_tests
+}
+
+/** One consistent snapshot per command. Validation and edits complete in memory before publication. */
+export class TicketBoard {
+  private readonly tickets = new Map<string, StoredTicket>()
+  private readonly wrenyardEvents: WrenyardEvent[] = []
+  private readonly channelEvents: ChannelTicketEvent[] = []
+  private readonly writes: Record<string, unknown> = {}
+  private rejectedWrites?: Record<string, unknown>
+  private readonly attachmentWrites = new Map<string, Buffer>()
+  private readonly now = new Date().toISOString()
+  private readonly dir: string
+
+  private readonly changes: TicketEvent[] = []
+  private readonly legacyDelivery = new Set<StoredTicket>()
+  private projects?: ReturnType<typeof discoverProjects>
+
+  private constructor(dir: string, snapshot?: BoardSnapshot, private readonly events?: TicketEventBus,
+    private readonly isRegisteredBot?: (id: string) => boolean, private readonly config: DeviceConfig = {},
+    private readonly deliveryChecks?: (() => Promise<void>)[]) {
+    this.dir = dir
+    this.projects = snapshot?.projects
+    if (!snapshot) return
+    for (const { ticket } of snapshot.files.values()) {
+      if (legacyTickets.has(ticket)) {
+        const migrated = structuredClone(ticket)
+        normalizeLegacyDelivery(migrated, () => this.deliveryTarget(migrated))
+        this.legacyDelivery.add(migrated)
+        this.tickets.set(ticket.key, migrated)
+      } else this.tickets.set(ticket.key, ticket)
+    }
+  }
+
+  private prepareCommit() {
+    for (const ticket of this.legacyDelivery) {
+      if (this.writes[`${ticket.key}.json`]) this.recordDeliveryMigration(ticket)
+    }
+  }
+
+  private commit() {
+    this.prepareCommit()
+    if (this.channelEvents.length) this.writes[CHANNEL_EVENTS_FILE] = [...readChannelEvents(this.dir), ...this.channelEvents]
+    for (const [path, bytes] of this.attachmentWrites) writeTicketAttachment(resolveWrenyardAttachmentsDir(dirname(this.dir)), path, bytes)
+    persist(this.dir, this.writes)
+  }
+
+  private async validateDeliveryTargets() {
+    for (const check of this.deliveryChecks?.splice(0) ?? []) await check()
+  }
+
+  private async commitAsync() {
+    await this.validateDeliveryTargets()
+    this.prepareCommit()
+    if (this.channelEvents.length) this.writes[CHANNEL_EVENTS_FILE] = [...await readChannelEventsAsync(this.dir), ...this.channelEvents]
+    for (const [path, bytes] of this.attachmentWrites) await writeTicketAttachmentAsync(resolveWrenyardAttachmentsDir(dirname(this.dir)), path, bytes)
+    if (Object.keys(this.writes).length) {
+      requireStableWorkspace(dirname(this.dir))
+      await persistAsync(this.dir, this.writes)
+    }
+  }
+
+  private committedSnapshot(dir: string, snapshot: BoardSnapshot, writes = this.writes): BoardSnapshot | undefined {
+    const names = Object.keys(writes).filter(name => KEY_PATTERN.test(name.slice(0, -5)))
+    if (!names.length) return undefined
+    const files = new Map(snapshot.files)
+    for (const name of names) {
+      const identity = fileIdentity(join(dir, name))
+      if (identity === undefined) { files.delete(name); continue }
+      files.set(name, { identity, ticket: readTicket(dir, name) })
+    }
+    return { ...snapshot, files }
+  }
+
+  private updateCommittedSnapshot(dir: string, snapshot: BoardSnapshot, writes = this.writes) {
+    const next = this.committedSnapshot(dir, snapshot, writes)
+    if (next) snapshots.set(dir, next)
+  }
+
+  private publishEvents() {
+    for (const event of this.wrenyardEvents) void publishWrenyardEvent(event)
+    if (this.changes.length) queueMicrotask(() => {
+      for (const change of this.changes) this.events?.publish(change)
+    })
+  }
+
+  static run<T>(root: string, readOnly: boolean, action: (board: TicketBoard) => T, events?: TicketEventBus,
+    isRegisteredBot?: (id: string) => boolean, config?: DeviceConfig): T {
+    const dir = join(root, 'tickets')
+    if (readOnly && !existsSync(dir)) return action(new TicketBoard(dir))
+    requireStableWorkspace(root)
+    let committed: TicketBoard | undefined
+    const result = underLock(dir, () => {
+      requireStableWorkspace(root)
+      const canonical = realpathSync.native(dir)
+      const files = finishSync(loadSnapshot(canonical, finishSync(indexBoard(canonical))))
+      const snapshot = { files, projects: discoverProjects(root, true) }
+      requireStableWorkspace(root)
+      snapshots.set(canonical, snapshot)
+      const board = new TicketBoard(dir, snapshot, events, isRegisteredBot, config)
+      let result: T
+      try { result = action(board) } catch (error) {
+        if (board.rejectedWrites) {
+          persist(dir, board.rejectedWrites)
+          board.updateCommittedSnapshot(canonical, snapshot, board.rejectedWrites)
+        }
+        throw error
+      }
+      board.commit()
+      board.updateCommittedSnapshot(canonical, snapshot)
+      committed = board
+      return result
+    }, readOnly ? 'board.read' : 'board.write')
+    committed?.publishEvents()
+    return result
+  }
+
+  static async read<T>(root: string, action: (board: TicketBoard) => T | Promise<T>): Promise<T> {
+    const dir = join(root, 'tickets')
+    if (!existsSync(dir)) return action(new TicketBoard(dir))
+    const canonical = realpathSync.native(dir)
+    const previous = snapshots.get(canonical)
+    // The next unlocked read rechecks the index, including changes made while serving the previous version.
+    if (previous && (boardHasLiveWriter(canonical) || gitOperationInProgress(root))) return action(new TicketBoard(dir, previous))
+    let refresh = refreshes.get(canonical)
+    if (!refresh) {
+      refresh = refreshSnapshot(canonical, root).finally(() => refreshes.delete(canonical))
+      refreshes.set(canonical, refresh)
+    }
+    return action(new TicketBoard(dir, await refresh))
+  }
+
+  /** A workflow making state changes must inspect the version current at its own read. */
+  static async readLatest<T>(root: string, action: (board: TicketBoard) => T): Promise<T> {
+    const dir = join(root, 'tickets')
+    if (!existsSync(dir)) return action(new TicketBoard(dir))
+    const snapshot = await refreshSnapshot(realpathSync.native(dir), root)
+    return action(new TicketBoard(dir, snapshot))
+  }
+
+  static async invalidateSnapshot(root: string): Promise<void> {
+    const dir = join(root, 'tickets')
+    try { snapshots.delete(await realpath(dir)) } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
+      snapshots.delete(dir)
+    }
+  }
+
+  static watch(root: string, changed?: (key?: string) => void, onError?: (error: unknown) => void): () => void {
+    const dir = join(root, 'tickets')
+    let watcher: FSWatcher | undefined
+    let timer: NodeJS.Timeout | undefined
+    const keys = new Set<string | undefined>()
+    let refreshing = false
+    let stopped = false
+    const stop = () => { stopped = true; clearTimeout(timer); watcher?.close() }
+    const flush = async () => {
+      refreshing = true
+      const pending = [...keys]
+      keys.clear()
+      try {
+        await TicketBoard.readLatest(root, () => {})
+        if (!stopped) for (const key of pending) changed?.(key)
+      } catch (error) {
+        for (const key of pending) keys.add(key)
+        if (!(error instanceof TicketError && error.code === 'board_locked')) onError?.(error)
+      } finally { refreshing = false }
+    }
+    const schedule = () => {
+      clearTimeout(timer)
+      timer = setTimeout(() => {
+        if (refreshing) schedule()
+        else if (!stopped && keys.size) void flush()
+      }, 100).unref()
+    }
+    try {
+      watcher = watch(dir, { persistent: false }, (_event, name) => {
+        const key = name?.endsWith('.json') ? name.slice(0, -5) : undefined
+        if (!name || key && KEY_PATTERN.test(key)) keys.add(key)
+        else if (name !== '.lock') return
+        if (keys.size) schedule()
+      })
+      watcher.on('error', error => { stop(); onError?.(error) })
+    } catch (error) {
+      // Reads still verify the board if the filesystem cannot watch the directory.
+      onError?.(error)
+    }
+    return stop
+  }
+
+  static async mutateAsync<T>(root: string, action: (board: TicketBoard) => T | Promise<T>, events?: TicketEventBus,
+    isRegisteredBot?: (id: string) => boolean, config?: DeviceConfig, waitForLocal = true): Promise<T> {
+    const dir = join(root, 'tickets')
+    const release = await acquireBoardLockAsync(dir, waitForLocal, 'board.write')
+    let board: TicketBoard
+    let result: T
+    let canonical = dir
+    let committed: BoardSnapshot | undefined
+    try {
+      canonical = await realpath(dir)
+      const snapshot = await snapshotUnderLock(canonical, root)
+      board = new TicketBoard(dir, snapshot, events, isRegisteredBot, config, [])
+      try { result = await action(board) } catch (error) {
+        if (board.rejectedWrites) {
+          await persistAsync(dir, board.rejectedWrites)
+          committed = board.committedSnapshot(canonical, snapshot, board.rejectedWrites) ?? snapshot
+        }
+        throw error
+      }
+      await board.commitAsync()
+      committed = board.committedSnapshot(canonical, snapshot) ?? snapshot
+    } finally {
+      await release(() => { if (committed) snapshots.set(canonical, committed) })
+    }
+    board.publishEvents()
+    return result
+  }
+
+  migrateDeliveryTargets(): number {
+    const count = this.legacyDelivery.size
+    for (const ticket of this.legacyDelivery) this.recordDeliveryMigration(ticket)
+    this.legacyDelivery.clear()
+    return count
+  }
+
+  migrateE2EItems(): number {
+    let count = 0
+    for (const key of this.tickets.keys()) {
+      const ticket = this.get(key)
+      const migrated = migrateTicketE2E(ticket, this.now)
+      if (!migrated) continue
+      count += migrated
+      this.record(ticket, 'system', { action: 'updated', field: 'e2e', summary: 'Migrated legacy E2E items' })
+    }
+    return count
+  }
+
+  private recordDeliveryMigration(ticket: StoredTicket): void {
+    this.record(ticket, 'system', { action: 'updated', field: 'deliver_to', to: ticket.deliver_to, summary: 'Migrated legacy delivery mode' })
+  }
+
+  private projectCatalog() {
+    return this.projects ??= discoverProjects(dirname(this.dir), true)
+  }
+
+  projectDefinition(id: string) {
+    return this.projectCatalog().get(id)?.config
+  }
+
+  visibleProjects() {
+    return hostVisibleProjects(this.projectCatalog())
+  }
+
+  private projectGit(project: string | null) {
+    return project ? this.projectCatalog().get(project)?.config.git : undefined
+  }
+
+  private deliveryTarget(ticket: Pick<Ticket, 'project' | 'type' | 'deliver_to'>): TicketDeliveryTarget | null {
+    if (!ticket.project || canPlanTicket(ticket.type)) return null
+    const defaultBranch = this.projectGit(ticket.project)?.default_branch ?? 'main'
+    const branch = ticket.deliver_to ?? defaultBranch
+    return { branch, push: false, isDefault: branch === defaultBranch }
+  }
+
+  private normalizeDeliveryTarget(type: Ticket['type'], project: string | null, target: string | null | undefined): string | undefined {
+    if (target === undefined) return undefined
+    if (canPlanTicket(type) || !project && target !== null) {
+      throw new TicketError('invalid_delivery_target', 'Delivery targets require a Task, Bug or Subtask with a project.')
+    }
+    if (target === null) return undefined
+    const branch = this.projectGit(project)?.default_branch ?? 'main'
+    if (target.startsWith('wrenyard/')) {
+      throw new TicketError('unsupported_delivery_target', `'${target}' is reserved for managed worktrees.`)
+    }
+    if (target.startsWith('origin/')) {
+      throw new TicketError('unsupported_delivery_target', `'${target}' is a remote delivery target. Choose a local branch.`)
+    }
+    if (target === branch && target !== 'HEAD') return undefined
+    const args = ['check-ref-format', '--branch', target]
+    const validate = (name: { code: number; stdout: string }) => {
+      if (name.code !== 0 || name.stdout !== `${target}\n`) {
+        throw new TicketError('unsupported_delivery_target', `'${target}' is not a valid Git branch name.`)
+      }
+    }
+    if (this.deliveryChecks) this.deliveryChecks.push(async () => validate(await runGit(dirname(this.dir), args)))
+    else validate(runGitSync(dirname(this.dir), args))
+    return target
+  }
+
+  private checkLocalDeliveryTarget(ticket: Pick<Ticket, 'type' | 'project' | 'deliver_to'>, env: string | undefined): void {
+    const target = this.deliveryTarget(ticket)
+    if (!target || target.isDefault || !ticket.project) return
+    const localEnv = resolveEnvName(this.config)
+    if (!matchesTicketEnv(env, localEnv)) {
+      throw new TicketError('unsupported_delivery_target', `Check local branch '${target.branch}' on the execution device '${env}'. To change devices here, first reset the delivery target to the default branch.`)
+    }
+    const project = ticket.project
+    const workspace = dirname(this.dir)
+    const checkoutError = () => new TicketError('unsupported_delivery_target', `Project '${project}' has no Git checkout on '${localEnv}'. Configure its checkout here, or set the target on the execution device that has the checkout.`)
+    const branchError = () => new TicketError('unsupported_delivery_target', `Local branch '${target.branch}' does not exist in project '${project}'.`)
+    const checkoutPath = () => {
+      if (!this.projectGit(project)) throw checkoutError()
+      return resolveProject(workspace, project).checkout
+    }
+    const args = ['rev-parse', '--show-toplevel']
+    if (this.deliveryChecks) {
+      this.deliveryChecks.push(async () => {
+        let checkout: string
+        try {
+          checkout = checkoutPath()
+          const root = await runGit(checkout, args)
+          if (root.code !== 0 || !sameResolvedPath(await realpath(root.stdout.trimEnd()), await realpath(checkout))) throw checkoutError()
+        } catch { throw checkoutError() }
+        if (!await localBranchAsync(checkout, target.branch)) throw branchError()
+      })
+    } else {
+      let checkout: string
+      try {
+        checkout = checkoutPath()
+        const root = runGitSync(checkout, args)
+        if (root.code !== 0 || !sameResolvedPath(nativeRealpath(root.stdout.trimEnd()), nativeRealpath(checkout))) throw checkoutError()
+      } catch { throw checkoutError() }
+      if (!localBranch(checkout, target.branch)) throw branchError()
+    }
+  }
+
+  /** Every prefix the board's tickets use. */
+  ticketPrefixes(): string[] {
+    return [...new Set([...this.tickets.keys()].map(key => key.split('-')[0]))]
+  }
+
+  /** Every prefix on the board, so a commit message naming any of their tickets is attributed. */
+  commitMessageRules(ticket?: Pick<Ticket, 'key' | 'meta'>, todoId = ticket?.meta?.todo_id): CommitMessageRules {
+    const prefixes = new Set(this.ticketPrefixes())
+    if (ticket) prefixes.add(ticket.key.split('-')[0])
+    return { prefixes: [...prefixes], todoId }
+  }
+
+  /**
+   * The prefix a project's tickets use: the newest ticket of the project itself, else of its nearest ancestor
+   * project that has tickets. A sibling sub-project keeps its own default prefix; only its ancestors are shared.
+   */
+  private projectPrefix(project: string): string | undefined {
+    const chain = project.split('/')
+    for (let depth = chain.length; depth > 0; depth--) {
+      const id = chain.slice(0, depth).join('/')
+      let newest: Ticket | undefined
+      for (const ticket of this.tickets.values()) {
+        if (ticket.project === id && (!newest || ticket.created_at > newest.created_at)) newest = ticket
+      }
+      if (newest) return newest.key.split('-')[0]
+    }
+    return undefined
+  }
+
+  /** A prefix continues after its highest ticket on the board. */
+  private allocateKey(project: string | null, explicit: string | undefined): string {
+    if (explicit !== undefined && !/^[A-Za-z][A-Za-z0-9]{1,9}$/.test(explicit)) {
+      throw new TicketError('invalid_prefix', 'Supply --prefix with 2 to 10 letters or digits starting with a letter.')
+    }
+    // Project-less tickets never bind a prefix: each takes --prefix or the board default.
+    const bound = project === null ? undefined : this.projectPrefix(project)
+    const derived = project === null || project === 'default' ? DEFAULT_TICKET_PREFIX
+      : project.replace(/[^a-z0-9]/gi, '').toUpperCase().slice(0, 10) || DEFAULT_TICKET_PREFIX
+    const prefix = explicit?.toUpperCase() ?? bound ?? derived.padEnd(2, 'X')
+    if (!/^[A-Z][A-Z0-9]{1,9}$/.test(prefix)) throw new TicketError('invalid_prefix', 'Supply --prefix with 2 to 10 letters or digits starting with a letter.')
+    if (explicit !== undefined && bound !== undefined && prefix !== bound) throw new TicketError('prefix_conflict', `Project '${project}' already uses prefix ${bound}.`)
+    let last = 0
+    for (const key of this.tickets.keys()) {
+      if (key.startsWith(`${prefix}-`)) last = Math.max(last, Number(key.slice(prefix.length + 1)))
+    }
+    if (!Number.isSafeInteger(last + 1)) throw new TicketError('invalid_sequence', `Check the ${prefix} ticket numbers on the board.`)
+    return `${prefix}-${last + 1}`
+  }
+
+  ticketProject(key: string): string | null | undefined {
+    return this.tickets.get(key)?.project
+  }
+
+  findView(key: string): TicketView | undefined {
+    return this.tickets.has(key) ? this.view(key) : undefined
+  }
+
+  private get(input: string): StoredTicket {
+    const key = normalizeKey(input)
+    const ticket = this.tickets.get(key)
+    if (!ticket) throw new TicketError('ticket_not_found', `Ticket ${key} does not exist.`)
+    if (!committedTickets.has(ticket)) return ticket
+    // Commands edit their own copies. An abandoned transaction cannot change the published snapshot.
+    const copy = structuredClone(ticket)
+    this.tickets.set(key, copy)
+    return copy
+  }
+
+  private record(ticket: Ticket, actor: string, entry: Entry): void {
+    ticket.history.push({ id: `h${ticket.history.length + 1}`, timestamp: this.now, actor, ...entry,
+      ...(entry.reason !== undefined && { reason: portableTicketText(entry.reason) }) })
+    ticket.updated_at = this.now
+    this.writes[`${ticket.key}.json`] = ticket
+    if (entry.action === 'transition' && entry.to_status) {
+      this.wrenyardEvents.push({ id: `${ticket.key}:${ticket.history.length}`, kind: 'ticket.status_changed', source: 'ticket-board',
+        severity: entry.to_status === 'blocked' ? 'warning' : 'info', refs: {}, occurredAt: this.now,
+        data: { key: ticket.key, type: ticket.type, title: ticket.title, status: entry.to_status, workspace: dirname(this.dir) } })
+      // Bot handoffs notify devices without triggering another bot round.
+      if (actor === 'ticket-bot' || actor.startsWith('story-bot:')) return
+    }
+    if (this.events && entry.action === 'transition' && entry.from_status && entry.to_status) {
+      this.changes.push({ type: 'ticket.status_changed', ticket: structuredClone(this.view(ticket.key)), from: entry.from_status, to: entry.to_status })
+    }
+  }
+
+  list(filter: TicketFilter = {}, keys?: ReadonlySet<string>): TicketSummary[] {
+    const search = filter.search?.toLowerCase()
+    const found = [...this.tickets.values()].filter(ticket =>
+      (!keys || keys.has(ticket.key)) && (!filter.status || filter.status.includes(ticket.status)) && (!filter.type || filter.type.includes(ticket.type)) &&
+      (!filter.priority || filter.priority.includes(ticket.priority)) && (filter.project === undefined || filter.project === ticket.project) &&
+      (filter.parent === undefined || filter.parent === ticket.parent) && (filter.assignee === undefined || filter.assignee === ticket.assignee) &&
+      (filter.includeArchived !== false || !isArchivedTicket(ticket)) &&
+      (!filter.labels || filter.labels.every(label => ticket.labels.includes(label))) &&
+      (!search || [ticket.key, ticket.title, ticket.description].some(field => field.toLowerCase().includes(search))))
+    return found.sort((a, b) => Number(a.key.split('-')[1]) - Number(b.key.split('-')[1]) || a.key.localeCompare(b.key, 'en'))
+      .map(ticket => summary(ticket, this.deliveryTarget(ticket)))
+  }
+
+  activityTickets() {
+    return [...this.tickets.values()].filter(ticket => ticket.type !== 'epic').map(ticket => ({ ticket: structuredClone(ticket), review: summary(ticket, this.deliveryTarget(ticket)) }))
+  }
+
+  tree(project?: string | null, rootProject?: string, projects: ReadonlySet<string> | null = null, filter: IntentTreeFilter = {}) {
+    // Filter before computing ancestry, progress and bug targets.
+    const tickets = filter.allowedProjects
+      ? new Map([...this.tickets].filter(([, ticket]) => ticket.project && filter.allowedProjects!(ticket.project)))
+      : this.tickets
+    return structuredClone(buildIntentTree(tickets, project, rootProject, projects, filter))
+  }
+
+  /** Opens a round for the selected Story and the unfinished, uncancelled Stories in its subtree. */
+  sync(key: string, actor: string, reason?: string, timeoutMs = DEFAULT_PI_SESSION_TIMEOUT_MS,
+    planner?: { sessionId: string; model: string; entry: 'ui' | 'cli' | 'bot'; allowedProjects?: (project: string) => boolean }): { ticket: TicketView; stories: string[] } {
+    const ticket = this.get(key)
+    if (ticket.type !== 'story' && ticket.type !== 'epic') throw new TicketError('invalid_sync_target', '只能同步 Epic 或 Story。')
+    if (!ticket.project) throw new TicketError('worktree_requires_project', '同步需要已绑定项目的单据。')
+    if (isCancelledTicket(ticket)) throw new TicketError('invalid_sync_target', `${ticket.key} 已取消，请先重新打开再同步。`)
+    const allowed = planner?.allowedProjects
+    const stories = this.descendantStories(ticket.key).filter(story => story.status !== 'done' && !isCancelledTicket(story) &&
+      (!allowed || !!story.project && allowed(story.project)))
+    if (ticket.type === 'story') stories.unshift(ticket)
+    if (stories.some(story => rootProjectOf(story.project) !== rootProjectOf(ticket.project))) {
+      throw new TicketError('invalid_sync_target', '同步范围内的 Story 必须归属同一个根项目。')
+    }
+    if (planner) {
+      const keys = new Set(stories.map(story => story.key))
+      for (const target of this.tickets.values()) {
+        if (target.sessions?.some(ref => ref.planner && (ref.status === 'queued' || ref.status === 'running') &&
+          (target.key === ticket.key || ref.planner.stories.some(id => keys.has(id))))) syncRunning()
+      }
+      delete ticket.sync_thread
+    }
+    const env = hostDisplayName(resolveEnvName(this.config))
+    for (const story of stories) this.openSyncRound(this.get(story.key), actor, timeoutMs, env, reason, planner?.sessionId)
+    if (ticket.type === 'epic') {
+      if (ticket.status === 'backlog') this.moveTicket(ticket, 'in_progress', actor, reason)
+      this.record(ticket, actor, { action: 'updated', field: 'sync_round', summary: `Requested sync for ${stories.length} stories` })
+    }
+    const keys = stories.map(story => story.key)
+    if (planner) this.addSession(key, { kind: 'planner', status: 'queued', sessionId: planner.sessionId, model: planner.model,
+      origin: actor.startsWith('bot:') ? { by: 'bot', id: actor.slice(4) } : { by: 'user' },
+      planner: { env, stories: keys, request: { actor, entry: planner.entry, ...(reason && { reason: portableTicketText(reason) }) },
+        deadline: new Date(Date.parse(this.now) + timeoutMs).toISOString(), plans: {}, specs: [] } }, actor)
+    return { ticket: this.view(key), stories: keys }
+  }
+
+  /** Replies about this round belong in the same thread. */
+  bindSyncThread(keys: string[], channelId: string, threadRootId: string): void {
+    for (const key of keys) {
+      const ticket = this.get(key)
+      ticket.sync_thread = { channel_id: channelId, thread_root_id: threadRootId }
+      this.writes[`${ticket.key}.json`] = ticket
+    }
+  }
+
+  /** Exclude the planner's upstream wait from each unplanned Story's time budget. */
+  extendPlannerRound(sessionId: string, ms: number): void {
+    for (const ticket of this.tickets.values()) {
+      const round = ticket.sync_round
+      if (round?.planner_session_id !== sessionId || round.planned_at || round.failure) continue
+      const current = this.get(ticket.key)
+      current.sync_round!.deadline_at = new Date(syncRoundDeadline(round) + ms).toISOString()
+      this.writes[`${ticket.key}.json`] = current
+    }
+  }
+
+  failPlanner(sessionId: string, issue: SyncIssue): void {
+    for (const ticket of this.tickets.values()) {
+      if (ticket.sync_round?.planner_session_id !== sessionId || ticket.sync_round.planned_at) continue
+      const current = this.get(ticket.key)
+      current.sync_round!.failure = issue
+      this.writes[`${ticket.key}.json`] = current
+    }
+  }
+
+  requirePlanner(key: string, actor: string, sessionId?: string, localEnv = resolveEnvName(this.config)) {
+    const story = this.get(key)
+    const binding = story.sync_round?.planner_session_id ?? story.sync_plan?.sessionId
+    const target = actor.startsWith('planner:') && this.tickets.has(actor.slice(8)) ? this.get(actor.slice(8)) : undefined
+    const ref = target?.sessions?.find(item => item.sessionId === binding)
+    if (!target || !ref?.planner || !isLocalPlanner(ref, localEnv) || ref.status !== 'running' || !ref.planner.stories.includes(story.key) ||
+        (story.sync_round && story.sync_round.env !== ref.planner.env) ||
+        (sessionId !== undefined && binding !== sessionId) || Date.parse(ref.planner.deadline) <= Date.parse(this.now)) {
+      throw new TicketError('forbidden_actor', '只有本轮运行中的规划员可以提交计划。')
+    }
+    return { target, planner: ref.planner, sessionId: ref.sessionId }
+  }
+
+  syncPlanned(key: string, summary: string, actor: string, tasks: SyncWorkInput[] = [], sessionId?: string,
+    questions: string[] = [], uploads = new Map<string, PreparedTicketUpload>()): TicketView {
+    const ticket = this.get(key)
+    const bound = this.requirePlanner(key, actor, sessionId)
+    const round = ticket.sync_round
+    if (ticket.status === 'in_progress' && ticket.sync_plan && (!round || ticket.sync_plan.requested_at === round.requested_at)) {
+      return ticket.sync_plan.result.status === 'in_review' ? this.view(key) : ticket.sync_plan.result
+    }
+    if (ticket.type !== 'story' || !round || ticket.status !== 'in_progress') {
+      throw new TicketError('invalid_sync_state', `${ticket.key} has no open sync round.`)
+    }
+    // Older boards have the plan but no saved response.
+    if (round.planned_at) return this.view(key)
+    if (syncIssue(round, Date.parse(this.now))) {
+      throw new TicketError('invalid_sync_state', `${ticket.key} 的同步已结束，请在意图树重新同步。`)
+    }
+    const text = summary.trim()
+    if (!text) throw new TicketError('invalid_argument', 'Supply a human-readable alignment summary.')
+    if (tasks.length) {
+      const existing = new Map(this.openStoryWork(ticket.key).flatMap(story => story.tasks.map(task => [syncTaskTitle(task.title), task.key] as const)))
+      const proposed = new Set<string>()
+      for (const { title, project } of tasks) {
+        if (project !== undefined && (rootProjectOf(project) !== rootProjectOf(ticket.project) || !this.projectDefinition(project))) {
+          throw new TicketError('invalid_sync_plan', `Project '${project}' must be registered under the same root as ${ticket.key}.`)
+        }
+        const normalized = syncTaskTitle(title)
+        const coveredBy = existing.get(normalized)
+        if (coveredBy) throw new TicketError('duplicate_sync_task', `任务「${title}」已由未完成的 ${coveredBy} 覆盖。请从计划中移除，并在总结中写明该任务编号。`)
+        if (proposed.has(normalized)) throw new TicketError('duplicate_sync_task', `计划中重复列出了任务「${title}」。请只保留一项。`)
+        proposed.add(normalized)
+      }
+    }
+    // Tasks and the plan commit together, so no task can finish before the round counts as planned.
+    const refs = new Map<string, string>()
+    const created: string[] = []
+    for (const task of orderSyncWork(tasks, ticket, this.tickets)) {
+      const { type = 'task', title, description, parent: parentKey, priority, spec_paths, e2e } = task
+      const parent = parentKey === undefined ? ticket : this.get(parentKey)
+      if (parent.type !== 'story' || (parent !== ticket && (
+        rootProjectOf(parent.project) !== rootProjectOf(ticket.project) ||
+        ![...ancestors(parent, this.tickets)].some(ancestor => ancestor.key === ticket.key)
+      ))) {
+        throw new TicketError('invalid_parent', `请选择 ${ticket.key} 或同一根项目下位于其子树内的 Story 来挂载任务。`)
+      }
+      if (parent.status !== 'in_progress' || parent.sync_round?.planner_session_id !== bound.sessionId || syncIssue(parent.sync_round, Date.parse(this.now))) {
+        throw new TicketError('invalid_sync_state', `${parent.key} 没有开放的同步轮，无法挂载本轮任务。`)
+      }
+      const files = task.attachments?.map(id => {
+        const upload = uploads.get(id)
+        if (!upload || !ticket.attachments?.some(file => file.id === id)) throw new TicketError('invalid_sync_plan', `Unknown attachment: ${id}`)
+        return upload
+      })
+      const work = this.create({ type, title, description, parent: parent.key, project: task.project ?? parent.project, env: task.env, labels: [...parent.labels], reporter: actor,
+        priority, spec_paths, e2e, blocked_by: task.blocked_by?.map(key => refs.get(key) ?? key),
+        spec_tests: task.spec_tests?.map(test => ({ ...test, status: 'pending' })) }, files)
+      if (task.ref) refs.set(task.ref, work.key)
+      created.push(work.key)
+    }
+    const covered = [...new Set(text.toUpperCase().match(/[A-Z][A-Z0-9]{1,9}-[1-9]\d*/g))].filter(id => {
+      const existing = this.tickets.get(id)
+      return existing && id !== ticket.key && !created.includes(id) && rootProjectOf(existing.project) === rootProjectOf(ticket.project) &&
+        existing.status !== 'done' && !isCancelledTicket(existing)
+    })
+    questions = questions.map(question => portableTicketText(question))
+    bound.planner.plans[ticket.key] = { tasks: created, covered, questions }
+    this.writes[`${bound.target.key}.json`] = bound.target
+    ticket.sync_round = { ...round, planned_at: this.now, summary: portableTicketText(text), questions }
+    this.record(ticket, actor, { action: 'updated', field: 'sync_round', summary: 'Planned the sync round' })
+    this.finishStorySync(ticket)
+    const result = this.view(key)
+    ticket.sync_plan = { requested_at: round.requested_at, sessionId: bound.sessionId, result: structuredClone(result) }
+    return result
+  }
+
+  private childStories(key: string): Ticket[] {
+    return [...this.tickets.values()].filter(ticket => ticket.parent === key && ticket.type === 'story')
+  }
+
+  private descendantStories(key: string): Ticket[] {
+    const stories = this.childStories(key)
+    const seen = new Set([key])
+    for (const story of stories) {
+      if (seen.has(story.key)) throw new TicketError('link_cycle', `Cyclic ticket parent at ${story.key}.`)
+      seen.add(story.key)
+      stories.push(...this.childStories(story.key))
+    }
+    return stories
+  }
+
+  /** Groups unfinished work by its nearest Story, including Stories outside the current sync round. */
+  openStoryWork(key: string): StoryWorkContext[] {
+    const target = this.get(key)
+    const rootProject = rootProjectOf(target.project)
+    const stories = this.descendantStories(target.key).filter(story => !isCancelledTicket(story) && rootProjectOf(story.project) === rootProject)
+    if (target.type === 'story') stories.unshift(target)
+    const work = new Map<string, StoryWorkContext>(stories.map(({ key, parent, title, status }) => [key, { key, parent, title, status, tasks: [] }]))
+    for (const task of this.tickets.values()) {
+      if (task.status === 'backlog' || task.status === 'done' || isCancelledTicket(task)) continue
+      const story = storyOf(task, this.tickets)
+      if (story) work.get(story)?.tasks.push(storyTaskBrief(task))
+    }
+    return [...work.values()]
+  }
+
+  private openSyncRound(story: StoredTicket, actor: string, timeoutMs: number, env: string, reason?: string, sessionId?: string): void {
+    const now = Date.parse(this.now)
+    if (!sessionId && story.sync_round && story.status === 'in_progress' && !reason && !syncIssue(story.sync_round, now)) return
+    const previous = story.sync_round?.requested_at ?? story.sync_plan?.requested_at
+    const requestedAt = previous ? Math.max(now, Date.parse(previous) + 1) : now
+    // A sync is the first work on a planned Story; a finished one reopens for the new round.
+    if (story.status === 'backlog') this.moveTicket(story, 'in_progress', actor, reason)
+    else if (story.status === 'done') this.reopen(story.key, 'in_progress', actor, reason ?? 'Story sync requested')
+    // Stories executed under the retired model kept a router binding. Detach it: the router no longer runs Stories.
+    if (story.meta && (story.meta.todo_id != null || story.meta.worktree_id != null)) {
+      story.meta = { ...story.meta, todo_id: null, worktree_id: null }
+      this.record(story, actor, { action: 'updated', field: 'meta', summary: 'Detached the retired story worker binding' })
+    }
+    delete story.sync_requested
+    delete story.sync_plan
+    delete story.sync_thread
+    story.sync_round = { env, planner_session_id: sessionId, requested_at: new Date(requestedAt).toISOString(), requested_by: actor,
+      deadline_at: new Date(requestedAt + timeoutMs).toISOString(), intent_hash: intentHash(story) }
+    this.record(story, actor, { action: 'updated', field: 'sync_round', reason, summary: 'Opened a sync round' })
+  }
+
+  /** A plan completes only its own Story's sync. Closing the Story still requires a person. */
+  private finishStorySync(story: Ticket): void {
+    const round = story.sync_round!
+    story.sync_snapshot = { intent_hash: round.intent_hash ?? intentHash(story), source: 'sync' }
+    delete story.sync_round
+    this.record(story, 'router', { action: 'updated', field: 'sync_snapshot', reason: round.summary, summary: 'Sync round completed' })
+  }
+
+  executionUnit(ticket: Ticket | TicketSummary) {
+    return executionUnitOf(ticket, this.tickets)
+  }
+
+  private ticketEnv(type: TicketType, project: string | null, parentKey: string | null, requested: CreateInput['env'], existing?: string): string | undefined {
+    if (canPlanTicket(type)) return undefined
+    const parent = parentKey ? this.tickets.get(parentKey) : undefined
+    if (requested === undefined) {
+      if (existing) return hostDisplayName(existing)
+      if (type === 'subtask' && parent?.env && !canPlanTicket(parent.type)) return hostDisplayName(parent.env)
+    }
+    const hosts = project ? this.projectDefinition(project)?.hosts : undefined
+    return selectTicketHost(Object.keys(hosts ?? {}), resolveEnvName(this.config), project,
+      parent?.type === 'story' ? parent.key : undefined, this.tickets.values(), requested)
+  }
+
+  executionEnv(ticket: Pick<Ticket, 'type' | 'parent' | 'env'>): string | undefined {
+    return ticket.type === 'subtask' && ticket.parent ? this.tickets.get(ticket.parent)?.env : ticket.env
+  }
+
+  assignedTo(ticket: Pick<Ticket, 'type' | 'parent' | 'env'>, envName: string): boolean {
+    return matchesTicketEnv(this.executionEnv(ticket), envName)
+  }
+
+  private storyTasks(key: string) {
+    return [...this.tickets.values()].filter(ticket => storyOf(ticket, this.tickets) === key)
+  }
+
+  view(key: string, visibleProjects: ReadonlySet<string> | null = null): TicketView {
+    const ticket = this.get(key)
+    const unit = this.executionUnit(ticket)
+    const { sync_plan, worker_budget_message, ...fields } = ticket
+    const view = { ...fields, sessions: mergeTicketSessions(ticket.sessions ?? []), delivery_target: this.deliveryTarget(ticket),
+      ancestors: Array.from(ancestors(ticket, this.tickets), ancestor => ancestor.key).reverse(),
+      children: this.list({ parent: ticket.key }), spec_summary: specSummary(ticket.spec_tests) }
+    if (canPlanTicket(ticket.type)) {
+      // Exact lookup of a ticket outside the host's project scope keeps its full view.
+      const scope = isProjectVisible(ticket.project, visibleProjects) ? visibleProjects : null
+      const progress = intentProgress(this.tickets, ticket.key, scope).get(ticket.key)
+      if (ticket.type === 'story') {
+        const story_tasks = this.storyTasks(ticket.key).map(storyTaskBrief)
+        return { ...view, story_tasks, syncState: storySyncState(ticket, Date.now()), progress }
+      }
+      return { ...view, progress }
+    }
+    return unit && unit !== ticket.key ? { ...view, story_key: unit } : view
+  }
+
+  /** Enforces the 0..1 exclusive binding: no two tickets may hold the same worktree. */
+  private assertWorktreeFree(ticket: Ticket, worktreeId: string): void {
+    for (const other of this.tickets.values()) {
+      if (other.key !== ticket.key && heldWorktree(other) === worktreeId) {
+        throw new TicketError('worktree_already_claimed', `Worktree ${worktreeId} is already claimed by ${other.key}. A worktree belongs to at most one ticket.`)
+      }
+    }
+  }
+
+  private bindWorktree(ticket: Ticket, to: string | null, actor: string): void {
+    const from = ticket.meta?.worktree_id ?? null
+    if (to === from) return
+    // A finished router ticket may release its worktree; an active one keeps it until delivery.
+    if (ticket.meta?.todo_id != null && !(to === null && ticket.status === 'done')) {
+      throw new TicketError('worktree_managed', `The router manages the worktree of ${ticket.key}. Reopen the ticket to rework it in place.`)
+    }
+    if (to !== null) {
+      if (!WORKTREE_ID.test(to)) throw new TicketError('invalid_worktree', 'Supply a worktree ID of up to 64 letters, digits, dots, dashes or underscores.')
+      if (ticket.project === null) throw new TicketError('worktree_requires_project', `Bind ${ticket.key} to a project before giving it a worktree.`)
+      this.assertWorktreeFree(ticket, to)
+    }
+    ticket.meta = { ...(ticket.meta ?? emptyMeta()), worktree_id: to }
+    this.record(ticket, actor, { action: 'updated', field: 'worktree_id', from, to, summary: to ? `Bound worktree ${to}` : 'Released worktree' })
+  }
+
+  private checkHierarchy(ticket: Ticket, checkSubtaskParent: boolean): void {
+    const parent = ticket.parent && this.get(ticket.parent)
+    const seen = new Set([ticket.key])
+    for (let ancestor = parent; ancestor; ancestor = ancestor.parent && this.get(ancestor.parent)) {
+      if (seen.has(ancestor.key)) throw new TicketError('link_cycle', `Parent link would create a cycle at ${ancestor.key}.`)
+      seen.add(ancestor.key)
+    }
+    if (ticket.type === 'epic' && parent) throw new TicketError('invalid_parent', 'An epic cannot have a parent.')
+    if (ticket.type === 'story' && parent && parent.type !== 'epic' && parent.type !== 'story') {
+      throw new TicketError('invalid_parent', 'A Story parent must be an Epic or Story.')
+    }
+    if (ticket.type === 'subtask') {
+      if (!parent || parent.type === 'subtask') {
+        throw new TicketError('invalid_parent', 'A subtask requires a parent of another type.')
+      }
+      if (checkSubtaskParent && parent.type === 'story' && this.childStories(parent.key).length) {
+        throw new TicketError('invalid_parent', '请选择该 Story 下的 Task 或 Bug 作为子任务的父单。')
+      }
+    }
+  }
+
+  private dependency(source: Ticket, target: Ticket, remove: boolean, actor: string): void {
+    if (!remove) {
+      const seen = new Set<string>()
+      const queue = [target.key]
+      while (queue.length) {
+        const key = queue.pop()!
+        if (key === source.key) throw new TicketError('link_cycle', `Linking ${source.key} to ${target.key} would create a dependency cycle.`)
+        if (seen.has(key)) continue
+        seen.add(key)
+        for (const next of this.get(key).blocks) queue.push(next)
+      }
+    }
+    for (const [ticket, field, key] of [[source, 'blocks', target.key], [target, 'blocked_by', source.key]] as const) {
+      if (ticket[field].includes(key) === !remove) continue
+      ticket[field] = remove ? ticket[field].filter(value => value !== key) : [...ticket[field], key]
+      this.record(ticket, actor, { action: remove ? 'unlinked' : 'linked', field, summary: `${remove ? 'Removed' : 'Added'} ${field} link to ${key}` })
+    }
+  }
+
+  links(key: string, links: TicketLinks, remove: boolean, actor: string, authority?: IntentAuthority): TicketView {
+    const ticket = this.get(key)
+    if (links.parent !== undefined) {
+      guardIntent(ticket, actor, authority, this.isRegisteredBot)
+      const from = ticket.parent
+      ticket.parent = links.parent === null ? null : normalizeKey(links.parent)
+      this.checkHierarchy(ticket, from !== ticket.parent)
+      if (from !== ticket.parent && ticket.type === 'subtask') this.checkLocalDeliveryTarget(ticket, this.executionEnv(ticket))
+      this.record(ticket, actor, { action: remove ? 'unlinked' : 'linked', field: 'parent', from, to: ticket.parent, summary: ticket.parent ? `Set parent to ${ticket.parent}` : 'Removed parent' })
+      this.settleAncestors(ticket, actor)
+    }
+    for (const other of links.blocks ?? []) this.dependency(ticket, this.get(other), remove, actor)
+    for (const other of links.blocked_by ?? []) this.dependency(this.get(other), ticket, remove, actor)
+    return this.view(key)
+  }
+
+  private queueChannelEvent(ticket: TicketView, escalation?: ChannelTicketEvent['escalation']): TicketView {
+    if ((!ticket.story_key || ticket.meta?.todo_id) && (ticket.sourceChannelId || escalation)) {
+      this.enqueue({
+        id: `ticket_${ticket.key}_${ticket.history.at(-1)!.id}`,
+        ...(escalation ? { escalation } : { channelId: ticket.sourceChannelId, threadRootId: ticket.sourceThreadId }),
+        ticket: ticketCard(ticket), reason: ticket.blocked_reason ?? ticket.history.at(-1)?.reason,
+        evidence: ticket.status === 'done' ? ticket.meta?.acceptance_evidence : undefined,
+      })
+    }
+    return ticket
+  }
+
+  private enqueue(event: ChannelTicketEvent) {
+    this.channelEvents.push(event)
+  }
+
+  lock(key: string, locked: boolean, actor: string): TicketView {
+    const ticket = this.get(key)
+    rejectEpicLock(ticket)
+    return this.setLock(ticket, locked, actor)
+  }
+
+  private setLock(ticket: StoredTicket, locked: boolean, actor: string): TicketView {
+    requireHuman(actor, this.isRegisteredBot)
+    if (!canPlanTicket(ticket.type)) throw new TicketError('invalid_argument', '请选择 Story。')
+    if (locked === Boolean(ticket.lock)) return this.view(ticket.key)
+    if (locked) this.expirePending(ticket, actor, '节点已锁定')
+    ticket.lock = locked ? { locked_at: this.now, locked_by: actor } : null
+    this.record(ticket, actor, { action: 'updated', field: 'lock', to: ticket.lock, summary: locked ? 'Locked intent' : 'Unlocked intent' })
+    return this.view(ticket.key)
+  }
+
+  createProposal(key: string, changes: IntentChanges, copy: ProposalCopy, actor: string, channel?: { ownerBotId: string; id: string }): TicketView {
+    const ticket = this.get(key)
+    if (ticket.type === 'epic') throw new TicketError('invalid_argument', 'Epic 不可提议，必须由人亲自编辑')
+    if (!channel) throw new TicketError('forbidden_actor', '需要根项目频道的 PM Bot 提交提案。')
+    if (actor.startsWith('planner:')) this.requirePlanner(key, actor)
+    else if (actor !== `bot:${channel.ownerBotId}`) throw new TicketError('forbidden_actor', '只有根项目频道的 PM Bot 可以提交提案。')
+    if (ticket.type !== 'story') throw new TicketError('invalid_argument', '请选择 Story。')
+    requireUnlocked(ticket)
+    const { summary, impact, reason } = copy
+    if (!reason?.trim() || !/\p{Script=Han}/u.test(reason)) throw new TicketError('invalid_argument', '请用中文说明修改理由。')
+    checkProposalCopy(copy)
+    const fields = proposalFields(ticket, changes, this.now)
+    this.expirePending(ticket, actor, '已被新提案取代')
+    const id = `prop-${randomBytes(4).toString('hex')}`
+    const proposal: IntentChangeProposal = { id, author: channel.ownerBotId, created_at: this.now, summary, impact, reason: reason.trim(), ...fields,
+      base_intent_hash: intentHash(ticket), base_type: ticket.type, base_parent: ticket.parent, status: 'pending', decision_id: `${ticket.key}-${id}`, channel_id: channel.id }
+    ticket.proposals ??= []
+    ticket.proposals.push(proposal)
+    this.record(ticket, actor, { action: 'updated', field: 'proposals', summary: `Submitted ${id}` })
+    const view = this.view(key)
+    this.enqueue({ id: proposal.decision_id, channelId: channel.id, ticket: ticketCard(view),
+      proposalCard: { author: proposal.author, card: proposalCard(ticket, proposal) } })
+    return view
+  }
+
+  private expirePending(ticket: Ticket, actor: string, reason: string) {
+    const pending = ticket.proposals?.find(proposal => proposal.status === 'pending')
+    if (pending) this.finishProposal(ticket, pending, 'stale', actor, reason)
+  }
+
+  private finishProposal(ticket: Ticket, proposal: IntentChangeProposal, decision: ProposalDecision | 'stale', actor: string, reason: string) {
+    proposal.status = decision === 'stale' ? 'stale' : decision === 'reject' ? 'rejected' : 'accepted'
+    if (decision !== 'stale') proposal.resolution = decision
+    proposal.resolved_at = this.now
+    proposal.resolved_by = actor
+    this.record(ticket, actor, { action: 'updated', field: 'proposals', summary: `${proposal.id}: ${decision}` })
+    this.enqueue({ id: proposalResultMessageId(proposal.decision_id), channelId: proposal.channel_id, ticket: ticketCard(this.view(ticket.key)), reason,
+      proposalResult: { decisionId: proposal.decision_id, optionId: decision } })
+  }
+
+  resolveProposal(key: string, proposalId: string, decision: ProposalDecision, actor: string): TicketView {
+    const ticket = this.get(key)
+    if (decision === 'accept_and_lock') rejectEpicLock(ticket)
+    requireHuman(actor, this.isRegisteredBot)
+    const proposal = ticket.proposals?.find(p => p.id === proposalId)
+    if (!proposal) throw new TicketError('invalid_argument', '提案不存在。')
+    if (proposal.status === 'stale') return this.view(key)
+    if (proposal.resolution === decision) return this.view(key)
+    if (proposal.status !== 'pending') throw new TicketError('proposal_resolved', '提案已经处理。')
+    if (decision !== 'reject') {
+      if (ticket.lock || proposal.base_type !== ticket.type || proposal.base_parent !== ticket.parent || proposal.base_intent_hash !== intentHash(ticket)) {
+        this.finishProposal(ticket, proposal, 'stale', actor, '需求已修改，提案已过期')
+        return this.view(key)
+      }
+      const { title, description, spec_tests } = proposal.changes
+      this.update(key, { title, description }, actor)
+      if (spec_tests) {
+        ticket.spec_tests = proposalSpecs(ticket, spec_tests, this.now)
+        this.record(ticket, actor, { action: 'spec_updated', field: 'spec_tests', summary: `Applied ${proposalId} spec definitions` })
+      }
+    }
+    this.finishProposal(ticket, proposal, decision, actor, PROPOSAL_LABELS[decision])
+    if (decision === 'accept_and_lock') this.lock(key, true, actor)
+    return this.view(key)
+  }
+
+  create(input: CreateInput, uploads?: PreparedTicketUpload[]): TicketView {
+    const type = input.type ?? 'task'
+    const labels = currentTicketLabels(revisedList([], input.labels))
+    const project = input.project ?? null
+    const deliverTo = this.normalizeDeliveryTarget(type, project, input.deliver_to)
+    const parent = input.parent ? normalizeKey(input.parent) : null
+    const env = this.ticketEnv(type, project, parent, input.env)
+    checkTicketTitle(input.title)
+    checkTicketDescription(input.description ?? '', type)
+    const projects = project === null ? null : this.projectCatalog()
+    if (project !== null && projects && projects.size > 0 && !projects.has(project)) {
+      if (deliverTo) {
+        throw new TicketError('unsupported_delivery_target', `Cannot verify local branch '${deliverTo}' because project '${project}' is not registered.`)
+      }
+      throw new TicketError('unknown_project', `Unknown project '${project}'. Registered project IDs: ${[...projects.keys()].sort().join(', ')}.`)
+    }
+    const key = this.allocateKey(project, input.prefix)
+    const actor = input.reporter ?? 'local'
+    const externalSource = input.external_source === undefined ? undefined : parseExternalSource(input.external_source)
+    const ticket: Ticket = {
+      key, project, type, title: input.title, description: input.description ?? '', status: initialStatus(type, input.status),
+      ...(deliverTo === undefined ? {} : { deliver_to: deliverTo }),
+      ...(env === undefined ? {} : { env }),
+      priority: input.priority ?? 'medium', labels, assignee: input.assignee ?? null, reporter: actor,
+      parent, blocked_reason: null, resolution: null, blocks: [], blocked_by: [],
+      spec_paths: revisedList([], input.spec_paths), spec_tests: editSpecs([], { add: input.spec_tests }, this.now),
+      e2e: ticketE2EItems(input.e2e, type, this.now),
+      acceptance: input.acceptance ? acceptanceSpec(input.acceptance) : null, meta: null, sessions: [],
+      ...(input.sourceChannelId === undefined ? {} : { sourceChannelId: bridgeId(input.sourceChannelId, 'source channel') }),
+      ...(input.sourceThreadId === undefined ? {} : { sourceThreadId: bridgeId(input.sourceThreadId, 'source thread') }),
+      ...(externalSource === undefined ? {} : { external_source: externalSource }),
+      comments: [], history: [], created_at: this.now, updated_at: this.now,
+    }
+    this.checkLocalDeliveryTarget(ticket, this.executionEnv(ticket))
+    this.tickets.set(key, ticket)
+    this.checkHierarchy(ticket, true)
+    this.record(ticket, actor, { action: 'created', summary: `Created ${ticket.type} in ${ticket.status}` })
+    this.attach(key, uploads, actor)
+    const view = this.links(key, { blocks: input.blocks, blocked_by: input.blocked_by }, false, actor)
+    if (this.events && !view.story_key) this.changes.push({ type: 'ticket.created', ticket: structuredClone(view) })
+    return this.queueChannelEvent(view)
+  }
+
+  update(key: string, input: UpdateInput, actor: string, authority?: IntentAuthority, uploads?: PreparedTicketUpload[]): TicketView {
+    const ticket = this.get(key)
+    if (input.type && canPlanTicket(input.type) && ticket.status === 'in_review') {
+      throw new TicketError('invalid_transition', 'A ticket in in_review cannot become an Epic or Story. Move it out of review first.')
+    }
+    if ((ticket.meta?.pending_cleanup || ticket.meta?.close_cleanup_requested) &&
+        [input.type, input.deliver_to, input.worktree_id, input.labels, input.addLabels, input.removeLabels].some(value => value !== undefined)) {
+      throw new TicketError('cleanup_pending', 'Complete ticket delivery before changing its delivery target or worktree binding.')
+    }
+    const type = input.type ?? ticket.type
+    const planning = canPlanTicket(type)
+    const leavingPlanning = canPlanTicket(ticket.type) && !planning
+    if (type !== ticket.type && (planning || leavingPlanning) && (ticket.status === 'done' || ticket.status === 'cancelled')) {
+      this.requirePlanningHuman(actor)
+    }
+    const parent = input.parent === undefined ? ticket.parent : input.parent && normalizeKey(input.parent)
+    const env = this.ticketEnv(type, ticket.project, parent, input.env, leavingPlanning ? undefined : ticket.env)
+    const deliverTo = this.normalizeDeliveryTarget(type, ticket.project, input.deliver_to)
+    const nextTarget = input.deliver_to !== undefined || leavingPlanning ? deliverTo : ticket.deliver_to
+    const next = { type, project: ticket.project, env, deliver_to: nextTarget, parent }
+    if (input.deliver_to !== undefined && this.deliveryTarget(next)?.branch !== this.deliveryTarget(ticket)?.branch &&
+      (ticket.meta?.worktree_id || ticket.meta?.attempts || ticket.history.some(entry =>
+        entry.to_status === 'in_progress' || entry.field === 'worktree_id' && entry.to))) {
+      throw new TicketError('delivery_target_locked', 'The delivery branch is locked after work starts. Create a new ticket to deliver to a different branch.')
+    }
+    if (input.deliver_to !== undefined || input.env !== undefined || next.parent !== ticket.parent || type !== ticket.type) {
+      this.checkLocalDeliveryTarget(next, this.executionEnv(next))
+    }
+    if ((input.env !== undefined || input.type !== undefined) && env !== ticket.env) {
+      for (const child of this.tickets.values()) {
+        if (child.type === 'subtask' && child.parent === ticket.key) this.checkLocalDeliveryTarget(child, env)
+      }
+    }
+    // Declarations are the reviewed contract. They stay locked once a ticket entered review, and also while an
+    // automated review round holds a candidate: that round runs under in_progress and may never enter in_review.
+    const reviewing = ticket.status === 'in_review' || !!(ticket.meta?.todo_id && ticket.meta.candidate_commit) ||
+      !!ticket.meta?.pending_cleanup || !!ticket.meta?.review_summary
+    if (input.e2e !== undefined && (reviewing || ticket.history.some(entry => entry.to_status === 'in_review'))) {
+      throw new TicketError('e2e_locked', 'E2E declarations cannot be replaced after the ticket enters review.')
+    }
+    if (input.e2e !== undefined) ticketE2EItems(input.e2e, type, this.now)
+    if ([input.title, input.description, input.type, input.parent, input.acceptance, input.e2e].some(field => field !== undefined) ||
+      input.addPaths?.length || input.removePaths?.length || input.specs?.replace || input.specs?.add?.length || input.specs?.remove?.length) {
+      guardIntent(ticket, actor, authority, this.isRegisteredBot)
+    }
+    if (input.description !== undefined && input.description !== ticket.description &&
+        ['in_progress', 'in_review', 'blocked'].includes(ticket.status) && !isHumanActor(actor, this.isRegisteredBot)) {
+      checkDescriptionExpansion(ticket.description, input.description)
+    }
+    if (ticket.lock && leavingPlanning) this.setLock(ticket, false, actor)
+    if (input.title !== undefined && input.title !== ticket.title) checkTicketTitle(input.title)
+    if ((input.description !== undefined && input.description !== ticket.description) || (input.type === 'story' && ticket.type !== 'story')) {
+      checkTicketDescription(input.description ?? ticket.description, type)
+    }
+    if (input.type === 'subtask' && ticket.type !== 'subtask' && this.list({ parent: ticket.key }).length) {
+      throw new TicketError('invalid_parent', 'A ticket with children cannot become a subtask.')
+    }
+    const change = <K extends keyof Ticket>(field: K, to: Ticket[K] | undefined) => {
+      if (to === undefined || JSON.stringify(ticket[field]) === JSON.stringify(to)) return
+      const from = ticket[field]
+      ticket[field] = to
+      this.record(ticket, actor, { action: 'updated', field, from, to, summary: `Updated ${field}` })
+    }
+    if (input.acceptance) change('acceptance', acceptanceSpec(input.acceptance, ticket.acceptance))
+    change('title', input.title)
+    change('description', input.description)
+    const previousParent = ticket.parent
+    const previousType = ticket.type
+    change('type', input.type)
+    if (type !== previousType && planning) readPlanningStatus(ticket)
+    change('priority', input.priority)
+    change('assignee', input.assignee)
+    change('parent', parent)
+    if (input.parent !== undefined || input.type !== undefined) {
+      this.checkHierarchy(ticket, previousParent !== ticket.parent || previousType !== ticket.type)
+    }
+    if (input.parent !== undefined || input.type !== undefined) this.settleAncestors(ticket, actor)
+    if (input.type !== undefined && input.type !== 'story' && input.type !== 'epic' &&
+      [...this.tickets.values()].some(child => child.parent === ticket.key && child.type === 'story')) {
+      throw new TicketError('invalid_parent', 'A ticket with child Stories must remain an Epic or Story.')
+    }
+    // A stale target on a planning ticket cannot become an execution target through a type change.
+    if (deliverTo !== undefined) change('deliver_to', deliverTo)
+    else if ((planning || leavingPlanning || input.deliver_to !== undefined) && ticket.deliver_to !== undefined) {
+      const from = ticket.deliver_to
+      delete ticket.deliver_to
+      this.record(ticket, actor, { action: 'updated', field: 'deliver_to', from, summary: 'Cleared the delivery target' })
+    }
+    if (env !== undefined) change('env', env)
+    else if (ticket.env !== undefined) {
+      const from = ticket.env
+      delete ticket.env
+      this.record(ticket, actor, { action: 'updated', field: 'env', from, summary: 'Cleared the device assignment' })
+    }
+    if (leavingPlanning && ticket.status === 'backlog') this.moveTicket(ticket, 'todo', actor)
+    if (input.worktree_id !== undefined) this.bindWorktree(ticket, input.worktree_id?.trim() ?? null, actor)
+    change('labels', currentTicketLabels(revisedList(input.labels ?? ticket.labels, input.addLabels, input.removeLabels)))
+    change('spec_paths', revisedList(ticket.spec_paths, input.addPaths, input.removePaths))
+    if (input.e2e !== undefined) change('e2e', ticketE2EItems(input.e2e, type, this.now))
+    else if (planning && ticket.e2e?.length) change('e2e', [])
+    if (input.specs) {
+      const before = ticket.spec_tests
+      ticket.spec_tests = editSpecs(before, input.specs, this.now)
+      const oldItems = new Map(before.map(item => [item.id, item]))
+      const newItems = new Map(ticket.spec_tests.map(item => [item.id, item]))
+      const changed = [...new Set([...oldItems.keys(), ...newItems.keys()])].filter(id => oldItems.get(id) !== newItems.get(id))
+      if (changed.length) this.record(ticket, actor, { action: 'spec_updated', field: 'spec_tests', summary: `Updated spec tests: ${changed.join(', ')}` })
+    }
+    this.attach(key, uploads, actor)
+    const approval = ticket.meta?.human_approval
+    const view = this.view(key)
+    if (approval && !approvalMatches(view, approval)) approval.invalidated = true
+    return view
+  }
+
+  attach(key: string, uploads: PreparedTicketUpload[] | undefined, actor: string, references: string[] = []): string[] {
+    if (!uploads?.length && !references.length) return []
+    const ticket = this.get(key)
+    const known = new Map((ticket.attachments ?? []).map(item => [item.id, item]))
+    const paths = new Set((ticket.attachments ?? []).map(item => item.path.toLowerCase()))
+    for (const upload of uploads ?? []) {
+      if (known.has(upload.sha256)) continue
+      const item = ticketAttachmentFor(ticket.key, upload, actor, this.now)
+      const destination = item.path.toLowerCase()
+      if (paths.has(destination)) throw new TicketError('attachment_conflict', 'An attachment with this name and hash prefix already exists. Rename the file and retry.')
+      known.set(item.id, item)
+      paths.add(destination)
+      this.attachmentWrites.set(item.path.slice('attachments/'.length), upload.data)
+    }
+    const artifacts = new Set([...(ticket.meta?.acceptance_evidence ?? []), ...ticket.comments.flatMap(comment => comment.evidence ?? [])].map(item => item.uri))
+    if (references.some(ref => !known.has(ref) && !artifacts.has(ref))) {
+      throw new TicketError('invalid_attachment', 'Select attachments or verified evidence from this ticket.')
+    }
+    if (known.size > (ticket.attachments?.length ?? 0)) {
+      ticket.attachments = [...known.values()]
+      this.record(ticket, actor, { action: 'updated', field: 'attachments', summary: 'Added ticket attachments' })
+    }
+    return [...new Set([...references, ...(uploads ?? []).map(upload => upload.sha256)])]
+  }
+
+  attachmentSources(key: string): AttachmentSource[] {
+    const seen = new Set<string>()
+    const sources: AttachmentSource[] = []
+    for (let ticket: Ticket | undefined = this.get(key); ticket && !seen.has(ticket.key); ticket = this.tickets.get(ticket.parent ?? '')) {
+      seen.add(ticket.key)
+      if (ticket.attachments?.length) sources.push({ key: ticket.key, attachments: ticket.attachments })
+    }
+    for (const child of this.tickets.values()) {
+      if (child.type === 'subtask' && child.attachments?.length && child.key !== key && this.executionUnit(child) === key) {
+        sources.push({ key: child.key, attachments: child.attachments })
+      }
+    }
+    return sources
+  }
+
+  instruct(key: string, input: TicketInstructionInput, actor: string, decision?: TicketHistoryEntry['decision'], commentId?: string) {
+    requireHuman(actor, this.isRegisteredBot)
+    const ticket = this.get(key)
+    const pending = ticket.meta?.pending_instruction
+    const previous = ticket.history.findLast(entry => entry.instruction)?.instruction
+    const text = portableTicketText(input.text?.trim() || (input.kind === 'approve' ? '批准交付' : input.kind === 'rework' ? '打回返工' : input.optionId ?? (input.attachments?.length ? '附件' : undefined)))
+    if ((pending?.kind === 'approve' || (ticket.status === 'done' && previous?.kind === 'approve')) && input.kind === 'approve') {
+      return { ticket: this.view(key), instruction: pending }
+    }
+    if (pending && !(pending.kind === 'approve' && input.kind === 'rework' && ticket.meta?.last_failure)) {
+      if (pending.comment_id === commentId && pending.kind === input.kind && pending.optionId === input.optionId && pending.text === text &&
+        JSON.stringify(pending.attachments ?? []) === JSON.stringify(input.attachments ?? [])) return { ticket: this.view(key), instruction: pending }
+      throw new TicketError('instruction_pending', 'The ticket bot is still processing an instruction.')
+    }
+    if (input.kind === 'rework' && ticket.status === 'todo' && previous?.kind === 'rework') return { ticket: this.view(key) }
+    const hash = reviewIntentHash(ticket)
+    const specs = specSummary(reviewSpecs(ticket))
+    if (input.kind === 'approve' && (ticket.status !== 'in_review' || ticket.meta?.review_required ||
+      specs.pending || specs.failed || ticket.meta?.last_failure ||
+      (ticket.meta?.todo_id && (!ticket.meta.candidate_commit || (!ticket.meta.escalation && !isRequestedTicketReview(this.view(key))) ||
+        (ticket.meta.review_summary && ticket.meta.review_summary.intent_hash !== hash))))) {
+      throw new TicketError('approval_unavailable', 'Wait for the current requirements to be reviewed before approving delivery.')
+    }
+    if (input.kind === 'rework' && !['in_review', 'blocked', 'done'].includes(ticket.status) && !(ticket.status === 'in_progress' && ticket.meta?.last_failure)) {
+      throw new TicketError('invalid_transition', 'Rework requires a reviewed, blocked or completed ticket.')
+    }
+    if (!text) throw new TicketError('invalid_argument', 'Supply instruction text or an option.')
+    if (input.kind === 'approve') this.markHumanE2ERelease(ticket)
+    const instruction: TicketInstruction = { ...input, id: randomUUID(), at: this.now, text, ...(commentId && { comment_id: commentId }),
+      intent_hash: hash, candidate_commit: ticket.meta?.candidate_commit ?? null }
+    const meta = ticket.meta ??= emptyMeta()
+    this.resetWorkerRoundBudget(key)
+    meta.pending_instruction = instruction
+    if (pending?.kind === 'approve') delete meta.human_approval
+    if (instruction.kind === 'approve') meta.human_approval = { instruction_id: instruction.id,
+      intent_hash: hash, delivery_target: this.deliveryTarget(ticket) }
+    this.record(ticket, actor, { action: 'updated', field: 'pending_instruction', instruction, decision, summary: `Ticket instruction: ${instruction.kind}` })
+    return { ticket: this.view(key), instruction }
+  }
+
+  finishInstruction(key: string, id: string, reviewAgain = false, reply?: string): boolean {
+    const ticket = this.get(key)
+    const meta = ticket.meta
+    if (meta?.pending_instruction?.id !== id || meta.pending_cleanup) return false
+    const kind = meta.pending_instruction.kind
+    delete meta.pending_instruction
+    delete meta.human_approval
+    if (ticket.status === 'in_review' && (kind === 'follow_up' || kind === 'option') && reply) {
+      meta.review_reply = Array.from(portableTicketText(reply).trim().replace(/\s+/g, ' ')).slice(0, 180).join('')
+    }
+    // An approval that did not deliver leaves automation: either the Bot reviews again, or the ticket returns to the human.
+    const approvalStopped = kind === 'approve' && ticket.status === 'in_progress' && !meta.last_failure
+    if (meta.todo_id && (reviewAgain || (approvalStopped && !meta.review_summary?.decisionNeeded && !meta.escalation))) {
+      delete meta.escalation
+      delete meta.review_summary
+      meta.review_required = true
+      if (ticket.status === 'in_review') this.resumeAutomation(key)
+    } else if (approvalStopped) {
+      this.moveTicket(ticket, 'in_review', ticketBotActor(ticket))
+    }
+    this.record(ticket, 'ticket-bot', { action: 'updated', field: 'pending_instruction', summary: 'Ticket instruction finished' })
+    return true
+  }
+
+  comment(key: string, body: string, author: string, references?: string[], uploads?: PreparedTicketUpload[], notify = true): TicketView {
+    const attachments = this.attach(key, uploads, author, references)
+    if (!body.trim() && !attachments.length) throw new TicketError('invalid_argument', 'Supply comment text or an attachment.')
+    const ticket = this.get(key)
+    const evidence = ticket.meta?.acceptance_evidence?.filter(item => attachments.includes(item.uri))
+    this.addComment(ticket, body, author, attachments, evidence)
+    const view = this.view(key)
+    if (notify && this.events && isHumanActor(author, this.isRegisteredBot)) {
+      this.changes.push(commentEvent(structuredClone(view), view.comments.at(-1)!))
+    }
+    return view
+  }
+
+  private addComment(ticket: Ticket, body: string, author: string, attachments: string[], evidence?: AcceptanceArtifactMeta[]): string {
+    const id = `c${ticket.comments.length + 1}`
+    ticket.comments.push({ id, body: portableTicketText(body), author, created_at: this.now,
+      ...(attachments.length && { attachments }), ...(evidence?.length && { evidence }) })
+    this.record(ticket, author, { action: 'commented', summary: `Added comment ${id}` })
+    return id
+  }
+
+  move(key: string, to: TicketStatus, actor: string, reason?: string, resolution?: TicketResolution, close = false, decision?: TicketHistoryEntry['decision']): TicketView {
+    const ticket = this.get(key)
+    this.moveTicket(ticket, to, actor, reason, resolution, close, decision)
+    const view = this.view(key)
+    return to === 'in_review' || to === 'blocked' || to === 'done' || to === 'cancelled' ? this.queueChannelEvent(view) : view
+  }
+
+  private requirePlanningHuman(actor: string): void {
+    if (!isHumanActor(actor, this.isRegisteredBot)) throw new TicketError('forbidden_actor', '仅允许人工完成、取消或重新打开 Epic 与 Story。')
+  }
+
+  private guardPlanningActor(ticket: Ticket, to: TicketStatus, actor: string): void {
+    if (canPlanTicket(ticket.type) && ['done', 'cancelled'].some(state => state === ticket.status || state === to)) {
+      this.requirePlanningHuman(actor)
+    }
+  }
+
+  /** The first child to start work moves the backlog Epics and Stories above it to in_progress. */
+  private settleAncestors(ticket: Ticket, actor: string): void {
+    if (!hasStarted(ticket)) return
+    for (const ancestor of ancestors(ticket, this.tickets)) {
+      if (canPlanTicket(ancestor.type) && ancestor.status === 'backlog') this.moveTicket(this.get(ancestor.key), 'in_progress', actor, '子项已开始执行')
+    }
+  }
+
+  private moveTicket(ticket: StoredTicket, to: TicketStatus, actor: string, reason?: string, resolution?: TicketResolution, close = false,
+    decision?: TicketHistoryEntry['decision'], operation?: 'resume-review' | 'deliver' | 'target-missing' | 'resume-integration'): void {
+    if (ticket.meta?.pending_cleanup) throw new TicketError('cleanup_pending', 'Complete ticket delivery before moving the ticket.')
+    const from = ticket.status
+    const planning = canPlanTicket(ticket.type)
+    if (planning && to === 'done' && exceptionalClose(resolution)) to = 'cancelled'
+    this.guardPlanningActor(ticket, to, actor)
+    if (from === 'cancelled' && ticket.meta?.close_cleanup_requested) throw new TicketError('cleanup_pending', 'Complete worktree cleanup before reopening the ticket.')
+    if (!planning && to === 'cancelled' && !isHumanActor(actor, this.isRegisteredBot)) {
+      const root = rootProjectOf(ticket.project)
+      if (!root || actor !== `bot:${projectBotId(root)}`) throw new TicketError('forbidden_actor', '仅允许人工或项目 Bot 取消执行单。')
+    }
+    if (planning && to === 'done') {
+      const openStories = this.descendantStories(ticket.key).filter(child => !isCancelledTicket(child) && child.status !== 'done')
+      if (openStories.length) throw new TicketError('open_child_stories', `请先完成或取消未完结的子 Story：${openStories.map(child => child.key).join('、')}。`)
+      if (ticket.type === 'story') {
+        const open = this.storyTasks(ticket.key).filter(child => !isCancelledTicket(child) && child.status !== 'done')
+        if (open.length) throw new TicketError('open_child_tasks', `Complete or cancel the Story tasks first: ${open.map(child => child.key).join(', ')}.`)
+      }
+    }
+    const text = portableTicketText(reason)
+    const cancelReason = text?.trim()
+    if (to === 'cancelled' && planning && !cancelReason) throw new TicketError('invalid_argument', '取消 Epic 或 Story 时必须填写取消原因。')
+    // A resumed review keeps its verdict, evidence and E2E judgments: automation continues the same review.
+    const resumed = from === 'in_review' && operation === 'resume-review'
+    if (from === 'in_progress' && to === 'in_review' && !ticket.meta?.todo_id && ticket.meta?.integration_failure &&
+        ticket.meta.last_failure?.code === ticket.meta.integration_failure.code) delete ticket.meta.last_failure
+    transition(ticket, to, other => this.get(other), resolution, text, close, operation === 'deliver')
+    if (to === 'cancelled') ticket.cancelled_reason = cancelReason || null
+    if ((to === 'cancelled' || close && exceptionalClose(resolution)) && ticket.meta?.worktree_id) {
+      ticket.meta.close_cleanup_requested = true
+    }
+    const reviewed = ticket.meta?.reviewed_story
+    if (reviewed && ticket.meta) {
+      if (ticket.type === 'story' && to === 'done' && ticket.resolution === 'done' && testsPassed(ticket)) {
+        ticket.sync_snapshot = { intent_hash: reviewed.intent_hash, source: 'delivery' }
+        ticket.meta.acceptance_evidence = reviewed.artifacts
+      }
+      delete ticket.meta.reviewed_story
+    }
+    if (from === 'done' && ticket.type === 'story') {
+      ticket.sync_snapshot = null
+      if (ticket.meta) ticket.meta.acceptance_evidence = []
+    }
+    if (ticket.sync_requested && ['done', 'cancelled', 'blocked', 'backlog'].includes(to)) delete ticket.sync_requested
+    if (ticket.sync_round && ['done', 'cancelled', 'blocked', 'backlog', 'todo'].includes(to)) delete ticket.sync_round
+    // Leaving in_review for rework ends the current review round; delivering from in_progress only drops its pending handoff.
+    if (from === 'in_review' && to !== 'done' && !resumed && operation !== 'target-missing') this.endReviewRound(ticket)
+    if (ticket.meta && from === 'in_progress' && to === 'done') {
+      delete ticket.meta.escalation
+      delete ticket.meta.review_reply
+    }
+    if (ticket.meta && ['done', 'cancelled', 'blocked', 'todo', 'backlog'].includes(to)) {
+      delete ticket.meta.pending_instruction
+      delete ticket.meta.human_approval
+      delete ticket.meta.review_required
+    }
+    if (ticket.meta && from === 'todo' && to !== 'todo') delete ticket.meta.awaiting_rework_details
+    if (ticket.meta && from === 'blocked') {
+      delete ticket.meta.escalation
+      if (operation !== 'resume-integration') delete ticket.meta.last_failure
+      if (isHumanActor(actor, this.isRegisteredBot)) delete ticket.meta.worker_rounds
+      delete ticket.meta.worker_request
+    }
+    if (planning && (to === 'cancelled' || to === 'backlog' || from === 'done' || from === 'cancelled')) delete ticket.sync_plan
+    this.record(ticket, actor, { action: 'transition', from_status: from, to_status: to, reason: to === 'cancelled' ? cancelReason : reason,
+      resolution: ticket.resolution, ...(decision && { decision }), summary: `${from} -> ${to}` })
+    if (['in_progress', 'in_review', 'done'].includes(to)) this.settleAncestors(ticket, actor)
+  }
+
+  /** Ends the current review round: its verdict, replies, escalation and E2E judgments no longer apply to the next candidate. */
+  private endReviewRound(ticket: Ticket): void {
+    resetTicketE2E(ticket, this.now, false)
+    if (!ticket.meta) return
+    delete ticket.meta.escalation
+    delete ticket.meta.review_reply
+    delete ticket.meta.review_summary
+    ticket.meta.acceptance_evidence = retainBoundEvidence(ticket, [])
+    this.pruneE2EEvidence(ticket)
+  }
+
+  claim(key: string, input: { todo_id: string; worktree_id: string; branch: string }): TicketView {
+    const ticket = this.get(key)
+    if (ticket.status !== 'todo') throw new TicketError('invalid_transition', 'Only a todo ticket can be claimed.')
+    if (ticket.project === null) throw new TicketError('worktree_requires_project', `Bind ${ticket.key} to a project before dispatch.`)
+    const previous = ticket.meta
+    if (previous?.todo_id == null && previous?.worktree_id != null && previous.worktree_id !== input.worktree_id) {
+      throw new TicketError('worktree_conflict', `${ticket.key} is bound to worktree ${previous.worktree_id} outside the router. Release it before dispatch.`)
+    }
+    const worktreeId = previous?.worktree_id ?? input.worktree_id
+    this.assertWorktreeFree(ticket, worktreeId)
+    ticket.meta = {
+      ...emptyMeta(), todo_id: previous?.todo_id ?? input.todo_id, worktree_id: worktreeId,
+      branch: previous?.branch ?? input.branch, attempts: (previous?.attempts ?? 0) + 1,
+      ...(previous?.worker_rounds && { worker_rounds: previous.worker_rounds }),
+      ...(previous?.rework && { rework: previous.rework }),
+    }
+    this.pruneE2EEvidence(ticket)
+    return this.move(key, 'in_progress', 'router')
+  }
+
+  recordWorktreeCreated(key: string, branch: string): TicketView {
+    const ticket = this.get(key)
+    this.record(ticket, 'router', { action: 'updated', field: 'worktree', to: branch, summary: 'Created worktree' })
+    return this.view(key)
+  }
+
+  recoverMissingDispatch(key: string, id: string): void {
+    const ticket = this.get(key)
+    if (ticket.status !== 'in_progress' || ticket.meta?.todo_id !== id || canPlanTicket(ticket.type)) return
+    const reason = '派单在写入本地执行记录前中断，单据已退回待办，执行次数保留。'
+    this.move(key, 'todo', 'router', reason)
+    this.comment(key, reason, 'router')
+  }
+
+  /**
+   * Sends an in_review, done or blocked ticket back for rework. In-flight
+   * rework keeps its bindings. Reopening a completed ticket starts a new dispatch.
+   */
+  reopen(key: string, to: ReopenTarget, actor: string, reason?: string): TicketView {
+    const ticket = this.get(key)
+    const from = ticket.status
+    const meta = ticket.meta
+    if (meta?.pending_cleanup) throw new TicketError('cleanup_pending', 'Complete ticket delivery before reopening the ticket.')
+    this.guardPlanningActor(ticket, to, actor)
+    if (from === 'cancelled' && meta?.close_cleanup_requested) throw new TicketError('cleanup_pending', 'Complete worktree cleanup before reopening the ticket.')
+    const newDispatch = (from === 'done' || from === 'cancelled') && to === 'todo' && !!meta?.todo_id
+    if (meta?.worktree_id != null && !newDispatch) this.assertWorktreeFree(ticket, meta.worktree_id)
+    reopen(ticket, to)
+    resetTicketE2E(ticket, this.now, true)
+    if (ticket.type === 'story') ticket.sync_snapshot = null
+    delete ticket.sync_requested
+    delete ticket.sync_round
+    delete ticket.sync_plan
+    // Keep the superseded delivery in the audit trail; the bindings themselves stay.
+    const delivered = meta?.commit ? { from: { commit: meta.commit, merged_branch: meta.merged_branch }, to: null } : {}
+    if (meta) {
+      delete meta.pending_instruction
+      delete meta.human_approval
+      delete meta.review_required
+      delete meta.review_summary
+      delete meta.review_reply
+      delete meta.awaiting_rework_details
+      delete meta.rework
+      delete meta.reviewed_story
+      delete meta.close_cleanup_requested
+      delete meta.escalation
+      delete meta.last_failure
+      delete meta.worker_rounds
+      delete meta.worker_request
+      if (newDispatch) {
+        meta.todo_id = null
+        meta.worktree_id = null
+        meta.branch = null
+        delete meta.worktree_retained
+      }
+      ticket.meta = {
+        ...meta, candidate_commit: null, commit: null, delivery_base: null, merged_branch: null, remote_ref: null, pushed: false, merged_at: null, acceptance_evidence: [],
+      }
+    }
+    this.record(ticket, actor, { action: 'transition', from_status: from, to_status: to, reason, resolution: null, summary: `${from} -> ${to} (reopened)`, ...delivered })
+    this.settleAncestors(ticket, actor)
+    return this.view(key)
+  }
+
+  supplyReworkDetails(key: string, brief: string, actor: string, commentId?: string): TicketView {
+    const ticket = this.get(key)
+    if (ticket.status !== 'todo' || !ticket.meta?.awaiting_rework_details) {
+      throw new TicketError('invalid_transition', 'The ticket is no longer waiting for rework details.')
+    }
+    delete ticket.meta.awaiting_rework_details
+    this.record(ticket, actor, { action: 'updated', field: 'awaiting_rework_details', reason: brief,
+      ...(commentId && { comment_id: commentId }), summary: 'Rework brief ready' })
+    return this.view(key)
+  }
+
+  reworkInstruction(key: string, id: string, brief: string, needsDetails = false, verification?: ReworkVerification, limit = 1, turnId?: string): TicketView {
+    const ticket = this.get(key)
+    const instruction = ticket.meta?.pending_instruction
+    if (instruction?.id !== id || instruction.kind === 'approve') {
+      throw new TicketError('instruction_required', 'Rework requires an active human instruction.')
+    }
+    const meta = ticket.meta!
+    if (ticket.status === 'in_progress' && meta.todo_id && meta.integration_failure && meta.last_failure?.code === meta.integration_failure.code) {
+      if (needsDetails) {
+        this.finishInstruction(key, id)
+        this.addComment(ticket, brief, 'ticket-bot', [])
+      } else {
+        delete meta.pending_instruction
+        this.requestWorkerRound(key, { id, text: brief, ...(turnId && { turnId }) }, limit, verification)
+        this.addComment(ticket, brief, 'ticket-bot', [])
+      }
+      return this.view(key)
+    }
+    return this.queueRework(key, brief, verification, needsDetails)
+  }
+
+  queueRework(key: string, brief: string, verification?: ReworkVerification, needsDetails = false): TicketView {
+    const ticket = this.get(key)
+    if (verification === 'spec_tests' && !ticket.spec_tests.some(test => test.command?.trim())) {
+      throw new TicketError('invalid_argument', 'Verification-only rework requires an executable spec test on the ticket.')
+    }
+    if (ticket.meta?.human_approval || ticket.meta?.pending_cleanup) {
+      throw new TicketError('approval_required', 'Complete the current delivery before queuing rework.')
+    }
+    if (ticket.status === 'backlog' || ticket.status === 'in_progress') {
+      const wasRunning = ticket.status === 'in_progress'
+      this.move(key, 'todo', 'ticket-bot', brief)
+      if (wasRunning && ticket.meta) delete ticket.meta.last_failure
+    } else if (ticket.status === 'todo') {
+      if (ticket.meta?.awaiting_rework_details) this.supplyReworkDetails(key, brief, 'ticket-bot')
+      else this.record(ticket, 'ticket-bot', { action: 'updated', field: 'rework', reason: brief, summary: 'Rework brief ready' })
+    } else {
+      this.reopen(key, 'todo', 'ticket-bot', brief)
+    }
+    const revision = ticket.history.at(-1)!
+    revision.comment_id = this.addComment(ticket, brief, 'ticket-bot', [])
+    const meta = ticket.meta ??= emptyMeta()
+    delete meta.pending_instruction
+    delete meta.worker_rounds
+    delete meta.worker_request
+    if (needsDetails) meta.awaiting_rework_details = true
+    meta.rework = verification ? { verification } : {}
+    return this.view(key)
+  }
+
+  /** Records a new work session opened inside the ticket. */
+  addSession(key: string, input: TicketSessionInput, actor: string): TicketView {
+    const ticket = this.get(key)
+    // A read-only reviewer writes nothing and depends on no ticket status: it reads a backlog Story or a reviewed ticket where it lives.
+    if (input.kind !== 'reviewer' && input.kind !== 'planner') assertTicketStarted(ticket)
+    const { sessionId, model, piSessionId } = sessionFields(input)
+    const sessions = ticket.sessions ?? []
+    if (sessions.some(ref => ref.sessionId === sessionId)) throw new TicketError('session_exists', `${ticket.key} already records session ${sessionId}.`)
+    if (!model) throw new TicketError('invalid_argument', `Supply a model for new session ${sessionId}.`)
+    const focus = input.focus
+    if (focus !== undefined && input.kind !== 'reviewer') throw new TicketError('invalid_argument', 'Only a reviewer session has a review focus.')
+    const ref: TicketSessionRef = {
+      sessionId, kind: input.kind ?? 'manual', ...(focus && { focus }), ...(piSessionId ? { piSessionId } : {}), model,
+      ...(input.planner && { planner: input.planner }), ...(input.origin && { origin: input.origin }), ...(input.continuation && { continuations: [input.continuation] }),
+      status: input.status ?? 'running', createdAt: this.now, updatedAt: this.now,
+    }
+    ticket.sessions = [...sessions, ref]
+    this.record(ticket, actor, { action: 'session_added', field: 'sessions', to: ref.status, summary: `Added ${ref.kind} session ${sessionId}` })
+    return this.view(key)
+  }
+
+  /** Updates the current run and keeps the turns that requested earlier runs of the same session. */
+  updateSession(key: string, input: TicketSessionInput & Pick<TicketSessionRef, 'interrupt_reason' | 'restart_count'>, actor: string): TicketView {
+    const ticket = this.get(key)
+    const { sessionId, model, piSessionId } = sessionFields(input)
+    const sessions = ticket.sessions ?? []
+    // A continuation ID names the session it continues: the update lands on the record of its first run.
+    const id = logicalSessionId(sessionId)
+    const records = sessions.filter(ref => logicalSessionId(ref.sessionId) === id)
+    const current = records.find(ref => ref.sessionId === id) ?? records[0]
+    if (!current) throw new TicketError('session_not_found', `${ticket.key} has no session ${sessionId}.`)
+    const [active] = mergeTicketSessions(records)
+    if (input.kind !== undefined && input.kind !== current.kind) {
+      throw new TicketError('invalid_argument', `Session ${sessionId} is a ${current.kind} session; its kind cannot change.`)
+    }
+    const { continuation, origin } = input
+    const turns = current.origin?.by === 'ticket-bot' ? current.origin.turns : []
+    const recorded = continuation && current.continuations?.some(run => run.runId === continuation.runId ||
+      run.origin?.turns.some(turn => continuation.origin?.turns.includes(turn)))
+    const piId = piSessionId ?? active.piSessionId
+    const base = { ...current }
+    if (input.status) delete base.interrupt_reason
+    if ('restart_count' in input) delete base.restart_count
+    const next: TicketSessionRef = { ...base, ...(input.planner && { planner: input.planner }), ...(piId ? { piSessionId: piId } : {}), model: model ?? active.model, status: input.status ?? active.status,
+      ...(input.status === 'interrupted' && input.interrupt_reason && { interrupt_reason: input.interrupt_reason }),
+      ...(input.restart_count !== undefined && { restart_count: input.restart_count }),
+      ...(origin?.by === 'ticket-bot' && { origin: { by: 'ticket-bot', turns: [...new Set([...turns, ...origin.turns])] } }),
+      ...(origin?.by === 'ticket-bot' && !current.origin && current.kind !== 'manual' && { legacyStart: true }),
+      ...(continuation && !recorded && { continuations: [...current.continuations ?? [], continuation] }),
+    }
+    if (JSON.stringify(next) === JSON.stringify(current) && next.status === active.status && next.model === active.model) return this.view(key)
+    // A new update wins over a legacy per-run record even when both writes occur in the same millisecond.
+    const latest = Date.parse(active.updatedAt)
+    const updatedAt = records.length > 1 && latest >= Date.parse(this.now) ? new Date(latest + 1).toISOString() : this.now
+    ticket.sessions = sessions.map(ref => ref === current ? { ...next, updatedAt } : ref)
+    this.record(ticket, actor, { action: 'session_updated', field: 'sessions', from: active.status, to: next.status, summary: `Updated session ${sessionId}` })
+    return this.view(key)
+  }
+
+  handoff(key: string, candidateCommit: string, artifacts?: AcceptanceArtifactMeta[]): TicketView {
+    const ticket = this.get(key)
+    if (ticket.status !== 'in_progress' || !ticket.meta?.todo_id) throw new TicketError('invalid_transition', 'Handoff requires a claimed ticket in progress.')
+    delete ticket.meta.last_failure
+    ticket.meta.candidate_commit = candidateCommit
+    if (artifacts) {
+      const combined = retainBoundEvidence(ticket, artifacts)
+      bindTicketE2EEvidence(ticket, combined, this.now)
+      ticket.meta.acceptance_evidence = combined
+    }
+    ticket.meta.pushed = false
+    // The ticket stays in progress: gates, the ticket Bot review and delivery all run under the same status.
+    this.record(ticket, ticketBotActor(ticket), { action: 'updated', field: 'candidate_commit', to: candidateCommit, summary: 'Candidate ready for automated review' })
+    return this.view(key)
+  }
+
+  /** Returns a ticket parked in in_review to the automated review that was paused for a human decision. */
+  resumeAutomation(key: string): TicketView {
+    const ticket = this.get(key)
+    if (ticket.status === 'in_review') {
+      this.moveTicket(ticket, 'in_progress', ticketBotActor(ticket), undefined, undefined, false, undefined, 'resume-review')
+    }
+    return this.view(key)
+  }
+
+  /** Returns a blocked ticket with an integration CI failure to in_progress while preserving its failure receipt for gate re-verification. */
+  resumeUnblockedIntegration(key: string, reason: string): TicketView {
+    const ticket = this.get(key)
+    if (ticket.status === 'blocked') {
+      this.moveTicket(ticket, 'in_progress', 'router', reason, undefined, false, undefined, 'resume-integration')
+    }
+    this.addComment(ticket, reason, 'router', [])
+    return this.view(key)
+  }
+
+  recordDeliveryFailure(key: string, summary: string): void {
+    const ticket = this.get(key)
+    if (!['in_progress', 'in_review'].includes(ticket.status)) return
+    const last = ticket.history.at(-1)
+    if (last?.field === 'delivery_failure' && last.summary === summary) return
+    this.record(ticket, 'router', { action: 'updated', field: 'delivery_failure', summary })
+  }
+
+  clearIntegrationFailure(key: string): void {
+    const ticket = this.get(key)
+    if (!ticket.meta?.integration_failure) return
+    delete ticket.meta.integration_failure
+    this.writes[`${ticket.key}.json`] = ticket
+  }
+
+  recordCiRun(key: string, run: TicketCiRun): void {
+    if (!run.items.length) return
+    const ticket = this.get(key)
+    const meta = ticket.meta ??= emptyMeta()
+    const runs = meta.ci_runs ?? []
+    if (runs.length && runs[runs.length - 1].seq >= run.seq) return
+    meta.ci_runs = [...runs, run].slice(-5)
+    this.writes[`${ticket.key}.json`] = ticket
+  }
+
+  recordIntegrationFailure(key: string, failure: IntegrationFailure, detail: string): TicketView {
+    const ticket = this.get(key)
+    const meta = ticket.meta ??= emptyMeta()
+    // A human approval covers the candidate it reviewed. The candidate that failed the integration gate
+    // (after rebase) is not that candidate, so retire the approval and route the next handoff back through
+    // review (branch delivery automation spec, B3.6: a resumed Worker goes through the regular gates and
+    // review). The old approval must never deliver a later candidate on its own.
+    const approval = meta.human_approval
+    if (approval && meta.pending_instruction?.id === approval.instruction_id) {
+      delete meta.pending_instruction
+      delete meta.human_approval
+      meta.review_required = true
+      this.record(ticket, 'router', { action: 'updated', field: 'pending_instruction', summary: 'Integration failure retired the human approval' })
+    }
+    meta.integration_failure = failure
+    meta.last_failure = { code: failure.code, detail: portableTicketText(detail), ...(failure.conflicts && { conflicts: failure.conflicts }) }
+    delete meta.worker_request
+    // A failed integration ends the review round of its candidate. The ticket stays in progress while the ticket Bot handles it.
+    if (ticket.status === 'in_progress') this.endReviewRound(ticket)
+    else this.moveTicket(ticket, 'in_progress', 'router', failure.code)
+    this.record(ticket, 'router', { action: 'updated', field: 'last_failure', summary: failure.code })
+    this.addComment(ticket, detail, 'system', [])
+    return this.view(key)
+  }
+
+  recordGateFailure(key: string, failure: TicketFailure): TicketView {
+    const ticket = this.get(key)
+    const meta = ticket.meta
+    if (!meta?.todo_id || !['in_progress', 'in_review'].includes(ticket.status)) throw new TicketError('invalid_transition', 'A gate failure requires an active Router ticket.')
+    meta.last_failure = { ...failure, detail: portableTicketText(failure.detail),
+      ...(failure.conflicts && { conflicts: failure.conflicts.map(path => portableTicketText(path)) }) }
+    meta.candidate_commit = null
+    delete meta.review_summary
+    delete meta.review_reply
+    meta.acceptance_evidence = retainBoundEvidence(ticket, [])
+    this.pruneE2EEvidence(ticket)
+    // A gate failure is automation's to handle: a ticket parked in in_review goes back to the ticket Bot.
+    if (ticket.status === 'in_review') this.moveTicket(ticket, 'in_progress', ticketBotActor(ticket), failure.code)
+    this.record(ticket, 'router', { action: 'updated', field: 'last_failure', summary: failure.code })
+    return this.view(key)
+  }
+
+  resetWorkerRoundBudget(key: string, messageId?: string): void {
+    const ticket = this.get(key)
+    if (messageId !== undefined) {
+      if (ticket.worker_budget_message === messageId) return
+      // Commit the reset and its receipt together, before the Bot can use the new budget.
+      ticket.worker_budget_message = messageId
+      this.writes[`${ticket.key}.json`] = ticket
+    }
+    const meta = ticket.meta
+    if (!meta) return
+    // A queued or running round still needs its request to launch or resume.
+    const previousRequest = ticket.status === 'in_progress' ? undefined : meta.worker_request
+    if (meta.worker_rounds === undefined && !previousRequest) return
+    delete meta.worker_rounds
+    if (previousRequest) delete meta.worker_request
+    this.writes[`${ticket.key}.json`] = ticket
+  }
+
+  /** Charge one Worker round to a coding session the ticket Bot started or resumed outside the Router, within the same budget. */
+  chargeWorkerRound(key: string, limit: number): TicketView {
+    const ticket = this.get(key)
+    const meta = ticket.meta ??= emptyMeta()
+    if ((meta.worker_rounds ?? 0) >= limit) throw workerRoundExhausted(ticket, limit)
+    meta.worker_rounds = (meta.worker_rounds ?? 0) + 1
+    this.record(ticket, 'ticket-bot', { action: 'updated', field: 'worker_rounds', to: meta.worker_rounds, summary: 'Charged a Worker round to an external Pi session' })
+    return this.view(key)
+  }
+
+  requestWorkerRound(key: string, request: NonNullable<TicketDeliveryMeta['worker_request']>, limit: number, verification?: ReworkVerification): TicketView {
+    const ticket = this.get(key)
+    const meta = ticket.meta
+    if (meta?.worker_request?.id === request.id) return this.view(key)
+    if (meta?.last_failure?.code === 'integration_ci_failed' && meta.integration_failure?.baseline) {
+      throw new TicketError('baseline_failed', 'The target branch failed the same check. Request a project decision or reverify after the fix.')
+    }
+    // The Bot continues a ticket that holds its candidate or failure: in review, or in progress between handoff and delivery.
+    const active = ticket.status === 'in_review' || ticket.status === 'in_progress' && !!(meta?.candidate_commit || meta?.last_failure)
+    if (!meta?.todo_id || !active || meta.pending_cleanup || meta.escalation ||
+      meta.review_summary || meta.pending_instruction && !meta.human_approval) {
+      throw new TicketError('worker_unavailable', 'The ticket needs an active Router review with no other disposition.')
+    }
+    if ((meta.worker_rounds ?? 0) >= limit) throw workerRoundExhausted(ticket, limit)
+    if (verification === 'spec_tests' && !ticket.spec_tests.some(test => test.command?.trim())) {
+      throw new TicketError('invalid_argument', 'Verification-only rework requires an executable spec test on the ticket.')
+    }
+    if (verification) meta.rework = { verification }
+    meta.worker_rounds = (meta.worker_rounds ?? 0) + 1
+    meta.worker_request = { ...request, text: portableTicketText(request.text) }
+    delete meta.last_failure
+    meta.candidate_commit = null
+    if (ticket.status !== 'in_progress') this.moveTicket(ticket, 'in_progress', 'ticket-bot', 'Requested another Worker round')
+    else {
+      // The next candidate is a new review round: earlier judgments and evidence no longer apply to it.
+      this.endReviewRound(ticket)
+      this.record(ticket, 'ticket-bot', { action: 'updated', field: 'worker_request', summary: 'Requested another Worker round' })
+    }
+    return this.view(key)
+  }
+
+  escalate(key: string, input: EscalationInput): TicketView {
+    const ticket = this.get(key)
+    if (ticket.status === 'blocked' && ticket.meta?.escalation) return this.view(key)
+    if (!ticket.project) throw new TicketError('missing_project', 'A project is required to route an escalation.')
+    if (!['in_progress', 'in_review'].includes(ticket.status)) throw new TicketError('invalid_transition', 'Escalation requires an active ticket.')
+    const { reason, summary, suggestedOptions } = input
+    if (typeof reason !== 'string' || !reason.trim() || typeof summary !== 'string' || !summary.trim() ||
+        (suggestedOptions !== undefined && !(Array.isArray(suggestedOptions) && suggestedOptions.every(s => typeof s === 'string' && s.trim())))) {
+      throw new TicketError('invalid_argument', 'Supply a reason, decision summary and optional list of choices.')
+    }
+    ticket.meta ??= emptyMeta()
+    this.moveTicket(ticket, 'blocked', ticketBotActor(ticket), `${reason}: ${summary}`)
+    return this.queueEscalation(ticket, input)
+  }
+
+  private queueEscalation(ticket: Ticket, input: EscalationInput): TicketView {
+    const reason = portableTicketText(input.reason)
+    const summary = portableTicketText(input.summary)
+    const suggestedOptions = input.suggestedOptions?.map(option => portableTicketText(option))
+    const meta = ticket.meta!
+    meta.escalation = { threadRootId: `ticket_${ticket.key}_${ticket.history.at(-1)!.id}`, reason, summary, suggestedOptions, escalatedBy: ticketBotActor(ticket), escalatedAt: this.now }
+    const view = this.view(ticket.key)
+    this.queueChannelEvent(view, { reason, summary, suggestedOptions })
+    this.changes.push(escalationEvent(structuredClone(view)))
+    if (isRequestedTicketReview(view)) {
+      this.wrenyardEvents.push({ id: meta.escalation.threadRootId, kind: 'ticket.escalated', source: 'ticket-board',
+        severity: 'info', refs: {}, occurredAt: this.now, data: { ticketKey: ticket.key, title: ticket.title, reason, workspace: dirname(this.dir) } })
+    }
+    return view
+  }
+
+  private pruneE2EEvidence(ticket: StoredTicket): void {
+    if (pruneDanglingEvidence(ticket, this.now)) this.writes[`${ticket.key}.json`] = ticket
+  }
+
+  markE2E(key: string, id: string, status: 'passed' | 'failed', note: string, actor = 'ticket-bot'): TicketView {
+    const ticket = this.get(key)
+    if (ticket.status !== 'in_review' && !(ticket.status === 'in_progress' && ticket.meta?.candidate_commit)) {
+      throw new TicketError('invalid_transition', 'E2E judgments require a ticket with its candidate in automated or human review.')
+    }
+    const item = ticket.e2e?.find(item => item.id === id)
+    if (!item) throw new TicketError('unknown_e2e_id', `Unknown E2E item '${id}'.`)
+    const before = item.evidence.length
+    this.pruneE2EEvidence(ticket)
+    if (status === 'passed') {
+      if (!item.evidence.length) {
+        // The refusal aborts this transaction, so persist the pruning on its own: a stale id must not survive on disk.
+        if (before) this.rejectedWrites = { [`${ticket.key}.json`]: ticket }
+        throw new TicketError('e2e_evidence_missing', 'An E2E item cannot pass without resolvable bound evidence.')
+      }
+    }
+    item.status = status
+    item.note = portableE2ENote(note)
+    item.checked_by = actor
+    item.updated_at = this.now
+    this.record(ticket, actor, { action: 'updated', field: 'e2e', summary: `E2E ${id}: ${status}` })
+    return this.view(key)
+  }
+
+  async deliveryAsync(key: string, input: DeliveryInput, allowManualCompletion?: boolean, allowActiveDelivery?: boolean, beforeCi = false) {
+    const result = this.delivery(key, input, allowManualCompletion, allowActiveDelivery, beforeCi)
+    await this.validateDeliveryTargets()
+    return result
+  }
+
+  private markHumanE2ERelease(ticket: Ticket): void {
+    let changed = false
+    for (const item of ticket.e2e ?? []) {
+      if (item.status === 'passed') continue
+      item.note = '人工放行'
+      item.checked_by = 'user'
+      item.updated_at = this.now
+      changed = true
+    }
+    if (changed) this.record(ticket, 'user', { action: 'updated', field: 'e2e', summary: 'Released unmet E2E items by human approval' })
+  }
+
+  recordReview(key: string, commit: string, hash: string, summary: TicketReviewSummary, artifacts: AcceptanceArtifactMeta[]): TicketView {
+    const ticket = this.get(key)
+    if (!['in_progress', 'in_review'].includes(ticket.status) || ticket.meta?.candidate_commit !== commit || reviewIntentHash(ticket) !== hash) {
+      throw new TicketError('candidate_changed', 'The ticket changed during review.')
+    }
+    const specs = specSummary(reviewSpecs(ticket))
+    if (specs.failed || specs.pending) throw new TicketError('delivery_gate_unmet', 'Complete the spec tests before recording a review.')
+    const actor = ticketBotActor(ticket)
+    // Only a verdict that needs a human takes the ticket out of the automated flow, before its report is written.
+    if (summary.decisionNeeded && ticket.status === 'in_progress') this.moveTicket(ticket, 'in_review', actor)
+    const { whatChanged, whatVerified, reason, headline, question, options } = summary
+    const review = {
+      ...summary, whatChanged: portableTicketText(whatChanged), whatVerified: portableTicketText(whatVerified), reason: portableTicketText(reason),
+      ...(headline !== undefined && { headline: portableTicketText(headline) }),
+      ...(question !== undefined && { question: portableTicketText(question) }),
+      ...(options && { options: options.map(option => ({ ...option, label: portableTicketText(option.label) })) }),
+    }
+    delete ticket.meta.review_required
+    ticket.meta.review_summary = { ...review, candidate_commit: commit, intent_hash: hash }
+    const combined = retainBoundEvidence(ticket, artifacts)
+    ticket.meta.acceptance_evidence = combined
+    this.record(ticket, actor, { action: 'updated', field: 'review_summary', to: ticket.meta.review_summary, summary: review.reason })
+    this.addReviewComment(ticket, review, combined)
+    return review.decisionNeeded && !review.channelMessageId ? this.queueReviewEscalation(ticket, review) : this.view(key)
+  }
+
+  /** Restores the channel handoff for a persisted verdict that predates it. */
+  restoreReviewEscalation(key: string): TicketView {
+    const ticket = this.get(key)
+    const view = this.view(key)
+    const verdict = ticket.meta?.review_summary
+    if (!verdict || verdict.channelMessageId || ticket.meta?.escalation || !ticket.project || canPlanTicket(ticket.type) || !isRequestedTicketReview(view)) return view
+    this.record(ticket, ticketBotActor(ticket), { action: 'updated', field: 'escalation', summary: 'Restored the review handoff' })
+    return this.queueReviewEscalation(ticket, verdict)
+  }
+
+  private queueReviewEscalation(ticket: Ticket, verdict: TicketReviewSummary): TicketView {
+    return this.queueEscalation(ticket, { reason: 'review_requested',
+      summary: [verdict.whatChanged, verdict.whatVerified, verdict.reason].join('\n') })
+  }
+
+  private addReviewComment(ticket: Ticket, summary: TicketReviewSummary, artifacts: AcceptanceArtifactMeta[]) {
+    const text = ['**验收报告**', summary.whatChanged, summary.whatVerified, summary.reason].filter(Boolean).join('\n\n')
+    this.addComment(ticket, text, ticketBotActor(ticket), artifacts.map(item => item.uri), artifacts)
+  }
+
+  /** The ticket Bot reported a gate failure to the root project channel: the ticket leaves automation until the Owner decides. */
+  handOffFailure(key: string, reason: string): void {
+    const ticket = this.get(key)
+    const meta = ticket.meta
+    // The Bot may queue its Worker round before it escalates: requestWorkerRound cleared last_failure, so the
+    // escalation cannot depend on it. The caller hands off failures only; a verified candidate goes through recordReview.
+    if (ticket.status !== 'in_progress' || !meta?.todo_id) return
+    // A failed integration blocks the ticket; any other gate failure waits for review.
+    const blocked = meta.last_failure ? meta.last_failure.code === meta.integration_failure?.code : !!meta.integration_failure
+    this.moveTicket(ticket, blocked ? 'blocked' : 'in_review', 'ticket-bot', reason)
+  }
+
+  block(key: string, reason: string | MissingTargetBranch): TicketView {
+    if (typeof reason === 'string') return this.move(key, 'blocked', 'router', reason)
+    this.moveTicket(this.get(key), 'blocked', 'router', reason.message, undefined, false, undefined, 'target-missing')
+    return this.queueChannelEvent(this.view(key))
+  }
+
+  recordSpecResults(key: string, results: Pick<SpecTestItem, 'id' | 'status' | 'evidence'>[]): TicketView {
+    const changes = results.map(result => ({ id: result.id, status: result.status, ...('evidence' in result && { evidence: result.evidence }) }))
+    return this.update(key, { specs: { changes } }, 'router')
+  }
+
+  delivery(key: string, input: DeliveryInput, allowManualCompletion = false, allowActiveDelivery = false, beforeCi = false) {
+    const ticket = this.get(key)
+    const { meta } = ticket
+    const manualCompletion = allowManualCompletion && ticket.status === 'in_progress' && (!ticket.project || !meta?.candidate_commit)
+    const approval = meta?.human_approval
+    const approved = !!approval && meta.pending_instruction?.kind === 'approve' && meta.pending_instruction.id === approval.instruction_id &&
+      !meta.last_failure && approvalMatches(this.view(key), approval)
+    const review = meta?.review_summary
+    // Automation delivers a ticket in progress once its candidate has no pending disposition:
+    // no Bot verdict yet, or one for this candidate that needs no human decision.
+    const automatic = !!meta?.candidate_commit && !meta.escalation && !meta.pending_instruction && !meta.review_required && !meta.last_failure &&
+      (!review || !review.decisionNeeded && review.candidate_commit === meta.candidate_commit && review.intent_hash === reviewIntentHash(ticket))
+    const activeDelivery = ticket.status === 'in_progress' && (manualCompletion || !!meta?.pending_cleanup || allowActiveDelivery && (approved || automatic))
+    if (canPlanTicket(ticket.type) || (ticket.status !== 'in_review' && !activeDelivery)) {
+      throw new TicketError('delivery_gate_unmet', 'Delivery requires a Task, Bug or Subtask with a completed review.')
+    }
+    // A managed ticket parked in in_review waits for its human decision: only a current approval delivers it.
+    if (ticket.status === 'in_review' && meta?.todo_id && !meta.pending_cleanup && !approved &&
+        (review?.decisionNeeded || meta.escalation || meta.review_required || meta.pending_instruction)) {
+      throw new TicketError('instruction_required', 'Use ticket.instruct with kind approve to deliver this managed ticket.')
+    }
+    if (!ticket.meta?.pending_cleanup && ticket.deliver_to !== undefined) this.normalizeDeliveryTarget(ticket.type, ticket.project, ticket.deliver_to)
+    if (ticket.meta?.last_failure && !ticket.meta.pending_cleanup) {
+      throw new TicketError(ticket.meta.last_failure.code, ticket.meta.last_failure.detail)
+    }
+    if (input.actor && isHumanActor(input.actor, this.isRegisteredBot)) this.markHumanE2ERelease(ticket)
+    // Only a verified candidate delivers a managed ticket from in_progress. An unmanaged manual completion needs
+    // no review; a managed one still has to pass through in_review.
+    transition({ ...ticket, spec_tests: beforeCi ? reviewSpecs(ticket) : ticket.spec_tests }, 'done', other => this.get(other),
+      undefined, undefined, false, ticket.status === 'in_progress' && !manualCompletion)
+    const todoId = ticket.meta?.todo_id ?? null
+    if (input.todo_id !== undefined && todoId !== input.todo_id) {
+      throw new TicketError('delivery_gate_unmet', 'The todo must match the ticket dispatch.')
+    }
+    if (input.commit !== undefined && !/^[a-f0-9]{7,64}$/i.test(input.commit)) {
+      throw new TicketError('delivery_gate_unmet', 'Invalid delivered commit.')
+    }
+    return this.view(key)
+  }
+
+  recordRetainedBranch(key: string, branch: string): void {
+    const ticket = this.get(key)
+    if (ticket.meta) ticket.meta.branch = branch
+    this.addComment(ticket, `工作树已回收，未合入的分支 \`${branch}\` 保留。`, 'system', [])
+  }
+
+  releaseCompletedWorktree(key: string, id: string): void {
+    const ticket = this.get(key)
+    if ((ticket.status !== 'done' && ticket.status !== 'cancelled') || ticket.meta?.worktree_id !== id || ticket.meta.pending_cleanup) return
+    ticket.meta.worktree_id = null
+    delete ticket.meta.worktree_retained
+    delete ticket.meta.close_cleanup_requested
+    this.record(ticket, 'system', { action: 'updated', field: 'worktree_id', from: id, to: null, summary: 'Reclaimed the worktree' })
+  }
+
+  stageDeliveryCleanup(key: string, pending: PendingDeliveryCleanup): void {
+    const ticket = this.get(key)
+    ticket.meta ??= emptyMeta()
+    const { completion } = pending
+    ticket.meta.pending_cleanup = { ...pending, completion: { ...completion, evidence_summary: portableTicketText(completion.evidence_summary) } }
+    this.record(ticket, pending.completion.actor ?? 'router', { action: 'updated', field: 'meta', summary: 'Prepared worktree cleanup' })
+  }
+
+  completeDelivery(key: string, input: DeliveryInput, result: DeliveryResult): TicketView {
+    const ticket = this.get(key)
+    ticket.meta = {
+      ...(ticket.meta ?? emptyMeta()), candidate_commit: result.candidate, commit: result.commit, delivery_base: result.base ?? null,
+      merged_branch: result.mergedBranch ?? null, remote_ref: result.pushed ? `origin/${result.mergedBranch}` : null,
+      pushed: result.pushed, merged_at: result.mergedBranch ? this.now : null, acceptance_evidence: result.evidence,
+    }
+    if (result.released) {
+      ticket.meta.worktree_id = null
+      delete ticket.meta.worktree_retained
+    }
+    delete ticket.meta.pending_cleanup
+    if (result.mergedBranch && result.commit) {
+      const reported = new Set(ticket.comments.flatMap(comment => comment.attachments ?? []))
+      const evidence = result.evidence.filter(item => !reported.has(item.uri))
+      this.addComment(ticket, `已合入 ${result.mergedBranch} @${result.commit}${result.pushed ? '，已推送至远端。' : '。'}`,
+        'system', evidence.map(item => item.uri), evidence)
+    }
+    this.moveTicket(ticket, 'done', input.actor ?? 'router', input.evidence_summary, 'done', false, result.decision, 'deliver')
+    return this.queueChannelEvent(this.view(key))
+  }
+}

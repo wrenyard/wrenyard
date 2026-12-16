@@ -1,0 +1,566 @@
+// @vitest-environment happy-dom
+// @vitest-environment-options {"url":"https://127.0.0.1:1/work"}
+// Source: three-column workbench spec §§3.2, 4, 6.3 and 10; work queue recent completion spec.
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { defaultScheduler, notifyManager, QueryClient, QueryClientProvider } from '@tanstack/react-query';
+import React, { act } from 'react';
+import { createRoot, type Root } from 'react-dom/client';
+import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import {
+  ChannelStore, ChannelTicketBridge, PiRuntimeService, RpcRouter, TicketBoard, TicketRouterService, fixedBudget,
+  normalizeWrenyardServiceConfig, registerChannelHandlers, registerTicketHandlers, reviewIntentHash,
+} from '../../../tests/spec/_web-daemon';
+import { createWorkspaceBridge, type WorkspaceResult } from '../src/workspace-bridge';
+import { AppShell } from '../src/renderer/app/AppShell';
+import type { TicketQueueRow } from '@wrenyard/protocol/workspace';
+import { WorkQueue } from '../src/renderer/pages/board/WorkQueue';
+import { groupWork } from '../src/renderer/pages/board/model';
+import { workspaceChannelsKey } from '../src/renderer/lib/channel-read';
+import { ticketSummaryKey } from '../src/renderer/lib/ticket-queries';
+import { LayoutProvider, type ShellLayout } from '../src/renderer/lib/layout';
+import { navigate } from '../src/renderer/lib/navigation';
+import { restoreDetail } from '../src/renderer/lib/side-panel';
+import { readRecentTicketKeys } from '../src/renderer/lib/ticket-quick-jump';
+
+let rpc: RpcRouter;
+let listFailure: Error | undefined;
+vi.mock('../src/renderer/lib/web-transport', async original => ({
+  ...await original<typeof import('../src/renderer/lib/web-transport')>(),
+  webRpc: (method: string, params?: object) => method === 'ticket.summaries' && listFailure ? Promise.reject(listFailure) : rpc.invoke(method, params ?? {}),
+}));
+
+const api = createWorkspaceBridge((method, params) => rpc.invoke(method, params ?? {}) as Promise<WorkspaceResult<typeof method>>);
+const generation = 1;
+let dir: string, service: TicketRouterService, cache: QueryClient, host: HTMLDivElement, root: Root;
+let channels: ChannelStore;
+const ticketListKey = ticketSummaryKey(generation);
+const recent = '最近完成';
+const hour = 3_600_000;
+const queue = () => host.querySelector<HTMLElement>('[aria-label="工作队列"]')!;
+const canvas = () => host.querySelector<HTMLElement>('aside[data-side-panel]');
+const heading = (group: string) => queue().querySelector(`section[aria-label="${group}"] h2`)!;
+const list = (group: string) => queue().querySelector(`ul[aria-label="${group}"]`);
+const rows = (group: string) => [...(list(group)?.querySelectorAll<HTMLButtonElement>('li > button') ?? [])];
+const titles = (group: string) => rows(group).map(row => row.querySelector('[title]')?.getAttribute('title'));
+const button = (label: string, scope: ParentNode = host) => scope.querySelector<HTMLButtonElement>(`button[aria-label="${label}"]`)!;
+const click = (element: HTMLElement) => act(() => element.click());
+const groupButton = (group: string, text: string) => [...queue().querySelectorAll<HTMLButtonElement>(`section[aria-label="${group}"] button`)]
+  .find(element => element.textContent === text)!;
+const title = (scope: ParentNode | null = canvas()) => scope?.querySelector('h3')?.textContent;
+const wait = (check: () => void) => vi.waitFor(async () => {
+  await act(() => new Promise<void>(resolve => setTimeout(resolve, 1)));
+  check();
+});
+
+function expectTicketLayout(row: HTMLButtonElement, layout: ShellLayout) {
+  const compact = layout === 'compact';
+  expect([...row.classList]).toEqual(expect.arrayContaining([
+    'flex', 'items-center', 'gap-2',
+    ...(compact ? ['min-h-11', 'px-4', 'py-3'] : ['rounded-lg', 'px-2.5', 'py-2.5']),
+  ]));
+  expect(row.children).toHaveLength(2);
+  const [icon, text] = row.children;
+  expect(icon.getAttribute('role')).toBe('img');
+  expect(icon.classList).toContain('shrink-0');
+  expect(text.classList).toContain('flex-col');
+  expect(text.children).toHaveLength(2);
+  expect(text.querySelector('svg, [role="img"]')).toBeNull();
+  expect(row.querySelector('[data-working-agents], [title^="优先级"], .lucide-activity')).toBeNull();
+  expect([...row.querySelector('[title]')!.classList]).toEqual(expect.arrayContaining([
+    'font-medium', 'leading-snug', compact ? 'text-[15px]' : 'text-[13.5px]',
+  ]));
+  expect(row.closest('ul')!.classList).toContain('space-y-0.5');
+  const section = row.closest('section')!;
+  expect(section.classList).toContain('pt-4');
+  expect(section.parentElement!.classList.contains('px-2')).toBe(!compact);
+}
+
+async function mount(path = '/work', layout: ShellLayout = 'regular') {
+  await act(async () => {
+    history.replaceState(null, '', path);
+    window.dispatchEvent(new PopStateEvent('popstate', { state: history.state }));
+    cache.setQueryData(ticketListKey, await api.ticket.summaries());
+    cache.setQueryData(workspaceChannelsKey(generation), await api.channel.list({ includeDecisions: true }));
+    root.render(<QueryClientProvider client={cache}><LayoutProvider value={layout}><AppShell /></LayoutProvider></QueryClientProvider>);
+  });
+}
+
+beforeEach(async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  vi.stubGlobal('fetch', async () => new Response(null, { status: 503 }));
+  notifyManager.setScheduler(queueMicrotask);
+  localStorage.clear();
+  sessionStorage.clear();
+  listFailure = undefined;
+  cache = new QueryClient({ defaultOptions: { queries: { retry: false, staleTime: Infinity } } });
+  host = document.body.appendChild(document.createElement('div'));
+  root = createRoot(host);
+  dir = await mkdtemp(join(tmpdir(), '.work-queue-'));
+  vi.stubEnv('WRENYARD_STATE_HOME', dir);
+  const config = () => normalizeWrenyardServiceConfig({ workspace: { root: dir } }, { configDir: dir });
+  const runtime = new PiRuntimeService({ readConfig: config });
+  channels = new ChannelStore({ workspaceRoot: dir, stateRoot: dir });
+  const bridge = new ChannelTicketBridge(dir, channels, error => { throw error; });
+  service = new TicketRouterService(dir, config, await fixedBudget(), runtime, bridge);
+  rpc = new RpcRouter();
+  registerTicketHandlers(rpc, service, runtime, config);
+  registerChannelHandlers(rpc, channels, bridge);
+  cache.setQueryData(['shell', 'settings'], { service: { workspace: { generation } } });
+});
+
+afterEach(async () => {
+  await act(() => root.unmount());
+  host.remove();
+  restoreDetail();
+  cache.clear();
+  await service.stop();
+  await rm(dir, { recursive: true, force: true });
+  notifyManager.setScheduler(defaultScheduler);
+  vi.restoreAllMocks();
+  vi.useRealTimers();
+  vi.unstubAllGlobals();
+  vi.unstubAllEnvs();
+});
+
+// Source: work queue status spec, section 3.2.
+const pause = { reason: 'upstream_paused', pause_kind: 'upstream_quota', pause_detail: 'HTTP 429', paused_at: '', resume_after: '', count: 1 } as const;
+it.each<[string, Partial<TicketQueueRow>, boolean]>([
+  ['等待我决策', { status: 'blocked', reviewNeeded: true }, false],
+  ['等待我决策', { decision: { channelId: 'channel', messageId: 'choice', cardIndex: 0 } }, false],
+  ['已受阻', { status: 'blocked', activeKind: 'agent', activeSessions: 1 }, false],
+  ['上游暂停', { upstream_paused: pause, activeKind: 'ci' }, false],
+  ['CI / 门禁执行中', { status: 'in_review', activeKind: 'ci', activeSessions: 1 }, false],
+  ['Bot 正在回复', { activeKind: 'bot', activeSessions: 1, automation: true }, false],
+  ['Agent 正在干活', { activeKind: 'agent', gateFailed: true }, false],
+  ['工作中', { status: 'in_review' }, false],
+  ['排队中', { status: 'todo' }, false],
+  ['已完成', { status: 'done', activeKind: 'bot' }, false],
+  ['Agent 正在干活', { activeSessions: 1 }, false],
+  ['CI / 门禁执行中', { automation: true }, false],
+  ['工作中', { activeKind: 'bot', upstream_paused: pause }, true],
+  ['工作中', { activeKind: 'ci', automation: true }, true],
+  ['排队中', { status: 'todo', activeKind: 'agent', activeSessions: 1 }, true],
+])('shows only %s for %j (offline %s)', async (label, fields, offline) => {
+  const tickets: TicketQueueRow[] = [{ key: 'DEMO-1', title: 'Export totals', type: 'task', project: 'demo', status: 'in_progress',
+    env: 'alpha', labels: [], priority: 'highest', activeSessions: 0, updated_at: new Date().toISOString(), ...fields }];
+  const devices = { settled: true, nodes: [{ name: 'alpha', online: !offline, isSelf: false }] };
+  await act(() => root.render(<QueryClientProvider client={cache}><WorkQueue work={groupWork(tickets, [], devices)}
+    tickets={tickets} generation={generation} devices={devices} api={api} /></QueryClientProvider>));
+  const row = queue().querySelector<HTMLButtonElement>('li > button')!;
+  expectTicketLayout(row, 'regular');
+  expect(row.querySelectorAll('svg')).toHaveLength(1);
+  expect(row.firstElementChild?.getAttribute('aria-label')).toBe(label);
+  if (fields.status === 'done') {
+    expect(row.firstElementChild?.querySelector('.lucide-circle-check.text-success')).toBeTruthy();
+    const [titleLine, subtitle] = row.lastElementChild!.children;
+    expect(titleLine.textContent).toBe(tickets[0].title);
+    expect([...subtitle.children].map(item => item.textContent)).toEqual([tickets[0].key, tickets[0].env]);
+  }
+  if (offline) expect(row.textContent).toContain('alpha 离线 · 上次同步');
+  if (fields.gateFailed) expect(row.textContent).toContain('门禁未通过');
+});
+
+// Source: upstream quota pause and auto-resume spec.
+it('shows an upstream pause in the work queue and ticket detail until the worker resumes', async () => {
+  const id = 'abcd1234';
+  const branch = `wrenyard/${id}`;
+  const key = TicketBoard.run(dir, false, board => {
+    const ticket = board.create({ title: 'Export monthly totals', project: 'reports' });
+    board.claim(ticket.key, { todo_id: id, worktree_id: id, branch });
+    board.addSession(ticket.key, { sessionId: `router-${id}-1`, kind: 'router-worker', model: 'fixture/model', origin: { by: 'router' } }, 'router');
+    return ticket.key;
+  });
+  const now = new Date().toISOString();
+  const state = service.engine.state;
+  state.writeTodo({ id, ticket_key: key, project: 'reports', status: 'in_progress', attempt: 1, worktree_id: id, worktree_path: dir,
+    branch, base_sha: 'a'.repeat(40), candidate_commit: null, verified_commit: null, merged_commit: null, error: null, blocked_reason: null,
+    created_at: now, updated_at: now, worker: { client: 'pi', model: 'fixture/model', reasoning_effort: 'low', pid: null,
+      started_at: now, finished_at: now, exit_code: 1, result_file: join(dir, 'result.json') },
+    paused: { reason: 'upstream_paused', phase: 'worker', pause_kind: 'upstream_quota', pause_detail: 'HTTP 429', count: 1,
+      paused_at: now, resume_after: new Date(Date.now() + 60000).toISOString(), elapsed_ms: 0, forced: false, pi_session_id: 'private' } });
+  await mount();
+  const row = rows('工作中')[0];
+  expect(row.textContent).toContain('任务暂停 · 等待上游恢复');
+  expect(row.textContent).not.toContain('门禁未通过');
+  await click(row);
+  await wait(() => expect(canvas()?.textContent).toContain('任务暂停 · 等待上游恢复'));
+  expect(canvas()?.textContent).toContain('HTTP 429');
+  expect(canvas()?.textContent).toContain('自动重试');
+  expect(canvas()?.textContent).not.toContain('门禁未通过');
+  expect((await api.ticket.get({ key })).upstream_paused).not.toHaveProperty('pi_session_id');
+  state.writeTodo({ ...state.readTodo(id), paused: undefined });
+  expect((await api.ticket.get({ key })).upstream_paused).toBeUndefined();
+});
+
+it('puts each execution ticket in one group and reserves attention for blocked work and human decisions', async () => {
+  await channels.reconcileProjectChannels(['reports']);
+  const channel = (await channels.getChannelByRootProject('reports'))!;
+  const story = await api.ticket.create({ type: 'story', project: 'reports', title: 'Report options' });
+  await rpc.invoke('ticket.proposal.create', { key: story.key, actor: `bot:${channel.ownerBotId}`, summary: '在报表中增加合计',
+    impact: ['在导出的表格中增加合计'], reason: '读者需要看到合计。', changes: { title: 'Totals and options' } });
+  const prerequisite = TicketBoard.run(dir, false, board => {
+    board.create({ type: 'epic', title: 'Routine planning' });
+    const blocked = board.create({ title: 'Waiting for access' });
+    board.move(blocked.key, 'blocked', 'local', 'Credentials are pending');
+    const failed = board.create({ title: 'Repair gate failure', project: 'reports' });
+    board.claim(failed.key, { todo_id: '1234abcd', worktree_id: '1234abcd', branch: 'wrenyard/fixture' });
+    board.recordGateFailure(failed.key, { code: 'failed_spec_tests', detail: 'CSV test failed' });
+    const reviewing = board.create({ title: 'Automatic review', project: 'reports' });
+    board.claim(reviewing.key, { todo_id: '1234abce', worktree_id: '1234abce', branch: 'wrenyard/review' });
+    const candidate = 'a'.repeat(40);
+    board.handoff(reviewing.key, candidate);
+    board.move(reviewing.key, 'in_review', 'router');
+    board.recordReview(reviewing.key, candidate, reviewIntentHash(board.view(reviewing.key)), {
+      whatChanged: 'Updated the report', whatVerified: 'Verified the report', decisionNeeded: false, reason: 'Ready',
+    }, []);
+    board.create({ title: 'Lower priority', priority: 'low' });
+    board.create({ title: 'Higher priority', priority: 'high', blocked_by: [failed.key] });
+    const done = board.create({ title: 'Delivered report' });
+    board.move(done.key, 'in_progress', 'local');
+    board.move(done.key, 'done', 'local');
+    return failed.key;
+  });
+  const cancelled = await api.ticket.create({ title: 'Cancelled report', project: 'reports' });
+  await api.channel.card.post({ channelId: channel.id, authorId: channel.ownerBotId, authorKind: 'bot',
+    card: { kind: 'decision', decisionId: 'obsolete', ticketKey: cancelled.key, prompt: 'Obsolete choice?', options: [{ id: 'yes', label: 'Yes' }] } });
+  await api.ticket.transition({ key: cancelled.key, to: 'cancelled', reason: 'Report retired' });
+  await mount('/');
+  expect(location.pathname).toBe('/work');
+  expect(titles('需要关注')).toEqual(expect.arrayContaining(['Report options', 'Waiting for access']));
+  expect(rows('需要关注')).toHaveLength(2);
+  expect(rows('需要关注').find(row => row.textContent?.includes('Report options'))?.firstElementChild?.getAttribute('aria-label')).toBe('等待我决策');
+  expect(titles('工作中')).toEqual(['Repair gate failure', 'Automatic review']);
+  expect(list('工作中')?.textContent).toContain('门禁未通过');
+  expect(titles('排队中')).toEqual(['Higher priority', 'Lower priority']);
+  expect(list('排队中')?.textContent).not.toContain('等待');
+  expect(rows('排队中')[0].firstElementChild?.getAttribute('aria-label')).toBe(`等待 ${prerequisite}`);
+  expect(queue().textContent).not.toContain('Cancelled report');
+  expect(titles(recent)).toEqual(['Delivered report']);
+  expect(host.querySelector('section[aria-label="已归档"]')).toBeNull();
+  expect(new Set(['需要关注', '工作中', '排队中', recent].flatMap(titles)).size).toBe(7);
+  expect(queue().textContent).not.toContain('Routine planning');
+});
+
+it('shows unfinished prerequisites in the clock tooltip until they are completed or cancelled', async () => {
+  const ticket: TicketQueueRow = { key: 'DEMO-4', title: 'Export totals', type: 'task', project: 'demo', status: 'backlog',
+    env: 'alpha', labels: [], priority: 'high', activeSessions: 0, updated_at: new Date().toISOString(), blockedBy: ['DEMO-1', 'DEMO-2', 'DEMO-3'] };
+  const renderQueue = async (resolved: boolean) => {
+    const tickets: TicketQueueRow[] = [ticket,
+      { ...ticket, key: 'DEMO-1', blockedBy: [], status: resolved ? 'done' : 'in_progress' },
+      { ...ticket, key: 'DEMO-2', blockedBy: [], status: 'done' },
+      { ...ticket, key: 'DEMO-3', blockedBy: [], status: resolved ? 'cancelled' : 'blocked' },
+    ];
+    await act(() => root.render(<QueryClientProvider client={cache}><WorkQueue work={groupWork(tickets)}
+      tickets={tickets} generation={generation} api={api} /></QueryClientProvider>));
+    return rows('排队中')[0];
+  };
+  const row = await renderQueue(false);
+  const icon = row.firstElementChild!;
+  const label = '等待 DEMO-1、DEMO-3';
+  expect(row.textContent).toContain('alpha');
+  expect(row.textContent).not.toContain('等待');
+  expect(icon.querySelector('.lucide-clock')?.getAttribute('width')).toBe('17');
+  expect(icon.getAttribute('aria-label')).toBe(label);
+  vi.useFakeTimers();
+  await act(async () => {
+    for (const type of ['pointerover', 'mouseenter', 'mousemove']) {
+      icon.dispatchEvent(new PointerEvent(type, { bubbles: true, pointerType: 'mouse' }));
+    }
+    await vi.advanceTimersByTimeAsync(1000);
+  });
+  expect(document.querySelector('[data-slot="tooltip-content"]')?.textContent).toBe(label);
+  const queued = await renderQueue(true);
+  expect(queued.firstElementChild?.getAttribute('aria-label')).toBe('排队中');
+  expect(queued.querySelector('.lucide-circle')).toBeTruthy();
+});
+
+// Source: work queue recent completion spec.
+it('lists only tickets completed in the last 24 hours, most recent completion first, and keeps the open ticket on the canvas', async () => {
+  const base = Date.parse('2026-06-01T12:00:00Z');
+  // The shared clock re-renders the queue once a minute between list refreshes; drive it by hand.
+  vi.useFakeTimers({ toFake: ['Date', 'setInterval', 'clearInterval'] });
+  const complete = async (title: string) => {
+    const { key } = await api.ticket.create({ title });
+    await api.ticket.transition({ key, to: 'in_progress' });
+    await api.ticket.transition({ key, to: 'done' });
+    return key;
+  };
+  vi.setSystemTime(base - 25 * hour);
+  await complete('Stale report');
+  vi.setSystemTime(base - 2 * hour);
+  const earlier = await complete('Earlier report');
+  // A later update must not move the ticket ahead of a later completion.
+  vi.setSystemTime(base - 30 * 60_000);
+  await api.ticket.comment({ key: earlier, body: 'Thanks' });
+  vi.setSystemTime(base - hour);
+  await complete('Latest report');
+  vi.setSystemTime(base);
+  const cancelled = await api.ticket.create({ title: 'Cancelled report' });
+  await api.ticket.transition({ key: cancelled.key, to: 'cancelled', reason: 'Report retired' });
+  const running = await api.ticket.create({ title: 'Running report' });
+  await api.ticket.transition({ key: running.key, to: 'in_progress' });
+  expect((await api.ticket.summaries()).find(row => row.key === earlier)).toMatchObject({ completed_at: new Date(base - 2 * hour).toISOString() });
+  await mount();
+  expect(queue().textContent).not.toContain('Stale report');
+  expect(queue().textContent).not.toContain('Cancelled report');
+  expect(host.querySelector('section[aria-label="已归档"]')).toBeNull();
+  expect(titles('工作中')).toEqual(['Running report']);
+  expect(heading(recent).textContent).toBe('最近完成（2）');
+  expect(titles(recent)).toEqual(['Latest report', 'Earlier report']);
+  await click(rows('工作中')[0]);
+  await wait(() => expect(title()).toBe('Running report'));
+  vi.setSystemTime(base + hour);
+  await api.ticket.transition({ key: running.key, to: 'done' });
+  await act(() => cache.invalidateQueries({ queryKey: ticketListKey, exact: true }));
+  await wait(() => expect(heading(recent).textContent).toBe('最近完成（3）'));
+  expect(title()).toBe('Running report');
+  vi.setSystemTime(base + 26 * hour);
+  await act(async () => { vi.advanceTimersByTime(1000); });
+  await wait(() => expect(host.querySelector(`section[aria-label="${recent}"]`)).toBeNull());
+  expect(title()).toBe('Running report');
+});
+
+it('shows all recent completions under a static heading while active groups page by 20', async () => {
+  TicketBoard.run(dir, false, board => {
+    for (let index = 1; index <= 30; index++) {
+      const row = board.create({ title: `Delivered report ${index}`, project: 'reports', type: 'bug' });
+      board.move(row.key, 'in_progress', 'local');
+      board.move(row.key, 'done', 'local');
+    }
+    for (let index = 1; index <= 25; index++) board.create({ title: `Queued report ${index}` });
+  });
+  await mount();
+  expect(canvas()).toBeNull();
+  expect(host.textContent).toContain('现在没有需要处理的任务');
+  expect(host.textContent).toContain('排队中 25');
+  expect(host.querySelector('#main button')?.textContent).toBe('新建单据');
+  expect(rows('排队中')).toHaveLength(20);
+  await click(groupButton('排队中', '加载更多（剩余 5 条）'));
+  expect(rows('排队中')).toHaveLength(25);
+  expect(groupButton('排队中', '加载更多（剩余 5 条）')).toBeUndefined();
+  expect(heading(recent).textContent).toBe('最近完成（30）');
+  expect(heading(recent).className).toBe(heading('排队中').className);
+  expect(heading(recent).querySelector('button, [aria-expanded]')).toBeNull();
+  expect(rows(recent)).toHaveLength(30);
+  expect(queue().textContent).not.toContain('加载更多');
+  await click(button('筛选单据'));
+  const popover = document.querySelector('[role="dialog"][aria-label="筛选单据"]')!;
+  const select = (label: string, value: string) => act(() => {
+    const field = popover.querySelector<HTMLSelectElement>(`select[aria-label="${label}"]`)!;
+    field.value = value;
+    field.dispatchEvent(new Event('change', { bubbles: true }));
+  });
+  await select('项目', 'project:reports');
+  expect(rows(recent)).toHaveLength(30);
+  expect(list('排队中')).toBeNull();
+  await select('类型', 'task');
+  expect(list(recent)).toBeNull();
+  expect(queue().textContent).toContain('没有匹配的单据');
+  await select('类型', 'bug');
+  const input = popover.querySelector('input')!;
+  await act(() => {
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(input, ' REPORT 30 ');
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+  });
+  expect(titles(recent)).toEqual(['Delivered report 30']);
+  expect(heading(recent).textContent).toBe('最近完成（1）');
+  await act(() => navigate('projects'));
+  const active = await api.ticket.create({ title: 'Now in progress' });
+  await api.ticket.transition({ key: active.key, to: 'in_progress' });
+  await act(() => cache.invalidateQueries({ queryKey: ticketListKey, exact: true }));
+  await act(() => navigate('work'));
+  await wait(() => expect(title()).toBe('Now in progress'));
+});
+
+it('selects attention first, preserves the canvas during refresh, and restores the last ticket on re-entry', async () => {
+  // Happy DOM does not measure layout. Supply geometry for the actual resize handle.
+  let available = 1200;
+  const observers = new Map<Element, Set<ResizeObserverCallback>>();
+  vi.stubGlobal('ResizeObserver', class {
+    constructor(private readonly report: ResizeObserverCallback) {}
+    observe(target: Element) {
+      if (!observers.has(target)) observers.set(target, new Set());
+      observers.get(target)!.add(this.report);
+    }
+    unobserve(target: Element) { observers.get(target)?.delete(this.report); }
+    disconnect() { for (const callbacks of observers.values()) callbacks.delete(this.report); }
+  });
+  function measureWork(width: number) {
+    available = width;
+    const target = host.querySelector('#main')!.parentElement!;
+    const entry = { target, contentRect: new DOMRect(0, 0, width, 600), borderBoxSize: [] } as unknown as ResizeObserverEntry;
+    for (const report of observers.get(target)!) report([entry], {} as ResizeObserver);
+  }
+  const bounds = (element: HTMLElement) => {
+    const width = (available - 1) * Number(host.querySelector<HTMLElement>('#directory')?.style.flexGrow || 0) / 100;
+    if (element.id === 'directory') return new DOMRect(0, 0, width, 600);
+    if (element.id === 'directory-divider') return new DOMRect(width, 0, 1, 600);
+    if (element.id === 'main') return new DOMRect(width + 1, 0, available - 1 - width, 600);
+    return new DOMRect(0, 0, available, 600);
+  };
+  vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(function (this: HTMLElement) { return bounds(this); });
+  vi.spyOn(HTMLElement.prototype, 'offsetWidth', 'get').mockImplementation(function (this: HTMLElement) { return bounds(this).width; });
+  vi.spyOn(HTMLElement.prototype, 'offsetLeft', 'get').mockImplementation(function (this: HTMLElement) { return bounds(this).left; });
+  const { blocked, active } = TicketBoard.run(dir, false, board => {
+    const active = board.create({ title: 'Running report' });
+    board.move(active.key, 'in_progress', 'local');
+    const blocked = board.create({ title: 'Blocked report' });
+    board.move(blocked.key, 'blocked', 'local');
+    return { active, blocked };
+  });
+  await mount();
+  await wait(() => expect(title()).toBe('Blocked report'));
+  expect(location.search).toBe(`?ticket=${blocked.key}`);
+  expect(readRecentTicketKeys()).toEqual([]);
+  expect(document.activeElement).toBe(document.body);
+  const detail = canvas();
+  const page = host.querySelector('[data-page="work"]')!;
+  expect(page.closest('#directory')?.parentElement).toBe(detail?.closest('#main')?.parentElement);
+  const separator = host.querySelector<HTMLElement>('[role="separator"][aria-label="调整左栏宽度"]')!;
+  const width = () => Math.round(bounds(host.querySelector<HTMLElement>('#directory')!).width);
+  expect(width()).toBe(260);
+  await act(() => { separator.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true, cancelable: true })); });
+  expect(width()).toBeGreaterThan(260);
+  Object.defineProperty(separator, 'ariaDisabled', { get: () => separator.getAttribute('aria-disabled') });
+  const beforeDrag = width();
+  const pointer = (type: string, x: number, buttons: number) => new PointerEvent(type, {
+    clientX: x, clientY: 100, button: 0, buttons, pointerType: 'mouse', pointerId: 1, bubbles: true, cancelable: true,
+  });
+  await act(() => { separator.dispatchEvent(pointer('pointerdown', beforeDrag, 1)); });
+  await act(() => { separator.dispatchEvent(pointer('pointermove', beforeDrag - 40, 1)); });
+  await act(() => { separator.dispatchEvent(pointer('pointerup', beforeDrag - 40, 0)); });
+  const resized = width();
+  expect(resized).toBeLessThan(beforeDrag);
+  await click(button('收起工作队列'));
+  expect(page.closest('[hidden]')).not.toBeNull();
+  expect(canvas()).toBe(detail);
+  await click(button('展开工作队列'));
+  expect(page.closest('[hidden]')).toBeNull();
+  expect(width()).toBe(resized);
+  const address = location.href;
+  await act(() => measureWork(850));
+  expect(canvas()).toBe(detail);
+  expect(canvas()?.hasAttribute('data-panel-fullscreen')).toBe(true);
+  expect(location.href).toBe(address);
+  await act(() => measureWork(1200));
+  expect(canvas()?.hasAttribute('data-panel-fullscreen')).toBe(false);
+  await api.ticket.transition({ key: blocked.key, to: 'todo' });
+  await act(() => cache.invalidateQueries({ queryKey: ticketListKey, exact: true }));
+  await wait(() => expect(list('需要关注')).toBeNull());
+  expect(title()).toBe('Blocked report');
+  listFailure = new Error('Device unavailable');
+  await act(() => cache.invalidateQueries({ queryKey: ticketListKey, exact: true }));
+  expect(cache.getQueryState(ticketListKey)?.error).toBe(listFailure);
+  expect(queue().querySelector('[role="status"]')).toBeNull();
+  expect(titles('工作中')).toEqual(['Running report']);
+  expect(canvas()).toBe(detail);
+  listFailure = undefined;
+  const running = rows('工作中')[0];
+  expectTicketLayout(running, 'regular');
+  expect(running.hasAttribute('aria-current')).toBe(false);
+  await click(running);
+  await wait(() => expect(title()).toBe('Running report'));
+  expect(running.getAttribute('aria-current')).toBe('true');
+  expect(location.search).toBe(`?ticket=${active.key}`);
+  await act(() => navigate('projects'));
+  await api.ticket.transition({ key: blocked.key, to: 'blocked' });
+  await act(() => cache.invalidateQueries({ queryKey: ticketListKey, exact: true }));
+  await act(() => navigate('work'));
+  await wait(() => expect(title()).toBe('Running report'));
+  expect(list('需要关注')?.textContent).toContain('Blocked report');
+  expect(width()).toBe(resized);
+  await act(() => root.unmount());
+  restoreDetail();
+  root = createRoot(host);
+  await mount();
+  await wait(() => expect(title()).toBe('Running report'));
+  expect(width()).toBe(resized);
+});
+
+it.each([['needs-review', 'work'], ['tasks', 'work'], ['board', 'projects']])('keeps the ticket from an old /%s link in /%s', async (path, page) => {
+  const linked = await api.ticket.create({ title: 'Linked ticket' });
+  const other = await api.ticket.create({ title: 'Other attention item' });
+  await api.ticket.transition({ key: other.key, to: 'blocked' });
+  await mount(`/${path}?ticket=${linked.key}&layout=regular#details`);
+  await wait(() => expect(title()).toBe('Linked ticket'));
+  expect(location.pathname + location.search + location.hash).toBe(`/${page}?layout=regular&ticket=${linked.key}#details`);
+});
+
+it('opens the queue first on a phone, returns to it from detail, and keeps the channel directory accessible', async () => {
+  await channels.reconcileProjectChannels(['reports']);
+  const active = await api.ticket.create({ title: 'Open this report' });
+  await api.ticket.transition({ key: active.key, to: 'in_progress' });
+  await mount('/work?layout=compact', 'compact');
+  const overlay = () => host.querySelector('.mobile-stack-layer[aria-hidden="false"]');
+  expect(overlay()).toBeNull();
+  expect(location.search).toBe('?layout=compact');
+  const running = rows('工作中')[0];
+  expectTicketLayout(running, 'compact');
+  await click(running);
+  await wait(() => expect(title(overlay())).toBe('Open this report'));
+  expect(location.search).toBe(`?layout=compact&ticket=${active.key}`);
+  await click(button('返回', overlay()!));
+  await wait(() => expect(overlay()).toBeNull());
+  expect(titles('工作中')).toEqual(['Open this report']);
+  const channelOption = [...host.querySelectorAll<HTMLButtonElement>('nav[aria-label="主导航"] button')].find(element => element.textContent === '频道')!;
+  await click(channelOption);
+  await wait(() => expect(location.pathname).toBe('/channel'));
+  expect(host.textContent).toContain('reports');
+});
+
+it('uses the phone activity screen and the system back stack to return to the ticket’s list', async () => {
+  const task = await api.ticket.create({ title: 'Completed export' });
+  await api.ticket.transition({ key: task.key, to: 'in_progress' });
+  await api.ticket.transition({ key: task.key, to: 'done' });
+  await mount('/projects?layout=compact', 'compact');
+  expect(button('设置').classList).toContain('size-11');
+  expect(button('搜索与跳转').classList).toContain('size-11');
+  await click(button('动态'));
+  const feed = () => host.querySelector<HTMLElement>('section[aria-label="动态"]');
+  const notification = () => [...(feed()?.querySelectorAll('button') ?? [])].find(item => item.textContent?.includes(task.title));
+  await wait(() => expect(notification()).toBeTruthy());
+  await click(notification()!);
+  const overlay = () => host.querySelector('.mobile-stack-layer[aria-hidden="false"]');
+  await wait(() => expect(title(overlay())).toBe(task.title));
+  expect(feed()).toBeNull();
+  expect(location.pathname + location.search).toBe(`/work?layout=compact&ticket=${task.key}`);
+  await act(() => history.back());
+  expect(overlay()).toBeNull();
+  expect(feed()).toBeNull();
+  expect(location.pathname + location.search).toBe('/work?layout=compact');
+  expect(queue()).toBeTruthy();
+  // Wait behind the activity click's asynchronous read mark before removing its workspace.
+  await service.activityRead.read();
+});
+
+it('resolves a standalone channel decision from the canvas without switching to another task', async () => {
+  await channels.reconcileProjectChannels(['reports']);
+  const channel = (await channels.getChannelByRootProject('reports'))!;
+  const { message } = await api.channel.card.post({ channelId: channel.id, authorId: channel.ownerBotId, authorKind: 'bot',
+    card: { kind: 'decision', decisionId: 'format', prompt: 'Choose the format', options: [{ id: 'csv', label: 'CSV' }] } });
+  const another = await api.ticket.create({ title: 'Another work item' });
+  await api.ticket.transition({ key: another.key, to: 'in_progress' });
+  await mount();
+  await wait(() => expect(title()).toBe('Choose the format'));
+  const decision = rows('需要关注')[0];
+  expectTicketLayout(decision, 'regular');
+  expect(decision.firstElementChild?.getAttribute('aria-label')).toBe('等待我决策');
+  const detail = canvas()!;
+  const channelLink = detail.querySelector('a')!;
+  expect(channelLink.textContent).toBe('在频道中查看');
+  expect(channelLink.getAttribute('href')).toBe(`/channel?id=${channel.id}&thread=${message.id}&message=${message.id}`);
+  await click([...detail.querySelectorAll('button')].find(element => element.textContent === 'CSV')!);
+  await wait(() => expect(list('需要关注')).toBeNull());
+  const thread = await api.channel.thread.list({ channelId: channel.id, threadRootId: message.id });
+  expect(thread.root.cards?.[0]).toMatchObject({ resolvedOptionId: 'csv' });
+  expect(title()).toBe('Choose the format');
+  expect(detail.textContent).toContain('此决策当前不可操作');
+  await act(() => root.unmount());
+  restoreDetail();
+  root = createRoot(host);
+  await mount(channelLink.getAttribute('href')!);
+  await wait(() => expect(canvas()?.textContent).toContain('已决定：CSV'));
+  expect(location.search).toBe(`?id=${channel.id}&thread=${message.id}&message=${message.id}`);
+});

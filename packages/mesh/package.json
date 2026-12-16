@@ -1,0 +1,23 @@
+{
+  "name": "@wrenyard/mesh",
+  "version": "0.0.0",
+  "description": "Wrenyard — the forwarding core of the node mesh: devices on outbound WebSocket connections, and browser requests forwarded to them stream by stream",
+  "private": true,
+  "license": "MIT",
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts",
+    "./hub": "./src/hub.ts"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "@types/ws": "^8.18.2"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "dependencies": {
+    "@wrenyard/protocol": "workspace:*",
+    "ws": "8.23.1"
+  }
+}

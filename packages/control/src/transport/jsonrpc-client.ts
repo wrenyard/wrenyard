@@ -1,4 +1,5 @@
 import {
+  INVALID_PARAMS,
   OPERATION_TIMEOUT,
   PROTOCOL_ERROR_CODES,
   ProtocolError,
@@ -52,6 +53,35 @@ interface PendingRequest {
 }
 
 const DEFAULT_TIMEOUT_MS = 30_000
+
+export function assertChannelScope(method: string, params?: unknown): void {
+  if (typeof process === 'undefined') return
+  const actor = process.env.WRENYARD_AGENT_ACTOR
+  if (actor !== undefined) {
+    const fields = isRecord(params) ? params : {}
+    const actorMethods = ['ticket.lock', 'ticket.startSync', 'ticket.syncPlanned', 'ticket.botReply', 'ticket.proposal.create', 'ticket.proposal.resolve', 'ticket.update', 'ticket.spec', 'ticket.links', 'ticket.link', 'ticket.unlink']
+    const humanMethods = ['channel.card.action', 'channel.read.mark', 'channel.update', 'agent.wake', 'agent.group.send']
+    const post = ['channel.message.post', 'channel.thread.reply', 'channel.card.post'].includes(method)
+    if (!/^(worker|bot|story-bot):\S+$/.test(actor) || humanMethods.includes(method) ||
+        (actorMethods.includes(method) && fields.actor !== actor && !(method === 'ticket.spec' && fields.specs === undefined)) ||
+        (post && (!actor.startsWith('bot:') || fields.authorKind !== 'bot' || fields.authorId !== actor.slice(4)))) {
+      throw new ProtocolError({ ...INVALID_PARAMS, message: 'Agent requests must use their assigned identity.' }, { code: 'forbidden_actor' })
+    }
+  }
+  if (process.env.WRENYARD_SCOPE !== 'ticket') return
+  if (['channel.message.post', 'channel.thread.reply', 'channel.card.post'].includes(method)) {
+    throw new Error('Ticket-scoped agents cannot post to channels.')
+  }
+  // Human-only ticket operations reach the daemon with the bound worker identity.
+  if (actor?.startsWith('worker:') && isRecord(params)) {
+    if (params.actor === actor && ['ticket.lock', 'ticket.startSync', 'ticket.proposal.resolve'].includes(method)) return
+    if (method === 'ticket.comment' && params.author === actor && typeof params.key === 'string' &&
+      params.key.trim().toUpperCase() === process.env.WRENYARD_TICKET_KEY?.trim().toUpperCase()) return
+  }
+  const readable = ['health.ping', 'ticket.tree', 'ticket.get', 'ticket.list', 'ticket.session.list', 'ticket.session.events',
+    'project.list', 'project.describe', 'project.worktree.list', 'workspace.doc.list', 'workspace.doc.read', 'router.status', 'ticket.runtime.get']
+  if (!readable.includes(method)) throw new Error('Ticket-scoped agents may inspect work and report through their ticket conversation.')
+}
 
 function pendingKey(id: JsonRpcId): string {
   return `${typeof id}:${String(id)}`
@@ -129,11 +159,12 @@ export class JsonRpcClient {
     return this.handshakePromise
   }
 
-  request<TResult = unknown>(
+  async request<TResult = unknown>(
     method: string,
     params?: unknown,
     options: JsonRpcRequestOptions = {},
   ): Promise<TResult> {
+    assertChannelScope(method, params)
     // The handshake uses sendRequest directly, so all public calls can wait
     // for it without recursively handshaking.
     if (this.handshakeEnabled) {
@@ -143,6 +174,7 @@ export class JsonRpcClient {
   }
 
   async notify(method: string, params?: unknown): Promise<void> {
+    assertChannelScope(method, params)
     if (this.handshakeEnabled) {
       await this.handshake()
     }
@@ -214,9 +246,7 @@ export class JsonRpcClient {
     }
 
     return new Promise<TResult>((resolve, reject) => {
-      // An explicit null timeout means "no client timer": long-lived calls
-      // such as task.run.wait opt out of the short JSON-RPC deadline. Any
-      // other value (including undefined) uses the numeric or default timeout.
+      // An explicit null timeout disables the client timer.
       const timeout = options.timeoutMs === null
         ? undefined
         : setTimeout(() => {

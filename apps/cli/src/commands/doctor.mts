@@ -3,11 +3,12 @@ import { execFileSync } from 'node:child_process'
 import { existsSync } from 'node:fs'
 import { join } from 'node:path'
 import { parseArgs } from 'node:util'
+import { inspectPi } from '@wrenyard/client-pi'
 import { requireNoPositionals } from '../helpers.mts'
 import {
-  type ForemanStatus,
-  type IpcForemanClient,
-  connectConfiguredForemanClient,
+  type WrenyardStatus,
+  type IpcWrenyardClient,
+  connectConfiguredWrenyardClient,
   errorMessage,
   isHelpRequest,
   loadConfig,
@@ -18,9 +19,10 @@ import {
   workspaceRootForRuntime,
   writeServicePayload,
 } from '../shared.mts'
-import { collectForemanStatus, formatStatusCheck } from './status.mts'
-import { loadForemanServiceConfig, type ForemanServiceConfig } from '@wrenyard/daemon/config'
-import { ensureDiscovered, listTasks } from '@wrenyard/daemon/workspace/definition-registry'
+import { collectWrenyardStatus, formatStatusCheck } from './status.mts'
+import { loadWrenyardServiceConfig, type WrenyardServiceConfig } from '@wrenyard/daemon/config'
+import { checkEvidencePrograms } from '@wrenyard/daemon/core/router/evidence-programs'
+import { runGitSync } from '@wrenyard/daemon/core/vcs/git'
 
 export async function handleDoctor(args: string[] = []): Promise<number> {
   if (isHelpRequest(args)) {
@@ -40,11 +42,11 @@ export async function handleDoctor(args: string[] = []): Promise<number> {
 
   const json = values.json === true
   const report: Record<string, unknown> = {}
-  let serviceConfig: ForemanServiceConfig | null = null
+  let serviceConfig: WrenyardServiceConfig | null = null
   const workDir = resolveWorkDir()
   const workspaceRoot = workspaceRootForRuntime()
   let ok = true
-  let status: ForemanStatus | null = null
+  let status: WrenyardStatus | null = null
 
   report.suite = suiteDir
   report.workspace = workspaceRoot
@@ -59,7 +61,7 @@ export async function handleDoctor(args: string[] = []): Promise<number> {
   try {
     const configPath = resolveConfigPath(values.config)
     loadConfig(values.config)
-    serviceConfig = loadForemanServiceConfig(configPath)
+    serviceConfig = loadWrenyardServiceConfig(configPath)
     report.config = { ok: true, path: configPath }
     if (!json) console.log('Config: ok')
   } catch (error) {
@@ -69,7 +71,7 @@ export async function handleDoctor(args: string[] = []): Promise<number> {
   }
 
   if (serviceConfig) {
-    status = await collectForemanStatus(values.config)
+    status = await collectWrenyardStatus(values.config)
     report.daemon = { running: status.daemon.running }
     report.ipc = formatStatusCheck(status.ipc)
     if (!json) {
@@ -85,12 +87,24 @@ export async function handleDoctor(args: string[] = []): Promise<number> {
     report.projects = { skipped: true, reason: 'daemon unavailable' }
     if (!json) console.log('Projects: skipped (daemon unavailable)')
   } else {
-    let client: IpcForemanClient | undefined
+    let client: IpcWrenyardClient | undefined
     try {
-      client = await connectConfiguredForemanClient(values.config)
+      client = await connectConfiguredWrenyardClient(values.config)
       const projects = await client.project.list()
-      report.projects = { count: projects.length }
-      if (!json) console.log(`Projects: ${projects.length} discovered`)
+      const unmerged = new Set<string>()
+      for (const project of projects) {
+        if (project.noWorktree || !existsSync(project.path)) continue
+        const repository = runGitSync(project.path, ['rev-parse', '--path-format=absolute', '--git-common-dir'])
+        if (repository.code !== 0) continue
+        const branches = runGitSync(project.path, ['for-each-ref', `--no-merged=refs/heads/${project.defaultBranch ?? 'main'}`, '--format=%(refname:short)', 'refs/heads/wrenyard/'])
+        if (branches.code !== 0) continue
+        for (const branch of branches.stdout.trim().split('\n').filter(Boolean)) unmerged.add(`${repository.stdout.trim()}\0${branch}`)
+      }
+      report.projects = { count: projects.length, unmerged_managed_branches: unmerged.size }
+      if (!json) {
+        console.log(`Projects: ${projects.length} discovered`)
+        console.log(`Unmerged managed branches: ${unmerged.size}`)
+      }
     } catch (error) {
       report.projects = { error: errorMessage(error) }
       if (!json) console.log(`Projects: failed (${errorMessage(error)})`)
@@ -98,17 +112,6 @@ export async function handleDoctor(args: string[] = []): Promise<number> {
     } finally {
       client?.close()
     }
-  }
-
-  try {
-    await ensureDiscovered(workspaceRoot)
-    const count = listTasks(workspaceRoot, undefined).length
-    report.definitions = { count }
-    if (!json) console.log(`Definitions: ${count} tasks`)
-  } catch (error) {
-    report.definitions = { error: errorMessage(error) }
-    if (!json) console.log(`Definitions: failed (${errorMessage(error)})`)
-    ok = false
   }
 
   const gitRepo = existsSync(join(suiteDir, '.git'))
@@ -128,6 +131,22 @@ export async function handleDoctor(args: string[] = []): Promise<number> {
   }
   report.gh_authenticated = ghAuthenticated
   if (!json) console.log(ghAuthenticated ? 'gh authenticated' : 'gh not authenticated')
+
+  const pi = await inspectPi().then(({ installation }) => {
+    if (installation.state === 'missing') return { ok: false as const, error: 'pi was not found via WRENYARD_PI_BIN, the bundled runtime or PATH' }
+    if (!installation.version) return { ok: false as const, path: installation.executable, error: 'pi --version did not report a version' }
+    return { ok: true as const, path: installation.executable, version: installation.version }
+  }).catch(error => ({ ok: false as const, error: errorMessage(error) }))
+  report.pi = pi
+  if (!json) console.log(pi.ok ? `Pi runtime: ${pi.version} (${pi.path})` : `Pi runtime: failed (${pi.error})`)
+  if (!pi.ok) ok = false
+
+  const mediaTools = await checkEvidencePrograms()
+  report.evidence_tools = mediaTools
+  if (!json) {
+    const missing = Object.entries(mediaTools).filter(([, available]) => !available).map(([name]) => name)
+    console.log(missing.length ? `Evidence tools: missing ${missing.join(', ')} (metadata only)` : 'Evidence tools: ffmpeg and ffprobe available')
+  }
 
   report.ok = ok
   if (json) writeServicePayload(servicePayload(report))

@@ -5,10 +5,10 @@
  * product IPC server. The CLI application consumes the daemon through the
  * subpath exports declared in package.json rather than reaching into `lib/`.
  */
-export { ForemanDaemon, startForemanDaemon } from './daemon/daemon.mts'
-export type { ForemanDaemonOptions, ForemanDaemonDeps, ForemanDaemonStartedInfo, RunningForemanDaemon } from './daemon/daemon.mts'
-export { runForemanService } from './server-bootstrap/service.mts'
-export { connectIpcForemanClient } from './control/ipc-client.mts'
-export type { ConnectIpcForemanClientOptions } from './control/ipc-client.mts'
-export { ForemanClient } from './control/client.mts'
-export { resolveForemanServiceIpcPath } from './control/ipc-server.mts'
+export { WrenyardDaemon, startWrenyardDaemon } from './daemon/daemon.mts'
+export type { WrenyardDaemonOptions, WrenyardDaemonDeps, WrenyardDaemonStartedInfo, RunningWrenyardDaemon } from './daemon/daemon.mts'
+export { runWrenyardService } from './server-bootstrap/service.mts'
+export { connectIpcWrenyardClient } from './control/ipc-client.mts'
+export type { ConnectIpcWrenyardClientOptions } from './control/ipc-client.mts'
+export { WrenyardClient } from './control/client.mts'
+export { resolveWrenyardServiceIpcPath } from './control/ipc-server.mts'

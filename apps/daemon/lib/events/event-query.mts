@@ -1,9 +1,10 @@
-import { get as dbGet, query as dbQuery } from '../db/connection.mts'
+import type { DatabaseConnection } from '../db/connection.mts'
+import { VISIBLE_EVENT_KIND_SQL } from '../db/stores/event-filters.mts'
 
 export type JsonRecord = Record<string, unknown>
 
 /**
- * Event payload keys the Desktop consumers actually read. Anything else in the
+ * Event payload keys Web App consumers actually read. Anything else in the
  * stored payload is never parsed or shipped over IPC.
  */
 const EVENT_DATA_FIELDS = [
@@ -44,12 +45,7 @@ const EVENT_REF_FIELDS = [
 ] as const
 
 const EVENT_DATA_PATHS = [
-  ...EVENT_DATA_FIELDS.map((field) => {
-    if (field === 'executionId' || field === 'taskRunId' || field === 'usage') {
-      return `CASE WHEN events.type = 'task.usage.live' THEN '$.data.${field}' ELSE '$.${field}' END`
-    }
-    return `'$.${field}'`
-  }),
+  ...EVENT_DATA_FIELDS.map((field) => `'$.${field}'`),
   ...EVENT_REF_FIELDS.map((field) => `'$.refs.${field}'`),
 ].join(', ')
 
@@ -64,32 +60,30 @@ interface DbEventRow {
   exit_code: number | null
   is_error: number | null
   created_at: string
-  /**
-   * JSON array of the projected payload values, produced by a single
-   * `json_extract` call so SQLite parses each payload once and the process
-   * never materializes the full stored object.
-   */
+  /** Values projected in SQLite from flat rows and historical event envelopes. */
   data_fields: string | null
 }
 
 /**
  * Read one page of events ordered by id. Only the projected payload fields are
- * returned and the executions table is never consulted, which keeps a
- * 1000-row page cheap.
+ * returned. Historical execution IDs come from the event ledger.
  */
-export function listDbEvents(since = 0, limit = 100): JsonRecord[] {
-  const rows = dbQuery<DbEventRow>(
+export async function listDbEvents(db: DatabaseConnection, since: number, limit: number): Promise<JsonRecord[]> {
+  const rows = await db.query<DbEventRow>(
     `SELECT events.id AS id, events.execution_id AS execution_id,
       events.task_id AS task_id,
       events.seq AS seq, events.type AS type, events.timestamp AS timestamp,
       events.status AS status,
       events.exit_code AS exit_code, events.is_error AS is_error,
       events.created_at AS created_at,
-      CASE WHEN json_valid(events.data)
-        THEN json_extract(events.data, ${EVENT_DATA_PATHS})
+      CASE WHEN json_valid(events.data) THEN json_extract(
+        CASE WHEN json_type(events.data, '$.data') = 'object'
+          THEN json_patch(json_extract(events.data, '$.data'), events.data)
+          ELSE events.data
+        END, ${EVENT_DATA_PATHS})
       END AS data_fields
     FROM events
-    WHERE events.id > ?
+    WHERE events.id > ? AND ${VISIBLE_EVENT_KIND_SQL}
     ORDER BY events.id
     LIMIT ?`,
     since,
@@ -99,8 +93,8 @@ export function listDbEvents(since = 0, limit = 100): JsonRecord[] {
 }
 
 /** Current maximum event id, used to start a fresh subscriber at the tail. */
-export function maxEventId(): number {
-  const row = dbGet<{ id: number | null }>('SELECT MAX(id) AS id FROM events')
+export async function maxEventId(db: DatabaseConnection): Promise<number> {
+  const row = await db.get<{ id: number | null }>('SELECT MAX(id) AS id FROM events')
   return Number(row?.id ?? 0)
 }
 

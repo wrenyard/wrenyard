@@ -11,5 +11,5 @@ Describe the user-visible change and why it belongs in Wrenyard.
 
 ## Release impact
 
-Note any CLI, protocol, install-engine, update-feed, or artifact compatibility
+Note any CLI, protocol, Web App, or artifact compatibility
 impact.

@@ -7,19 +7,42 @@
  * JSON schemas that validate these.
  */
 
+import type { ReadScope } from '../common/scope.ts'
+
 export interface ProjectListParams {}
+
+/** `scope` defaults to `host`: only the projects registered on this device. */
+export interface ProjectCatalogParams {
+  scope?: ReadScope
+}
+
+export interface CiCommand {
+  command: string
+  name?: string
+}
 
 export interface ProjectEntry {
   name: string
   path: string
   displayName?: string
   noWorktree?: boolean
+  worktreePool?: number
   gitRemote?: string
   defaultBranch?: string
+  automation?: { ci: CiCommand[] }
   implicit?: boolean
 }
 
 export type ProjectListResult = ProjectEntry[]
+
+/** `hostVisible` is present with `scope: 'workspace'`: whether the project is registered on this device. */
+export type ProjectCatalogResult = (Pick<ProjectEntry, 'name' | 'displayName'> & { hostVisible?: boolean })[]
+
+export type ProjectDeliverySettingsResult = {
+  name: string
+  defaultBranch: string
+  autoPush: boolean
+}[]
 
 export interface ProjectDescribeParams {
   project: string
@@ -32,6 +55,11 @@ export interface WorktreeInfo {
   path: string
   branch: string | null
   clean: boolean
+  pooled: boolean
+  state: 'idle' | 'occupied' | null
+  ticket: string | null
+  created_at: string | null
+  expires_in_days: number | null
 }
 
 export interface ProjectOverview {
@@ -103,6 +131,9 @@ export interface ProjectWorktreeCreateResult {
   worktree_id: string
   path: string
   branch: string
+  cow: boolean
+  lfs_cow: boolean
+  prewarmed: string[]
 }
 
 export interface ProjectWorktreeMergeParams {

@@ -1,6 +1,6 @@
 import { join } from 'node:path'
-import { resolveWrenyardStateRoot as foremanStateRoot } from '@wrenyard/paths'
-import type { ForemanServiceConfig } from '@wrenyard/daemon/config'
+import { resolveWrenyardStateRoot } from '@wrenyard/paths'
+import type { WrenyardServiceConfig } from '@wrenyard/daemon/config'
 import { resolveWrenyardIpcPath } from '@wrenyard/control'
 import { readLiveInstanceLock } from '@wrenyard/daemon/daemon/instance-lock'
 import { ipcCall } from '@wrenyard/daemon/supervisor'
@@ -9,7 +9,7 @@ import { isIpcReachable, sleep } from './shared.mts'
 const ACTIVE_COUNT_NOTICE_MS = 10_000
 
 export interface DaemonLifecycleOptions {
-  config: ForemanServiceConfig
+  config: WrenyardServiceConfig
   resolvedConfigPath: string
   shutdownForce?: boolean
 }
@@ -21,7 +21,7 @@ export interface DaemonLifecycleResult {
 
 /** The daemon's own single-instance lock; its absence means no daemon is running. */
 export function resolveDaemonLockPath(): string {
-  return join(foremanStateRoot(), 'daemon.lock')
+  return join(resolveWrenyardStateRoot(), 'daemon.lock')
 }
 
 /**
@@ -92,7 +92,7 @@ function startActiveCountReporter(ipcPath: string): { stop: () => void } {
   const tick = async (): Promise<void> => {
     try {
       const status = await ipcCall(ipcPath, 'daemon.status', {}) as Record<string, unknown>
-      process.stderr.write(`Active tasks: ${Number(status.activeTaskCount ?? 0)}, workflows: ${Number(status.activeWorkflowCount ?? 0)}, executions: ${Number(status.activeExecutionCount ?? 0)}\n`)
+      process.stderr.write(`Active executions: ${Number(status.activeExecutionCount ?? 0)}\n`)
     } catch {
       // The daemon may already be stopping; the stop owns the outcome.
     }

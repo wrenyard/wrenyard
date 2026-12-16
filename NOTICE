@@ -13,8 +13,7 @@ Third-party
 -----------
 - Third-party components remain under their own licenses, copyright notices
   and attribution requirements; see THIRD_PARTY_NOTICES.md.
-- Wrenyard does not claim ownership of DeepSeek, Node.js, Electron, PixiJS or
-  any other upstream dependency.
+- Wrenyard does not claim ownership of any upstream dependency.
 
 Release artifacts
 -----------------

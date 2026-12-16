@@ -1,6 +1,5 @@
 // Source development runner for the daemon: runs lib/main.mts through tsx and
 // restarts it, once idle, after a daemon or shared-package source change.
-// Desktop is not managed here; a source Desktop only connects and waits.
 import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { readFileSync, readdirSync, statSync, watch } from 'node:fs';
@@ -9,16 +8,16 @@ import { dirname, join, relative, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { resolveWrenyardIpcPath } from '@wrenyard/control';
 import { DaemonProcess, ipcCall } from '../lib/supervisor.mjs';
-import { resolveWrenyardConfigPath as resolveForemanConfigPath } from '@wrenyard/paths';
+import { resolveWrenyardConfigPath } from '@wrenyard/paths';
 
-interface DaemonStatus { idle?: boolean; activeTaskCount?: number; activeTaskGraphCount?: number; activeExecutionCount?: number }
+interface DaemonStatus { idle?: boolean; activeExecutionCount?: number }
 interface HealthPing { ok?: boolean; identity?: { mode?: string; version?: string } }
 
 const daemonRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const checkout = resolve(daemonRoot, '..', '..');
 const watchRoots = [daemonRoot, join(checkout, 'packages')];
 const ignoredDirs = new Set(['node_modules', 'dist', '.git', 'coverage', 'test', 'tests', '__tests__']);
-const configPath = resolveForemanConfigPath();
+const configPath = resolveWrenyardConfigPath();
 const ipcPath = resolveWrenyardIpcPath(process.env, { configPath });
 const tsxDir = dirname(createRequire(join(daemonRoot, 'package.json')).resolve('tsx/cli'));
 const print = (text: string): void => { process.stdout.write(`[daemon dev] ${text}\n`); };
@@ -90,7 +89,7 @@ async function waitIdle(): Promise<void> {
     if (status.idle === true) return;
     if (Date.now() - noticeAt >= 30_000) {
       noticeAt = Date.now();
-      print(`waiting for idle before restart (tasks ${status.activeTaskCount ?? 0}, task graphs ${status.activeTaskGraphCount ?? 0}, executions ${status.activeExecutionCount ?? 0}; conversations also count).`);
+      print(`waiting for idle before restart (executions ${status.activeExecutionCount ?? 0}; conversations also count).`);
     }
     await sleep(1_000);
   }

@@ -6,11 +6,7 @@ import type {
   GatewaySettingsSaveInput as WrenyardGatewaySettingsSaveInput,
   GatewaySettingsSaveResult as WrenyardGatewaySettingsSaveResult,
 } from '@wrenyard/protocol/gateway';
-import type {
-  TaskRunOutputResult as WrenyardTaskRunOutputResult,
-  TaskUsageLiveListResult,
-} from '@wrenyard/protocol/task';
-import type { TodoAddTagsInput, TodoRemoveTagInput, TodoAppendCommentInput, TodoDeleteCommentInput, TodoTagResult, TodoCommentResult, TodoListParams, TodoListResult, TodoGetParams, TodoGetResult, TodoCreateParams, TodoCreateResult, TodoUpdateParams, TodoUpdateResult } from '@wrenyard/protocol/workspace';
+import { assertChannelScope } from './transport/jsonrpc-client.ts';
 import { createConnection, type Socket } from "node:net";
 import { protocolVersionMismatchMessage, WRENYARD_PROTOCOL_VERSION } from "./transport/index.ts";
 
@@ -31,7 +27,7 @@ import {
 
 /**
  * Shared IPC path resolution and the canonical default control socket live in
- * `./ipc-path.ts`, so every Wrenyard surface (control, daemon, desktop,
+ * `./ipc-path.ts`, so every Wrenyard IPC client (control, daemon,
  * cli) resolves the same endpoint. Re-exported here as the public
  * `@wrenyard/control` surface.
  */
@@ -71,34 +67,6 @@ export type {
   GatewaySettingsSaveResult as WrenyardGatewaySettingsSaveResult,
   GatewayTokenReplacement as WrenyardGatewayTokenReplacement,
 } from '@wrenyard/protocol/gateway';
-
-/**
- * Terminal result returned by `task.run.wait`. This is the Foreman
- * `TaskRunOutputResult` protocol type; control re-exports it under the legacy
- * `WrenyardTaskRunOutputResult` name so existing consumers keep one import
- * site. Desktop and other control consumers read this shape directly, with
- * `output`/`error`/`failure_category` carrying the full terminal metadata for
- * done/failed/cancelled/interrupted runs.
- *
- * `task_id` (the persisted definition template) and `usage` are required;
- * `resolved` is present only when the run has a schema-valid dispatch snapshot.
- * `task_name` is the authoritative definition display name the server
- * resolves from its registry; it is optional and absent rather than guessed
- * when the definition cannot be resolved.
- */
-export type { TaskRunOutputResult as WrenyardTaskRunOutputResult } from '@wrenyard/protocol/task';
-
-/** Frozen snake_case wire DTO `TaskReferencePricing`, re-exported under the legacy name. */
-export type { TaskReferencePricing as WrenyardTaskReferencePricing } from '@wrenyard/protocol/task';
-
-/** Frozen snake_case wire DTO `TaskResolvedSpeed`, re-exported under the legacy name. */
-export type { TaskResolvedSpeed as WrenyardTaskResolvedSpeed } from '@wrenyard/protocol/task';
-
-/** Frozen snake_case wire DTO `TaskResolvedDispatch`, re-exported under the legacy name. */
-export type { TaskResolvedDispatch as WrenyardTaskResolvedDispatch } from '@wrenyard/protocol/task';
-
-/** Frozen snake_case wire DTO `TaskUsage`. Unknown numerics are optional. Re-exported under the legacy name. */
-export type { TaskUsage as WrenyardTaskUsage } from '@wrenyard/protocol/task';
 
 export type WrenyardProviderStatus = ProviderListResult['providers'][number];
 
@@ -187,11 +155,12 @@ export class WrenyardIpcClient {
    * handshake; a mismatch (including a missing daemon version) fails closed,
    * rejecting every queued request and destroying the socket.
    */
-  request<TResult>(
+  async request<TResult>(
     method: string,
     params?: unknown,
     options?: WrenyardIpcRequestOptions,
   ): Promise<TResult> {
+    assertChannelScope(method, params);
     return this.ensureHandshake().then(() => this.sendRequest<TResult>(method, params, options));
   }
 
@@ -254,59 +223,6 @@ export class WrenyardIpcClient {
     return this.request<ProviderSignInResult>('provider.signIn', { provider }, options);
   }
 
-  /**
-   * Block until a single task run reaches a terminal status and return its
-   * full result. Available over IPC only. Projects the Foreman `task.run.wait`
-   * protocol.
-   *
-   * With no `timeoutMs`, the server timeout param is omitted and the transport
-   * deadline is disabled (timeoutMs:null) so a legitimate long task is not cut
-   * off by the ordinary 30s RPC timeout. With an explicit `timeoutMs`, it is
-   * sent as `timeout_ms` and the transport timer is set to `timeoutMs + 5000`
-   * so the request cannot be truncated before the server's bounded wait ends.
-   */
-  taskRunWait(
-    taskRunId: string,
-    options?: WrenyardIpcRequestOptions & { timeoutMs?: number },
-  ): Promise<WrenyardTaskRunOutputResult> {
-    const { timeoutMs, ...requestOptions } = options ?? {};
-
-    if (timeoutMs === undefined) {
-      return this.request<WrenyardTaskRunOutputResult>(
-        'task.run.wait',
-        { task_run_id: taskRunId },
-        { ...requestOptions, timeoutMs: null },
-      );
-    }
-
-    return this.request<WrenyardTaskRunOutputResult>(
-      'task.run.wait',
-      { task_run_id: taskRunId, timeout_ms: timeoutMs },
-      { ...requestOptions, timeoutMs: timeoutMs + 5_000 },
-    );
-  }
-
-  /**
-   * Batched cumulative live usage for active gateway executions. Available
-   * over IPC only. One call covers the whole requested execution-id set and
-   * returns records keyed by execution id carrying taskRunId/executionId;
-   * native, terminal, or untracked executions are absent.
-   */
-  taskUsageLiveList(
-    executionIds: string[],
-    options?: WrenyardIpcRequestOptions,
-  ): Promise<TaskUsageLiveListResult> {
-    return this.request<TaskUsageLiveListResult>('task.usage.liveList', { execution_ids: executionIds }, options);
-  }
-
-  todoList(params: TodoListParams = {}, options?: WrenyardIpcRequestOptions): Promise<TodoListResult> { return this.request('todo.list', params, options) }
-  todoGet(params: TodoGetParams, options?: WrenyardIpcRequestOptions): Promise<TodoGetResult> { return this.request('todo.get', params, options) }
-  todoCreate(params: TodoCreateParams, options?: WrenyardIpcRequestOptions): Promise<TodoCreateResult> { return this.request('todo.create', params, options) }
-  todoUpdate(params: TodoUpdateParams, options?: WrenyardIpcRequestOptions): Promise<TodoUpdateResult> { return this.request('todo.update', params, options) }
-  todoTag(params: TodoAddTagsInput, options?: WrenyardIpcRequestOptions): Promise<TodoTagResult> { return this.request('todo.tag', params, options) }
-  todoUntag(params: TodoRemoveTagInput, options?: WrenyardIpcRequestOptions): Promise<TodoTagResult> { return this.request('todo.untag', params, options) }
-  todoComment(params: TodoAppendCommentInput, options?: WrenyardIpcRequestOptions): Promise<TodoCommentResult> { return this.request('todo.comment', params, options) }
-  todoUncomment(params: TodoDeleteCommentInput, options?: WrenyardIpcRequestOptions): Promise<TodoCommentResult> { return this.request('todo.uncomment', params, options) }
 
   /** Destroy the socket and reject every request still awaiting a reply. */
   close(): void {
@@ -369,8 +285,7 @@ export class WrenyardIpcClient {
 
     return new Promise<TResult>((resolve, reject) => {
       const timeoutMs = options?.timeoutMs ?? this.defaultTimeoutMs;
-      // An explicit null timeout disables the transport deadline (e.g. for a
-      // long task.run.wait); any other value falls back to the client default.
+      // An explicit null timeout disables the transport deadline.
       const timer = options?.timeoutMs === null
         ? undefined
         : setTimeout(() => {

@@ -1,0 +1,331 @@
+import { randomBytes } from 'node:crypto'
+import { existsSync, mkdirSync, readdirSync } from 'node:fs'
+import { access, mkdir, readdir, rm, unlink } from 'node:fs/promises'
+import { join } from 'node:path'
+import { setTimeout as delay } from 'node:timers/promises'
+import { resolveWrenyardEvidenceDir, resolveWrenyardRouterDir, resolveWrenyardStateRoot, resolveWrenyardTodosDir } from '@wrenyard/paths'
+import { loadWorktreeRootConfig } from '../../config/reader.mts'
+import { managedWorktreeRootsAsync, type ManagedWorktreeRoot } from '../../config/worktree-roots.mts'
+import { WORKTREE_METADATA_DIR } from '../storage/legacy-state.mts'
+import { sameExecution } from './progression.mts'
+import { KEY_PATTERN, persist, persistAsync, readJson, readJsonIfPresent, underLockAsync } from '../ticket/persistence.mts'
+import { normalizeDeliveryIntent } from '../ticket/delivery-migration.mts'
+import { FileMutationQueue } from '../workspace/file-io.mts'
+import { TicketError } from '../ticket/types.mts'
+import { ownerAlive, processIdentity, type ProcessIdentity } from '../../daemon/execution/run-registry.mts'
+import type { CiProgress, DeliveryIntent, RouterHeartbeat, RuntimeTodoRecord, SlotLease } from './types.mts'
+
+export function todoFileName(id: string): string {
+  if (!/^[0-9a-f]{8}$/.test(id)) throw new TicketError('invalid_todo_id', 'Expected an eight-digit lowercase hexadecimal todo id.')
+  return `${id}.json`
+}
+
+/** The name ending of the files of one Worker run: nothing for the first run of an attempt, `-r<n>` for a resumed one. */
+function workerSuffix(attempt?: number, resume?: number): string {
+  return (attempt === undefined ? '' : `-${attempt}`) + (resume ? `-r${resume}` : '')
+}
+
+/** The result file of one Worker run: the first run of an attempt, or a resumed one. */
+export function workerFiles(ticketKey: string, todoId: string, attempt?: number, resume?: number) {
+  const dir = join(resolveWrenyardEvidenceDir(), ticketKey, todoId)
+  return { result_file: join(dir, `worker-result${workerSuffix(attempt, resume)}.json`) }
+}
+
+/**
+ * The event copy a Worker run kept before transcripts read the session pi stores. Nothing writes it any more:
+ * the transcript of a session pi stored nothing for reads the copies its earlier runs left, by this same rule.
+ */
+export function workerEventsCopy(ticketKey: string, todoId: string, attempt?: number, resume?: number): string {
+  return join(resolveWrenyardEvidenceDir(), ticketKey, todoId, `worker-events${workerSuffix(attempt, resume)}.jsonl`)
+}
+
+function normalizeTodo(todo: RuntimeTodoRecord): RuntimeTodoRecord {
+  // Older records lack worker completion data and the delivery fields.
+  todo.verified_commit ??= null
+  todo.merged_commit ??= null
+  todo.error ??= todo.status === 'blocked' ? todo.blocked_reason : null
+  todo.worker.finished_at ??= null
+  todo.worker.exit_code ??= null
+  if (!todo.worker.result_file) Object.assign(todo.worker, workerFiles(todo.ticket_key, todo.id))
+  for (const key of Object.keys(todo)) if (key.startsWith('repair_')) delete (todo as unknown as Record<string, unknown>)[key]
+  if (todo.paused && !['worker', 'acceptance', 'review', 'delivery'].includes(todo.paused.phase)) delete todo.paused
+  if (todo.delivery_intent) normalizeDeliveryIntent(todo.delivery_intent)
+  return todo
+}
+
+function listRecords<T>(dir: string): T[] {
+  if (!existsSync(dir)) return []
+  return readdirSync(dir).filter(name => /^[0-9a-f]{8}\.json$/.test(name)).sort().map(name => readJson(join(dir, name)) as T)
+}
+
+async function recordNames(dir: string): Promise<string[]> {
+  try { return (await readdir(dir)).sort() } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return []
+    throw error
+  }
+}
+
+async function listRecordsAsync<T>(dir: string): Promise<T[]> {
+  const records: T[] = []
+  for (const name of await recordNames(dir)) {
+    if (!/^[0-9a-f]{8}\.json$/.test(name)) continue
+    const record = await readJsonIfPresent(join(dir, name)) as T | undefined
+    if (record !== undefined) records.push(record)
+  }
+  return records
+}
+
+export function pidIsAlive(pid: number): boolean {
+  if (!Number.isSafeInteger(pid) || pid <= 0) throw new TicketError('invalid_pid', 'Expected a positive process id.')
+  try {
+    process.kill(pid, 0)
+    return true
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code
+    if (code === 'ESRCH') return false
+    if (code === 'EPERM') return true
+    throw error
+  }
+}
+
+// Serialize the owner check and unlink so simultaneous contenders cannot reap a successor.
+async function tryLock(dir: string, name: string) {
+  const path = join(dir, name)
+  const previous = await readJsonIfPresent(path) as { pid: number; child?: ProcessIdentity } | undefined
+  if (previous && (pidIsAlive(previous.pid) || previous.child && await ownerAlive({ daemon: previous.child }))) return null
+  return underLockAsync(dir, async () => {
+    // The identity probe ran outside the lock. Recheck the record before replacing it.
+    if (JSON.stringify(await readJsonIfPresent(path)) !== JSON.stringify(previous)) return null
+    const owner = { pid: process.pid, started_at: new Date().toISOString() }
+    await persistAsync(dir, { [name]: owner })
+    let releasing: Promise<void> | undefined
+    return {
+      async holdProcess(pid: number) {
+        const child = await processIdentity(pid)
+        if (!child.started_at) throw new Error('Could not identify the Git integration process.')
+        await persistAsync(dir, { [name]: { ...owner, child } })
+      },
+      release() { return releasing ??= unlink(path) },
+    }
+  }, true)
+}
+
+const recordWrites = new FileMutationQueue()
+
+export class RouterStateStore {
+  readonly todosDir: string
+  readonly routerDir: string
+  readonly slotsDir: string
+  private readonly manualDeliveriesDir: string
+
+  constructor(workspace: string) {
+    this.todosDir = resolveWrenyardTodosDir(workspace)
+    this.routerDir = resolveWrenyardRouterDir(workspace)
+    this.slotsDir = join(this.routerDir, 'slots')
+    this.manualDeliveriesDir = join(this.routerDir, 'deliveries')
+  }
+
+  // Dispatch allocates and saves the record while holding the router lock.
+  async newTodoId(roots?: readonly ManagedWorktreeRoot[]): Promise<string> {
+    // The id is also the worktree directory name under the default root and every configured custom one.
+    const stateRoot = resolveWrenyardStateRoot()
+    const worktreeRoots = roots ?? await managedWorktreeRootsAsync(stateRoot, loadWorktreeRootConfig())
+    const metadata = join(stateRoot, 'worktrees', WORKTREE_METADATA_DIR)
+    for (;;) {
+      const id = randomBytes(4).toString('hex')
+      const file = todoFileName(id)
+      const names = [join(this.todosDir, file), join(this.slotsDir, file), join(metadata, file),
+        ...worktreeRoots.flatMap(root => [join(root.real, id), join(root.path, id)])]
+      if (!(await Promise.all(names.map(path => access(path).then(() => true, () => false)))).some(Boolean)) return id
+    }
+  }
+
+  readTodo(id: string): RuntimeTodoRecord {
+    return normalizeTodo(readJson(join(this.todosDir, todoFileName(id))) as RuntimeTodoRecord)
+  }
+
+  readTodoIfPresentSync(id: string): RuntimeTodoRecord | undefined {
+    if (existsSync(join(this.todosDir, todoFileName(id)))) return this.readTodo(id)
+  }
+
+  async readTodoIfPresent(id: string): Promise<RuntimeTodoRecord | undefined> {
+    const todo = await readJsonIfPresent(join(this.todosDir, todoFileName(id))) as RuntimeTodoRecord | undefined
+    return todo && normalizeTodo(todo)
+  }
+
+  async localTodoIds(): Promise<Set<string>> {
+    return new Set((await recordNames(this.todosDir)).filter(name => /^[0-9a-f]{8}\.json$/.test(name)).map(name => name.slice(0, -5)))
+  }
+
+  async listTodosAsync(): Promise<RuntimeTodoRecord[]> {
+    return (await listRecordsAsync<RuntimeTodoRecord>(this.todosDir)).map(normalizeTodo)
+  }
+
+  async readCiProgress(key: string, id?: string | null): Promise<CiProgress | undefined> {
+    const todo = id ? await readJsonIfPresent(join(this.todosDir, todoFileName(id))) as RuntimeTodoRecord | undefined : undefined
+    if (todo) return todo.ci_progress
+    if (!KEY_PATTERN.test(key)) throw new TicketError('invalid_argument', 'Invalid ticket key.')
+    const manual = await readJsonIfPresent(join(this.manualDeliveriesDir, `${key}.json`)) as DeliveryIntent | undefined
+    return manual?.ci_progress
+  }
+
+  listTodos(): RuntimeTodoRecord[] { return listRecords<RuntimeTodoRecord>(this.todosDir).map(normalizeTodo) }
+
+  writeTodo(todo: RuntimeTodoRecord): void {
+    mkdirSync(this.todosDir, { recursive: true })
+    persist(this.todosDir, { [todoFileName(todo.id)]: todo })
+  }
+
+  writeTodoAsync(todo: RuntimeTodoRecord): Promise<void> {
+    const file = todoFileName(todo.id)
+    const snapshot = structuredClone(todo)
+    return recordWrites.run(join(this.todosDir, file), async () => {
+      const current = await this.readTodoIfPresent(snapshot.id)
+      if (current && (current.ticket_key !== snapshot.ticket_key || current.attempt > snapshot.attempt ||
+        current.attempt === snapshot.attempt && (current.worktree_id !== snapshot.worktree_id ||
+          (current.worker.resume_count ?? 0) > (snapshot.worker.resume_count ?? 0) && !current.worker.launch_pending))) {
+        throw new TicketError('candidate_changed', 'A later execution owns this record.')
+      }
+      await persistAsync(this.todosDir, { [file]: snapshot })
+    })
+  }
+
+  removeTodo(id: string): Promise<void> {
+    const path = join(this.todosDir, todoFileName(id))
+    return recordWrites.run(path, () => rm(path, { force: true }))
+  }
+
+  private changeTodo(id: string, change: (todo: RuntimeTodoRecord) => boolean, requireRecord = false): Promise<void> {
+    const file = todoFileName(id)
+    return recordWrites.run(join(this.todosDir, file), async () => {
+      const todo = await this.readTodoIfPresent(id)
+      if (!todo && requireRecord) throw new TicketError('candidate_changed', 'The delivery attempt is unavailable.')
+      if (todo && change(todo)) await persistAsync(this.todosDir, { [file]: todo })
+    })
+  }
+
+  listSlots(): SlotLease[] { return listRecords(this.slotsDir) }
+
+  listSlotsAsync(): Promise<SlotLease[]> { return listRecordsAsync(this.slotsDir) }
+
+  /** Leases whose work is running or still finishing; paused leases are excluded. */
+  activeSlots(): SlotLease[] { return this.listSlots().filter(slot => !slot.paused) }
+
+  writeSlot(slot: SlotLease): void {
+    mkdirSync(this.slotsDir, { recursive: true })
+    persist(this.slotsDir, { [todoFileName(slot.todo_id)]: slot })
+  }
+
+  writeSlotAsync(slot: SlotLease): Promise<void> {
+    return persistAsync(this.slotsDir, { [todoFileName(slot.todo_id)]: slot })
+  }
+
+  async readSlot(id: string): Promise<SlotLease | undefined> {
+    return await readJsonIfPresent(join(this.slotsDir, todoFileName(id))) as SlotLease | undefined
+  }
+
+  removeSlot(id: string): Promise<void> { return rm(join(this.slotsDir, todoFileName(id)), { force: true }) }
+
+  async tryRouterLock(): Promise<(() => Promise<void>) | null> { return (await tryLock(this.routerDir, 'router.lock'))?.release ?? null }
+
+  tryDeliveryLock(project: string) { return tryLock(this.routerDir, `merge-${encodeURIComponent(project)}.lock`) }
+
+  async acquireDeliveryLock(project: string, signal?: AbortSignal) {
+    for (;;) {
+      signal?.throwIfAborted()
+      const lock = await this.tryDeliveryLock(project)
+      if (lock) {
+        if (!signal?.aborted) return lock
+        await lock.release()
+        signal.throwIfAborted()
+      }
+      // Preserve the caller's interruption reason when waking a lock waiter.
+      await delay(50, undefined, { signal }).catch(error => { throw signal?.reason ?? error })
+    }
+  }
+
+  async clearWorktreePath(todoId: string | null | undefined, worktreeId: string): Promise<void> {
+    if (!todoId) return
+    await this.changeTodo(todoId, todo => {
+      if (todo.worktree_id !== worktreeId || todo.worktree_path === null) return false
+      todo.worktree_path = null
+      return true
+    })
+  }
+
+  writeWorkerPid(id: string, runId: string, pid: number): Promise<void> {
+    return this.changeTodo(id, todo => {
+      if (todo.worker.run_id !== runId) return false
+      todo.worker.pid = pid
+      return true
+    })
+  }
+
+  writeCiProgress(expected: RuntimeTodoRecord, progress?: CiProgress): Promise<void> {
+    return this.changeTodo(expected.id, todo => {
+      if (!sameExecution(todo, expected)) return false
+      if (progress) todo.ci_progress = progress
+      else delete todo.ci_progress
+      return true
+    })
+  }
+
+  /** Applies a change to the record as it is on disk when this write's turn comes. */
+  updateTodo(expected: RuntimeTodoRecord | string, mutate: (todo: RuntimeTodoRecord) => void): Promise<RuntimeTodoRecord> {
+    const id = typeof expected === 'string' ? expected : expected.id
+    const file = todoFileName(id)
+    return recordWrites.run(join(this.todosDir, file), async () => {
+      const todo = await this.readTodoIfPresent(id)
+      if (!todo || typeof expected !== 'string' && !sameExecution(todo, expected)) throw new TicketError('candidate_changed', 'The execution record is no longer available.')
+      mutate(todo)
+      await persistAsync(this.todosDir, { [file]: todo })
+      return todo
+    })
+  }
+
+  writeDeliveryIntent(expected: RuntimeTodoRecord, intent: RuntimeTodoRecord['delivery_intent']): Promise<void> {
+    return this.changeTodo(expected.id, todo => {
+      if (!sameExecution(todo, expected) || todo.branch !== expected.branch) {
+        throw new TicketError('candidate_changed', 'The delivery attempt changed.')
+      }
+      if (intent) todo.delivery_intent = intent
+      else delete todo.delivery_intent
+      return true
+    }, intent !== undefined)
+  }
+
+  async listManualDeliveries(): Promise<string[]> {
+    return (await recordNames(this.manualDeliveriesDir)).filter(name => name.endsWith('.json') && KEY_PATTERN.test(name.slice(0, -5)))
+      .map(name => name.slice(0, -5))
+  }
+
+  readManualDelivery(key: string): DeliveryIntent | undefined {
+    if (!KEY_PATTERN.test(key)) throw new TicketError('invalid_argument', 'Invalid ticket key.')
+    const path = join(this.manualDeliveriesDir, `${key}.json`)
+    return existsSync(path) ? normalizeDeliveryIntent(readJson(path) as DeliveryIntent) : undefined
+  }
+
+  async readManualDeliveryAsync(key: string): Promise<DeliveryIntent | undefined> {
+    if (!KEY_PATTERN.test(key)) throw new TicketError('invalid_argument', 'Invalid ticket key.')
+    const intent = await readJsonIfPresent(join(this.manualDeliveriesDir, `${key}.json`)) as DeliveryIntent | undefined
+    return intent && normalizeDeliveryIntent(intent)
+  }
+
+  async writeManualDelivery(key: string, intent?: DeliveryIntent): Promise<void> {
+    if (!KEY_PATTERN.test(key)) throw new TicketError('invalid_argument', 'Invalid ticket key.')
+    const file = `${key}.json`
+    if (intent) {
+      await mkdir(this.manualDeliveriesDir, { recursive: true, mode: 0o700 })
+      await persistAsync(this.manualDeliveriesDir, { [file]: intent })
+    } else await rm(join(this.manualDeliveriesDir, file), { force: true })
+  }
+
+  async writeHeartbeat(limit: number, active: number): Promise<void> {
+    const state: RouterHeartbeat = { heartbeat: new Date().toISOString(), active, limit }
+    await persistAsync(this.routerDir, { 'state.json': state })
+  }
+
+  async readHeartbeat(): Promise<RouterHeartbeat | null> {
+    return (await readJsonIfPresent(join(this.routerDir, 'state.json')) as RouterHeartbeat | undefined) ?? null
+  }
+}

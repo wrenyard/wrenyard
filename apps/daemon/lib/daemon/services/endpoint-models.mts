@@ -1,5 +1,15 @@
 import { REASONING_EFFORTS, models as registeredModels, type ReasoningEffort } from '@wrenyard/models'
-import type { PublicGatewayModel } from '@wrenyard/providers/catalog'
+
+/** One standard Chat endpoint as the daemon config declares it. */
+export interface EndpointConfig {
+  /** Complete Chat Base URL; the model list is read from `${url}/models`. */
+  url: string
+  /** Bearer token sent to the endpoint. */
+  token: string
+}
+
+/** The fetch seam endpoint model discovery reads through. */
+export type EndpointFetch = (url: string, init?: RequestInit) => Promise<Response>
 
 /** One model as the endpoint lists it, normalized onto product metadata. */
 export interface NormalizedModelMetadata {
@@ -9,6 +19,8 @@ export interface NormalizedModelMetadata {
   maxOutputTokens?: number
   reasoningEfforts?: readonly ReasoningEffort[]
   inputModalities: readonly string[]
+  contextWindow?: number
+  nativeEndpoints?: readonly string[]
 }
 
 const DEFAULT_MAX_INPUT_TOKENS = 200_000
@@ -144,15 +156,18 @@ export function parseModelList(body: unknown): NormalizedModelMetadata[] {
       ?? defaults?.maxInputTokens
       ?? endpointContext
       ?? defaults?.contextWindow
-      ?? DEFAULT_MAX_INPUT_TOKENS
+      ?? (id.startsWith('codex/') ? 1_000_000 : DEFAULT_MAX_INPUT_TOKENS)
     const maxOutputTokens = endpointOutput ?? defaults?.maxOutputTokens
     const efforts = endpointEfforts === undefined ? defaults?.reasoningEfforts : knownEfforts(endpointEfforts)
     const modalities = endpointModalities !== undefined && endpointModalities.length > 0
       ? endpointModalities
       : defaults?.inputModalities !== undefined && defaults.inputModalities.length > 0
         ? defaults.inputModalities
-        : ['text']
+        : id.startsWith('codex/') ? ['text', 'image'] : ['text']
+    const nativeEndpoints = strings(value.native_endpoints)
     normalized.push({
+      ...(endpointContext === undefined ? {} : { contextWindow: endpointContext }),
+      ...(nativeEndpoints === undefined ? {} : { nativeEndpoints }),
       id,
       displayName,
       maxInputTokens,
@@ -164,33 +179,18 @@ export function parseModelList(body: unknown): NormalizedModelMetadata[] {
   return normalized
 }
 
-/**
- * Complete missing metadata on one Gateway connection row from the registered
- * catalog. A non-empty endpoint value wins; an empty effort ladder is treated
- * as undeclared here so registry efforts can backfill it. This executes when
- * the connection is published, so a session still reads only connection
- * metadata. `parseModelList` keeps an endpoint's explicit empty list.
- */
-export function withCatalogMetadata(model: PublicGatewayModel): PublicGatewayModel {
-  const defaults = registeredModels.get(model.id)?.defaults
-  if (defaults === undefined) return model
-  const maxInputTokens = model.maxInputTokens ?? defaults.maxInputTokens
-  const inputModalities = model.inputModalities ?? defaults.inputModalities
-  const capabilities = model.capabilities
-    ?? inputModalities?.filter((modality): modality is 'text' | 'image' => modality === 'text' || modality === 'image')
-  const backfillEfforts = model.reasoningEfforts === undefined || model.reasoningEfforts.length === 0
-  return {
-    ...model,
-    contextWindow: model.contextWindow ?? defaults.contextWindow,
-    ...(maxInputTokens === undefined ? {} : { maxInputTokens }),
-    ...(inputModalities === undefined ? {} : { inputModalities }),
-    ...(model.maxOutputTokens === undefined && model.maxTokens === undefined
-      && defaults.maxOutputTokens !== undefined
-      ? { maxOutputTokens: defaults.maxOutputTokens }
-      : {}),
-    ...(backfillEfforts && defaults.reasoningEfforts !== undefined
-      ? { reasoningEfforts: defaults.reasoningEfforts }
-      : {}),
-    ...(capabilities === undefined || capabilities.length === 0 ? {} : { capabilities }),
+/** Fetch and normalize the available models exposed by a standard Chat endpoint. */
+export async function fetchEndpointModels(
+  endpoint: EndpointConfig,
+  fetch: EndpointFetch = globalThis.fetch,
+): Promise<NormalizedModelMetadata[]> {
+  const baseUrl = endpoint.url.replace(/\/+$/, '')
+  const response = await fetch(`${baseUrl}/models`, {
+    signal: AbortSignal.timeout(5_000),
+    headers: { Authorization: `Bearer ${endpoint.token}` },
+  })
+  if (!response.ok) {
+    throw new Error(`endpoint models request failed with status ${response.status}`)
   }
+  return parseModelList(await response.json())
 }

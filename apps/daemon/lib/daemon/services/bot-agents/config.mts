@@ -6,9 +6,10 @@
  * - `<workspace>/bots/<id>/` for a bot that syncs with the workspace;
  * - `<config root>/bots/<id>/` for a device-only bot.
  *
- * Each directory holds `bot.json` (the user-only switches), `identity.md` (the
- * name, icon, description and persona the bot itself may edit) and a
- * `memory/` directory.
+ * Each directory holds `bot.json` (the user-only switches), `IDENTITY.md` (the
+ * name, icon, description and persona the bot itself may edit), an optional
+ * `AGENTS.md` (extra instructions for every bot session) and a `memory/`
+ * directory indexed by `MEMORY.md`.
  *
  * What a bot does on this device are its routines, one file each in
  * `<config root>/bots/<id>/routines/` (see routine-files.mts). They are never
@@ -19,18 +20,27 @@
  * and keeps the error visible.
  */
 
-import { createHash } from 'node:crypto'
+import { BOT_ID_PATTERN, BOT_PERMISSIONS, type AgentPermissionUpdateParams, type BotPermission, type BotProjectScope } from '@wrenyard/protocol/agent'
+import { createHash, randomUUID } from 'node:crypto'
 import type { Stats } from 'node:fs'
-import { lstat, mkdir, readdir, readFile, realpath, rm, writeFile } from 'node:fs/promises'
+import { lstat, mkdir, readdir, realpath, rename, rm, writeFile } from 'node:fs/promises'
 import { isAbsolute, join, relative, sep } from 'node:path'
 import { parse as parseYaml, stringify as stringifyYaml } from 'yaml'
+import { parseTicketTriggers, type TicketTrigger } from './ticket-triggers.mts'
+import { readRegularText } from '../../../core/workspace/file-io.mts'
+import { botDirectoryExists } from './bot-files.mts'
 import { readRoutines, type RoutineDefinition } from './routine-files.mts'
 
-/** One tool switch a bot can turn on. */
-export type AgentToolName = 'session' | 'todo' | 'message' | 'memory' | 'routine' | 'workspace' | 'bash'
+/** The bot definition files that carry instructions, in preferred order. */
+const IDENTITY_FILE = 'IDENTITY.md'
+/** The pre-uppercase identity file name; read while it still exists. */
+const LEGACY_IDENTITY_FILE = 'identity.md'
+/** The optional bot instruction file injected into every bot session. */
+const AGENTS_FILE = 'AGENTS.md'
+/** The memory index of a bot directory, reusing the workspace index rules. */
+const MEMORY_INDEX_FILE = 'MEMORY.md'
 
-/** Every known tool switch. */
-export const AGENT_TOOL_NAMES: readonly AgentToolName[] = ['session', 'todo', 'message', 'memory', 'routine', 'workspace', 'bash']
+const RETIRED_PERMISSIONS = new Set(['ticket', 'docs', 'workspace', 'memory', 'routine', 'bash', 'todo'])
 
 /** Where a bot definition lives. */
 export type AgentBotLocation = 'workspace' | 'device'
@@ -51,13 +61,15 @@ export interface BotAgentRoots {
 }
 
 /** The only top-level keys `bot.json` may declare. */
-const CONFIG_KEYS = new Set(['primary', 'enabled', 'tools'])
+const CONFIG_KEYS = new Set(['primary', 'enabled', 'tools', 'triggers', 'projects'])
 
-/** A bot id: a directory name, lowercase and path safe. */
-const ID_PATTERN = /^[a-z0-9][a-z0-9-]{0,31}$/
+/** A path-safe directory name for a manual or project bot. */
+const ID_PATTERN = new RegExp(BOT_ID_PATTERN)
 
 /** YAML front matter: `---` fenced metadata, then the body. */
 const FRONTMATTER = /^---\r?\n([\s\S]*?)\r?\n---[ \t]*(?:\r?\n|$)([\s\S]*)$/u
+
+export type BotProjects = '*' | ReadonlySet<string>
 
 /** `bot.json` as validated: only the user's own switches. */
 export interface BotAgentConfig {
@@ -65,11 +77,14 @@ export interface BotAgentConfig {
   primary: boolean
   /** False puts the bot out of service without deleting its directory. */
   enabled: boolean
-  /** The tool switches that are on, sorted. Empty means text replies only. */
-  tools: AgentToolName[]
+  /** Configurable permissions that are on. */
+  tools: BotPermission[]
+  /** Explicit project access; omitted scopes are resolved for each turn and tool call. */
+  projects?: BotProjectScope
+  triggers?: TicketTrigger[]
 }
 
-/** `identity.md` as validated: what the bot may change about itself. */
+/** `IDENTITY.md` as validated: what the bot may change about itself. */
 export interface BotAgentIdentity {
   /** Display name; required. */
   name: string
@@ -83,12 +98,13 @@ export interface BotAgentIdentity {
 
 /**
  * Per-part change metadata. The kernel polls both roots every five seconds and
- * compares these values: a `bot.json` edit, an `identity.md` edit or a memory
- * addition/removal all change the aggregate `signature`.
+ * compares these values: a `bot.json` edit, an `IDENTITY.md` or `AGENTS.md`
+ * edit or a memory addition/removal all change the aggregate `signature`.
  */
 export interface BotAgentChangeSet {
   config: string
   identity: string
+  agents: string
   memory: string
   routines: string
 }
@@ -96,8 +112,9 @@ export interface BotAgentChangeSet {
 /**
  * One definition as loaded. `config` and `identity` are present only when the
  * corresponding part validated; otherwise `error` explains why and the bot is
- * disabled. `signature` changes when `bot.json`, `identity.md` or the set of
- * memory files changes, so a caller can poll the roots cheaply.
+ * disabled. `signature` changes when `bot.json`, `IDENTITY.md`, `AGENTS.md`,
+ * `MEMORY.md` or the set of memory files changes, so a caller can poll the
+ * roots cheaply.
  */
 export interface BotAgentEntry {
   id: string
@@ -114,6 +131,8 @@ export interface BotAgentEntry {
   change: BotAgentChangeSet
   configText: string
   identityText: string
+  /** Text of the optional `AGENTS.md`; empty when the bot has none. */
+  agentsText: string
   config?: BotAgentConfig
   identity?: BotAgentIdentity
   /** `<config root>/bots/<id>/routines`: this device's routine files of the bot. */
@@ -193,31 +212,59 @@ export async function assertRealInside(root: string, path: string): Promise<void
 }
 
 /** A regular file that is not a symlink and stays inside `root`. */
-async function readDefinitionFile(root: string, path: string, label: string): Promise<string> {
-  const info = await lstat(path)
-  if (!info.isFile()) throw new Error(`${label} is a symlink or not a regular file`)
+export async function readDefinitionFile(root: string, path: string, label: string): Promise<string> {
   await assertRealInside(root, path)
-  return readFile(path, 'utf-8')
+  const text = await readRegularText(path, { singleLink: true })
+  if (text === null) throw new Error(`${label} is missing`)
+  return text
 }
 
-/** Read one `tools` map into the sorted list of enabled tool names. */
-export function validateTools(value: unknown): AgentToolName[] {
-  if (value === undefined) return []
+function normalizeTools(value: unknown): Record<BotPermission, boolean | Record<string, unknown>> {
+  const tools: Record<BotPermission, boolean | Record<string, unknown>> = { agent: false, message: true }
+  if (value === undefined) return tools
   if (!isPlainObject(value)) throw new Error('tools must be an object')
-  const enabled: AgentToolName[] = []
   for (const [key, setting] of Object.entries(value)) {
-    if (!(AGENT_TOOL_NAMES as readonly string[]).includes(key)) throw new Error(`unknown tool: ${key}`)
-    // Absent or false means off; true or an options object means on.
-    if (setting === false) continue
-    if (setting !== true && !isPlainObject(setting)) {
+    if (RETIRED_PERMISSIONS.has(key)) continue
+    if (key === 'session' && Object.hasOwn(value, 'agent')) continue
+    const name = key === 'session' ? 'agent' : BOT_PERMISSIONS.find(name => name === key)
+    if (name === undefined) throw new Error(`unknown tool: ${key}`)
+    if (typeof setting !== 'boolean' && !isPlainObject(setting)) {
+      // Older project bots ignored this setting without validating its value.
+      if (key === 'session') continue
       throw new Error(`tool ${key} must be true, false or an options object`)
     }
-    enabled.push(key as AgentToolName)
+    tools[name] = setting
   }
-  return enabled.sort()
+  return tools
 }
 
-/** Validate one `bot.json` body. Unknown keys, including the old fields, fail. */
+/** Read one `tools` map into the list of enabled permissions. */
+export function validateTools(value: unknown): BotPermission[] {
+  const tools = normalizeTools(value)
+  return BOT_PERMISSIONS.filter(name => tools[name] !== false)
+}
+
+export function resolveBotProjectScope(config: BotAgentConfig, projectRoot?: string): BotProjectScope {
+  return config.projects ?? (projectRoot === undefined ? '*' : [projectRoot])
+}
+
+/** Resolve the grants that exist; a default root scope is itself a registered channel root, an explicit array is verified. */
+export function botProjects(scope: BotProjectScope, registered: ReadonlySet<string>, verify: boolean): BotProjects {
+  if (scope === '*') return '*'
+  return new Set(scope.filter(id => !verify || registered.has(id)))
+}
+
+function validateProjectScope(value: unknown): BotProjectScope | undefined {
+  if (value === undefined) return undefined
+  if (value === '*') return '*'
+  if (!Array.isArray(value) || value.some(project => typeof project !== 'string' ||
+    !project.split('/').every(segment => segment !== '.' && segment !== '..' && /^[A-Za-z0-9._-]+$/u.test(segment)))) {
+    throw new Error('projects must be "*" or an array of project IDs')
+  }
+  return [...value]
+}
+
+/** Validate one `bot.json` body. Unknown fields fail validation. */
 export function validateConfig(text: string): BotAgentConfig {
   let parsed: unknown
   try {
@@ -234,10 +281,37 @@ export function validateConfig(text: string): BotAgentConfig {
   if (primary !== undefined && typeof primary !== 'boolean') throw new Error('primary must be a boolean')
   const enabled = parsed.enabled
   if (enabled !== undefined && typeof enabled !== 'boolean') throw new Error('enabled must be a boolean')
+  const projects = validateProjectScope(parsed.projects)
   return {
     primary: primary ?? false,
     enabled: enabled ?? true,
     tools: validateTools(parsed.tools),
+    ...(projects === undefined ? {} : { projects }),
+    ...(parsed.triggers === undefined ? {} : { triggers: parseTicketTriggers(parsed.triggers) }),
+  }
+}
+
+export async function readBotConfig(entry: BotAgentEntry): Promise<BotAgentConfig> {
+  if (!await botDirectoryExists(entry.directory)) throw new Error('Bot unavailable.')
+  return validateConfig(await readDefinitionFile(entry.directory, entry.configPath, 'bot.json'))
+}
+
+/** Normalize legacy grants on save while preserving other fields and tool options. */
+export async function writeBotPermission(entry: BotAgentEntry, update: AgentPermissionUpdateParams): Promise<void> {
+  const { directory, configPath } = entry
+  const current = await readDefinitionFile(directory, configPath, 'bot.json')
+  validateConfig(current)
+  const raw = JSON.parse(current)
+  const tools = normalizeTools(raw.tools)
+  if ('projects' in update) raw.projects = validateProjectScope(update.projects)
+  else if (!update.enabled || !tools[update.permission]) tools[update.permission] = update.enabled
+  const text = `${JSON.stringify({ ...raw, tools }, null, 2)}\n`
+  const temporary = `${configPath}.${randomUUID()}.tmp`
+  try {
+    await writeFile(temporary, text, { encoding: 'utf-8', flag: 'wx', mode: 0o600 })
+    await rename(temporary, configPath)
+  } finally {
+    await rm(temporary, { force: true })
   }
 }
 
@@ -249,35 +323,35 @@ function graphemeCount(value: string): number {
   return count
 }
 
-/** Validate one `identity.md`: required name, optional icon/description, body role. */
+/** Validate one `IDENTITY.md`: required name, optional icon/description, body role. */
 export function parseIdentity(text: string): BotAgentIdentity {
   const match = FRONTMATTER.exec(text)
-  if (match === null) throw new Error('identity.md has no YAML front matter')
+  if (match === null) throw new Error(`${IDENTITY_FILE} has no YAML front matter`)
   let data: unknown
   try {
     data = parseYaml(match[1]!)
   } catch (error) {
-    throw new Error(`identity.md has invalid YAML: ${errorText(error)}`)
+    throw new Error(`${IDENTITY_FILE} has invalid YAML: ${errorText(error)}`)
   }
-  if (!isPlainObject(data)) throw new Error('identity.md front matter must be a mapping')
+  if (!isPlainObject(data)) throw new Error(`${IDENTITY_FILE} front matter must be a mapping`)
   const name = data.name
   if (typeof name !== 'string' || name.trim() === '' || /[\r\n\0]/u.test(name)) {
-    throw new Error('identity.md needs a one-line name')
+    throw new Error(`${IDENTITY_FILE} needs a one-line name`)
   }
   let icon: string | undefined
   if (data.icon !== undefined) {
     if (typeof data.icon !== 'string' || data.icon.trim() === '') {
-      throw new Error('identity.md icon must be a nonempty string')
+      throw new Error(`${IDENTITY_FILE} icon must be a nonempty string`)
     }
     if (graphemeCount(data.icon.trim()) > 2) {
-      throw new Error('identity.md icon must be at most two grapheme clusters')
+      throw new Error(`${IDENTITY_FILE} icon must be at most two grapheme clusters`)
     }
     icon = data.icon.trim()
   }
   let description: string | undefined
   if (data.description !== undefined) {
     if (typeof data.description !== 'string' || data.description.trim() === '' || /[\r\n\0]/u.test(data.description)) {
-      throw new Error('identity.md description must be one nonempty line')
+      throw new Error(`${IDENTITY_FILE} description must be one nonempty line`)
     }
     description = data.description.trim()
   }
@@ -319,13 +393,64 @@ export async function listMemoryFiles(directory: string): Promise<AgentMemoryFil
   return files
 }
 
-/** The names of the memory files, as change-detection material. */
+/**
+ * The change signature of one optional definition file; a missing file has a
+ * stable `missing` value.
+ */
+async function fileSignature(path: string): Promise<string> {
+  try {
+    return signatureText(signatureOf(await lstat(path)))
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return 'missing'
+    throw error
+  }
+}
+
+/**
+ * The names of the memory files, as change-detection material. The index in
+ * `<directory>/MEMORY.md` is included, so a bot whose memory index changed is
+ * reloaded even when no memory file did.
+ */
 async function memorySignature(directory: string): Promise<string> {
   try {
     const files = await listMemoryFiles(directory)
-    return files.map(file => `${file.name}:${file.size}:${file.updatedAt}`).join(',')
+    const index = await fileSignature(join(directory, MEMORY_INDEX_FILE))
+    return [...files.map(file => `${file.name}:${file.size}:${file.updatedAt}`), `index:${index}`].join(',')
   } catch (error) {
     return `error:${errorText(error)}`
+  }
+}
+
+/**
+ * Resolve the identity file of one bot directory: `IDENTITY.md` when it exists,
+ * else the legacy `identity.md`.
+ */
+export async function resolveIdentityFile(directory: string): Promise<string> {
+  for (const name of [IDENTITY_FILE, LEGACY_IDENTITY_FILE]) {
+    const path = join(directory, name)
+    const info = await lstat(path).catch(() => undefined)
+    if (info?.isFile() === true) return name
+  }
+  return IDENTITY_FILE
+}
+
+/**
+ * Write the identity of one bot directory as `IDENTITY.md`. A directory that
+ * still stores the file as `identity.md` is migrated first: a rename is what
+ * changes the stored spelling on a case-insensitive filesystem, and it moves the
+ * file on a case-sensitive one. The content itself is replaced atomically.
+ */
+export async function writeIdentityFile(directory: string, text: string): Promise<void> {
+  const legacy = (await readdir(directory).catch(() => [] as string[]))
+    .find(name => name !== IDENTITY_FILE && name.toLowerCase() === IDENTITY_FILE.toLowerCase())
+  if (legacy !== undefined) await rename(join(directory, legacy), join(directory, IDENTITY_FILE))
+  const path = join(directory, IDENTITY_FILE)
+  const temporary = `${path}.${randomUUID()}.tmp`
+  try {
+    await writeFile(temporary, text, { encoding: 'utf-8', flag: 'wx', mode: 0o600 })
+    await rename(temporary, path)
+  } finally {
+    await rm(temporary, { force: true })
   }
 }
 
@@ -339,7 +464,7 @@ async function readDefinition(
 ): Promise<BotAgentEntry> {
   const directory = join(root, id)
   const configPath = join(directory, 'bot.json')
-  const identityPath = join(directory, 'identity.md')
+  const identityPath = join(directory, IDENTITY_FILE)
   const memoryDir = join(directory, 'memory')
   const base = {
     id,
@@ -351,17 +476,17 @@ async function readDefinition(
     routinesDir: join(deviceRoot, id, 'routines'),
     primary: false,
     warnings: [] as string[],
-    change: { config: 'missing', identity: 'missing', memory: '', routines: 'missing' } satisfies BotAgentChangeSet,
+    change: { config: 'missing', identity: 'missing', agents: 'missing', memory: '', routines: 'missing' } satisfies BotAgentChangeSet,
   }
   try {
-    const info = await lstat(directory)
-    if (!info.isDirectory()) throw new Error('bot directory is a symlink or not a directory')
+    if (!await botDirectoryExists(directory)) throw new Error('Bot directory is missing')
     await assertRealInside(root, directory)
   } catch (error) {
     const entry: BotAgentEntry = {
       ...base,
       configText: '',
       identityText: '',
+      agentsText: '',
       error: errorText(error),
       signature: `missing:${id}`,
     }
@@ -370,10 +495,12 @@ async function readDefinition(
 
   let configSignature = 'missing'
   let identitySignature = 'missing'
+  let agentsSignature = 'missing'
   let config: BotAgentConfig | undefined
   let identity: BotAgentIdentity | undefined
   let configText = ''
   let identityText = ''
+  let agentsText = ''
   const errors: string[] = []
 
   try {
@@ -385,13 +512,40 @@ async function readDefinition(
     errors.push(`bot.json: ${errorText(error)}`)
   }
 
+  // A legacy lowercase file keeps the bot loadable during the migration; a
+  // freshly written definition uses the uppercase name. A definition with
+  // neither file is invalid and must say so, or it would look idle while it
+  // can never run a turn.
+  let identitySeen = false
+  for (const name of [IDENTITY_FILE, LEGACY_IDENTITY_FILE]) {
+    const path = join(directory, name)
+    try {
+      const info = await lstat(path)
+      identitySeen = true
+      if (!info.isFile()) throw new Error(`${name} is a symlink or not a regular file`)
+      identitySignature = signatureText(signatureOf(info))
+      identityText = await readDefinitionFile(directory, path, name)
+      identity = parseIdentity(identityText)
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') continue
+      errors.push(`${name}: ${errorText(error)}`)
+    }
+    break
+  }
+  if (!identitySeen) {
+    errors.push(`${IDENTITY_FILE}: missing (expected ${IDENTITY_FILE}, or legacy ${LEGACY_IDENTITY_FILE})`)
+  }
+
+  // Instructions are optional: an unreadable AGENTS.md never disables the bot.
+  const agentsPath = join(directory, AGENTS_FILE)
   try {
-    const info = await lstat(identityPath)
-    identitySignature = signatureText(signatureOf(info))
-    identityText = await readDefinitionFile(directory, identityPath, 'identity.md')
-    identity = parseIdentity(identityText)
-  } catch (error) {
-    errors.push(`identity.md: ${errorText(error)}`)
+    const info = await lstat(agentsPath)
+    if (info.isFile()) {
+      agentsSignature = signatureText(signatureOf(info))
+      agentsText = await readDefinitionFile(directory, agentsPath, AGENTS_FILE)
+    }
+  } catch {
+    agentsText = ''
   }
 
   // Routines are optional and never disable the bot: an invalid file is a warning.
@@ -401,11 +555,12 @@ async function readDefinition(
   const change: BotAgentChangeSet = {
     config: configSignature,
     identity: identitySignature,
+    agents: agentsSignature,
     memory: await memorySignature(directory),
     routines: routinesSignature,
   }
   const signature = createHash('sha1')
-    .update(`${change.config}|${change.identity}|${change.memory}|${change.routines}`)
+    .update(`${change.config}|${change.identity}|${change.agents}|${change.memory}|${change.routines}`)
     .digest('hex')
   if (previous !== undefined && previous.signature === signature) return previous
 
@@ -415,6 +570,7 @@ async function readDefinition(
     change,
     configText,
     identityText,
+    agentsText,
     ...(config === undefined ? {} : { config }),
     ...(identity === undefined ? {} : { identity }),
     ...(read === undefined ? {} : { routines: read.routines }),
@@ -460,6 +616,8 @@ async function scanRoot(
 export async function loadBotAgents(
   roots: BotAgentRoots,
   previous: readonly BotAgentEntry[] = [],
+  isVisible: (entry: BotAgentEntry) => boolean = () => true,
+  isPrivateBot: (id: string) => boolean = () => true,
 ): Promise<BotAgentScan> {
   const warnings: string[] = []
   const workspace = await scanRoot(roots.workspace, 'workspace', warnings)
@@ -476,7 +634,7 @@ export async function loadBotAgents(
   for (const item of device) {
     // A device directory without bot.json is not a bot: it carries a workspace
     // bot's routines on this device, or belongs to something else in the root.
-    if (!(await exists(join(item.directory, 'bot.json')))) continue
+    if (!isPrivateBot(item.id) || !(await exists(join(item.directory, 'bot.json')))) continue
     const entry = await readDefinition(roots.device, item.id, 'device', cached.get(`device\n${item.id}`), roots.device)
     if (workspaceIds.has(item.id)) {
       warnings.push(`bot "${item.id}" exists in both roots; the workspace bot is used and the device bot is disabled`)
@@ -496,18 +654,18 @@ export async function loadBotAgents(
   // The effective primary is the first valid claimant by id, never a survivor
   // of a removed primary. Warnings are recomputed on every poll, so a cached
   // entry cannot accumulate duplicate notes.
-  const ordered = [...loaded].sort((left, right) => left.id.localeCompare(right.id))
-  const claimants = ordered.filter(entry =>
-    entry.config?.primary === true && entry.identity !== undefined && entry.error === undefined)
+  const visible = loaded.filter(isVisible).sort((left, right) => left.id.localeCompare(right.id))
+  const claimants = visible.filter(entry =>
+    isPrivateBot(entry.id) && entry.config?.primary === true && entry.identity !== undefined && entry.error === undefined)
   const winner = claimants[0]
-  for (const entry of loaded) {
+  for (const entry of visible) {
     entry.primary = winner !== undefined && entry === winner
     entry.warnings = entry.warnings.filter(warning => !warning.startsWith('primary ignored:'))
-    if (entry.config?.primary === true && entry.primary === false && entry.error === undefined) {
+    if (isPrivateBot(entry.id) && entry.config?.primary === true && entry.primary === false && entry.error === undefined) {
       entry.warnings.push(`primary ignored: bot "${winner!.id}" is the effective primary`)
     }
   }
-  return { bots: loaded.sort((left, right) => left.id.localeCompare(right.id)), warnings }
+  return { bots: visible, warnings }
 }
 
 /**
@@ -515,14 +673,14 @@ export async function loadBotAgents(
  * counts, including an invalid definition; nothing is read or overwritten.
  */
 export async function assertBotIdAvailable(roots: BotAgentRoots, id: string): Promise<void> {
-  if (!ID_PATTERN.test(id)) throw new Error('id must match ^[a-z0-9][a-z0-9-]{0,31}$')
+  if (!ID_PATTERN.test(id)) throw new Error(`id must match ${BOT_ID_PATTERN}`)
   for (const root of [roots.workspace, roots.device]) {
     const path = join(root, id)
     const existing = await lstat(path).catch((error: NodeJS.ErrnoException) => {
       if (error.code === 'ENOENT') return undefined
       throw error
     })
-    if (existing !== undefined) throw new Error(`bot "${id}" already exists`)
+    if (existing !== undefined) throw Object.assign(new Error(`bot "${id}" already exists`), { code: 'EEXIST' })
   }
 }
 
@@ -534,6 +692,8 @@ export async function assertBotIdAvailable(roots: BotAgentRoots, id: string): Pr
 export async function createBotDirectory(
   directory: string,
   identity: BotAgentIdentity,
+  primary = true,
+  tools: Partial<Record<BotPermission, boolean>> = {},
 ): Promise<void> {
   const identityText = formatIdentity(identity)
   // Validate exactly what will be written, before the first file exists.
@@ -545,12 +705,12 @@ export async function createBotDirectory(
     await writeFile(
       join(directory, 'bot.json'),
       `${JSON.stringify({
-        primary: true,
-        tools: { session: true, todo: true, memory: true, workspace: true },
+        primary,
+        tools,
       }, null, 2)}\n`,
       { encoding: 'utf-8', flag: 'wx', mode: 0o600 },
     )
-    await writeFile(join(directory, 'identity.md'), identityText, {
+    await writeFile(join(directory, IDENTITY_FILE), identityText, {
       encoding: 'utf-8',
       flag: 'wx',
       mode: 0o600,

@@ -102,13 +102,13 @@ export const anthropicOpus55 = freeze({
   last_id: 'claude-opus-5-5',
 })
 
-/** Wrenyard gateway /models row for HY4 using the published metadata fields. */
-export const gatewayHy4 = freeze({
+/** Wrenyard gateway /models row using the published metadata fields. */
+export const gatewayModelV4 = freeze({
   object: 'list',
   data: [{
-    id: 'tencent/hy4',
+    id: 'acme/model-v4',
     object: 'model',
-    display_name: 'HY4',
+    display_name: 'Model V4',
     context_window: 1_048_576,
     max_tokens: 65_536,
     reasoning_levels: ['none', 'high'],

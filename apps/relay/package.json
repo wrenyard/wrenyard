@@ -1,0 +1,28 @@
+{
+  "name": "@wrenyard/relay",
+  "version": "0.0.0",
+  "description": "Wrenyard — self-hosted relay that forwards browser requests to devices over their outbound tunnels",
+  "private": true,
+  "license": "MIT",
+  "type": "module",
+  "exports": {
+    "./server": "./lib/server.mts"
+  },
+  "scripts": {
+    "build": "node tools/build.mjs",
+    "test": "vitest run --root ../.. apps/relay/tests"
+  },
+  "engines": {
+    "node": ">=24.19.0"
+  },
+  "dependencies": {
+    "@wrenyard/mesh": "workspace:*",
+    "@wrenyard/protocol": "workspace:*"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "@types/ws": "^8.18.2",
+    "esbuild": "^0.25.0",
+    "ws": "8.23.1"
+  }
+}

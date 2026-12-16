@@ -1,3 +1,4 @@
+import { StringDecoder } from 'node:string_decoder'
 import {
   NdjsonFrameError,
   type FrameDecoder,
@@ -24,6 +25,10 @@ export function decodeFrame(line: string): unknown {
 export function createFrameDecoder(options: FrameDecoderOptions = {}): FrameDecoder {
   let buffer = ''
   const encoding = options.encoding ?? DEFAULT_ENCODING
+  // Bytes arrive in chunks of arbitrary size, so the bytes of one multibyte
+  // character can span two chunks. The decoder holds an incomplete character
+  // back for the next chunk instead of turning its bytes into U+FFFD.
+  let decoder = new StringDecoder(encoding)
 
   function emitLine(line: string, messages: unknown[]): void {
     if (!line.trim()) return
@@ -52,7 +57,7 @@ export function createFrameDecoder(options: FrameDecoderOptions = {}): FrameDeco
     },
 
     write(chunk: NdjsonChunk): unknown[] {
-      const text = typeof chunk === 'string' ? chunk : chunk.toString(encoding)
+      const text = typeof chunk === 'string' ? chunk : decoder.write(chunk)
       buffer += text
 
       const messages: unknown[] = []
@@ -69,6 +74,7 @@ export function createFrameDecoder(options: FrameDecoderOptions = {}): FrameDeco
 
     reset(): void {
       buffer = ''
+      decoder = new StringDecoder(encoding)
     },
   }
 }

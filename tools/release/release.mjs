@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // `pnpm release <x.y.z>`: bump the two version manifests, package this
-// platform's Desktop installer through pack.mjs, and commit the version bump
-// only after packaging (including the assembled-app smoke) succeeds.
+// platform's daemon suite through pack.mjs, and commit the version bump
+// after the packaged daemon smoke succeeds.
 //
 // It never tags, pushes, installs or controls a daemon. A failed pack restores
 // both manifests so no partial version commit can exist. Re-running with the
@@ -13,14 +13,13 @@ import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 
 import { packageVersion, REPO_ROOT, requirePlainVersion } from './release-context.mjs';
-import { compareVersions } from './update-feed.mjs';
 
 const RELEASE_DIR = path.dirname(fileURLToPath(import.meta.url));
-// The root manifest is the single version source; Desktop carries the one
+// The root manifest is the single version source; the Web App carries the one
 // additional public copy. Every other workspace package stays at 0.0.0.
 const VERSION_MANIFESTS = [
   path.join(REPO_ROOT, 'package.json'),
-  path.join(REPO_ROOT, 'apps', 'desktop', 'package.json'),
+  path.join(REPO_ROOT, 'apps', 'web', 'package.json'),
 ];
 
 function git(args, options = {}) {
@@ -50,8 +49,7 @@ function writeManifestVersion(file, version) {
   fs.writeFileSync(file, `${JSON.stringify(manifest, null, 2)}\n`);
 }
 
-// Root and Desktop are the two public version copies; a repack must not build a
-// suite that reports one version while Desktop carries another.
+// Keep the root and Web App manifests at the same version.
 function assertVersionConsistency(version) {
   for (const file of VERSION_MANIFESTS) {
     const actual = JSON.parse(fs.readFileSync(file, 'utf8')).version;
@@ -62,7 +60,7 @@ function assertVersionConsistency(version) {
 }
 
 function pack() {
-  const result = spawnSync(process.execPath, [path.join(RELEASE_DIR, 'pack.mjs')], {
+  const result = spawnSync(process.execPath, [path.join(RELEASE_DIR, 'pack.mjs'), 'daemon'], {
     cwd: REPO_ROOT,
     stdio: 'inherit',
   });
@@ -83,7 +81,7 @@ function main(argv) {
   // Plain x.y.z only: a prerelease (e.g. 1.0.0-dev.57) is rejected here.
   const requested = requirePlainVersion(positionals[0]);
   const current = packageVersion();
-  if (compareVersions(requested, current) < 0) {
+  if (requested.localeCompare(current, 'en', { numeric: true }) < 0) {
     throw new Error(`refusing to release ${requested}: it is older than the current version ${current}`);
   }
   assertCleanTree();

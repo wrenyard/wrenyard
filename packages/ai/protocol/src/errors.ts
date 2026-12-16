@@ -373,7 +373,7 @@ const CONTEXT_OVERFLOW_PATTERNS: readonly RegExp[] = [
 
 /**
  * True when a failure is an upstream context-window overflow. `calls.ts` uses
- * this to prefix the `call` event error with `context_overflow:` so Desktop can
+ * this to prefix the `call` event error with `context_overflow:` so the Web App can
  * classify the failed turn without parsing provider wording.
  */
 export function isContextOverflowError(error: unknown): boolean {

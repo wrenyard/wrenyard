@@ -5,7 +5,12 @@
   "license": "MIT",
   "type": "module",
   "exports": {
-    ".": "./src/index.ts"
+    ".": "./src/index.ts",
+    "./evidence": "./src/evidence.ts",
+    "./image": "./src/image.ts"
+  },
+  "dependencies": {
+    "@wrenyard/execution": "workspace:*"
   },
   "devDependencies": {
     "@types/node": "^22.0.0",

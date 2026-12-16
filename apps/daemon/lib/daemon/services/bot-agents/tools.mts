@@ -2,181 +2,89 @@
  * Bot agent tools.
  *
  * The specs the model is offered and the executor behind them. Every tool is a
- * thin adapter over a daemon service the bot may not touch directly: the
- * workspace session service, the workspace todo service, and the kernel itself
- * for a message to another bot. The executor never throws — a bad argument
+ * thin adapter over daemon services or the kernel. A bad argument
  * payload, an unknown operation or a service failure becomes a `failed` result
  * the model reads and can correct.
  */
 
-import { randomUUID } from 'node:crypto'
-import { lstat, readFile, rename, rm, writeFile } from 'node:fs/promises'
-import { join } from 'node:path'
-import {
-  createWorkspaceMemory,
-  type AuxiliaryRoute,
-  type Session,
-  type WorkspaceMemoryPort,
-} from '@wrenyard/harness'
+import type { WakeSource } from './kernel.mts'
+import { toolPermission } from './tool-loading.mts'
+import { MESSAGE_TOOL, messageTrigger, parseAttachmentPaths, type MessageScope, type MessageTrigger } from './message-trigger.mts'
+import { TICKET_AUTHORING_TEMPLATE } from '@wrenyard/protocol/workspace'
+import { rootProjectOf, type ChannelRecord, type TicketCardPayload } from '@wrenyard/protocol/channel'
+import { MAX_TICKET_ATTACHMENTS_PER_UPLOAD } from '@wrenyard/protocol/common'
+import { methodRegistry, type WrenyardMethod } from '../../../protocol/registry.mts'
+import { TicketBoard } from '../../../core/ticket/store.mts'
+import { discoverProjects } from '../../../core/project/loader.mts'
+import type { TicketView } from '../../../core/ticket/types.mts'
+import type { BotPermission } from '@wrenyard/protocol/agent'
+import type { RpcRouter } from '../../../server/rpc-router.mts'
+import type { ProjectListResult } from '../../../protocol/methods/project.mts'
+import { basename, dirname, join } from 'node:path'
+import { botDirectoryExists } from './bot-files.mts'
+import { createWorkspaceMemory, type WorkspaceMemoryPort } from '../workspace-memory.mts'
+import { parseMarkdownFrontmatter } from '../../../core/workspace/frontmatter.mts'
 import type { ToolSpec } from '@wrenyard/ai/transport'
-import { errorTooltip } from '@wrenyard/harness/session-status'
-import type { TodoStatus, WorkspaceTodoService } from '../workspace-todo-service.mts'
 import {
-  assertRealInside,
   formatIdentity,
   parseIdentity,
-  type AgentToolName,
+  readDefinitionFile,
+  resolveIdentityFile,
+  writeIdentityFile,
   type BotAgentIdentity,
+  type BotProjects,
 } from './config.mts'
-import { newRoutineId, readRoutines, removeRoutine, writeRoutine, type RoutineDefinition } from './routine-files.mts'
-import { resolveSessionModel, type AgentModelRoute } from '../session-model.mts'
-import { killProcessTree } from '@wrenyard/execution'
-import { spawnShellProcess } from '../../../adapters/shell/process.mts'
+import { newRoutineId, readRoutines, removeRoutine, ROUTINE_ID_PATTERN, writeRoutine, type RoutineDefinition } from './routine-files.mts'
 
-export type { AgentModelRoute }
-
-/**
- * The kernel surface the executors call back into. The kernel owns the wake
- * queue, the watches and the other bots, so a tool never reaches them directly.
- */
+/** The kernel surface the executors call back into. */
 export interface AgentToolContext {
   /** The bot that owns the running turn; the sender of a `message` call. */
   botId: string
+  runId?: string
+  signal?: AbortSignal
+  wakeSource?: WakeSource
+  channel?: { channelId: string; threadRootId?: string; messageId?: string }
+  triggerChannelId?: string
+  relayHops?: number
   /** The bot definition directory; identity and memory live inside it. */
   directory: string
   /** This device's routine files of the bot. */
   routinesDir: string
-  /** The workspace root the `workspace` tool operates on. */
+  /** Read the current grants when a tool is called. */
+  currentPermissions(): Promise<readonly BotPermission[]>
   workspaceRoot: string
+  currentProjectScope(): Promise<BotProjects>
   /** Adopt a freshly written identity in the running kernel. */
   refreshIdentity(identity: BotAgentIdentity): void
-  /** Watch one session: its next finished turn after `afterTurn` wakes this bot. */
-  watch(sessionId: string, afterTurn: number, todoIds?: string[]): void
-  /** Wake another bot with a message; throws when the target cannot be woken. */
-  message(to: string, text: string): void
-  /** Drop every watch of one session, so its turns can no longer wake this bot. */
-  removeWatches(sessionId: string): void
-  /** The ranked model routes this bot's work sessions select from, best first. */
-  selectModels(): Promise<readonly AgentModelRoute[]>
-  /** True when a session model's route may be called now. */
-  isModelUsable(provider: string, model: string): boolean
+  startTask(callId: string, task: string, project?: string, node?: string): Promise<{ taskId: string; nodeId: string }>
+  listTasks(): unknown[]
+  cancelTask(taskId: string): Promise<{ cancelled: boolean }>
+  /** Who this turn sends as and what it may address; a refused address reports these targets. */
+  messageScope(): MessageScope | Promise<MessageScope>
+  /** Deliver an addressed message with this turn's sender authority. */
+  message(trigger: MessageTrigger): void | Promise<void>
+  /** Read local files into the conversation for this turn's final reply; only an external conversation offers this. */
+  replyFiles?(paths: string[]): Promise<{ name: string; bytes: number }[]>
+  /** Capture board ticket cards for this turn's final reply; only an inherited external conversation offers this. */
+  replyTickets?(keys: string[]): Promise<TicketCardPayload[]>
 }
 
 /** What one tool call returns: a JSON payload, or the failure text. */
 type ToolOutcome = { status: 'done' | 'failed'; result: string }
 
-/** How many workspace sessions one `list` call reports. */
-const MAX_LISTED_SESSIONS = 30
-
-const SESSION_TOOL: ToolSpec = {
-  name: 'session',
-  description: [
-    'Manage the Wrenyard work sessions of this workspace.',
-    'A session is a full work session: it can read registered projects, dispatch tasks and edit code,',
-    'so state the project and the worktree you want it to work in inside the message text.',
-    'Sessions you create or message are watched: when such a session finishes its next turn you are woken',
-    'with its full turn answer.',
-    'When a session carries one or more workspace todos, pass their ids in todoIds (a single id or an array)',
-    'so the watch records that association and it survives a context rotation of your own conversation.',
-  ].join(' '),
+const AGENT_TOOL: ToolSpec = {
+  name: 'agent',
+  description: 'Delegate code research, local diagnostics or verification to a one-shot background task. After start succeeds, tell the user what you will check and end your reply immediately. The conclusion arrives as a new wake in this conversation.',
   parameters: {
     type: 'object',
     properties: {
-      op: {
-        type: 'string',
-        enum: ['list', 'create', 'send', 'interrupt'],
-        description: 'list the newest sessions, create one, send it a message, or interrupt its running turn.',
-      },
-      sessionId: {
-        type: 'string',
-        description: 'The session to act on; required for send and interrupt, and returned by list and create.',
-      },
-      text: {
-        type: 'string',
-        description: 'Message text: the first message for create, or the next message for send.',
-      },
-      todoIds: {
-        anyOf: [
-          { type: 'string' },
-          { type: 'array', items: { type: 'string' } },
-        ],
-        description: "Optional todo id(s) this session works on, as a single id or an array; recorded on the watch so the association survives a context rotation.",
-      },
+      op: { type: 'string', enum: ['start', 'list', 'cancel'] },
+      task: { type: 'string', description: 'For start, write a self-contained task explaining what to check and what findings to return.' },
+      project: { type: 'string', description: 'Optional registered project whose local checkout to use. Defaults to the workspace.' },
+      node: { type: 'string', description: 'Optional target device name or nodeId. Defaults to this device, or the device holding the project.' },
+      taskId: { type: 'string', description: 'Task to cancel in this conversation.' },
     },
     required: ['op'],
-  },
-}
-
-const TODO_TOOL: ToolSpec = {
-  name: 'todo',
-  description: [
-    'Manage the built-in workspace todos, the same store the `wrenyard todo` command uses.',
-    'A todo carries descriptions, metadata, tags and an append-only comment timeline; descriptions require exact old text when changed.',
-  ].join(' '),
-  parameters: {
-    type: 'object',
-    properties: {
-      op: {
-        type: 'string',
-        enum: ['list', 'show', 'add', 'set_status', 'update', 'comment', 'delete_comment', 'tag', 'untag'],
-        description: 'List, show, create, change status, update descriptions with old text, append/delete own comments, or add/remove tags.',
-      },
-      id: {
-        type: 'string',
-        description: 'Todo id for the operation.',
-      },
-      title: {
-        type: 'string',
-        description: 'Todo title; required for add and can be updated with its exact old text.',
-      },
-      request: {
-        type: 'string',
-        description: 'Request section; set on add or update with its exact old text.',
-      },
-      acceptance: {
-        type: 'string',
-        description: 'Acceptance criteria; set on add or update with its exact old text.',
-      },
-      project: {
-        type: 'string',
-        description: 'Optional registered project the todo belongs to; set on add or update.',
-      },
-      status: {
-        type: 'string',
-        enum: ['open', 'in_progress', 'ready', 'blocked', 'done', 'cancelled'],
-        description: 'New status: open, in_progress, ready, blocked, done or cancelled; required for set_status.',
-      },
-      text: {
-        type: 'string',
-        description: 'Comment text for comment; description updates use title, request, or acceptance.',
-      },
-      commentId: { type: 'string', description: 'Six character comment id for delete_comment.' },
-      tags: { type: 'array', items: { type: 'string' }, description: 'Tags to add.' },
-      tag: { type: 'string', description: 'Exact tag to filter list results or remove with untag.' },
-      depends_on: { type: 'array', items: { type: 'string' }, description: 'Todo dependency ids to set on add or update.' },
-      attachments: { type: 'array', items: { type: 'string' }, description: 'Attachment references to set on add or update.' },
-      old_title: { type: 'string', description: 'Exact current title when title changes.' },
-      old_request: { type: 'string', description: 'Exact current request when request changes.' },
-      old_acceptance: { type: 'string', description: 'Exact current acceptance when acceptance changes.' },
-    },
-    required: ['op'],
-    additionalProperties: false,
-  },
-}
-
-const MESSAGE_TOOL: ToolSpec = {
-  name: 'message',
-  description: [
-    'Send a message to another bot by its id.',
-    'The target bot is woken with the message and both conversations record it.',
-  ].join(' '),
-  parameters: {
-    type: 'object',
-    properties: {
-      to: { type: 'string', description: 'Id of the target bot.' },
-      text: { type: 'string', description: 'The message text the target bot is woken with.' },
-    },
-    required: ['to', 'text'],
   },
 }
 
@@ -184,9 +92,9 @@ const MEMORY_TOOL: ToolSpec = {
   name: 'memory',
   description: [
     'Keep your own long-lived memory and identity.',
-    'memories are Markdown files in your private memory directory; `list` and `read` show them,',
-    '`save` creates one by name, `update` replaces an existing one, `remove` deletes one and drops',
-    'its index line, and `identity` reads or rewrites your name, icon, description and role text.',
+    'memories are Markdown files in your private memory directory, indexed by the MEMORY.md of your bot directory;',
+    '`list` and `read` show them, `save` creates one by name, `update` replaces an existing one,',
+    '`remove` deletes one and drops its index line, and `identity` reads or rewrites your name, icon, description and role text.',
     'An updated or removed memory must carry its exact current body as `previous`;',
     'your switches are not editable here.',
   ].join(' '),
@@ -247,78 +155,134 @@ const ROUTINE_TOOL: ToolSpec = {
       name: { type: 'string', description: 'Short routine name.' },
       text: { type: 'string', description: 'The trigger text the routine wakes you with.' },
       intervalMinutes: { type: 'integer', description: 'Minutes between runs (1 to 10080); required to create.' },
-      on: { type: 'string', enum: ['todo'], description: 'Event integration trigger.' },
-      match: { type: 'array', items: { type: 'string' }, description: 'Todo event rules; required with on.' },
       state: { type: 'string', enum: ['active', 'paused'], description: 'New routines start active.' },
     },
     required: ['op'],
   },
 }
 
-const WORKSPACE_TOOL: ToolSpec = {
-  name: 'workspace',
-  description: [
-    'Version control of the workspace repository itself: status, diff, commit, push and pull,',
-    'run through the workspace vcs auxiliary in this conversation.',
-    'You may commit and push workspace changes you made yourself (your memory, your identity, todos you created or updated).',
-    'Name the exact files you changed and never commit files you did not change; a commit with foreign or mismatched staged files is refused.',
-  ].join(' '),
-  parameters: {
-    type: 'object',
-    properties: {
-      request: {
-        type: 'string',
-        description: 'A natural-language instruction, for example: commit bots/main/memory/foo.md with message "...", then push.',
-      },
-    },
-    required: ['request'],
-  },
-}
+const TOOL_SPECS: readonly ToolSpec[] = [MESSAGE_TOOL, AGENT_TOOL, MEMORY_TOOL, ROUTINE_TOOL]
 
-const BASH_TOOL: ToolSpec = {
-  name: 'bash',
-  description: [
-    'Run one shell command with the workspace root as the working directory.',
-    'The call returns the exit code, stdout and stderr; a nonzero exit code is still a completed run, not a failed call.',
-    'Each output stream keeps only its newest 64 KiB and is flagged when older output was dropped.',
-    'timeoutSeconds bounds the run (default 60, capped at 300); past it the command is terminated together',
-    'with its whole process group and the call fails with a timeout message.',
-  ].join(' '),
-  parameters: {
-    type: 'object',
-    properties: {
-      command: {
-        type: 'string',
-        description: 'The shell command line to run.',
-      },
-      timeoutSeconds: {
-        type: 'number',
-        description: 'Seconds the command may run; default 60, values above 300 are capped at 300.',
-      },
-    },
-    required: ['command'],
-    additionalProperties: false,
-  },
-}
+/** Offered only in an external conversation: the files go out with the Bot's final reply there. */
+export const REPLY_FILES_TOOL = {
+  name: 'reply_files',
+  description: 'Attach local files to your final reply in this conversation. Call it before you answer; images are sent as photos, videos as videos and anything else as files.',
+  parameters: { type: 'object', properties: {
+    paths: { type: 'array', items: { type: 'string', minLength: 1 }, maxItems: MAX_TICKET_ATTACHMENTS_PER_UPLOAD,
+      description: 'Local files in the workspace, this project\'s ticket evidence directory, or the temporary output directory. Relative paths start at the workspace.' },
+  }, required: ['paths'], additionalProperties: false },
+} satisfies ToolSpec
 
-const TOOL_SPECS: Readonly<Record<AgentToolName, ToolSpec>> = {
-  session: SESSION_TOOL,
-  todo: TODO_TOOL,
-  message: MESSAGE_TOOL,
-  memory: MEMORY_TOOL,
-  routine: ROUTINE_TOOL,
-  workspace: WORKSPACE_TOOL,
-  bash: BASH_TOOL,
-}
+/** Offered only in an inherited external conversation: board snapshots go out below its final reply. */
+export const REPLY_TICKETS_TOOL = {
+  name: 'reply_tickets',
+  description: 'Attach one to five ticket cards to your final reply in this conversation. Call it before you answer. Every key must exist on the local board; an unknown key attaches nothing.',
+  parameters: { type: 'object', properties: {
+    keys: { type: 'array', items: { type: 'string', minLength: 1 }, minItems: 1, maxItems: 5,
+      description: 'One to five existing ticket keys, in card order.' },
+  }, required: ['keys'], additionalProperties: false },
+} satisfies ToolSpec
 
-/** The specs of the enabled tools, in the order the config lists them. */
-export function agentToolSpecs(tools: readonly AgentToolName[]): ToolSpec[] {
-  const specs: ToolSpec[] = []
-  for (const name of tools) {
-    const spec = TOOL_SPECS[name]
-    if (spec !== undefined) specs.push(spec)
+const RPC_TOOLS = {
+  ticket_proposal_create: 'ticket.proposal.create',
+  ticket_tree: 'ticket.tree', intent_sync_start: 'ticket.startSync',
+  ticket_create: 'ticket.create', ticket_update: 'ticket.update', ticket_list: 'ticket.list',
+  ticket_show: 'ticket.get', ticket_deliver: 'ticket.deliver', ticket_transition: 'ticket.transition', ticket_reopen: 'ticket.reopen',
+  ticket_comment: 'ticket.comment', ticket_close: 'ticket.close', ticket_link: 'ticket.link', ticket_unlink: 'ticket.unlink', ticket_spec: 'ticket.spec',
+  project_list: 'project.list', project_describe: 'project.describe', project_worktree_list: 'project.worktree.list',
+  workspace_doc_list: 'workspace.doc.list', workspace_doc_read: 'workspace.doc.read', workspace_doc_create: 'workspace.doc.create', workspace_doc_update: 'workspace.doc.update',
+  channel_post_card: 'channel.card.post', evidence_inspect: 'ticket.get',
+  workspace_vcs_status: 'workspace.vcs.status', workspace_vcs_diff: 'workspace.vcs.diff',
+  workspace_vcs_commit: 'workspace.vcs.commit', workspace_vcs_push: 'workspace.vcs.push', workspace_vcs_pull: 'workspace.vcs.pull',
+} satisfies Record<string, WrenyardMethod>
+
+const rpcSpecs = Object.entries(RPC_TOOLS).map(([name, method]) => rpcToolSpec(name, method))
+
+export function rpcToolSpec(name: string, method: WrenyardMethod): ToolSpec {
+  const schema = methodRegistry[method]
+  const params = schema.params as { properties: Record<string, unknown>; required?: string[] }
+  const bound = new Set(['author', 'authorKind', 'authorId', 'actor', 'intentAuthority', 'reporter', 'workspace', 'rootProject', 'external_source', 'entry'])
+  if (method === 'ticket.syncPlanned') bound.add('questions')
+  const description = name === 'ticket_create'
+    ? `Create a ticket. Omit status to start a Task, Bug or Subtask in todo for automatic router pickup, or to start a Story or Epic in backlog. Use blocked to pause execution work. Omit project for an unbound ticket. Supply a registered project name only when it applies.\n\n${TICKET_AUTHORING_TEMPLATE}`
+    : name === 'ticket_proposal_create' ? 'Propose a change to an unlocked Story for the product owner to approve. The decision card shows only a title and one explanation, so the owner must be able to decide from the card without opening the ticket. Write summary as ONE plain Chinese title sentence (6–40 chars) that names the ticket and states what the owner is deciding. Write one complete Chinese explanation in impact, using 1–3 entries (4–60 chars each) that read as one sentence when joined. Include what changes and why, with a short quote in the form 「原：…」→「改：…」. Never paste diffs, Markdown headings, code, file paths or spec test IDs into summary or impact. Put the full rationale in reason.'
+    : name === 'ticket_update' ? 'Update a ticket. Follow the ticket_create template for title and description. A Story may be reparented under an Epic or another Story. Only a human can edit Epic intent. Autonomous changes to an unlocked Story’s intent require ticket_proposal_create.'
+    : name === 'ticket_comment' ? 'Leave a conclusion that needs to stay on the ticket or answer a user comment there. Give the result and any next action in one to three lines.'
+    : name === 'evidence_inspect' ? 'Inspect recorded ticket acceptance artifacts and spec test evidence.'
+    : name === 'intent_sync_start' ? 'Start a persistent planner session in the Story or Epic’s root project channel. Optionally supply user feedback as reason.'
+    : name === 'intent_sync_plan' ? 'Submit a complete plan for one Story. Cite covering ticket keys in summary. Use local ref names or existing ticket keys in blocked_by.'
+    : schema.description ?? name.replaceAll('_', ' ')
+  return { name, description,
+    parameters: { ...params, properties: Object.fromEntries(Object.entries(params.properties ?? {}).filter(([key]) => !bound.has(key))),
+      required: (params.required ?? []).filter(key => !bound.has(key)) },
   }
-  return specs
+}
+
+function ticketMutation(method: WrenyardMethod): boolean {
+  return method.startsWith('ticket.') && !['ticket.get', 'ticket.list', 'ticket.tree'].includes(method)
+}
+
+/** The same permissions gate declaration and execution. */
+export function agentToolSpecs(permissions: readonly BotPermission[]): ToolSpec[] {
+  return [...TOOL_SPECS, ...rpcSpecs].filter(spec => {
+    const permission = toolPermission(spec.name)
+    return permission === undefined || permissions.includes(permission)
+  })
+}
+
+/** A project is in scope when it equals a grant or lies below one; malformed IDs never match. */
+export function projectAllowed(access: BotProjects, project: unknown): boolean {
+  if (access === '*') return true
+  if (typeof project !== 'string' || project === '') return false
+  if (project.split('/').some(segment => segment === '' || segment === '.' || segment === '..')) return false
+  return [...access].some(grant => project === grant || project.startsWith(`${grant}/`))
+}
+
+function checkTicket(access: BotProjects, ticket: TicketView): void {
+  if (!projectAllowed(access, ticket.project)) throw new Error(`Ticket ${ticket.key} does not exist.`)
+}
+
+/**
+ * Hide out-of-scope ticket keys in free text. Only a whole key under a prefix the board uses is a ticket, so UUIDs,
+ * message IDs, paths and hashes that merely look key-shaped pass unchanged.
+ */
+export function ticketKeyRedactor(prefixes: Iterable<string>, visible: (key: string) => boolean): (text: string) => string {
+  const used = [...new Set(prefixes)].filter(prefix => /^[A-Z][A-Z0-9]{1,9}$/.test(prefix))
+  if (used.length === 0) return text => text
+  const token = new RegExp(`\\b(?:${used.join('|')})-[1-9]\\d*\\b`, 'g')
+  return text => text.replace(token, key => visible(key) ? key : '[hidden]')
+}
+
+/** A key may leave the daemon only when it names an existing in-scope ticket; other tickets' keys, existing or not, are hidden alike. */
+function ticketRedactor(board: TicketBoard, projects: ReadonlySet<string>) {
+  const visible = (key: string) => projectAllowed(projects, board.ticketProject(key))
+  return { visible, redact: ticketKeyRedactor(board.ticketPrefixes(), visible) }
+}
+
+/** Resolve links against the board, even when a list query omits the linked ticket. */
+function scopedTicketResult(root: string, projects: ReadonlySet<string>, result: unknown): Promise<ToolOutcome> {
+  return TicketBoard.read(root, board => {
+    const { visible, redact } = ticketRedactor(board, projects)
+    const json = JSON.stringify(result, (field, value) => {
+      if (Array.isArray(value)) {
+        if (['children', 'story_tasks'].includes(field)) return value.filter(child => visible(child.key))
+        if (['blocks', 'blocked_by', 'stories', 'tasks', 'covered'].includes(field)) return value.filter(visible)
+      }
+      if (field === 'plans' && isPlainObject(value)) return Object.fromEntries(Object.entries(value).filter(([key]) => visible(key)))
+      if (typeof value !== 'string') return value
+      if ((field === 'parent' || field === 'base_parent') && !visible(value)) return null
+      if (field === 'story_key' && !visible(value)) return undefined
+      // Link history and planner summaries also contain ticket keys in prose.
+      return redact(value)
+    })
+    return { status: 'done', result: json }
+  })
+}
+
+function unknownProject(method: string, project: unknown): Error {
+  return new Error(method.startsWith('workspace.doc.')
+    ? `Project is not registered: ${String(project)}`
+    : `Project '${String(project)}' is not registered`)
 }
 
 /**
@@ -326,16 +290,17 @@ export function agentToolSpecs(tools: readonly AgentToolName[]): ToolSpec[] {
  * one model tool call onto one `done` payload or one `failed` message and never
  * throws.
  */
-export function createAgentToolRunner(deps: {
-  sessions: Session
-  todos: WorkspaceTodoService
-}): (
-  call: { name: string; arguments: string },
+export function createAgentToolRunner(deps: { rpc: Pick<RpcRouter, 'invoke'> }): (
+  call: { id?: string; name: string; arguments: string },
   ctx: AgentToolContext,
 ) => Promise<ToolOutcome> {
   return async (call, ctx) => {
+    // Set once a scoped Bot calls a ticket tool: every failure it reports then hides keys the way results do.
+    let redactFailure: ((text: string) => Promise<string>) | undefined
     try {
-      const spec = (TOOL_SPECS as Readonly<Record<string, ToolSpec | undefined>>)[call.name]
+      const rpcSpec = rpcSpecs.find(tool => tool.name === call.name)
+      const spec = rpcSpec ?? TOOL_SPECS.find(tool => tool.name === call.name) ??
+        (call.name === REPLY_FILES_TOOL.name ? REPLY_FILES_TOOL : call.name === REPLY_TICKETS_TOOL.name ? REPLY_TICKETS_TOOL : undefined)
       if (spec === undefined) return failed(`unknown tool: ${call.name}`)
       const args = parseArguments(call.arguments)
       // An argument the tool does not declare is refused, never silently
@@ -343,24 +308,126 @@ export function createAgentToolRunner(deps: {
       const declared = (spec.parameters as { properties?: Record<string, unknown> }).properties ?? {}
       const unknown = Object.keys(args).filter(key => !Object.hasOwn(declared, key))
       if (unknown.length > 0) return failed(`unknown argument: ${unknown.join(', ')}`)
+      const permission = toolPermission(call.name)
+      if (permission && !(await ctx.currentPermissions()).includes(permission)) {
+        return failed(`Permission disabled: ${permission}`)
+      }
+      if (rpcSpec) {
+        const method = RPC_TOOLS[call.name as keyof typeof RPC_TOOLS]
+        const mutation = ticketMutation(method)
+        const access = await ctx.currentProjectScope()
+        const allowedProjects = access === '*' ? undefined : access
+        if (allowedProjects && method.startsWith('ticket.')) {
+          redactFailure = async text => TicketBoard.read(ctx.workspaceRoot, board => ticketRedactor(board, allowedProjects).redact(text))
+        }
+        const channel = ctx.channel && mutation
+          ? (await deps.rpc.invoke('channel.get', { channelId: ctx.channel.channelId }) as { channel: ChannelRecord }).channel : undefined
+        let syncProject: string | undefined
+        if (allowedProjects && method.startsWith('workspace.vcs.')) return failed('Workspace version control requires access to all projects.')
+        if (method === 'ticket.create' && allowedProjects && args.project == null) return failed('project is required for a Bot with a project scope.')
+        // A scoped Bot names exactly a registered project: an unregistered ID below a grant would otherwise reach the board, whose error lists every project.
+        const registered = allowedProjects && (method === 'ticket.create' || method.startsWith('workspace.doc.') || method.startsWith('project.') && method !== 'project.list')
+          ? discoverProjects(ctx.workspaceRoot, true) : undefined
+        if (registered && (!projectAllowed(access, args.project) || !registered.has(args.project as string))) throw unknownProject(method, args.project)
+        if (allowedProjects && method.startsWith('workspace.doc.') && typeof args.content === 'string' && !args.id) {
+          // The document service keeps a scalar `projects` as one owner and a sequence as many; a write may not add an owner outside the scope.
+          const declared = parseMarkdownFrontmatter(args.content).data.projects
+          for (const id of Array.isArray(declared) ? declared : typeof declared === 'string' ? [declared] : []) {
+            if (typeof id !== 'string' || !projectAllowed(access, id)) throw unknownProject(method, id)
+          }
+        }
+        if (mutation || method === 'ticket.list' && allowedProjects) {
+          // Dependency edits update both tickets, including links supplied on creation.
+          const references = [args.key, args.parent, args.blocks, args.blocked_by].flat()
+          for (const key of new Set(references)) {
+            if (typeof key !== 'string') continue
+            const ticket = await deps.rpc.invoke('ticket.get', { key }) as TicketView
+            checkTicket(access, ticket)
+            if (method === 'ticket.startSync') syncProject = rootProjectOf(ticket.project)
+            if (mutation && ticket.meta?.escalation && (!channel || channel.ownerBotId !== ctx.botId || channel.rootProject !== rootProjectOf(ticket.project))) return failed('Only the root project channel owner can handle this escalation.')
+          }
+        }
+        if (method === 'ticket.create') {
+          args.reporter = `bot:${ctx.botId}`
+          if (ctx.channel && args.sourceChannelId === undefined) {
+            args.sourceChannelId = ctx.channel.channelId
+            args.sourceThreadId ??= ctx.channel.threadRootId ?? ctx.channel.messageId
+          }
+        }
+        const { params } = methodRegistry[method]
+        if (typeof params === 'object' && Object.hasOwn(params.properties ?? {}, 'actor')) args.actor = `bot:${ctx.botId}`
+        if (typeof params === 'object' && Object.hasOwn(params.properties ?? {}, 'intentAuthority')) args.intentAuthority = ctx.wakeSource === 'user' ? 'conversation' : 'autonomous'
+        if (method === 'ticket.comment') args.author = `bot:${ctx.botId}`
+        if (method === 'channel.card.post') {
+          const card = args.card as { kind?: string; ticketKey?: unknown; project?: unknown } | undefined
+          if (allowedProjects && typeof card?.ticketKey === 'string') {
+            const ticket = await deps.rpc.invoke('ticket.get', { key: card.ticketKey }) as TicketView
+            checkTicket(access, ticket)
+            if (card.kind === 'ticket' && card.project !== ticket.project) return failed('The card project does not match its ticket.')
+          }
+          const target = await deps.rpc.invoke('channel.get', { channelId: args.channelId }) as { channel: ChannelRecord }
+          if (!projectAllowed(access, target.channel.rootProject)) return failed(`No channel ${String(args.channelId)}`)
+          const decision = card?.kind === 'decision'
+          if (decision && ctx.channel?.channelId !== args.channelId) return failed('Post decisions from the owning channel.')
+          if (ctx.triggerChannelId) {
+            if (args.channelId !== ctx.triggerChannelId) return failed('Post the trigger response to its configured channel.')
+            if (target.channel.ownerBotId !== ctx.botId) return failed('The channel owner has changed.')
+          }
+          args.authorKind = 'bot'
+          args.authorId = ctx.botId
+          const sourceThreadRootId = ctx.channel && args.channelId === ctx.channel.channelId ? ctx.channel.threadRootId : undefined
+          // Omitting threadRootId sends a decision to the main feed, even in a thread turn.
+          if (!decision && sourceThreadRootId) args.threadRootId ??= sourceThreadRootId
+          return done(await deps.rpc.invoke(method, args, { relayHops: (ctx.relayHops ?? 0) + 1, actor: `bot:${ctx.botId}`, sourceThreadRootId }))
+        }
+        const invokeContext = { relayHops: (ctx.relayHops ?? 0) + 1, wakeSource: ctx.wakeSource,
+          actor: `bot:${ctx.botId}`, signal: ctx.signal, syncProject,
+          allowedProjects: allowedProjects && ((project: string) => projectAllowed(allowedProjects, project)) }
+        const result = await deps.rpc.invoke(method, args, invokeContext)
+        let output = result
+        if (method === 'ticket.get') {
+          const ticket = result as TicketView
+          checkTicket(access, ticket)
+          if (call.name === 'evidence_inspect') output = { key: ticket.key, artifacts: ticket.meta?.acceptance_evidence ?? [], spec_tests: ticket.spec_tests }
+        }
+        if (allowedProjects && method === 'project.list') return done((result as ProjectListResult).filter(project => projectAllowed(access, project.name)))
+        if (allowedProjects && method.startsWith('ticket.')) {
+          if (method === 'ticket.list') output = (result as TicketView[]).filter(ticket => projectAllowed(access, ticket.project))
+          return await scopedTicketResult(ctx.workspaceRoot, allowedProjects, output)
+        }
+        return done(output)
+      }
       switch (call.name) {
-        case 'session':
-          return await runSessionTool(args, deps, ctx)
-        case 'todo':
-          return await runTodoTool(args, deps, ctx)
-        case 'message':
-          return runMessageTool(args, ctx)
+        case 'agent':
+          return await runAgentTool(args, call.id, ctx)
+        case 'message': {
+          const trigger = messageTrigger(args, await ctx.messageScope(), { runId: ctx.runId, callId: call.id })
+          await ctx.message(trigger)
+          return done({ id: trigger.id })
+        }
+        case 'reply_files': {
+          const paths = parseAttachmentPaths(args.paths)
+          if (!ctx.replyFiles) return failed('reply_files is available only in an external conversation.')
+          if (!paths.length) return failed('Supply at least one local attachment path.')
+          return done({ attachments: await ctx.replyFiles(paths) })
+        }
+        case 'reply_tickets': {
+          if (!ctx.replyTickets) return failed('reply_tickets is available only in an inherited external conversation.')
+          if (!Array.isArray(args.keys) || args.keys.length < 1 || args.keys.length > 5 ||
+              args.keys.some(key => typeof key !== 'string' || !key.trim())) {
+            return failed('Supply one to five existing ticket keys.')
+          }
+          return done({ cards: await ctx.replyTickets(args.keys as string[]) })
+        }
         case 'memory':
           return await runMemoryTool(args, ctx)
         case 'routine':
           return await runRoutineTool(args, ctx)
-        case 'bash':
-          return await runBashTool(args, ctx)
         default:
           return failed(`unknown tool: ${call.name}`)
       }
     } catch (error) {
-      return failed(errorText(error))
+      return failed(redactFailure ? await redactFailure(errorText(error)) : errorText(error))
     }
   }
 }
@@ -408,264 +475,26 @@ function optionalString(args: Record<string, unknown>, key: string): string | un
   return value
 }
 
-function optionalTodoText(args: Record<string, unknown>, key: string): string | undefined {
-  const value = args[key]
-  if (value === undefined) return undefined
-  if (typeof value !== 'string') throw new Error(`${key} must be a string`)
-  return value
-}
-
-function optionalTodoStringArray(args: Record<string, unknown>, key: string): string[] | undefined {
-  const value = args[key]
-  if (value === undefined) return undefined
-  if (!Array.isArray(value) || value.some(item => typeof item !== 'string')) {
-    throw new Error(`${key} must be an array of strings`)
-  }
-  return value
-}
-
-/**
- * Optional todo id association for a watched session: a single id string or an
- * array of id strings. Empty and non-string entries are dropped; when nothing
- * usable remains the association is left undefined so an existing one is kept.
- */
-function optionalTodoIds(args: Record<string, unknown>, key: string): string[] | undefined {
-  const value = args[key]
-  if (value === undefined || value === null) return undefined
-  const entries = typeof value === 'string' ? [value] : Array.isArray(value) ? value : undefined
-  if (entries === undefined) throw new Error(`${key} must be a todo id or an array of todo ids`)
-  const ids = entries.filter((entry): entry is string => typeof entry === 'string' && entry.trim() !== '')
-  return ids.length > 0 ? ids : undefined
-}
-
-// ─── session tool ──────────────────────────────────────────────────────────
-
-interface SessionListRow {
-  sessionId: string
-  title: string
-  running: boolean
-  lastTurn: string | null
-  errorKind?: string
-  errorMessage?: string
-  retryAt?: string
-  failureDescription?: string
-  updatedAt: string
-}
-
-async function runSessionTool(
-  args: Record<string, unknown>,
-  deps: { sessions: Session },
-  ctx: AgentToolContext,
-): Promise<ToolOutcome> {
+async function runAgentTool(args: Record<string, unknown>, callId: string | undefined, ctx: AgentToolContext): Promise<ToolOutcome> {
   switch (args.op) {
-    case 'list':
-      return done(listSessions(deps.sessions))
-    case 'create': {
-      const text = optionalString(args, 'text')
-      const { sessionId } = await deps.sessions.createSession()
-      if (text === undefined) return done({ sessionId })
-      try {
-        const model = await resolveSessionModel(deps.sessions, sessionId, ctx)
-        const { turn } = await deps.sessions.send(sessionId, { text, model, sender: { botId: ctx.botId } })
-        ctx.watch(sessionId, turn - 1, optionalTodoIds(args, 'todoIds'))
-        return done({ sessionId, turn })
-      } catch (error) {
-        // A create whose first message fails must leave no empty orphan session
-        // behind: delete the session just created and report the original
-        // failure. A failed delete is ignored and never replaces that error.
-        await deps.sessions.deleteSession(sessionId).catch(() => {})
-        return failed(errorText(error))
-      }
-    }
-    case 'send': {
-      const sessionId = requireString(args, 'sessionId', 'send requires sessionId')
-      const text = requireString(args, 'text', 'send requires text')
-      const model = await resolveSessionModel(deps.sessions, sessionId, ctx)
-      const { turn } = await deps.sessions.send(sessionId, { text, model, sender: { botId: ctx.botId } })
-      ctx.watch(sessionId, turn - 1, optionalTodoIds(args, 'todoIds'))
-      return done({ turn })
-    }
-    case 'interrupt': {
-      const sessionId = requireString(args, 'sessionId', 'interrupt requires sessionId')
-      return done(await stopSession(deps.sessions, sessionId, ctx))
-    }
-    default:
-      return failed(`unsupported session op: ${String(args.op)}`)
-  }
-}
-
-/** The newest sessions of the workspace, newest first. */
-function listSessions(sessions: Session): SessionListRow[] {
-  return sessions
-    .listSessions()
-    .map(summary => ({
-      sessionId: summary.sessionId,
-      title: summary.title,
-      running: summary.running === true,
-      lastTurn: summary.lastTurn === undefined ? null : summary.lastTurn.status,
-      ...(summary.lastTurn?.status === 'failed' ? {
-        errorKind: summary.lastTurn.errorKind,
-        errorMessage: summary.lastTurn.errorMessage,
-        retryAt: summary.lastTurn.retryAt,
-        failureDescription: errorTooltip(summary.lastTurn),
-      } : {}),
-      updatedAt: summary.updatedAt,
-    }))
-    .sort((left, right) => right.updatedAt.localeCompare(left.updatedAt))
-    .slice(0, MAX_LISTED_SESSIONS)
-}
-
-/**
- * Interrupt the newest turn that started and never finished. Every watch of the
- * session is dropped first: a stopped session must not wake the bot afterwards,
- * and the interrupted turn therefore never arrives as a `[wake:session]`.
- */
-async function stopSession(
-  sessions: Session,
-  sessionId: string,
-  ctx: AgentToolContext,
-): Promise<{ stopped: boolean }> {
-  ctx.removeWatches(sessionId)
-  const started = new Set<number>()
-  const finished = new Set<number>()
-  for (const event of sessions.readLedger(sessionId)) {
-    if (event.turn === undefined) continue
-    if (event.type === 'turn.started') started.add(event.turn)
-    else if (event.type === 'turn.finished') finished.add(event.turn)
-  }
-  let latest: number | undefined
-  for (const turn of started) {
-    if (finished.has(turn)) continue
-    if (latest === undefined || turn > latest) latest = turn
-  }
-  if (latest === undefined) return { stopped: false }
-  await sessions.interrupt(sessionId, latest)
-  return { stopped: true }
-}
-
-// ─── todo tool ─────────────────────────────────────────────────────────────
-
-async function runTodoTool(
-  args: Record<string, unknown>,
-  deps: { todos: WorkspaceTodoService },
-  ctx: AgentToolContext,
-): Promise<ToolOutcome> {
-  switch (args.op) {
-    case 'list': {
-      if (Object.hasOwn(args, 'author')) return failed('author is not a supported todo argument')
-      const tag = args.tag === '' ? undefined : optionalString(args, 'tag')
-      const todos = await deps.todos.listTodos(tag === undefined ? undefined : { tag })
-      return done(todos.map(todo => ({
-        id: todo.id,
-        title: todo.title,
-        status: todo.status,
-        project: todo.project ?? null,
-        updated: todo.updated,
-        tags: todo.tags,
-      })))
-    }
-    case 'show': {
-      if (Object.hasOwn(args, 'author')) return failed('author is not a supported todo argument')
-      const id = requireString(args, 'id', 'show requires id')
-      const todo = await deps.todos.getTodo(id)
-      return done({
-        id: todo.id,
-        title: todo.title,
-        status: todo.status,
-        project: todo.project ?? null,
-        request: todo.request,
-        acceptance: todo.acceptance,
-        tags: todo.tags,
-        comments: todo.comments,
-        updated: todo.updated,
-      })
-    }
-    case 'add': {
-      if (Object.hasOwn(args, 'author')) return failed('author is not a supported todo argument')
-      const title = requireString(args, 'title', 'add requires title')
-      const request = optionalString(args, 'request')
-      const acceptance = optionalString(args, 'acceptance')
+    case 'start': {
+      if (!callId) return failed('Missing background task call ID.')
+      const task = requireString(args, 'task', 'start requires a task description')
+      const access = await ctx.currentProjectScope()
       const project = optionalString(args, 'project')
-      const todo = await deps.todos.createTodo({
-        title,
-        ...(request === undefined ? {} : { request }),
-        ...(acceptance === undefined ? {} : { acceptance }),
-        ...(project === undefined ? {} : { project }),
-      })
-      return done({ id: todo.id, status: todo.status })
-    }
-    case 'set_status': {
-      if (Object.hasOwn(args, 'author')) return failed('author is not a supported todo argument')
-      const id = requireString(args, 'id', 'set_status requires id')
-      const status = requireString(args, 'status', 'set_status requires status')
-      const todo = await deps.todos.updateTodo({ id, status: status as TodoStatus }, ctx.botId)
-      return done({ id: todo.id, status: todo.status })
-    }
-    case 'update': {
-      if (Object.hasOwn(args, 'author')) return failed('author is not a supported todo argument')
-      const id = requireString(args, 'id', 'update requires id')
-      const title = optionalTodoText(args, 'title') || undefined
-      const request = optionalTodoText(args, 'request')
-      const acceptance = optionalTodoText(args, 'acceptance')
-      const oldTitle = optionalTodoText(args, 'old_title')
-      const oldRequest = optionalTodoText(args, 'old_request')
-      const oldAcceptance = optionalTodoText(args, 'old_acceptance')
-      const status = optionalString(args, 'status')
-      const dependsOn = optionalTodoStringArray(args, 'depends_on')
-      const attachments = optionalTodoStringArray(args, 'attachments')
-      const input = {
-        id,
-        ...(title === undefined ? {} : { title, old_title: oldTitle }),
-        ...(request === undefined ? {} : { request, old_request: oldRequest }),
-        ...(acceptance === undefined ? {} : { acceptance, old_acceptance: oldAcceptance }),
-        ...(status === undefined ? {} : { status: status as TodoStatus }),
-        ...(Object.hasOwn(args, 'project') ? { project: optionalTodoText(args, 'project') || undefined } : {}),
-        ...(dependsOn === undefined ? {} : { depends_on: dependsOn }),
-        ...(attachments === undefined ? {} : { attachments }),
+      if (access !== '*' && project === undefined) return failed('project is required for a Bot with a project scope.')
+      if (project !== undefined && (!projectAllowed(access, project) || access !== '*' && !discoverProjects(ctx.workspaceRoot, true).has(project))) {
+        throw unknownProject('project.describe', project)
       }
-      const todo = await deps.todos.updateTodo(input, ctx.botId)
-      return done({ id, status: todo.status })
+      return done(await ctx.startTask(callId, task, project, optionalString(args, 'node')))
     }
-    case 'comment': {
-      if (Object.hasOwn(args, 'author')) return failed('author is not a supported todo argument')
-      const id = requireString(args, 'id', 'comment requires id')
-      const text = requireString(args, 'text', 'comment requires text')
-      return done(await deps.todos.appendTodoComment(id, ctx.botId, text))
-    }
-    case 'delete_comment': {
-      if (Object.hasOwn(args, 'author')) return failed('author is not a supported todo argument')
-      const id = requireString(args, 'id', 'delete_comment requires id')
-      const commentId = requireString(args, 'commentId', 'delete_comment requires commentId')
-      return done(await deps.todos.deleteTodoComment(id, commentId, ctx.botId))
-    }
-    case 'tag': {
-      if (Object.hasOwn(args, 'author')) return failed('author is not a supported todo argument')
-      const id = requireString(args, 'id', 'tag requires id')
-      const tags = Array.isArray(args.tags) ? args.tags.map((tag) => {
-        if (typeof tag !== 'string') throw new Error('tags must contain only strings')
-        return tag
-      }) : [requireString(args, 'tag', 'tag requires tag or tags')]
-      return done(await deps.todos.addTodoTags(id, tags, ctx.botId))
-    }
-    case 'untag': {
-      if (Object.hasOwn(args, 'author')) return failed('author is not a supported todo argument')
-      const id = requireString(args, 'id', 'untag requires id')
-      const tag = requireString(args, 'tag', 'untag requires tag')
-      return done(await deps.todos.removeTodoTag(id, tag, ctx.botId))
-    }
+    case 'list':
+      return done(ctx.listTasks())
+    case 'cancel':
+      return done(await ctx.cancelTask(requireString(args, 'taskId', 'cancel requires taskId')))
     default:
-      return failed(`unsupported todo op: ${String(args.op)}`)
+      return failed(`unsupported agent op: ${String(args.op)}`)
   }
-}
-
-// ─── message tool ──────────────────────────────────────────────────────────
-
-/** Wake another bot. A target the kernel refuses to wake surfaces as a failure. */
-function runMessageTool(args: Record<string, unknown>, ctx: AgentToolContext): ToolOutcome {
-  const to = requireString(args, 'to', 'message requires to')
-  const text = requireString(args, 'text', 'message requires text')
-  ctx.message(to, text)
-  return done({ to })
 }
 
 // ─── memory tool ───────────────────────────────────────────────────────────
@@ -675,18 +504,20 @@ function runMessageTool(args: Record<string, unknown>, ctx: AgentToolContext): T
  * refusal, atomic writes, the exact-previous-body guard and the index; its
  * `memory` directory name is what places the files inside this bot definition.
  * Every name is kebab-case, so it can never traverse or overwrite bot.json or
- * identity.md.
+ * IDENTITY.md.
  */
 function memoryOf(ctx: AgentToolContext): WorkspaceMemoryPort {
   return createWorkspaceMemory(ctx.directory, 'memory')
 }
 
 async function runMemoryTool(args: Record<string, unknown>, ctx: AgentToolContext): Promise<ToolOutcome> {
+  if (basename(ctx.directory) !== ctx.botId || !await botDirectoryExists(ctx.directory)) throw new Error('Bot unavailable.')
   switch (args.op) {
     case 'list':
-      return done(memoryOf(ctx).list())
+      if (args.name !== undefined) throw new Error('list does not accept a name')
+      return done(await memoryOf(ctx).list())
     case 'read':
-      return done(memoryOf(ctx).read(requireString(args, 'name', 'read requires name')))
+      return done(await memoryOf(ctx).read(requireString(args, 'name', 'read requires name')))
     case 'save': {
       const name = requireString(args, 'name', 'save requires name')
       const description = requireString(args, 'description', 'save requires description')
@@ -708,7 +539,7 @@ async function runMemoryTool(args: Record<string, unknown>, ctx: AgentToolContex
       const memory = memoryOf(ctx)
       // An update only rewrites a memory that already exists, and only when its
       // exact current body was supplied, so a blind write cannot drop content.
-      if (!memory.list().some(entry => entry.name === name)) {
+      if (!(await memory.list()).some(entry => entry.name === name)) {
         throw new Error(`memory ${name} does not exist; use save to create it`)
       }
       if (previous === undefined) throw new Error('update requires previous, the exact current body')
@@ -749,7 +580,15 @@ function requireRoutineId(id: string, read: RoutineRead | undefined): RoutineDef
  * routine file; the scheduler picks it up on the next poll.
  */
 async function runRoutineTool(args: Record<string, unknown>, ctx: AgentToolContext): Promise<ToolOutcome> {
+  if (basename(dirname(ctx.routinesDir)) !== ctx.botId || basename(ctx.routinesDir) !== 'routines') throw new Error('Invalid Bot routines directory')
+  if (args.op === 'update' || args.op === 'remove') {
+    if (typeof args.id !== 'string' || !ROUTINE_ID_PATTERN.test(args.id)) throw new Error('routine id must be 8 lowercase hex characters')
+  } else if (args.id !== undefined) {
+    throw new Error('Only update and remove accept a routine id')
+  }
+  if (typeof args.name === 'string') validateDisplayName(args.name)
   const read = await readRoutines(ctx.routinesDir)
+  if (read?.signature === 'invalid') throw new Error(read.errors[0])
   const existing = read?.routines ?? []
   switch (args.op) {
     case 'list':
@@ -779,59 +618,46 @@ async function writeOwnRoutine(
   const name = optionalString(args, 'name')
   const prompt = optionalString(args, 'text')
   const interval = args.intervalMinutes
-  const on = optionalString(args, 'on')
-  const hasOn = Object.prototype.hasOwnProperty.call(args, 'on')
-  const hasMatch = Object.prototype.hasOwnProperty.call(args, 'match')
-  const match = args.match
-  if (hasOn && on === undefined) throw new Error('on must be a string')
-  if (on !== undefined && on !== 'todo') throw new Error('only on: todo is supported')
-  if (match !== undefined && (!Array.isArray(match) || match.some(item => typeof item !== 'string'))) throw new Error('match must be an array of strings')
+  if (Object.hasOwn(args, 'on') || Object.hasOwn(args, 'match')) throw new Error('routines require a time interval')
   if (interval !== undefined && typeof interval !== 'number') throw new Error('intervalMinutes must be an integer')
-  if (interval !== undefined && (hasOn || hasMatch)) throw new Error('on/match and intervalMinutes are mutually exclusive')
   const state = optionalString(args, 'state')
   if (state !== undefined && state !== 'active' && state !== 'paused') throw new Error('state must be active or paused')
   if (id === undefined) {
     if (prompt === undefined) throw new Error('create requires text')
-    if ((interval === undefined) === (on === undefined)) throw new Error('create requires intervalMinutes or on with match')
-    if (on !== undefined && match === undefined) throw new Error('on: todo requires match')
+    if (interval === undefined) throw new Error('create requires intervalMinutes')
     return await writeRoutine(ctx.routinesDir, {
       id: newRoutineId(existing.map(routine => routine.id)),
       ...(name === undefined ? {} : { name }),
-      ...(interval === undefined ? {} : { intervalMinutes: interval }),
-      ...(on === undefined ? {} : { on, match: match as string[] }),
+      intervalMinutes: interval,
       state: state ?? 'active',
       prompt,
     })
   }
   const current = requireRoutineId(id, read)
-  if (hasMatch && !hasOn && current.on !== 'todo') throw new Error('match requires an event routine')
-  if (hasOn && on === 'todo' && !hasMatch && current.on !== 'todo') throw new Error('switching to on: todo requires match')
-  const switchingToInterval = interval !== undefined
-  const switchingToEvent = hasOn && on === 'todo'
   const updated: RoutineDefinition = {
     ...current,
     ...(name === undefined ? {} : { name }),
-    ...(switchingToInterval ? { intervalMinutes: interval as number } : {}),
-    ...(switchingToEvent ? { on } : {}),
-    ...(hasMatch ? { match: match as string[] } : {}),
+    intervalMinutes: interval ?? current.intervalMinutes,
     ...(state === undefined ? {} : { state }),
     ...(prompt === undefined ? {} : { prompt }),
   }
-  if (switchingToInterval) { delete updated.on; delete updated.match }
-  if (switchingToEvent) delete updated.intervalMinutes
   return await writeRoutine(ctx.routinesDir, updated)
 }
 
+function validateDisplayName(name: string): void {
+  if (/[/\\\0]|^[a-z]:|^\.{1,2}$/i.test(name.trim())) throw new Error('A name cannot be a path')
+}
+
 /**
- * Read identity.md, or atomically rewrite only the supplied fields. It writes
- * nothing but identity.md and never touches bot.json.
+ * Read IDENTITY.md, or atomically rewrite only the supplied fields. A bot that
+ * still carries a lowercase `identity.md` is read there and migrated to
+ * `IDENTITY.md` by the write. It writes nothing but the identity file and never
+ * touches bot.json.
  */
 async function runIdentityTool(args: Record<string, unknown>, ctx: AgentToolContext): Promise<ToolOutcome> {
-  const path = join(ctx.directory, 'identity.md')
-  const info = await lstat(path)
-  if (!info.isFile()) throw new Error('identity.md is a symlink or not a regular file')
-  await assertRealInside(ctx.directory, path)
-  const current = parseIdentity(await readFile(path, 'utf-8'))
+  const name = await resolveIdentityFile(ctx.directory)
+  const path = join(ctx.directory, name)
+  const current = parseIdentity(await readDefinitionFile(ctx.directory, path, name))
 
   const hasName = args.name !== undefined
   const hasIcon = args.icon !== undefined
@@ -841,12 +667,13 @@ async function runIdentityTool(args: Record<string, unknown>, ctx: AgentToolCont
     return done(current)
   }
 
-  let name = current.name
+  let identityName = current.name
   if (hasName) {
     if (typeof args.name !== 'string' || args.name.trim() === '' || /[\r\n\0]/u.test(args.name)) {
       throw new Error('identity name must be one nonempty line')
     }
-    name = args.name.trim()
+    validateDisplayName(args.name)
+    identityName = args.name.trim()
   }
   let icon = current.icon
   if (hasIcon) {
@@ -864,7 +691,7 @@ async function runIdentityTool(args: Record<string, unknown>, ctx: AgentToolCont
     ? (typeof args.body === 'string' ? args.body.trim() : '')
     : current.body
   const next: BotAgentIdentity = {
-    name,
+    name: identityName,
     ...(icon === undefined ? {} : { icon }),
     ...(description === undefined ? {} : { description }),
     body,
@@ -873,153 +700,7 @@ async function runIdentityTool(args: Record<string, unknown>, ctx: AgentToolCont
   // Re-parse what is about to be written so the same validation the loader
   // applies also guards the write.
   const validated = parseIdentity(text)
-  const temporary = `${path}.${randomUUID()}.tmp`
-  try {
-    await writeFile(temporary, text, { encoding: 'utf-8', flag: 'wx', mode: 0o600 })
-    await rename(temporary, path)
-  } finally {
-    await rm(temporary, { force: true })
-  }
+  await writeIdentityFile(ctx.directory, text)
   ctx.refreshIdentity(validated)
   return done(validated)
-}
-
-// ─── bash tool ─────────────────────────────────────────────────────────
-
-/** `timeoutSeconds` of a bash call when absent or unusable, and its ceiling. */
-const BASH_TIMEOUT_DEFAULT_SECONDS = 60
-const BASH_TIMEOUT_MAX_SECONDS = 300
-/** How much of each output stream a bash result keeps, as the newest bytes. */
-const BASH_OUTPUT_LIMIT_BYTES = 64 * 1024
-
-/** The exit of one bash run: the shell's code, or the signal that killed it. */
-interface BashExit {
-  exitCode: number | null
-  signal: NodeJS.Signals | null
-}
-
-/**
- * The optional `timeoutSeconds` argument: a positive finite number of seconds,
- * capped at the maximum. A missing, null, non-finite or non-positive value
- * falls back to the default instead of failing the call; a value that is not
- * a number at all is a validation error the model can correct.
- */
-function readBashTimeoutSeconds(value: unknown): number {
-  if (value === undefined || value === null) return BASH_TIMEOUT_DEFAULT_SECONDS
-  if (typeof value !== 'number') throw new Error('timeoutSeconds must be a number')
-  if (!Number.isFinite(value) || value <= 0) return BASH_TIMEOUT_DEFAULT_SECONDS
-  return Math.min(value, BASH_TIMEOUT_MAX_SECONDS)
-}
-
-/**
- * The fixed-size tail of one output stream: the newest bytes are kept, older
- * bytes are dropped, and the finished text records that the stream exceeded
- * the cap. A cut can split a multi-byte rune, so leading orphaned continuation
- * bytes are skipped when decoding.
- */
-function createBoundedTail(maxBytes: number): {
-  push(chunk: Buffer): void
-  finish(): { text: string; truncated: boolean }
-} {
-  let chunks: Buffer[] = []
-  let bytes = 0
-  let truncated = false
-  return {
-    push(chunk: Buffer): void {
-      if (chunk.length === 0) return
-      if (chunk.length >= maxBytes) {
-        chunks = [chunk.subarray(chunk.length - maxBytes)]
-        bytes = maxBytes
-        truncated = true
-        return
-      }
-      chunks.push(chunk)
-      bytes += chunk.length
-      while (bytes > maxBytes) {
-        truncated = true
-        const head = chunks[0]!
-        const excess = bytes - maxBytes
-        if (head.length <= excess) {
-          chunks.shift()
-          bytes -= head.length
-        } else {
-          chunks[0] = head.subarray(excess)
-          bytes -= excess
-        }
-      }
-    },
-    finish(): { text: string; truncated: boolean } {
-      if (bytes === 0) return { text: '', truncated }
-      const buffer = Buffer.concat(chunks)
-      let start = 0
-      const limit = Math.min(4, buffer.length)
-      while (start < limit && (buffer[start]! & 0xc0) === 0x80) start += 1
-      return { text: buffer.subarray(start).toString('utf-8'), truncated }
-    },
-  }
-}
-
-/**
- * Run one shell command with the workspace root as cwd. The child runs through
- * a shell and is awaited without ever blocking the daemon, with both streams
- * drained continuously into bounded tails. On Unix the child is detached, so
- * its pid is also its process-group id and a timeout terminates the command
- * together with every process it started, through the shared process-tree
- * killer, before the timed-out result is returned — the cleanup race cannot
- * leave children behind. A spawn or validation error, like every other tool
- * failure, becomes a `failed` result the model reads.
- */
-async function runBashTool(args: Record<string, unknown>, ctx: AgentToolContext): Promise<ToolOutcome> {
-  const command = requireString(args, 'command', 'bash requires command')
-  const timeoutSeconds = readBashTimeoutSeconds(args.timeoutSeconds)
-  const child = spawnShellProcess(command, [], {
-    cwd: ctx.workspaceRoot,
-    env: process.env,
-    shell: true,
-    detached: process.platform !== 'win32',
-    windowsHide: true,
-  })
-  const stdout = createBoundedTail(BASH_OUTPUT_LIMIT_BYTES)
-  const stderr = createBoundedTail(BASH_OUTPUT_LIMIT_BYTES)
-  child.stdout?.on('data', (chunk: Buffer) => stdout.push(chunk))
-  child.stderr?.on('data', (chunk: Buffer) => stderr.push(chunk))
-  // `close`, not `exit`: the streams must have drained before the result is
-  // built, so no captured output is lost to the race.
-  const exited = new Promise<BashExit>((resolve, reject) => {
-    child.once('error', reject)
-    child.once('close', (exitCode, signal) => resolve({ exitCode, signal }))
-  })
-  // The losing side of the race below must never surface later as an
-  // unhandled rejection once the winner settled the outcome.
-  void exited.catch(() => {})
-  let timer: NodeJS.Timeout | undefined
-  try {
-    const timeoutSignal = new Promise<'timeout'>(resolve => {
-      timer = setTimeout(() => resolve('timeout'), timeoutSeconds * 1000)
-    })
-    const outcome = await Promise.race([
-      exited.then((exit): { exit: BashExit } | 'timeout' => ({ exit })),
-      timeoutSignal,
-    ])
-    if (outcome !== 'timeout') {
-      const out = stdout.finish()
-      const errText = stderr.finish()
-      // A nonzero exit code is the command's own answer, not a failed call.
-      return done({
-        exitCode: outcome.exit.exitCode,
-        ...(outcome.exit.signal === null ? {} : { signal: outcome.exit.signal }),
-        stdout: out.text,
-        stderr: errText.text,
-        ...(out.truncated ? { stdoutTruncated: true } : {}),
-        ...(errText.truncated ? { stderrTruncated: true } : {}),
-      })
-    }
-  } finally {
-    clearTimeout(timer)
-  }
-  // Past the timeout: terminate the command's whole process group and wait
-  // for that cleanup to settle, so no process the command started outlives
-  // the timed-out result the bot reads.
-  await killProcessTree(child.pid ?? 0, child.pid)
-  return failed(`command timed out after ${timeoutSeconds}s and was terminated with its process group`)
 }

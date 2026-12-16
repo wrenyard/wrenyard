@@ -1,18 +1,18 @@
 /**
- * The daemon's only git runner.
- *
- * Every caller shells out to the `git` binary through `execFile` (no shell, no
- * interpolation) and inspects the returned code and stderr instead of catching
- * a thrown error. A non-zero exit is never thrown.
+ * Run Git with captured output and hidden Windows console windows.
+ * A non-zero exit is returned to the caller.
  */
 
 import { execFile, spawnSync, type ExecFileException } from 'node:child_process'
+import { execBatchFile, spawnBatchSync, type BatchExecOptions } from '@wrenyard/execution'
 
 /** Captured result of one `git` invocation. */
 export interface GitRunResult {
   stdout: string
   stderr: string
   code: number
+  /** Why a run without a process exit code failed: its timeout, its output buffer or its cancel signal. */
+  failure?: 'timeout' | 'overflow' | 'aborted'
 }
 
 /**
@@ -23,15 +23,31 @@ export interface GitRunResult {
 export async function runGit(
   cwd: string,
   args: readonly string[],
-  opts?: { maxBuffer?: number; gitBin?: string },
+  opts?: Omit<BatchExecOptions, 'cwd'> & { gitBin?: string; work?: 'git' },
 ): Promise<GitRunResult> {
+  if (opts?.work) {
+    try {
+      const output = await execBatchFile(opts.gitBin ?? 'git', args, { ...opts, cwd, maxBuffer: opts.maxBuffer ?? 64 * 1024 * 1024 }, opts.work)
+      return { ...output, code: 0 }
+    } catch (error) {
+      const { code, stdout, stderr } = error as ExecFileException & Partial<GitRunResult>
+      // The exit code is a number; a timeout, an exceeded buffer and a cancel surface as error codes instead.
+      const reason = (error as { code?: unknown }).code
+      const failure = opts?.signal?.aborted ? 'aborted' : reason === 'ETIMEDOUT' ? 'timeout' : reason === 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER' ? 'overflow' : undefined
+      return { code: typeof code === 'number' ? code : 1, stdout: stdout ?? '', stderr: stderr ?? '', ...(failure && { failure }) }
+    }
+  }
   return new Promise((resolve) => {
-    execFile(
+    const child = execFile(
       opts?.gitBin ?? 'git',
       args,
       {
         cwd,
         encoding: 'utf8',
+        env: opts?.env,
+        timeout: opts?.timeout,
+        killSignal: opts?.killSignal,
+        signal: opts?.signal,
         maxBuffer: opts?.maxBuffer ?? 64 * 1024 * 1024,
         windowsHide: true,
       },
@@ -44,6 +60,10 @@ export async function runGit(
         resolve({ stdout: stdout ?? '', stderr: stderr ?? '', code })
       },
     )
+    if (opts?.input !== undefined) {
+      child.stdin?.on('error', () => { /* The exit status reports a command that closed stdin early. */ })
+      child.stdin?.end(opts.input)
+    }
   })
 }
 
@@ -56,14 +76,18 @@ export async function runGit(
 export function runGitSync(
   cwd: string,
   args: readonly string[],
-  opts?: { maxBuffer?: number; gitBin?: string },
+  opts?: { maxBuffer?: number; gitBin?: string; input?: string; env?: NodeJS.ProcessEnv; work?: 'git' },
 ): GitRunResult {
-  const result = spawnSync(opts?.gitBin ?? 'git', args, {
+  const file = opts?.gitBin ?? 'git'
+  const options = {
     cwd,
-    encoding: 'utf8',
+    input: opts?.input,
+    env: opts?.env,
+    encoding: 'utf8' as const,
     maxBuffer: opts?.maxBuffer ?? 64 * 1024 * 1024,
     windowsHide: true,
-  })
+  }
+  const result = opts?.work ? spawnBatchSync(file, args, options, opts.work) : spawnSync(file, args, options)
   const rawCode = result.status
   const code = typeof rawCode === 'number' ? rawCode : 1
   return {

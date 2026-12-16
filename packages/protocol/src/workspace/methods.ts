@@ -25,33 +25,10 @@ import type {
   WorkspaceVcsStatusResult,
 } from './vcs.ts'
 import type {
-  TodoCreateParams,
-  TodoCreateResult,
-  TodoGetParams,
-  TodoGetResult,
-  TodoListParams,
-  TodoListResult,
-  TodoUpdateParams,
-  TodoUpdateResult,
-  TodoAddTagsInput,
-  TodoRemoveTagInput,
-  TodoAppendCommentInput,
-  TodoDeleteCommentInput,
-  TodoTagResult,
-  TodoCommentResult,
-} from './todo.ts'
-import type {
-  RemoteHostListParams,
-  RemoteHostListResult,
-  RemoteHostMutationResult,
-  RemoteHostRenameParams,
-  RemoteHostSaveParams,
-  WorkspaceInitializeParams,
-  WorkspaceInitializeResult,
-  WorkspaceInspectParams,
-  WorkspaceInspectResult,
   WorkspaceSwitchParams,
   WorkspaceSwitchResult,
+  WorkspaceSyncParams,
+  WorkspaceSyncResult,
 } from './types.ts'
 
 export interface WorkspaceMethods {
@@ -67,17 +44,5 @@ export interface WorkspaceMethods {
   'workspace.vcs.push': RpcMethod<WorkspaceVcsPushParams, WorkspaceVcsPushResult>
   'workspace.vcs.pull': RpcMethod<WorkspaceVcsPullParams, WorkspaceVcsPullResult>
   'workspace.switch': RpcMethod<WorkspaceSwitchParams, WorkspaceSwitchResult>
-  'workspace.inspect': RpcMethod<WorkspaceInspectParams, WorkspaceInspectResult>
-  'workspace.initialize': RpcMethod<WorkspaceInitializeParams, WorkspaceInitializeResult>
-  'todo.list': RpcMethod<TodoListParams, TodoListResult>
-  'todo.get': RpcMethod<TodoGetParams, TodoGetResult>
-  'todo.create': RpcMethod<TodoCreateParams, TodoCreateResult>
-  'todo.update': RpcMethod<TodoUpdateParams, TodoUpdateResult>
-  'todo.tag': RpcMethod<TodoAddTagsInput, TodoTagResult>
-  'todo.untag': RpcMethod<TodoRemoveTagInput, TodoTagResult>
-  'todo.comment': RpcMethod<TodoAppendCommentInput, TodoCommentResult>
-  'todo.uncomment': RpcMethod<TodoDeleteCommentInput, TodoCommentResult>
-  'remote.host.list': RpcMethod<RemoteHostListParams, RemoteHostListResult>
-  'remote.host.save': RpcMethod<RemoteHostSaveParams, RemoteHostMutationResult>
-  'remote.host.rename': RpcMethod<RemoteHostRenameParams, RemoteHostMutationResult>
+  'workspace.sync': RpcMethod<WorkspaceSyncParams, WorkspaceSyncResult>
 }

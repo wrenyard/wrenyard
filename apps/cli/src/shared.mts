@@ -2,26 +2,26 @@
 import { existsSync } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { bundledSuiteRoot, foremanPackageRoot } from '@wrenyard/daemon/layout/suite-root'
-import { connectIpcForemanClient } from '@wrenyard/daemon/control/ipc-client'
+import { bundledSuiteRoot, wrenyardPackageRoot } from '@wrenyard/daemon/layout/suite-root'
+import { connectIpcWrenyardClient } from '@wrenyard/daemon/control/ipc-client'
 import { resolveWrenyardIpcPath } from '@wrenyard/control'
 import { ProtocolError } from '@wrenyard/protocol/common'
 import { protocolVersionMismatchMessage, WRENYARD_PROTOCOL_VERSION } from '@wrenyard/control/transport'
-import { loadForemanServiceConfig, loadForemanConfigData, resolveDefaultForemanConfigPath, resolveForemanConfigPath as configResolveForemanConfigPath, type ForemanServiceConfig } from '@wrenyard/daemon/config'
+import { loadWrenyardServiceConfig, loadWrenyardConfigData, resolveDefaultWrenyardConfigPath, resolveWrenyardConfigPath as configResolveWrenyardConfigPath, type WrenyardServiceConfig } from '@wrenyard/daemon/config'
 
-/** Daemon package root (owns task/execution lifecycle and the product IPC server). */
-export const foremanDir = foremanPackageRoot
+/** Daemon package root (owns ticket scheduling, execution and the product IPC server). */
+export const wrenyardDir = wrenyardPackageRoot
 /** CLI package root, derived from this module's location (src/ one level up). */
 export const cliDir = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 export const suiteDir = bundledSuiteRoot
-export const configPath = resolveDefaultForemanConfigPath()
+export const configPath = resolveDefaultWrenyardConfigPath()
 export const whichCmd = process.platform === 'win32' ? 'where' : 'which'
 
 export type JsonRecord = Record<string, unknown>
 
 export const POWERSHELL_COMMAND_LINE_ENV = 'WRENYARD_POWERSHELL_COMMAND_LINE'
 
-export type IpcForemanClient = Awaited<ReturnType<typeof connectIpcForemanClient>>
+export type IpcWrenyardClient = Awaited<ReturnType<typeof connectIpcWrenyardClient>>
 
 export interface StatusCheck {
   ok: boolean
@@ -32,7 +32,7 @@ export interface StatusCheck {
   payload?: unknown
 }
 
-export interface ForemanStatus {
+export interface WrenyardStatus {
   ok: boolean
   uptimeMs?: number
   config: {
@@ -46,27 +46,28 @@ export interface ForemanStatus {
     startedAt?: string
     mode?: 'source' | 'installed'
   }
+  web?: import('@wrenyard/protocol/daemon').DaemonStatusResult['web']
+  selfUpdate?: import('@wrenyard/protocol/daemon').DaemonStatusResult['selfUpdate']
+  workspaceSync?: import('@wrenyard/protocol/daemon').DaemonStatusResult['workspaceSync']
   ipc: StatusCheck
   // Daemon lifecycle projection. Present only when daemon.status is reachable;
   // omitted on lookup failure so we never fabricate an accepting admission or
   // zero active counts.
   shutting_down?: boolean
   idle?: boolean
-  active_task_count?: number
-  active_workflow_count?: number
   active_execution_count?: number
 }
 
-export function applyServiceCliOverrides(config: ForemanServiceConfig, values: Record<string, unknown>): void {
+export function applyServiceCliOverrides(config: WrenyardServiceConfig, values: Record<string, unknown>): void {
   if (typeof values['work-dir'] === 'string') config.workspaceRoot = resolve(values['work-dir'])
 }
 
 export function loadServiceConfigForCli(configPathValue: unknown, values: Record<string, unknown> = {}): {
-  config: ForemanServiceConfig
+  config: WrenyardServiceConfig
   resolvedConfigPath: string
 } {
   const resolvedConfigPath = resolveConfigPath(configPathValue)
-  const config = loadForemanServiceConfig(resolvedConfigPath)
+  const config = loadWrenyardServiceConfig(resolvedConfigPath)
   applyServiceCliOverrides(config, values)
   return { config, resolvedConfigPath }
 }
@@ -75,7 +76,7 @@ export function resolveWorkDir(): string {
   const workspaceRoot = process.env.WRENYARD_WORKSPACE?.trim()
   if (workspaceRoot) return resolve(workspaceRoot)
 
-  let current = resolve(foremanDir)
+  let current = resolve(wrenyardDir)
   while (true) {
     if (existsSync(join(current, 'gol-project'))) return current
     const parent = dirname(current)
@@ -83,7 +84,7 @@ export function resolveWorkDir(): string {
     current = parent
   }
 
-  return foremanDir
+  return wrenyardDir
 }
 
 export function resolveRepoDir(workDir: string): string {
@@ -93,9 +94,9 @@ export function resolveRepoDir(workDir: string): string {
 }
 
 export async function isIpcReachable(ipcPath: string): Promise<boolean> {
-  let client: IpcForemanClient | undefined
+  let client: IpcWrenyardClient | undefined
   try {
-    client = await connectIpcForemanClient({ path: ipcPath, timeoutMs: 300 })
+    client = await connectIpcWrenyardClient({ path: ipcPath, timeoutMs: 300 })
     await client.health.ping()
     return true
   } catch {
@@ -129,7 +130,7 @@ export interface ServicePayload {
 }
 
 export function resolveConfiguredIpcPath(configPathValue: unknown): string {
-  const config = loadForemanServiceConfig(resolveConfigPath(configPathValue))
+  const config = loadWrenyardServiceConfig(resolveConfigPath(configPathValue))
   return resolveWrenyardIpcPath(process.env, { config })
 }
 
@@ -149,16 +150,16 @@ function isProtocolMismatch(error: unknown): boolean {
   return error instanceof Error && error.message.startsWith(PROTOCOL_MISMATCH_PREFIX)
 }
 
-export async function connectConfiguredForemanClient(configPathValue: unknown): Promise<IpcForemanClient> {
+export async function connectConfiguredWrenyardClient(configPathValue: unknown): Promise<IpcWrenyardClient> {
   const ipcPath = resolveConfiguredIpcPath(configPathValue)
   try {
-    return await connectIpcForemanClient({ path: ipcPath, timeoutMs: 2_000 })
+    return await connectIpcWrenyardClient({ path: ipcPath, timeoutMs: 2_000 })
   } catch (error) {
     // A protocol version mismatch is actionable on its own and must reach the
     // operator verbatim; never replace it with the "daemon not running" hint.
     if (isProtocolMismatch(error)) throw error
     const details = error instanceof Error && error.message ? ` ${error.message}` : ''
-    throw new Error(`Wrenyard daemon IPC is not reachable at ${ipcPath}.${details} Wrenyard daemon 未运行。请打开啾啾工坊，或在终端运行 \`wrenyard daemon run\`。`)
+    throw new Error(`Wrenyard daemon IPC is not reachable at ${ipcPath}.${details} Wrenyard daemon 未运行。请在终端运行 \`wrenyard daemon run\`。`)
   }
 }
 
@@ -178,72 +179,15 @@ export function servicePayload(value: unknown): ServicePayload {
   }
 }
 
-export function taskListRows(value: unknown): JsonRecord[] {
-  const rows = value && typeof value === 'object' && !Array.isArray(value)
-    ? (value as JsonRecord).tasks
-    : value
-  return Array.isArray(rows)
-    ? rows.filter((row): row is JsonRecord => row !== null && typeof row === 'object' && !Array.isArray(row))
-    : []
-}
-
-export function taskRunIdFromPayload(value: unknown): string | null {
-  if (!value || typeof value !== 'object' || Array.isArray(value)) return null
-  const taskRunId = (value as JsonRecord).task_run_id
-  return typeof taskRunId === 'string' && taskRunId.trim() ? taskRunId : null
-}
-
-export function isTaskRunSuccess(value: unknown): boolean {
-  if (!value || typeof value !== 'object' || Array.isArray(value)) return true
-  return (value as JsonRecord).status === 'done'
-}
-
-export function isTaskRunRejectionPayload(value: unknown): boolean {
-  return Boolean(value && typeof value === 'object' && !Array.isArray(value) && typeof (value as JsonRecord).error_type === 'string')
-}
-
 export function sleep(ms: number): Promise<void> {
   return new Promise((resolveSleep) => setTimeout(resolveSleep, ms))
 }
 
-export function parseTaskJsonInput(raw: string): JsonRecord {
-  let value: unknown
-  try {
-    value = JSON.parse(raw) as unknown
-  } catch (error) {
-    throw new Error(`Invalid <json-input>: ${errorMessage(error)}`)
-  }
-  if (value === null || typeof value !== 'object' || Array.isArray(value)) {
-    throw new Error('<json-input> must be a JSON object')
-  }
-  return value as JsonRecord
-}
-
-/** Parse task input without imposing an object shape. The task's own Zod
- * schema is the authority, so builtin tasks may legitimately accept arrays. */
 export function parseJsonInput(raw: string): unknown {
   try {
     return JSON.parse(raw) as unknown
   } catch (error) {
     throw new Error(`Invalid <json-input>: ${errorMessage(error)}`)
-  }
-}
-
-export async function printTaskInputRequiredHint(taskId: string, project: string, configPathValue: unknown): Promise<void> {
-  let client: IpcForemanClient | undefined
-  try {
-    client = await connectConfiguredForemanClient(configPathValue)
-    const task = await client.task.definition.describe({ task_id: taskId, project }) as unknown as JsonRecord
-    console.error('JSON input is required. Example:')
-    console.error(JSON.stringify(task.input_example ?? {}, null, 2))
-    if (task.input_schema !== undefined) {
-      console.error('Schema:')
-      console.error(JSON.stringify(task.input_schema, null, 2))
-    }
-  } catch {
-    return
-  } finally {
-    client?.close()
   }
 }
 
@@ -282,11 +226,11 @@ export function workspaceRootForRuntime(): string {
 
 /** Validate that the config file loads; the daemon owns the config schema. */
 export function loadConfig(configPathValue?: unknown): void {
-  loadForemanConfigData(resolveConfigPath(configPathValue))
+  loadWrenyardConfigData(resolveConfigPath(configPathValue))
 }
 
 export function resolveConfigPath(value: unknown): string {
-  return configResolveForemanConfigPath(value)
+  return configResolveWrenyardConfigPath(value)
 }
 
 export function errorMessage(error: unknown): string {

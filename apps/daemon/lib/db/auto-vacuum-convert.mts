@@ -1,5 +1,4 @@
 import { existsSync } from 'node:fs'
-import { createRequire } from 'node:module'
 import { isAbsolute, resolve } from 'node:path'
 import { Worker } from 'node:worker_threads'
 
@@ -16,22 +15,17 @@ import { Worker } from 'node:worker_threads'
  * should log and continue — a failed conversion must not prevent startup.
  */
 
-const require_ = createRequire(import.meta.url)
-// The worker opens better-sqlite3 through the same resolution chain as this
-// module so the packaged daemon and workspace installs behave identically.
-const BETTER_SQLITE3_PATH = require_.resolve('better-sqlite3')
-
 const WORKER_SOURCE = `
 const { workerData, parentPort } = require('node:worker_threads')
 try {
-  const Database = require(workerData.betterSqlite3Path)
-  const db = new Database(workerData.dbPath)
-  const mode = db.pragma('auto_vacuum', { simple: true })
+  const { DatabaseSync } = require('node:sqlite')
+  const db = new DatabaseSync(workerData.dbPath, { timeout: 5000 })
+  const mode = db.prepare('PRAGMA auto_vacuum').get().auto_vacuum
   if (mode === 0) {
-    db.pragma('auto_vacuum = INCREMENTAL')
-    db.prepare('VACUUM').run()
+    db.exec('PRAGMA auto_vacuum = INCREMENTAL')
+    db.exec('VACUUM')
   }
-  const finalMode = db.pragma('auto_vacuum', { simple: true })
+  const finalMode = db.prepare('PRAGMA auto_vacuum').get().auto_vacuum
   db.close()
   parentPort.postMessage({ ok: true, converted: mode === 0, mode: finalMode })
 } catch (error) {
@@ -59,7 +53,7 @@ export function ensureIncrementalAutoVacuum(dbPath: string): Promise<AutoVacuumC
     }
     const worker = new Worker(WORKER_SOURCE, {
       eval: true,
-      workerData: { dbPath: resolve(dbPath), betterSqlite3Path: BETTER_SQLITE3_PATH },
+      workerData: { dbPath: resolve(dbPath) },
     })
     worker.once('message', (message: { ok: boolean; converted?: boolean; mode?: number; error?: string }) => {
       if (message.ok) {

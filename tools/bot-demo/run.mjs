@@ -18,14 +18,13 @@
 //   node tools/bot-demo/run.mjs --session-model <provider>/<model>/<effort> [options]
 //
 // Options:
-//   --provider-config-from <dir>                      copy provider credential/runtime subtrees into the temp config home
 //   --timeout-minutes <n>                             overall wall-clock budget (default 30)
 //   --hold-minutes <n>                                keep the daemon up for n minutes after the final
 //                                                     report, or until SIGINT/SIGTERM (default 0)
 //   --keep                                            keep the temp root for inspection
 
 import { spawn, spawnSync } from 'node:child_process'
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { createConnection } from 'node:net'
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
@@ -73,7 +72,6 @@ function die(message) {
 function printUsage() {
   process.stderr.write(
     'Usage: node tools/bot-demo/run.mjs --session-model <provider>/<model>/<effort> [options]\n'
-    + '  --provider-config-from <dir>\n'
     + '  --timeout-minutes <n>   (default 30)\n'
     + '  --hold-minutes <n>      (default 0)\n'
     + '  --keep\n',
@@ -83,7 +81,6 @@ function printUsage() {
 function parseArgs(argv) {
   const options = {
     sessionModel: undefined,
-    providerConfigFrom: undefined,
     timeoutMinutes: 30,
     holdMinutes: 0,
     keep: false,
@@ -97,7 +94,6 @@ function parseArgs(argv) {
     }
     switch (flag) {
       case '--session-model': options.sessionModel = next(); break
-      case '--provider-config-from': options.providerConfigFrom = next(); break
       case '--timeout-minutes': options.timeoutMinutes = Number(next()); break
       case '--hold-minutes': options.holdMinutes = Number(next()); break
       case '--keep': options.keep = true; break
@@ -257,21 +253,6 @@ function createTempLayout() {
     mkdirSync(dir, { recursive: true })
   }
   return layout
-}
-
-/**
- * Copy only the provider credential/runtime subtrees the daemon needs for model
- * access. File contents are never read or printed here.
- */
-function copyProviderSubtrees(sourceDir, configDir) {
-  for (const relative of ['providers/auth.json', 'runtime']) {
-    const from = join(sourceDir, relative)
-    if (!existsSync(from)) continue
-    const to = join(configDir, relative)
-    mkdirSync(dirname(to), { recursive: true })
-    cpSync(from, to, { recursive: true })
-    log(`copied provider subtree: ${relative}`)
-  }
 }
 
 /**
@@ -525,6 +506,7 @@ async function main() {
   // state homes are never touched.
   const childEnv = {
     ...process.env,
+    WRENYARD_WEB_PORT: '0',
     WRENYARD_STATE_HOME: layout.stateDir,
     WRENYARD_CONFIG_HOME: layout.configDir,
     WRENYARD_IPC_PATH: layout.ipcPath,
@@ -542,7 +524,6 @@ async function main() {
   writeDemoConfig(layout)
   seedInbox(layout)
   writeBotConfig(layout, options)
-  if (options.providerConfigFrom) copyProviderSubtrees(options.providerConfigFrom, layout.configDir)
 
   const daemon = startDaemon(layout, childEnv)
   const assertions = []
@@ -554,7 +535,7 @@ async function main() {
     log('daemon IPC ready')
 
     // `git_remote` and `default_branch` are recorded in the generated
-    // `<workspace>/projects/demo/demo.fmproj` metadata; declaring the remote is
+    // `<workspace>/projects/demo/demo.wyproj` metadata; declaring the remote is
     // what makes the project worktree-capable.
     await ipc.request('project.register', {
       project: PROJECT_ID,

@@ -1,14 +1,14 @@
-import {
-  type LiveCall,
-  type Session,
-} from '@wrenyard/harness'
+import { DEFAULT_REASONING_EFFORT } from '@wrenyard/models'
+import type { LiveCall } from '@wrenyard/protocol/session'
+import { MissingModelConfigurationError } from '../../config/endpoint.mts'
+import type { SessionService } from '../../daemon/services/session-service.mts'
 import { INVALID_PARAMS, ProtocolError } from '@wrenyard/protocol/common'
 import type {
   SessionEventsParams,
   SessionEventsResult,
 } from '../../protocol/methods/session.mts'
 import type { RpcRouter } from '../rpc-router.mts'
-import type { AgentModelRoute } from '../../daemon/services/bot-agents/kernel.mts'
+import type { AgentModelRoute } from '../../daemon/services/session-model.mts'
 
 /** Minimum spacing between two normal long-poll returns. */
 const LIVE_MIN_INTERVAL_MS = 150
@@ -26,7 +26,7 @@ function eventsPageLimit(limit: number | undefined): number {
   return Math.min(EVENTS_MAX_LIMIT, Math.max(1, Math.trunc(limit)))
 }
 
-export function readEvents(session: Session, params: SessionEventsParams): SessionEventsResult {
+export function readEvents(session: SessionService, params: SessionEventsParams): SessionEventsResult {
   // One bounded page straight from the ledger's cached array; no timeline copy.
   const page = session.readLedgerPage(params.sessionId, params.afterSeq, eventsPageLimit(params.limit))
   return {
@@ -82,7 +82,7 @@ function abortableDelay(ms: number, signal?: AbortSignal): Promise<void> {
  * during subscription.
  */
 function waitForEvents(
-  session: Session,
+  session: SessionService,
   params: SessionEventsParams,
   signal?: AbortSignal,
 ): Promise<void> {
@@ -159,7 +159,7 @@ function waitForEvents(
 }
 
 async function pollEvents(
-  session: Session,
+  session: SessionService,
   params: SessionEventsParams,
   signal?: AbortSignal,
 ): Promise<SessionEventsResult> {
@@ -183,7 +183,7 @@ async function pollEvents(
 }
 
 export interface SessionRpcHandlerOptions {
-  session: Session
+  session: SessionService
   resolveAutoModel: (sessionId: string) => Promise<AgentModelRoute>
 }
 
@@ -216,8 +216,6 @@ export function registerSessionHandlers(router: RpcRouter, options: SessionRpcHa
 
   router.register('session.list', (_params, _message, context) =>
     call(context, 'session.list', () => ({ sessions: session.listSessions() })))
-  router.register('session.create', (_params, _message, context) =>
-    call(context, 'session.create', () => session.createSession()))
   router.register('session.send', (params, _message, context) =>
     call(context, 'session.send', async () => session.send(params.sessionId, {
       text: params.text,
@@ -227,10 +225,14 @@ export function registerSessionHandlers(router: RpcRouter, options: SessionRpcHa
         ? await options.resolveAutoModel(params.sessionId).then(route => ({
           provider: route.provider,
           model: route.model,
-          reasoningEffort: route.reasoningEffort,
+          reasoningEffort: params.model.reasoningEffort ?? route.reasoningEffort,
           autoSelected: true,
         }))
-        : params.model,
+        : { ...params.model, reasoningEffort: params.model.reasoningEffort ?? await options.resolveAutoModel(params.sessionId)
+          .then(route => route.reasoningEffort, error => {
+            if (error instanceof MissingModelConfigurationError) return DEFAULT_REASONING_EFFORT
+            throw error
+          }) },
       ...(params.attachments === undefined ? {} : { attachments: params.attachments }),
       ...(params.sender === undefined ? {} : { sender: params.sender }),
     })))
@@ -243,37 +245,14 @@ export function registerSessionHandlers(router: RpcRouter, options: SessionRpcHa
     call(context, 'session.events', () => pollEvents(session, params, contextAbortSignal(context))))
   router.register('session.context.inspect', (params, _message, context) =>
     call(context, 'session.context.inspect', () => session.inspectContext(params)))
-  router.register('session.routes.preview', (_params, _message, context) =>
-    call(context, 'session.routes.preview', () => session.previewRoutes()))
   router.register('session.media.read', (params, _message, context) =>
     call(context, 'session.media.read', () => session.readMedia(params.sessionId, params.path)))
-  router.register('session.delete', (params, _message, context) =>
-    call(context, 'session.delete', async () => {
-      await session.deleteSession(params.sessionId)
-      return {}
-    }))
-  router.register('session.rename', (params, _message, context) =>
-    call(context, 'session.rename', async () => {
-      await session.renameSession(params.sessionId, params.title)
-      return {}
-    }))
-  router.register('session.title.regenerate', (params, _message, context) =>
-    call(context, 'session.title.regenerate', async () => ({ title: await session.regenerateTitle(params.sessionId) })))
   router.register('session.updateMetadata', (params, _message, context) =>
     call(context, 'session.updateMetadata', async () => {
       await session.updateMetadata(params.sessionId, {
         ...(params.archived === undefined ? {} : { archived: params.archived }),
         ...(params.pinned === undefined ? {} : { pinned: params.pinned }),
       })
-      return {}
-    }))
-  // The suggestion context is read server-side from the session's own timeline;
-  // the renderer only carries the request id that ties a cancel to its call.
-  router.register('session.prompt.suggest', (params, _message, context) =>
-    call(context, 'session.prompt.suggest', () => session.suggestPrompt(params.sessionId, params.requestId)))
-  router.register('session.prompt.cancel', (params, _message, context) =>
-    call(context, 'session.prompt.cancel', async () => {
-      await session.cancelPromptSuggest(params.sessionId, params.requestId)
       return {}
     }))
 }

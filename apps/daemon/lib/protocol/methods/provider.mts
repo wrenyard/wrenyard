@@ -1,4 +1,4 @@
-import { REASONING_EFFORTS } from '@wrenyard/providers/catalog'
+import { REASONING_EFFORTS } from '@wrenyard/models'
 import type { JsonSchema } from '../jsonrpc.mts'
 import type {
   ProviderConfigureParams,

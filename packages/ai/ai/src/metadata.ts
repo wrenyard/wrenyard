@@ -4,7 +4,7 @@
  * The narrow `@wrenyard/ai/metadata` subpath: it exposes the pure
  * `resolveModelMetadata` helper together with the per-model protocol-selection
  * helpers, without importing the Node transport/HTTP graph. A consumer such as
- * Desktop's metadata-only bundle resolves a model's protocols through it
+ * The Web App's metadata-only bundle resolves a model's protocols through it
  * without dragging the Node transport in.
  */
 import type { GatewayModel } from '@wrenyard/ai-protocol';

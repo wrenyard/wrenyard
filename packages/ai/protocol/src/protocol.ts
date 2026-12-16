@@ -81,7 +81,7 @@ export type ToolChoice = 'auto' | 'none' | 'required' | { name: string };
 /**
  * The Gateway's three protocol entry points, in the session's fixed precedence
  * order Chat → Responses → Messages. This module is browser-safe: it depends on
- * no Node built-in, so a consumer (for example Desktop's model list) can pick a
+ * no Node built-in, so a consumer (for example the Web App's model list) can pick a
  * model's protocol without pulling in the transport's fetch implementation.
  */
 export const SESSION_PROTOCOLS = ['openai_chat', 'openai_responses', 'anthropic_messages'] as const;

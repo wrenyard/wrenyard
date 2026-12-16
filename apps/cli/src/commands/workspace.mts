@@ -2,7 +2,7 @@ import { parseArgs } from 'node:util'
 import { readFileSync } from 'node:fs'
 import { requireNoPositionals, requireSinglePositional } from '../helpers.mts'
 import {
-  connectConfiguredForemanClient,
+  connectConfiguredWrenyardClient,
   isHelpRequest,
   servicePayload,
   writeServicePayload,
@@ -14,10 +14,11 @@ type WorkspaceDocKind = 'spec' | 'report' | 'handoff'
 export async function handleWorkspace(args: string[]): Promise<number> {
   const subcommand = args[0]
   if (!subcommand || subcommand === '--help' || subcommand === '-h') {
-    console.log('Usage: wrenyard workspace <status|diff|commit|push|pull|doc> ...')
+    console.log('Usage: wrenyard workspace <sync|status|diff|commit|push|pull|doc> ...')
     return subcommand ? 0 : 1
   }
 
+  if (subcommand === 'sync') return handleWorkspaceSync(args.slice(1))
   if (subcommand === 'status') return handleWorkspaceStatus(args.slice(1))
   if (subcommand === 'diff') return handleWorkspaceDiff(args.slice(1))
   if (subcommand === 'commit') return handleWorkspaceCommit(args.slice(1))
@@ -25,8 +26,43 @@ export async function handleWorkspace(args: string[]): Promise<number> {
   if (subcommand === 'pull') return handleWorkspacePull(args.slice(1))
   if (subcommand === 'doc') return handleWorkspaceDoc(args.slice(1))
 
-  console.error('Usage: wrenyard workspace <status|diff|commit|push|pull|doc> ...')
+  console.error('Usage: wrenyard workspace <sync|status|diff|commit|push|pull|doc> ...')
   return 1
+}
+
+/** Sync outcomes after which the workspace and origin agree. */
+const settledSyncResults = new Set(['synced', 'up_to_date'])
+
+export async function handleWorkspaceSync(args: string[]): Promise<number> {
+  const usage = 'Usage: wrenyard workspace sync [--config path] [--json]'
+  if (isHelpRequest(args)) {
+    console.log(usage)
+    console.log('Ask the daemon to commit the official workspace files now, integrate origin and push.')
+    return 0
+  }
+  const { values, positionals } = parseArgs({
+    args,
+    options: { config: { type: 'string' }, json: { type: 'boolean' } },
+    allowPositionals: true,
+    strict: true,
+  })
+  requireNoPositionals(positionals, usage)
+
+  const client = await connectConfiguredWrenyardClient(values.config)
+  try {
+    const status = await client.workspaceSync()
+    if (values.json) {
+      console.log(JSON.stringify(status, null, 2))
+    } else if (!status.enabled) {
+      console.log(`workspace sync: disabled${status.reason ? ` (${status.reason})` : ''}`)
+    } else {
+      console.log(`workspace sync: ${status.result ?? 'not run'}${status.reason ? ` (${status.reason})` : ''}`)
+      if (status.lastRunAt) console.log(`  at: ${status.lastRunAt}`)
+    }
+    return status.enabled && status.result !== undefined && settledSyncResults.has(status.result) ? 0 : 1
+  } finally {
+    client.close()
+  }
 }
 
 export async function handleWorkspaceStatus(args: string[]): Promise<number> {
@@ -43,7 +79,7 @@ export async function handleWorkspaceStatus(args: string[]): Promise<number> {
   })
   requireNoPositionals(positionals, usage)
 
-  const client = await connectConfiguredForemanClient(values.config)
+  const client = await connectConfiguredWrenyardClient(values.config)
   try {
     writeServicePayload(servicePayload(await client.workspaceVcs.status()))
     return 0
@@ -71,7 +107,7 @@ export async function handleWorkspaceDiff(args: string[]): Promise<number> {
   })
   requireNoPositionals(positionals, usage)
 
-  const client = await connectConfiguredForemanClient(values.config)
+  const client = await connectConfiguredWrenyardClient(values.config)
   try {
     const result = await client.workspaceVcs.diff({
       ...(values.staged === undefined ? {} : { staged: values.staged }),
@@ -105,7 +141,7 @@ export async function handleWorkspaceCommit(args: string[]): Promise<number> {
     return 1
   }
 
-  const client = await connectConfiguredForemanClient(values.config)
+  const client = await connectConfiguredWrenyardClient(values.config)
   try {
     const result = await client.workspaceVcs.commit({ message: values.message, files: positionals })
     writeServicePayload(servicePayload(result))
@@ -129,7 +165,7 @@ export async function handleWorkspacePush(args: string[]): Promise<number> {
   })
   requireNoPositionals(positionals, usage)
 
-  const client = await connectConfiguredForemanClient(values.config)
+  const client = await connectConfiguredWrenyardClient(values.config)
   try {
     const result = await client.workspaceVcs.push()
     writeServicePayload(servicePayload(result))
@@ -153,7 +189,7 @@ export async function handleWorkspacePull(args: string[]): Promise<number> {
   })
   requireNoPositionals(positionals, usage)
 
-  const client = await connectConfiguredForemanClient(values.config)
+  const client = await connectConfiguredWrenyardClient(values.config)
   try {
     const result = await client.workspaceVcs.pull()
     writeServicePayload(servicePayload(result))
@@ -195,7 +231,7 @@ export async function handleWorkspaceDocList(args: string[]): Promise<number> {
   })
   const project = requireSinglePositional(positionals, usage)
 
-  const client = await connectConfiguredForemanClient(values.config)
+  const client = await connectConfiguredWrenyardClient(values.config)
   try {
     const result = await client.workspaceDoc.list(
       values.kind === undefined ? { project } : { project, kind: values.kind as WorkspaceDocKind },
@@ -225,7 +261,7 @@ export async function handleWorkspaceDocRead(args: string[]): Promise<number> {
   }
   const [project, kind, name] = positionals
 
-  const client = await connectConfiguredForemanClient(values.config)
+  const client = await connectConfiguredWrenyardClient(values.config)
   try {
     const result = await client.workspaceDoc.read({ project, kind: kind as WorkspaceDocKind, name })
     writeServicePayload(servicePayload(result))
@@ -254,7 +290,7 @@ export async function handleWorkspaceDocCreate(args: string[]): Promise<number> 
   const [project, kind, name] = positionals
   const content = readFileSync(values.file, 'utf-8')
 
-  const client = await connectConfiguredForemanClient(values.config)
+  const client = await connectConfiguredWrenyardClient(values.config)
   try {
     const result = await client.workspaceDoc.create({ project, kind: kind as WorkspaceDocKind, name, content })
     writeServicePayload(servicePayload(result))
@@ -288,7 +324,7 @@ export async function handleWorkspaceDocUpdate(args: string[]): Promise<number> 
   const [project, kind, name] = positionals
   const content = readFileSync(values.file, 'utf-8')
 
-  const client = await connectConfiguredForemanClient(values.config)
+  const client = await connectConfiguredWrenyardClient(values.config)
   try {
     const result = await client.workspaceDoc.update({
       project,
@@ -328,7 +364,7 @@ export async function handleWorkspaceDocEdit(args: string[]): Promise<number> {
   }
   const [project, kind, name] = positionals
 
-  const client = await connectConfiguredForemanClient(values.config)
+  const client = await connectConfiguredWrenyardClient(values.config)
   try {
     const result = await client.workspaceDoc.edit({
       project,
@@ -366,7 +402,7 @@ export async function handleWorkspaceDocDelete(args: string[]): Promise<number> 
   }
   const [project, kind, name] = positionals
 
-  const client = await connectConfiguredForemanClient(values.config)
+  const client = await connectConfiguredWrenyardClient(values.config)
   try {
     const result = await client.workspaceDoc.delete({
       project,

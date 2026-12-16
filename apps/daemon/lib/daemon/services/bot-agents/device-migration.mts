@@ -3,7 +3,7 @@
  * `<config root>/bots`, run once at daemon start before bots load.
  *
  * - A flat `<id>.json` bot becomes a `<id>/` directory: `bot.json`,
- *   `identity.md`, `memory/`, and one routine file per declared routine. The
+ *   `IDENTITY.md`, `memory/`, and one routine file per declared routine. The
  *   flat file is kept as `<id>.json.migrated`.
  * - A `<id>/` directory moves as a whole when `bots/<id>` does not exist yet;
  *   otherwise only its `routines/` moves, when the target has none.
@@ -79,7 +79,7 @@ async function migrateFlatBot(source: string, targetRoot: string, id: string): P
   const directory = join(targetRoot, id)
   await mkdir(join(directory, 'memory'), { recursive: true })
   await writeFile(join(directory, 'bot.json'), `${JSON.stringify({ enabled: bot.enabled, tools: bot.tools }, null, 2)}\n`, { mode: 0o600 })
-  await writeFile(join(directory, 'identity.md'), formatIdentity({ name: bot.name, body: bot.instructions }))
+  await writeFile(join(directory, 'IDENTITY.md'), formatIdentity({ name: bot.name, body: bot.instructions }))
   const routinesDir = join(directory, 'routines')
   const ids: string[] = []
   for (const routine of bot.routines) {

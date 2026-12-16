@@ -8,9 +8,9 @@ import {
   type IpcClientTransport,
   type NdjsonChunk,
 } from '@wrenyard/control/transport'
-import { ForemanClient } from './client.mts'
+import { WrenyardClient } from './client.mts'
 
-export interface ConnectIpcForemanClientOptions {
+export interface ConnectIpcWrenyardClientOptions {
   path: string
   timeoutMs?: number
 }
@@ -60,9 +60,9 @@ async function performHandshake(
   }
 }
 
-export async function connectIpcForemanClient(
-  options: ConnectIpcForemanClientOptions,
-): Promise<ForemanClient> {
+export async function connectIpcWrenyardClient(
+  options: ConnectIpcWrenyardClientOptions,
+): Promise<WrenyardClient> {
   const pendingChunks: NdjsonChunk[] = []
   let jsonRpcClient: JsonRpcClient | undefined
 
@@ -97,5 +97,5 @@ export async function connectIpcForemanClient(
 
   await performHandshake(jsonRpcClient, transport, options.timeoutMs)
 
-  return new ForemanClient(jsonRpcClient, { transport })
+  return new WrenyardClient(jsonRpcClient, { transport })
 }

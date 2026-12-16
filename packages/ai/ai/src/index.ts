@@ -23,6 +23,7 @@ export {
   ModelCallError,
   SUGGESTION_MAX_TOKENS,
   admitSessionModel,
+  auxiliaryRouteCandidates,
   compactionBudgetOf,
   createCallRunner,
   sanitizeMessagesForRole,

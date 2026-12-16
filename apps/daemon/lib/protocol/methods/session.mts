@@ -1,4 +1,4 @@
-import { REASONING_EFFORTS } from '@wrenyard/providers/catalog'
+import { REASONING_EFFORTS } from '@wrenyard/models'
 import type { JsonSchema } from '../jsonrpc.mts'
 
 // The session wire DTOs are declared once in `@wrenyard/protocol/session` and
@@ -11,19 +11,10 @@ export type {
   SessionContextInspectParams,
   SessionContextInspectResult,
   ContextInspection,
-  SessionRoutesPreviewParams,
-  SessionRoutesPreviewRole,
-  SessionRoutesPreviewResult,
-  SessionPromptSuggestParams,
-  SessionPromptSuggestResult,
-  SessionPromptCancelParams,
-  SessionPromptCancelResult,
   AttachmentInput,
   SessionFile,
   SessionListParams,
   SessionListResult,
-  SessionCreateParams,
-  SessionCreateResult,
   SessionSendParams,
   SessionSendResult,
   SessionInterruptParams,
@@ -32,12 +23,6 @@ export type {
   SessionEventsResult,
   SessionMediaReadParams,
   SessionMediaReadResult,
-  SessionDeleteParams,
-  SessionDeleteResult,
-  SessionRenameParams,
-  SessionRenameResult,
-  SessionTitleRegenerateParams,
-  SessionTitleRegenerateResult,
   SessionUpdateMetadataParams,
   SessionUpdateMetadataResult,
 } from '@wrenyard/protocol/session'
@@ -65,15 +50,10 @@ const attachmentInputSchema = {
 } as const satisfies JsonSchema
 
 export const sessionListParamsSchema = emptySchema
-export const sessionCreateParamsSchema = emptySchema
 export const sessionInterruptResultSchema = emptySchema
 export const sessionListResultSchema = {
   type: 'object', required: ['sessions'], additionalProperties: false,
   properties: { sessions: { type: 'array', items: { type: 'object' } } },
-} as const satisfies JsonSchema
-export const sessionCreateResultSchema = {
-  type: 'object', required: ['sessionId'], additionalProperties: false,
-  properties: { sessionId: idSchema },
 } as const satisfies JsonSchema
 export const sessionSendParamsSchema = {
   type: 'object', required: ['sessionId', 'text', 'model'], additionalProperties: false,
@@ -81,7 +61,7 @@ export const sessionSendParamsSchema = {
     sessionId: idSchema,
     text: { type: 'string' },
     model: {
-      type: 'object', anyOf: [{ required: ['provider', 'model', 'reasoningEffort'] }, { required: ['auto'] }], additionalProperties: false,
+      type: 'object', anyOf: [{ required: ['provider', 'model'] }, { required: ['auto'] }], additionalProperties: false,
       properties: { provider: idSchema, model: idSchema, reasoningEffort: reasoningEffortSchema, fast: { type: 'boolean' }, auto: { const: true } },
     },
     attachments: { type: 'array', maxItems: 128, items: attachmentInputSchema },
@@ -110,24 +90,6 @@ export const sessionMediaReadResultSchema = {
     mime: { type: 'string', minLength: 1 },
     dataUrl: { type: 'string' },
   },
-} as const satisfies JsonSchema
-export const sessionDeleteParamsSchema = {
-  type: 'object', required: ['sessionId'], additionalProperties: false,
-  properties: { sessionId: idSchema },
-} as const satisfies JsonSchema
-export const sessionDeleteResultSchema = emptySchema
-export const sessionRenameParamsSchema = {
-  type: 'object', required: ['sessionId', 'title'], additionalProperties: false,
-  properties: { sessionId: idSchema, title: { type: 'string', minLength: 1 } },
-} as const satisfies JsonSchema
-export const sessionRenameResultSchema = emptySchema
-export const sessionTitleRegenerateParamsSchema = {
-  type: 'object', required: ['sessionId'], additionalProperties: false,
-  properties: { sessionId: idSchema },
-} as const satisfies JsonSchema
-export const sessionTitleRegenerateResultSchema = {
-  type: 'object', required: ['title'], additionalProperties: false,
-  properties: { title: { type: 'string', minLength: 1 } },
 } as const satisfies JsonSchema
 export const sessionUpdateMetadataParamsSchema = {
   type: 'object', required: ['sessionId'], additionalProperties: false,
@@ -221,45 +183,3 @@ export const sessionContextInspectResultSchema = {
     },
   },
 } as const satisfies JsonSchema
-
-const auxiliaryRouteRoleSchema = {
-  type: 'string',
-  enum: ['reply', 'dispatch', 'document', 'todo', 'vcs', 'project', 'schedule', 'search', 'memory-search', 'title', 'status', 'suggestion'],
-} as const
-
-export const sessionRoutesPreviewParamsSchema = {
-  type: 'object', additionalProperties: false,
-  properties: { sessionId: idSchema },
-} as const satisfies JsonSchema
-export const sessionRoutesPreviewResultSchema = {
-  type: 'object', required: ['roles'], additionalProperties: false,
-  properties: {
-    roles: {
-      type: 'array', items: {
-        type: 'object', required: ['role'], additionalProperties: false,
-        properties: {
-          role: auxiliaryRouteRoleSchema,
-          model: { type: 'string', minLength: 1 },
-          modelName: { type: 'string', minLength: 1 },
-          contextWindow: { type: 'integer', minimum: 1 },
-          reasoningEffort: reasoningEffortSchema,
-          error: { type: 'string', minLength: 1 },
-        },
-      },
-    },
-  },
-} as const satisfies JsonSchema
-
-export const sessionPromptSuggestParamsSchema = {
-  type: 'object', required: ['sessionId', 'requestId'], additionalProperties: false,
-  properties: { sessionId: idSchema, requestId: idSchema },
-} as const satisfies JsonSchema
-export const sessionPromptSuggestResultSchema = {
-  type: 'object', additionalProperties: false,
-  properties: { suggestion: { type: 'string', minLength: 1 } },
-} as const satisfies JsonSchema
-export const sessionPromptCancelParamsSchema = {
-  type: 'object', required: ['sessionId', 'requestId'], additionalProperties: false,
-  properties: { sessionId: idSchema, requestId: idSchema },
-} as const satisfies JsonSchema
-export const sessionPromptCancelResultSchema = emptySchema

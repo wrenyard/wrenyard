@@ -1,0 +1,98 @@
+import { useLayoutEffect, useRef, useState, type ReactNode } from 'react';
+import { useDefaultLayout, usePanelRef } from 'react-resizable-panels';
+import type { ShellPage } from '../../shell-contract';
+import { ResizableHandle, ResizablePanel, ResizablePanelGroup } from '../components/ui/resizable';
+import { primaryPage } from './nav';
+
+const DIRECTORY_MIN = 220;
+const DIRECTORY_MAX = 400;
+const DIRECTORY_WIDTH = 'wrenyard.directory-width';
+const DETAIL_PANEL_IDS = ['main', 'detail'];
+const DEFAULT_SPLIT = { main: 56, detail: 44 };
+const MIN_SPLIT_WIDTH = 860;
+const MIN_PANE_WIDTH = 420;
+// Beside the directory, both panes still fit within MIN_SPLIT_WIDTH at the narrowest directory.
+const MIN_DIRECTORY_PANE_WIDTH = (MIN_SPLIT_WIDTH - DIRECTORY_MIN) / 2;
+
+/** The channel directory column: it stays beside the conversation, also while a thread is open. */
+function directoryColumn(page: ShellPage, directoryOpen: boolean) {
+  return directoryOpen && primaryPage(page) === 'channel';
+}
+
+function shellColumns(page: ShellPage, open: boolean, fullscreen: boolean, narrow: boolean, directoryOpen: boolean) {
+  if (open && (fullscreen || narrow || !primaryPage(page))) return { left: false, main: false, detail: true };
+  if (page === 'work') return { left: directoryOpen, main: !open, detail: open };
+  // Only the user collapses the directory; opening a thread never folds it.
+  return { left: directoryColumn(page, directoryOpen), main: true, detail: open };
+}
+
+function readDirectoryWidth() {
+  try {
+    const saved = Number(localStorage.getItem(DIRECTORY_WIDTH) ?? localStorage.getItem('wrenyard.work-queue-width'));
+    if (saved >= DIRECTORY_MIN && saved <= DIRECTORY_MAX) return saved;
+  } catch { /* Use the default when storage is unavailable. */ }
+  return 260;
+}
+
+export function ShellColumns({ page, open, fullscreen, directoryOpen, directory, main, detail, workEmpty, parkedPage }: {
+  page: ShellPage; open: boolean; fullscreen: boolean; directoryOpen: boolean;
+  directory: ReactNode; main: ReactNode; detail: (full: boolean) => ReactNode; workEmpty: ReactNode; parkedPage: ReactNode;
+}) {
+  const group = useRef<HTMLDivElement>(null);
+  const [narrow, setNarrow] = useState(false);
+  const leftPanel = usePanelRef();
+  const [directoryWidth, setDirectoryWidth] = useState(readDirectoryWidth);
+  const layout = useDefaultLayout({ id: 'wrenyard.detail-layout', panelIds: DETAIL_PANEL_IDS, onlySaveAfterUserInteractions: true });
+  useLayoutEffect(() => {
+    const element = group.current;
+    if (!element) return;
+    function measure(width: number) {
+      if (width > 0) setNarrow(width < MIN_SPLIT_WIDTH);
+    }
+    measure(element.clientWidth);
+    const observer = new ResizeObserver(([entry]) => measure(entry.contentRect.width));
+    observer.observe(element);
+    return () => observer.disconnect();
+  }, []);
+
+  const columns = shellColumns(page, open, fullscreen, narrow, directoryOpen);
+  const work = page === 'work';
+  const split = !work && columns.main && columns.detail;
+  const paneMin = split ? (columns.left ? MIN_DIRECTORY_PANE_WIDTH : MIN_PANE_WIDTH) : undefined;
+  const fullDetail = columns.detail && !columns.main && !columns.left && (narrow || fullscreen || !work);
+  // Columns never scroll as a whole: `clip` keeps scrollIntoView() and focus() inside a column's own
+  // scroller instead of letting them scroll a panel wrapper and shift its content out of place. The
+  // group writes an inline `overflow: hidden`, which only an inline style can override.
+  return <>
+    {!(work ? columns.left : columns.main) && parkedPage}
+    <ResizablePanelGroup elementRef={group} orientation="horizontal" style={{ overflow: 'clip' }}
+      className="min-h-0 min-w-0 flex-1 rounded-lg border border-border"
+      defaultLayout={split ? layout.defaultLayout ?? DEFAULT_SPLIT : undefined}
+      onLayoutChanged={(sizes, meta) => {
+        if (split) layout.onLayoutChanged(sizes, meta);
+        const pixels = leftPanel.current?.getSize().inPixels;
+        if (meta.isUserInteraction && pixels && pixels >= DIRECTORY_MIN && pixels <= DIRECTORY_MAX) {
+          const width = Math.round(pixels);
+          setDirectoryWidth(width);
+          try { localStorage.setItem(DIRECTORY_WIDTH, String(width)); } catch { /* Keep the current session width. */ }
+        }
+      }}>
+      {columns.left && <ResizablePanel id="directory" panelRef={leftPanel} defaultSize={directoryWidth} minSize={DIRECTORY_MIN} maxSize={DIRECTORY_MAX}
+        groupResizeBehavior="preserve-pixel-size" data-shell-column={work ? 'queue' : 'channel-directory'}
+        className="flex h-full min-w-0 flex-col bg-surface-shell" style={{ overflow: 'clip' }}>
+        {directory}
+      </ResizablePanel>}
+      {columns.left && <ResizableHandle id="directory-divider" aria-label="调整左栏宽度" />}
+      {(columns.main || (work && columns.detail)) && <ResizablePanel id="main" minSize={paneMin}
+        data-shell-column={work ? (columns.detail ? 'detail' : 'work-canvas') : primaryPage(page) === 'channel' ? 'conversation' : page}
+        className="flex h-full min-w-0 flex-col bg-surface-canvas" style={{ overflow: 'clip' }}>
+        {work ? (columns.detail ? detail(fullDetail) : workEmpty) : main}
+      </ResizablePanel>}
+      {split && <ResizableHandle id="detail-divider" aria-label="调整详情宽度" />}
+      {!work && columns.detail && <ResizablePanel id="detail" minSize={paneMin} data-shell-column="detail"
+        className="h-full min-w-0 bg-surface-canvas" style={{ overflow: 'clip' }}>
+        {detail(fullDetail)}
+      </ResizablePanel>}
+    </ResizablePanelGroup>
+  </>;
+}

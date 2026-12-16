@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Root dev launcher for `pnpm dev`.
 //
-// Runs the existing parallel daemon + desktop `dev` scripts against an
+// Runs the existing parallel daemon + Web build watcher `dev` scripts against an
 // isolated, cwd-relative `.wrenyard/` runtime root, so a source checkout never
 // touches the real user config/state/workspace and every worktree gets its own
 // dev control socket.
@@ -57,7 +57,6 @@ const SCRUB_NAMES = new Set([
   'wrenyard_ipc_path',
   'wrenyard_workspace',
   'wrenyard_dispatch_plans_json',
-  'wrenyard_task_run_id',
 ]);
 const SCRUB_PREFIXES = ['wrenyard_gateway_'];
 
@@ -95,11 +94,11 @@ log(`workspace: ${workspaceRoot}`);
 log(`IPC:       ${ipcPath}`);
 if (pnpmCli.fallback) log(`npm_execpath is missing or not absolute; using fallback pnpm CLI ${pnpmCli.script}`);
 
-// 4) Spawn the existing parallel daemon + desktop dev through pnpm's
-//    supervisor; the daemon watch/hot-restart and Desktop behaviour are kept.
+// 4) Spawn the existing parallel daemon + Web build watcher dev through pnpm's
+//    supervisor; the daemon restarts when idle and the Web assets rebuild on changes.
 const child = spawn(
   process.execPath,
-  [pnpmCli.script, '--parallel', '--filter', '@wrenyard/daemon', '--filter', '@wrenyard/desktop', 'run', 'dev'],
+  [pnpmCli.script, '--parallel', '--filter', '@wrenyard/daemon', '--filter', '@wrenyard/web', 'run', 'dev'],
   { cwd: repoRoot, env: childEnv, stdio: 'inherit' },
 );
 

@@ -1,0 +1,872 @@
+@layer theme, base, components, utilities;
+@import "tailwindcss";
+/* Registers the Tailwind classes emitted by the Streamdown renderer and its
+   code/cjk plugins for Markdown messages. */
+@source "../../node_modules/streamdown/dist/*.js";
+@source "../../node_modules/@streamdown/code/dist/*.js";
+@source "../../node_modules/@streamdown/cjk/dist/*.js";
+@source not inline("duration-150 duration-200 shadow shadow-lg shadow-sm");
+@source not inline("{supports-[backdrop-filter]:,}backdrop-{blur,blur-sm}");
+/* Streaming animation keyframes and the `[data-sd-animate]` rule. */
+@import "../../node_modules/streamdown/styles.css";
+@import "@fontsource-variable/geist";
+@import "@fontsource-variable/geist-mono";
+@import "./tokens.css";
+/* ejected from shadcn@4.21.0 */
+@theme inline {
+  @keyframes accordion-down {
+    from {
+      height: 0;
+    }
+    to {
+      height: var(
+        --radix-accordion-content-height,
+        var(--accordion-panel-height, auto)
+      );
+    }
+  }
+
+  @keyframes accordion-up {
+    from {
+      height: var(
+        --radix-accordion-content-height,
+        var(--accordion-panel-height, auto)
+      );
+    }
+    to {
+      height: 0;
+    }
+  }
+}
+
+/* Custom variants */
+@custom-variant data-open {
+  &:where([data-state="open"]),
+  &:where([data-open]:not([data-open="false"])) {
+    @slot;
+  }
+}
+
+@custom-variant data-closed {
+  &:where([data-state="closed"]),
+  &:where([data-closed]:not([data-closed="false"])) {
+    @slot;
+  }
+}
+
+@custom-variant data-checked {
+  &:where([data-state="checked"]),
+  &:where([data-checked]:not([data-checked="false"])) {
+    @slot;
+  }
+}
+
+@custom-variant data-unchecked {
+  &:where([data-state="unchecked"]),
+  &:where([data-unchecked]:not([data-unchecked="false"])) {
+    @slot;
+  }
+}
+
+@custom-variant data-selected {
+  &:where([data-selected="true"]) {
+    @slot;
+  }
+}
+
+@custom-variant data-disabled {
+  &:where([data-disabled="true"]),
+  &:where([data-disabled]:not([data-disabled="false"])) {
+    @slot;
+  }
+}
+
+@custom-variant data-active {
+  &:where([data-state="active"]),
+  &:where([data-active]:not([data-active="false"])) {
+    @slot;
+  }
+}
+
+@custom-variant data-horizontal {
+  &:where([data-orientation="horizontal"]) {
+    @slot;
+  }
+}
+
+@custom-variant data-vertical {
+  &:where([data-orientation="vertical"]) {
+    @slot;
+  }
+}
+
+@utility no-scrollbar {
+  -ms-overflow-style: none;
+  scrollbar-width: none;
+
+  &::-webkit-scrollbar {
+    display: none;
+  }
+}
+
+/* scroll-fade */
+@property --scroll-fade-t {
+  syntax: "<length-percentage>";
+  inherits: false;
+  initial-value: 0px;
+}
+@property --scroll-fade-b {
+  syntax: "<length-percentage>";
+  inherits: false;
+  initial-value: 0px;
+}
+@property --scroll-fade-s {
+  syntax: "<length-percentage>";
+  inherits: false;
+  initial-value: 0px;
+}
+@property --scroll-fade-e {
+  syntax: "<length-percentage>";
+  inherits: false;
+  initial-value: 0px;
+}
+@property --scroll-fade-mask {
+  syntax: "*";
+  inherits: false;
+}
+
+@theme inline {
+  @keyframes scroll-fade-reveal-t {
+    from {
+      --scroll-fade-t: 0px;
+    }
+    to {
+      --scroll-fade-t: var(--_scroll-fade-size-t, var(--scroll-fade-size, min(12%, calc(var(--spacing) * 10))));
+    }
+  }
+  @keyframes scroll-fade-reveal-b {
+    from {
+      --scroll-fade-b: var(--_scroll-fade-size-b, var(--scroll-fade-size, min(12%, calc(var(--spacing) * 10))));
+    }
+    to {
+      --scroll-fade-b: 0px;
+    }
+  }
+  @keyframes scroll-fade-reveal-s {
+    from {
+      --scroll-fade-s: 0px;
+    }
+    to {
+      --scroll-fade-s: var(--_scroll-fade-size-s, var(--scroll-fade-size, min(12%, calc(var(--spacing) * 10))));
+    }
+  }
+  @keyframes scroll-fade-reveal-e {
+    from {
+      --scroll-fade-e: var(--_scroll-fade-size-e, var(--scroll-fade-size, min(12%, calc(var(--spacing) * 10))));
+    }
+    to {
+      --scroll-fade-e: 0px;
+    }
+  }
+}
+
+@utility scroll-fade {
+  --_scroll-fade-size-t: var(
+    --scroll-fade-t-size,
+    var(--scroll-fade-size, min(12%, calc(var(--spacing) * 10)))
+  );
+  --_scroll-fade-size-b: var(
+    --scroll-fade-b-size,
+    var(--scroll-fade-size, min(12%, calc(var(--spacing) * 10)))
+  );
+  --scroll-fade-block: linear-gradient(
+    to bottom,
+    transparent 0,
+    rgb(0 0 0 / 0.26) calc(var(--scroll-fade-t, 0px) * 0.33),
+    rgb(0 0 0 / 0.74) calc(var(--scroll-fade-t, 0px) * 0.67),
+    #000 var(--scroll-fade-t, 0px),
+    #000 calc(100% - var(--scroll-fade-b, 0px)),
+    rgb(0 0 0 / 0.74) calc(100% - var(--scroll-fade-b, 0px) * 0.67),
+    rgb(0 0 0 / 0.26) calc(100% - var(--scroll-fade-b, 0px) * 0.33),
+    transparent 100%
+  );
+  -webkit-mask-image: var(--scroll-fade-mask, var(--scroll-fade-block));
+  mask-image: var(--scroll-fade-mask, var(--scroll-fade-block));
+  -webkit-mask-composite: source-in;
+  mask-composite: intersect;
+  -webkit-mask-repeat: no-repeat;
+  mask-repeat: no-repeat;
+
+  @supports (animation-timeline: scroll()) {
+    animation:
+      scroll-fade-reveal-t 1ms ease-in-out,
+      scroll-fade-reveal-b 1ms ease-in-out;
+    animation-timeline: scroll(self y), scroll(self y);
+    animation-range:
+      0 var(--scroll-fade-reveal, calc(var(--spacing) * 24)),
+      calc(100% - var(--scroll-fade-reveal, calc(var(--spacing) * 24))) 100%;
+    animation-fill-mode: both;
+  }
+
+  @supports not (animation-timeline: scroll()) {
+    --scroll-fade-t: var(--_scroll-fade-size-t);
+    --scroll-fade-b: var(--_scroll-fade-size-b);
+  }
+}
+
+@utility scroll-fade-y {
+  --_scroll-fade-size-t: var(
+    --scroll-fade-t-size,
+    var(--scroll-fade-size, min(12%, calc(var(--spacing) * 10)))
+  );
+  --_scroll-fade-size-b: var(
+    --scroll-fade-b-size,
+    var(--scroll-fade-size, min(12%, calc(var(--spacing) * 10)))
+  );
+  --scroll-fade-block: linear-gradient(
+    to bottom,
+    transparent 0,
+    rgb(0 0 0 / 0.26) calc(var(--scroll-fade-t, 0px) * 0.33),
+    rgb(0 0 0 / 0.74) calc(var(--scroll-fade-t, 0px) * 0.67),
+    #000 var(--scroll-fade-t, 0px),
+    #000 calc(100% - var(--scroll-fade-b, 0px)),
+    rgb(0 0 0 / 0.74) calc(100% - var(--scroll-fade-b, 0px) * 0.67),
+    rgb(0 0 0 / 0.26) calc(100% - var(--scroll-fade-b, 0px) * 0.33),
+    transparent 100%
+  );
+  -webkit-mask-image: var(--scroll-fade-mask, var(--scroll-fade-block));
+  mask-image: var(--scroll-fade-mask, var(--scroll-fade-block));
+  -webkit-mask-composite: source-in;
+  mask-composite: intersect;
+  -webkit-mask-repeat: no-repeat;
+  mask-repeat: no-repeat;
+
+  @supports (animation-timeline: scroll()) {
+    animation:
+      scroll-fade-reveal-t 1ms ease-in-out,
+      scroll-fade-reveal-b 1ms ease-in-out;
+    animation-timeline: scroll(self y), scroll(self y);
+    animation-range:
+      0 var(--scroll-fade-reveal, calc(var(--spacing) * 24)),
+      calc(100% - var(--scroll-fade-reveal, calc(var(--spacing) * 24))) 100%;
+    animation-fill-mode: both;
+  }
+
+  @supports not (animation-timeline: scroll()) {
+    --scroll-fade-t: var(--_scroll-fade-size-t);
+    --scroll-fade-b: var(--_scroll-fade-size-b);
+  }
+
+  /* The conversation viewport carries the generated `.scroll-fade-b` class as
+     well as this one. Both are single-class utilities in the same layer and the
+     generated `.scroll-fade-b` is emitted later, so on its own it would win both
+     the mask and the animation. This higher-specificity pairing reasserts the
+     two-edge mask (reusing the block gradient above) and both reveal animations
+     when the two classes are combined. */
+  &.scroll-fade-b {
+    --scroll-fade-mask: var(--scroll-fade-block);
+
+    @supports (animation-timeline: scroll()) {
+      animation:
+        scroll-fade-reveal-t 1ms ease-in-out,
+        scroll-fade-reveal-b 1ms ease-in-out;
+      animation-timeline: scroll(self y), scroll(self y);
+      animation-range:
+        0 var(--scroll-fade-reveal, calc(var(--spacing) * 24)),
+        calc(100% - var(--scroll-fade-reveal, calc(var(--spacing) * 24)))
+          100%;
+      animation-fill-mode: both;
+    }
+  }
+}
+
+/* Static top mask for the session content row: the same four-stop curve as
+   --scroll-fade-block, but a fixed height so the transcript and the inspector
+   share one top fade. */
+@utility session-top-fade {
+  -webkit-mask-image: linear-gradient(
+    to bottom,
+    transparent 0,
+    rgb(0 0 0 / 0.26) calc(var(--session-top-fade) * 0.33),
+    rgb(0 0 0 / 0.74) calc(var(--session-top-fade) * 0.67),
+    #000 var(--session-top-fade)
+  );
+  mask-image: linear-gradient(
+    to bottom,
+    transparent 0,
+    rgb(0 0 0 / 0.26) calc(var(--session-top-fade) * 0.33),
+    rgb(0 0 0 / 0.74) calc(var(--session-top-fade) * 0.67),
+    #000 var(--session-top-fade)
+  );
+  -webkit-mask-repeat: no-repeat;
+  mask-repeat: no-repeat;
+}
+
+@utility scroll-fade-x {
+  --_scroll-fade-size-s: var(
+    --scroll-fade-s-size,
+    var(--scroll-fade-size, min(12%, calc(var(--spacing) * 10)))
+  );
+  --_scroll-fade-size-e: var(
+    --scroll-fade-e-size,
+    var(--scroll-fade-size, min(12%, calc(var(--spacing) * 10)))
+  );
+  --scroll-fade-inline: linear-gradient(
+    to right,
+    transparent 0,
+    #000 var(--scroll-fade-s, 0px),
+    #000 calc(100% - var(--scroll-fade-e, 0px)),
+    transparent 100%
+  );
+  &:where([dir="rtl"], [dir="rtl"] *) {
+    --scroll-fade-inline: linear-gradient(
+      to left,
+      transparent 0,
+      #000 var(--scroll-fade-s, 0px),
+      #000 calc(100% - var(--scroll-fade-e, 0px)),
+      transparent 100%
+    );
+  }
+  -webkit-mask-image: var(--scroll-fade-mask, var(--scroll-fade-inline));
+  mask-image: var(--scroll-fade-mask, var(--scroll-fade-inline));
+  -webkit-mask-composite: source-in;
+  mask-composite: intersect;
+  -webkit-mask-repeat: no-repeat;
+  mask-repeat: no-repeat;
+
+  @supports (animation-timeline: scroll()) {
+    animation:
+      scroll-fade-reveal-s 1ms ease-in-out,
+      scroll-fade-reveal-e 1ms ease-in-out;
+    animation-timeline: scroll(self inline), scroll(self inline);
+    animation-range:
+      0 var(--scroll-fade-reveal, calc(var(--spacing) * 24)),
+      calc(100% - var(--scroll-fade-reveal, calc(var(--spacing) * 24))) 100%;
+    animation-fill-mode: both;
+  }
+
+  @supports not (animation-timeline: scroll()) {
+    --scroll-fade-s: var(--_scroll-fade-size-s);
+    --scroll-fade-e: var(--_scroll-fade-size-e);
+  }
+}
+
+@utility scroll-fade-t {
+  --_scroll-fade-size-t: var(
+    --scroll-fade-t-size,
+    var(--scroll-fade-size, min(12%, calc(var(--spacing) * 10)))
+  );
+  --scroll-fade-mask: linear-gradient(
+    to bottom,
+    transparent 0,
+    rgb(0 0 0 / 0.26) calc(var(--scroll-fade-t, 0px) * 0.33),
+    rgb(0 0 0 / 0.74) calc(var(--scroll-fade-t, 0px) * 0.67),
+    #000 var(--scroll-fade-t, 0px),
+    #000 100%
+  );
+  -webkit-mask-image: var(--scroll-fade-mask);
+  mask-image: var(--scroll-fade-mask);
+  -webkit-mask-composite: source-in;
+  mask-composite: intersect;
+  -webkit-mask-repeat: no-repeat;
+  mask-repeat: no-repeat;
+
+  @supports (animation-timeline: scroll()) {
+    animation: scroll-fade-reveal-t 1ms ease-in-out;
+    animation-timeline: scroll(self y);
+    animation-range: 0 var(--scroll-fade-reveal, calc(var(--spacing) * 24));
+    animation-fill-mode: both;
+  }
+
+  @supports not (animation-timeline: scroll()) {
+    --scroll-fade-t: var(--_scroll-fade-size-t);
+  }
+}
+
+@utility scroll-fade-b {
+  --_scroll-fade-size-b: var(
+    --scroll-fade-b-size,
+    var(--scroll-fade-size, min(12%, calc(var(--spacing) * 10)))
+  );
+  --scroll-fade-mask: linear-gradient(
+    to bottom,
+    #000 0,
+    #000 calc(100% - var(--scroll-fade-b, 0px)),
+    rgb(0 0 0 / 0.74) calc(100% - var(--scroll-fade-b, 0px) * 0.67),
+    rgb(0 0 0 / 0.26) calc(100% - var(--scroll-fade-b, 0px) * 0.33),
+    transparent 100%
+  );
+  -webkit-mask-image: var(--scroll-fade-mask);
+  mask-image: var(--scroll-fade-mask);
+  -webkit-mask-composite: source-in;
+  mask-composite: intersect;
+  -webkit-mask-repeat: no-repeat;
+  mask-repeat: no-repeat;
+
+  @supports (animation-timeline: scroll()) {
+    animation: scroll-fade-reveal-b 1ms ease-in-out;
+    animation-timeline: scroll(self y);
+    animation-range: calc(
+        100% - var(--scroll-fade-reveal, calc(var(--spacing) * 24))
+      )
+      100%;
+    animation-fill-mode: both;
+  }
+
+  @supports not (animation-timeline: scroll()) {
+    --scroll-fade-b: var(--_scroll-fade-size-b);
+  }
+}
+
+@utility scroll-fade-l {
+  --_scroll-fade-size-s: var(
+    --scroll-fade-s-size,
+    var(--scroll-fade-size, min(12%, calc(var(--spacing) * 10)))
+  );
+  --scroll-fade-mask: linear-gradient(
+    to right,
+    transparent 0,
+    #000 var(--scroll-fade-s, 0px),
+    #000 100%
+  );
+  -webkit-mask-image: var(--scroll-fade-mask);
+  mask-image: var(--scroll-fade-mask);
+  -webkit-mask-composite: source-in;
+  mask-composite: intersect;
+  -webkit-mask-repeat: no-repeat;
+  mask-repeat: no-repeat;
+
+  @supports (animation-timeline: scroll()) {
+    animation: scroll-fade-reveal-s 1ms ease-in-out;
+    animation-timeline: scroll(self x);
+    animation-range: 0 var(--scroll-fade-reveal, calc(var(--spacing) * 24));
+    animation-fill-mode: both;
+  }
+
+  @supports not (animation-timeline: scroll()) {
+    --scroll-fade-s: var(--_scroll-fade-size-s);
+  }
+}
+
+@utility scroll-fade-r {
+  --_scroll-fade-size-e: var(
+    --scroll-fade-e-size,
+    var(--scroll-fade-size, min(12%, calc(var(--spacing) * 10)))
+  );
+  --scroll-fade-mask: linear-gradient(
+    to right,
+    #000 0,
+    #000 calc(100% - var(--scroll-fade-e, 0px)),
+    transparent 100%
+  );
+  -webkit-mask-image: var(--scroll-fade-mask);
+  mask-image: var(--scroll-fade-mask);
+  -webkit-mask-composite: source-in;
+  mask-composite: intersect;
+  -webkit-mask-repeat: no-repeat;
+  mask-repeat: no-repeat;
+
+  @supports (animation-timeline: scroll()) {
+    animation: scroll-fade-reveal-e 1ms ease-in-out;
+    animation-timeline: scroll(self x);
+    animation-range: calc(
+        100% - var(--scroll-fade-reveal, calc(var(--spacing) * 24))
+      )
+      100%;
+    animation-fill-mode: both;
+  }
+
+  @supports not (animation-timeline: scroll()) {
+    --scroll-fade-e: var(--_scroll-fade-size-e);
+  }
+}
+
+@utility scroll-fade-s {
+  --_scroll-fade-size-s: var(
+    --scroll-fade-s-size,
+    var(--scroll-fade-size, min(12%, calc(var(--spacing) * 10)))
+  );
+  --scroll-fade-mask: linear-gradient(
+    to right,
+    transparent 0,
+    #000 var(--scroll-fade-s, 0px),
+    #000 100%
+  );
+  &:where([dir="rtl"], [dir="rtl"] *) {
+    --scroll-fade-mask: linear-gradient(
+      to left,
+      transparent 0,
+      #000 var(--scroll-fade-s, 0px),
+      #000 100%
+    );
+  }
+  -webkit-mask-image: var(--scroll-fade-mask);
+  mask-image: var(--scroll-fade-mask);
+  -webkit-mask-composite: source-in;
+  mask-composite: intersect;
+  -webkit-mask-repeat: no-repeat;
+  mask-repeat: no-repeat;
+
+  @supports (animation-timeline: scroll()) {
+    animation: scroll-fade-reveal-s 1ms ease-in-out;
+    animation-timeline: scroll(self inline);
+    animation-range: 0 var(--scroll-fade-reveal, calc(var(--spacing) * 24));
+    animation-fill-mode: both;
+  }
+
+  @supports not (animation-timeline: scroll()) {
+    --scroll-fade-s: var(--_scroll-fade-size-s);
+  }
+}
+
+@utility scroll-fade-e {
+  --_scroll-fade-size-e: var(
+    --scroll-fade-e-size,
+    var(--scroll-fade-size, min(12%, calc(var(--spacing) * 10)))
+  );
+  --scroll-fade-mask: linear-gradient(
+    to right,
+    #000 0,
+    #000 calc(100% - var(--scroll-fade-e, 0px)),
+    transparent 100%
+  );
+  &:where([dir="rtl"], [dir="rtl"] *) {
+    --scroll-fade-mask: linear-gradient(
+      to left,
+      #000 0,
+      #000 calc(100% - var(--scroll-fade-e, 0px)),
+      transparent 100%
+    );
+  }
+  -webkit-mask-image: var(--scroll-fade-mask);
+  mask-image: var(--scroll-fade-mask);
+  -webkit-mask-composite: source-in;
+  mask-composite: intersect;
+  -webkit-mask-repeat: no-repeat;
+  mask-repeat: no-repeat;
+
+  @supports (animation-timeline: scroll()) {
+    animation: scroll-fade-reveal-e 1ms ease-in-out;
+    animation-timeline: scroll(self inline);
+    animation-range: calc(
+        100% - var(--scroll-fade-reveal, calc(var(--spacing) * 24))
+      )
+      100%;
+    animation-fill-mode: both;
+  }
+
+  @supports not (animation-timeline: scroll()) {
+    --scroll-fade-e: var(--_scroll-fade-size-e);
+  }
+}
+
+@utility scroll-fade-* {
+  --scroll-fade-size: calc(var(--spacing) * --value(integer));
+  --scroll-fade-size: --value([length], [percentage]);
+}
+
+@utility scroll-fade-t-* {
+  --scroll-fade-t-size: calc(var(--spacing) * --value(integer));
+  --scroll-fade-t-size: --value([length], [percentage]);
+}
+
+@utility scroll-fade-b-* {
+  --scroll-fade-b-size: calc(var(--spacing) * --value(integer));
+  --scroll-fade-b-size: --value([length], [percentage]);
+}
+
+@utility scroll-fade-s-* {
+  --scroll-fade-s-size: calc(var(--spacing) * --value(integer));
+  --scroll-fade-s-size: --value([length], [percentage]);
+}
+
+@utility scroll-fade-e-* {
+  --scroll-fade-e-size: calc(var(--spacing) * --value(integer));
+  --scroll-fade-e-size: --value([length], [percentage]);
+}
+
+@utility scroll-fade-none {
+  --scroll-fade-mask: none;
+}
+
+/* Change colors together for one frame when switching appearance. */
+html[data-appearance-switching] *,
+html[data-appearance-switching] *::before,
+html[data-appearance-switching] *::after {
+  transition: none !important;
+}
+
+@custom-variant dark (&:is(.dark *));
+
+@layer base {
+  * {
+    @apply border-border outline-ring/50;
+    scrollbar-width: thin;
+    scrollbar-color: var(--scrollbar-thumb) transparent;
+  }
+  .lucide { color: var(--muted-foreground); }
+  :where(button, a, summary, [role="menuitem"], [role="option"]):where(:hover, :focus-visible, [aria-current="page"], [aria-selected="true"], [aria-expanded="true"], [data-active], [data-highlighted]) .lucide {
+    color: var(--foreground);
+  }
+  :where([data-status-dot], [data-slot="checkbox-indicator"], [data-slot="button"][data-variant="default"], .text-primary-foreground, .text-destructive) .lucide {
+    color: inherit;
+  }
+  code, kbd, .font-mono { font-variant-numeric: tabular-nums; }
+  /* A scroller's thumb stays faint at rest and firms up while the pointer is over it. */
+  *:hover {
+    scrollbar-color: color-mix(in oklab, var(--scrollbar-thumb), var(--foreground) 22%) transparent;
+  }
+  /* The shell is exactly one viewport tall and never scrolls. `clip`, not `hidden`: a hidden box is
+     still a scroll container, so a scrollIntoView() or a focused control inside a column could scroll
+     html, body or #root and push the whole app up, with no way for the user to scroll it back. */
+  html {
+    @apply font-sans;
+    overflow: clip;
+  }
+  body {
+    @apply bg-background text-foreground select-none;
+    overflow: clip;
+  }
+  html[data-ios-standalone],
+  html[data-ios-standalone] body {
+    height: 100%;
+    overscroll-behavior-y: none;
+    background-color: var(--surface-shell);
+  }
+  /* Controls inside selectable content keep the shell behavior. */
+  :where(button, select, summary, kbd, time, [role="button"], [role="tab"], [role="separator"], [data-slot="badge"], [data-streamdown="code-block-header"]) {
+    @apply select-none;
+  }
+
+  :where(input, textarea, [contenteditable=""], [contenteditable="true" i], [contenteditable="plaintext-only" i], pre) {
+    @apply select-text;
+  }
+
+  #root {
+    display: flex;
+    height: var(--app-height, 100dvh);
+    flex-direction: column;
+    overflow: clip;
+  }
+  #root:empty {
+    background-color: var(--surface-shell);
+  }
+}
+
+[data-layout="compact"] {
+  --safe-top: env(safe-area-inset-top, 0px);
+  --safe-bottom: env(safe-area-inset-bottom, 0px);
+  --safe-left: env(safe-area-inset-left, 0px);
+  --safe-right: env(safe-area-inset-right, 0px);
+  --mobile-topbar-height: 44px;
+  --mobile-tabbar-height: 56px;
+  --composer-padding: max(var(--safe-bottom), 8px);
+  -webkit-text-size-adjust: 100%;
+  -webkit-tap-highlight-color: transparent;
+}
+[data-layout="compact"][data-keyboard="open"] { --composer-padding: 8px; }
+/* body is not a scroll container, so the viewport itself ends overscroll chains. */
+[data-layout="compact"] { overscroll-behavior: none; }
+[data-layout="compact"][data-mobile-primary-root],
+[data-layout="compact"][data-mobile-primary-root] body { overscroll-behavior-x: none; }
+[data-layout="compact"] #root { padding-inline: var(--safe-left) var(--safe-right); }
+[data-layout="compact"] :is(button, a, [role="button"], input, select, textarea, label) { touch-action: manipulation; }
+[data-layout="compact"] :is(input, textarea, select) { font-size: 16px; }
+/* Contain overscroll only on the axis a container really scrolls: a horizontal strip or a
+   content-sized box must still hand a vertical drag to the page scroller behind it. */
+[data-layout="compact"] .overflow-auto { overscroll-behavior: contain; }
+[data-layout="compact"] .overflow-x-auto { overscroll-behavior-x: contain; }
+[data-layout="compact"] .overflow-y-auto { overscroll-behavior-y: contain; }
+[data-layout="compact"] .overscroll-none { overscroll-behavior: none; }
+[data-layout="compact"] .channel-message-text { font-size: 15px; }
+@keyframes mobile-fade-in { from { opacity: 0; } }
+@keyframes mobile-fade-out { to { opacity: 0; } }
+.mobile-stack-layer[data-slide="in"] { animation: mobile-fade-in var(--duration-panel) ease-out both; }
+.mobile-stack-layer[data-slide="out"] { animation: mobile-fade-out var(--duration-panel) ease-out both; }
+[data-mobile-title] header { justify-content: center; }
+[data-mobile-title] h1 { font-size: 17px; font-weight: 600; }
+[data-layout="compact"] [data-message-id] :is(strong, time) { font-size: 13px; }
+[data-layout="compact"] [data-scroll-x] :is(th, td) { padding: 6px 10px; border-bottom: 1px solid var(--border); text-align: start; }
+[data-layout="compact"] [data-scroll-x] th { background: var(--surface-container-low); }
+@media (hover: none) { [data-hover-reveal] { opacity: 1 !important; pointer-events: auto; } }
+@media (max-width: 479px) {
+  [data-layout="compact"] [data-setting-id] [data-slot="field"] { flex-direction: column; align-items: stretch; }
+}
+
+@utility panel-transition {
+  transition-duration: var(--duration-panel);
+}
+
+@utility surface-fade {
+  transition: opacity var(--duration-panel) ease-out;
+  &[data-starting-style], &[data-ending-style] { opacity: 0; }
+}
+
+dialog:modal {
+  border: 1px solid var(--border);
+  box-shadow: var(--shadow-popover);
+}
+
+.toaster[data-sonner-toaster] { transition: none; }
+.toaster[data-sonner-toaster] [data-sonner-toast].cn-toast[data-styled] {
+  transition: opacity var(--duration-panel) ease-out;
+  box-shadow: var(--shadow-popover);
+  &[data-expanded="false"][data-front="false"] {
+    --y: translateY(calc(var(--lift-amount) * var(--toasts-before)));
+  }
+  &[data-removed="true"] {
+    --y: translateY(calc(var(--lift) * var(--offset)));
+  }
+  &[data-swipe-out="true"] { animation: none; opacity: 0; }
+  & > * { transition: opacity var(--default-transition-duration) ease-out; }
+  &[data-promise="true"] [data-icon] > svg { opacity: 1; transform: none; animation: none; }
+  & [data-button], & [data-close-button] {
+    border-radius: var(--radius-md);
+    transition: background-color var(--default-transition-duration) ease-out, opacity var(--default-transition-duration) ease-out;
+  }
+  &:focus-visible, & [data-button]:focus-visible, & [data-close-button]:focus-visible {
+    outline: 1px solid var(--ring);
+  }
+  & [data-button]:focus-visible, & [data-close-button]:focus-visible { box-shadow: none; }
+}
+
+[data-sd-animate], [data-sd-animate-marker]::marker {
+  animation-duration: var(--default-transition-duration);
+  animation-delay: 0s;
+  animation-timing-function: ease-out;
+}
+
+@keyframes status-breathe {
+  50% { opacity: 0.35; }
+}
+
+[data-status-dot][data-live] {
+  animation: status-breathe 1.8s ease-in-out infinite;
+}
+
+html[data-motion="reduce"] *,
+html[data-motion="reduce"] *::before,
+html[data-motion="reduce"] *::after,
+html[data-motion="reduce"] *::marker {
+  animation: none !important;
+  transition: none !important;
+  scroll-behavior: auto !important;
+}
+
+/* ── Channel Markdown (Slack-style chat prose) ───────────────────────────
+   Unlayered on purpose: these refine the shared Markdown utilities for chat
+   density without touching the session transcript renderer. */
+.channel-markdown {
+  line-height: 1.65;
+}
+.channel-markdown :where(p) {
+  margin-block: 0.15rem;
+}
+.channel-markdown :where(p + p, p + ul, p + ol, ul + p, ol + p) {
+  margin-top: 0.5rem;
+}
+.channel-markdown :where(ul, ol) {
+  margin-block: 0.35rem;
+}
+.channel-markdown :where(li) {
+  margin-block: 0.1rem;
+}
+.channel-markdown a {
+  color: var(--primary);
+  font-weight: 500;
+  text-decoration: underline;
+  text-decoration-color: color-mix(in oklch, var(--primary) 30%, transparent);
+  text-decoration-thickness: 1px;
+  text-underline-offset: 3px;
+  cursor: pointer;
+  transition: text-decoration-color var(--default-transition-duration) ease-out;
+}
+.channel-markdown a:hover {
+  text-decoration-color: currentColor;
+}
+.channel-markdown a[href^="/"],
+.channel-markdown a[href^="~"],
+.channel-markdown a[href^="file:"] {
+  border-radius: 6px;
+  padding: 0 0.3rem;
+  background: color-mix(in oklch, var(--primary) 8%, transparent);
+  text-decoration: none;
+}
+.channel-markdown a[href^="/"]::before,
+.channel-markdown a[href^="~"]::before,
+.channel-markdown a[href^="file:"]::before {
+  content: "↗";
+  display: inline-block;
+  margin-right: 0.2rem;
+  font-size: 0.75em;
+  opacity: 0.65;
+}
+/* A ticket key in message prose: a key badge with its status dot, the title on hover. */
+a[data-ticket-link] {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.25rem;
+  padding: 0 0.375rem;
+  border-radius: 6px;
+  background: color-mix(in oklch, var(--primary) 8%, transparent);
+  color: var(--foreground);
+  font-family: var(--font-mono);
+  font-size: 0.86em;
+  font-weight: 500;
+  text-decoration: none;
+  transition: background var(--default-transition-duration) ease-out;
+}
+a[data-ticket-link]:hover {
+  background: color-mix(in oklch, var(--primary) 16%, transparent);
+}
+.channel-markdown :not(pre) > code {
+  border-radius: 5px;
+  padding: 0.05rem 0.3rem;
+  font-size: 0.86em;
+  background: var(--surface-container);
+  color: color-mix(in oklch, var(--foreground) 88%, var(--primary));
+}
+.channel-markdown blockquote {
+  margin-block: 0.4rem;
+  border-left: 3px solid color-mix(in oklch, var(--primary) 35%, transparent);
+  padding: 0.1rem 0 0.1rem 0.75rem;
+  color: color-mix(in oklch, var(--foreground) 72%, transparent);
+  font-style: normal;
+}
+.channel-markdown div:has(> table) {
+  max-height: none !important;
+  border-radius: 12px;
+  border-color: color-mix(in oklch, var(--border) 85%, transparent);
+  background: var(--surface-canvas);
+}
+.channel-markdown table {
+  display: table;
+  width: 100%;
+  font-size: 0.8125rem;
+  border-collapse: collapse;
+}
+.channel-markdown thead {
+  background: var(--surface-container-low);
+}
+.channel-markdown th {
+  padding: 0.45rem 0.85rem;
+  font-size: 0.75rem;
+  font-weight: 600;
+  color: var(--muted-foreground);
+  letter-spacing: 0.01em;
+}
+.channel-markdown td {
+  padding: 0.5rem 0.85rem;
+  vertical-align: top;
+  white-space: normal;
+}
+.channel-markdown tbody tr {
+  transition: background-color var(--default-transition-duration) ease-out;
+}
+.channel-markdown tbody tr:hover {
+  background: color-mix(in oklch, var(--surface-container-low) 70%, transparent);
+}
+.channel-markdown td:first-child {
+  white-space: nowrap;
+  font-weight: 500;
+}

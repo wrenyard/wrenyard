@@ -2,12 +2,11 @@
   "workspace": {
     "root": "/path/to/wrenyard-suite"
   },
-  "tasks": {
-    "settings": {
-      "global": {
-        "environmentTools": ["unreal"]
-      }
-    },
-    "agentRuntime": {}
+  "router": {
+    "intervalMs": 15000,
+    "worktreeRoot": "/path/to/worktrees",
+    "worktreeRoots": {
+      "large/project": "V:/worktrees/large-project"
+    }
   }
 }

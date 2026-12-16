@@ -1,13 +1,9 @@
-// Minimal daemon subprocess supervisor shared by the Desktop wrapper and
-// scripts/dev.ts. It owns exactly one foreground `daemon run` child: spawn, readiness
+// The source dev supervisor owns one foreground `daemon run` child: spawn, readiness
 // (the `ready` IPC message or a live `health.ping`), graceful shutdown over the
 // shared version-checked control client, and awaited real exit. The exit
 // callback distinguishes an expected/normal exit from a crash.
 //
-// The module depends only on Node builtins and @wrenyard/control so both
-// the esbuild-bundled Desktop and the source supervisor can import it, and it
-// never derives a path from its own module location: the caller supplies the
-// complete invocation.
+// The caller supplies the complete daemon invocation.
 
 import { spawn } from 'node:child_process';
 import { WrenyardIpcClient } from '@wrenyard/control';
@@ -223,11 +219,5 @@ export class DaemonProcess {
       child.on('exit', onExit);
       timer = setTimeout(tick, exitPollMs);
     });
-  }
-
-  /** Drop listeners and references without killing the child (Desktop dispose). */
-  release() {
-    if (this._child) this._child.removeAllListeners();
-    this._child = null;
   }
 }

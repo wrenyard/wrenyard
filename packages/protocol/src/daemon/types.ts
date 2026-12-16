@@ -35,19 +35,53 @@ export const daemonShutdownResultSchema = {
 
 export interface DaemonStatusParams {}
 
+const selfUpdatePhases = ['idle', 'downloading', 'staged', 'switching', 'failed'] as const
+
+export interface SelfUpdateStatus {
+  enabled: boolean
+  currentVersion: string
+  latestVersion?: string
+  phase: typeof selfUpdatePhases[number]
+  error?: string
+  checkedAt?: string
+}
+
+export const workspaceSyncResults = [
+  'up_to_date', 'synced', 'offline', 'blocked_dirty', 'diverged_dirty', 'conflict', 'push_rejected', 'skipped', 'failed',
+] as const
+
+export interface WorkspaceSyncStatus {
+  enabled: boolean
+  lastRunAt?: string
+  result?: typeof workspaceSyncResults[number]
+  reason?: string
+}
+
+export const workspaceSyncStatusSchema = {
+  type: 'object',
+  required: ['enabled'],
+  properties: {
+    enabled: { type: 'boolean' },
+    lastRunAt: { type: 'string' },
+    result: { type: 'string', enum: workspaceSyncResults },
+    reason: { type: 'string' },
+  },
+  additionalProperties: false,
+} as const satisfies JsonSchema
+
 export interface DaemonStatusResult {
   ok: true
   shutting_down: boolean
   idle: boolean
-  activeTaskCount: number
-  activeWorkflowCount: number
   activeExecutionCount: number
-  /**
-   * Active taskgraph runs, distinct from the legacy `activeWorkflowCount`. The
-   * daemon always returns it; the schema keeps it optional so responses from
-   * older daemons that predate the field remain valid.
-   */
-  activeTaskGraphCount?: number
+  web?: { enabled: boolean; port: number | null; url: string | null }
+  workspaceRoot?: string
+  selfUpdate?: SelfUpdateStatus
+  /** Device name of this daemon (configured `envName`, else the host name); optional for older daemons. */
+  envName?: string
+  /** Suite version of the running daemon; optional for older daemons. */
+  version?: string
+  workspaceSync?: WorkspaceSyncStatus
   lowDisk: { status: 'ok' | 'low' | 'unavailable'; availableBytes: number | null; minimumBytes: number; error: string | null }
 }
 
@@ -59,17 +93,24 @@ export const daemonStatusParamsSchema = {
 
 export const daemonStatusResultSchema = {
   type: 'object',
-  required: ['ok', 'shutting_down', 'idle', 'activeTaskCount', 'activeWorkflowCount', 'activeExecutionCount', 'lowDisk'],
+  required: ['ok', 'shutting_down', 'idle', 'activeExecutionCount', 'lowDisk'],
   properties: {
     ok: { const: true },
     shutting_down: { type: 'boolean' },
     idle: { type: 'boolean' },
-    activeTaskCount: { type: 'integer', minimum: 0 },
-    activeWorkflowCount: { type: 'integer', minimum: 0 },
     activeExecutionCount: { type: 'integer', minimum: 0 },
-    // Optional (not in `required`) so a response from an older daemon that
-    // predates this field still validates; the daemon always emits it.
-    activeTaskGraphCount: { type: 'integer', minimum: 0 },
+    workspaceRoot: { type: 'string' },
+    selfUpdate: {
+      type: 'object', required: ['enabled', 'currentVersion', 'phase'], additionalProperties: false,
+      properties: {
+        enabled: { type: 'boolean' }, currentVersion: { type: 'string' }, latestVersion: { type: 'string' },
+        phase: { type: 'string', enum: selfUpdatePhases }, error: { type: 'string' }, checkedAt: { type: 'string' },
+      },
+    },
+    envName: { type: 'string' },
+    version: { type: 'string' },
+    workspaceSync: workspaceSyncStatusSchema,
+    web: { type: 'object', required: ['enabled', 'port', 'url'], properties: { enabled: { type: 'boolean' }, port: { type: ['integer', 'null'] }, url: { type: ['string', 'null'] } }, additionalProperties: false },
     lowDisk: { type: 'object', required: ['status', 'availableBytes', 'minimumBytes', 'error'], properties: { status: { type: 'string', enum: ['ok', 'low', 'unavailable'] }, availableBytes: { type: ['integer', 'null'], minimum: 0 }, minimumBytes: { type: 'integer', minimum: 0 }, error: { type: ['string', 'null'] } }, additionalProperties: false },
   },
   additionalProperties: true,

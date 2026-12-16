@@ -1,12 +1,11 @@
 import { randomBytes, randomUUID } from 'node:crypto'
-import { existsSync } from 'node:fs'
-import { mkdir, readFile, rename, stat, unlink, writeFile } from 'node:fs/promises'
+import { mkdir, readFile, rename, unlink, writeFile } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
 import type {
   RoutineCreateParams,
   RoutineListResult,
   RoutineRecord,
-  RoutineState,
+  RoutineUpdateParams,
 } from '../../protocol/methods/routine.mts'
 import { validateRoutine, writeRoutine, removeRoutine, type RoutineDefinition } from './bot-agents/routine-files.mts'
 
@@ -24,7 +23,7 @@ export type SchedulerLog = (level: 'info' | 'warn' | 'error', message: string, m
  * sending into a session. A rejection (for example an unknown or disabled bot)
  * records `lastError` on the routine; a resolved call counts as a run.
  */
-export type RoutineWake = (routine: RoutineRecord, text?: string) => void | Promise<void>
+export type RoutineWake = (routine: RoutineRecord) => void | Promise<void>
 
 export interface CreateSchedulerOptions {
   /** JSON state file holding `{ version: 1, routines: [...] }`. */
@@ -78,8 +77,7 @@ export interface Scheduler {
   flush(): Promise<void>
   list(botId?: string): RoutineListResult
   create(input: RoutineCreateParams): RoutineRecord
-  update(id: string, patch: import('../../protocol/methods/routine.mts').RoutineUpdateParams): RoutineRecord
-  todoChanged(changes: readonly { todoId: string; event: string; author: string }[]): Promise<void>
+  update(id: string, patch: RoutineUpdateParams): RoutineRecord
   run(id: string): RoutineRecord
   remove(id: string): void
   /**
@@ -95,7 +93,7 @@ export interface Scheduler {
 
 interface SchedulerStateFile {
   version: 1
-  routines: RoutineRecord[]
+  routines: unknown[]
   /**
    * Original workspace root per routine id. A store written before workspace
    * switching existed has no map; every record in it is associated with the
@@ -122,9 +120,7 @@ function readRecord(value: unknown): RoutineRecord | undefined {
     typeof record.id !== 'string'
     || typeof record.botId !== 'string'
     || typeof record.prompt !== 'string'
-    || (record.intervalMinutes !== undefined && typeof record.intervalMinutes !== 'number')
-    || (record.on !== undefined && record.on !== 'todo')
-    || (record.match !== undefined && (!Array.isArray(record.match) || record.match.some(item => typeof item !== 'string')))
+    || typeof record.intervalMinutes !== 'number'
     || typeof record.createdAt !== 'string'
     || typeof record.runCount !== 'number'
     || (record.state !== 'active' && record.state !== 'paused' && record.state !== 'finished' && record.state !== 'failed')
@@ -136,8 +132,7 @@ function readRecord(value: unknown): RoutineRecord | undefined {
     id: record.id,
     botId: record.botId,
     prompt: record.prompt,
-    ...(typeof record.intervalMinutes === 'number' ? { intervalMinutes: record.intervalMinutes } : {}),
-    ...(record.on === 'todo' ? { on: 'todo', match: record.match as string[] } : {}),
+    intervalMinutes: record.intervalMinutes,
     // A routine an older store ended (finished or failed) comes back paused.
     state: record.state === 'active' ? 'active' : 'paused',
     createdAt: record.createdAt,
@@ -154,17 +149,13 @@ function readRecord(value: unknown): RoutineRecord | undefined {
  * in memory, persists every mutation through one serialized write chain, and a
  * 5 second timer wakes each due routine's owning bot agent.
  */
-function ruleMatches(rule: string, event: string): boolean {
-  if (rule === event) return true
-  const wildcard = /^([+-][^*]+)\*$/u.exec(rule)
-  return wildcard !== null && event.startsWith(wildcard[1]!)
-}
-
 export function createScheduler(options: CreateSchedulerOptions): Scheduler {
   const { statePath, wake, log, workspaceRoot, canRun, busy, routinesDir } = options
   /** The latest routine files per bot, applied again after the store loads. */
   const definitions = new Map<string, readonly RoutineDefinition[] | undefined>()
   let routines: RoutineRecord[] = []
+  // Keep historical event records on disk across scheduled routine updates.
+  const ignoredRecords: Record<string, unknown>[] = []
   /** Original workspace root per routine id (see SchedulerStateFile.workspaces). */
   const routineWorkspaces = new Map<string, string>()
   /** Set when load() had to associate at least one record with this workspace. */
@@ -185,12 +176,7 @@ export function createScheduler(options: CreateSchedulerOptions): Scheduler {
   async function writeState(records: RoutineRecord[], associations: Map<string, string>): Promise<void> {
     await mkdir(dirname(statePath), { recursive: true })
     const tempPath = `${statePath}.${process.pid}.${randomUUID()}.tmp`
-    const persisted = records.filter(record => record.intervalMinutes !== undefined).map(record => {
-      const copy = copyRecord(record)
-      delete copy.on
-      delete copy.match
-      return copy
-    })
+    const persisted = [...records, ...ignoredRecords]
     const known = new Set(persisted.map(record => record.id))
     const workspaces: Record<string, string> = {}
     for (const [id, root] of associations) {
@@ -232,15 +218,7 @@ export function createScheduler(options: CreateSchedulerOptions): Scheduler {
     try {
       raw = await readFile(statePath, 'utf-8')
     } catch (error) {
-      if (isMissingFile(error)) {
-        // Session-owned schedules are not migrated: a leftover legacy store is
-        // ignored with one log line and routines start from an empty list.
-        const legacyPath = join(dirname(statePath), 'schedules.json')
-        if (await stat(legacyPath).then(() => true, error => !isMissingFile(error))) {
-          log?.('warn', `ignoring legacy schedule store ${legacyPath}; session-owned schedules are not migrated`)
-        }
-        return []
-      }
+      if (isMissingFile(error)) return []
       log?.('warn', `scheduler could not read ${statePath}; starting with an empty routine list`, error)
       return []
     }
@@ -266,6 +244,10 @@ export function createScheduler(options: CreateSchedulerOptions): Scheduler {
       }
       const records: RoutineRecord[] = []
       for (const entry of list) {
+        if (entry?.on === 'todo') {
+          ignoredRecords.push(entry)
+          continue
+        }
         const record = readRecord(entry)
         if (!record) continue
         records.push(record)
@@ -318,7 +300,6 @@ export function createScheduler(options: CreateSchedulerOptions): Scheduler {
       const dueIds = routines
         .filter(record =>
           recordWorkspace(record) === workspaceRoot
-          && record.intervalMinutes !== undefined
           && record.state === 'active'
           && record.nextRunAt !== undefined
           && Date.parse(record.nextRunAt) <= now)
@@ -363,7 +344,7 @@ export function createScheduler(options: CreateSchedulerOptions): Scheduler {
           // A wake rejection (unknown or disabled bot) skips the run, records
           // the failure and retries on the next interval.
           after.lastError = wakeError instanceof Error ? wakeError.message : String(wakeError)
-          if (after.intervalMinutes !== undefined) after.nextRunAt = new Date(fireAt.getTime() + after.intervalMinutes * 60_000).toISOString()
+          after.nextRunAt = new Date(fireAt.getTime() + after.intervalMinutes * 60_000).toISOString()
           changed = true
           log?.('warn', `scheduler failed to wake bot ${after.botId} for routine ${after.id}`, wakeError)
           continue
@@ -373,7 +354,7 @@ export function createScheduler(options: CreateSchedulerOptions): Scheduler {
         after.runCount += 1
         after.lastRunAt = fireAt.toISOString()
         delete after.lastError
-        if (after.intervalMinutes !== undefined) after.nextRunAt = new Date(fireAt.getTime() + after.intervalMinutes * 60_000).toISOString()
+        after.nextRunAt = new Date(fireAt.getTime() + after.intervalMinutes * 60_000).toISOString()
         changed = true
         log?.('info', `scheduler fired routine ${after.id} for bot ${after.botId}`)
       }
@@ -389,8 +370,7 @@ export function createScheduler(options: CreateSchedulerOptions): Scheduler {
     void writeRoutine(routinesDir(record.botId), {
       id: record.id,
       ...(record.name === undefined ? {} : { name: record.name }),
-      ...(record.intervalMinutes === undefined ? {} : { intervalMinutes: record.intervalMinutes }),
-      ...(record.on === undefined ? {} : { on: record.on, match: record.match }),
+      intervalMinutes: record.intervalMinutes,
       state: record.state,
       prompt: record.prompt,
     }).catch(error => log?.('warn', `scheduler could not write routine file ${record.id}`, error))
@@ -418,18 +398,17 @@ export function createScheduler(options: CreateSchedulerOptions): Scheduler {
         log?.('warn', `routine ${file.id} of bot ${botId} clashes with a routine of bot ${record.botId}; skipped`)
         continue
       }
-      const next = file.intervalMinutes === undefined ? undefined : new Date(now + file.intervalMinutes * 60_000).toISOString()
+      const next = new Date(now + file.intervalMinutes * 60_000).toISOString()
       if (record === undefined) {
         routines.push({
           id: file.id,
           botId,
           ...(file.name === undefined ? {} : { name: file.name }),
           prompt: file.prompt,
-          ...(file.intervalMinutes === undefined ? {} : { intervalMinutes: file.intervalMinutes }),
-          ...(file.on === undefined ? {} : { on: file.on, match: file.match }),
+          intervalMinutes: file.intervalMinutes,
           state: file.state,
           createdAt: new Date(now).toISOString(),
-          ...(file.state === 'active' && next !== undefined ? { nextRunAt: next } : {}),
+          ...(file.state === 'active' ? { nextRunAt: next } : {}),
           runCount: 0,
         })
         routineWorkspaces.set(file.id, workspaceRoot)
@@ -439,24 +418,20 @@ export function createScheduler(options: CreateSchedulerOptions): Scheduler {
       const before = JSON.stringify(record)
       const priorInterval = record.intervalMinutes
       record.prompt = file.prompt
-      if (file.intervalMinutes === undefined) delete record.intervalMinutes
-      else record.intervalMinutes = file.intervalMinutes
-      if (file.on === undefined) { delete record.on; delete record.match }
-      else { record.on = file.on; record.match = file.match }
+      record.intervalMinutes = file.intervalMinutes
       if (file.name === undefined) delete record.name
       else record.name = file.name
-      if (priorInterval !== file.intervalMinutes && file.intervalMinutes !== undefined
-        && record.nextRunAt !== undefined && next !== undefined && Date.parse(record.nextRunAt) > Date.parse(next)) {
+      if (priorInterval !== file.intervalMinutes
+        && record.nextRunAt !== undefined && Date.parse(record.nextRunAt) > Date.parse(next)) {
         record.nextRunAt = next
       }
-      if (file.intervalMinutes === undefined) delete record.nextRunAt
       if (file.state === 'paused') {
         record.state = 'paused'
       } else if (record.state !== 'active') {
         record.state = 'active'
-        if (next !== undefined && (record.nextRunAt === undefined || Date.parse(record.nextRunAt) <= now)) record.nextRunAt = next
+        if (record.nextRunAt === undefined || Date.parse(record.nextRunAt) <= now) record.nextRunAt = next
       } else if (record.nextRunAt === undefined) {
-        if (next !== undefined) record.nextRunAt = next
+        record.nextRunAt = next
       }
       if (JSON.stringify(record) !== before) changed = true
     }
@@ -521,7 +496,9 @@ export function createScheduler(options: CreateSchedulerOptions): Scheduler {
       const prompt = input.prompt.trim()
       if (prompt.length === 0) throw new Error('prompt must not be empty')
       if (prompt.length > MAX_PROMPT_LENGTH) throw new Error(`prompt must be at most ${MAX_PROMPT_LENGTH} characters`)
-      const definition: RoutineDefinition = { id: nextId(), ...(input.name === undefined ? {} : { name: input.name }), ...(input.intervalMinutes === undefined ? {} : { intervalMinutes: input.intervalMinutes }), ...(input.on === undefined ? {} : { on: input.on }), ...(input.match === undefined ? {} : { match: input.match }), state: 'active', prompt }
+      const definition: RoutineDefinition = {
+        id: nextId(), name: input.name, intervalMinutes: input.intervalMinutes, state: 'active', prompt,
+      }
       const valid = validateRoutine(definition)
       const activeCount = routines.filter(record => record.botId === input.botId).length
       if (activeCount >= MAX_PER_BOT) throw new Error(`routine limit reached (${MAX_PER_BOT} per bot)`)
@@ -532,11 +509,10 @@ export function createScheduler(options: CreateSchedulerOptions): Scheduler {
         botId: input.botId,
         ...(name !== undefined && name !== '' ? { name } : {}),
         prompt,
-        ...(valid.intervalMinutes === undefined ? {} : { intervalMinutes: valid.intervalMinutes }),
-        ...(valid.on === undefined ? {} : { on: valid.on, match: valid.match }),
+        intervalMinutes: valid.intervalMinutes,
         state: 'active',
         createdAt: now.toISOString(),
-        ...(valid.intervalMinutes === undefined ? {} : { nextRunAt: new Date(now.getTime() + valid.intervalMinutes * 60_000).toISOString() }),
+        nextRunAt: new Date(now.getTime() + valid.intervalMinutes * 60_000).toISOString(),
         runCount: 0,
       }
       routines.push(record)
@@ -546,32 +522,19 @@ export function createScheduler(options: CreateSchedulerOptions): Scheduler {
       saveFile(record)
       return copyRecord(record)
     },
-    update(id: string, patch: import('../../protocol/methods/routine.mts').RoutineUpdateParams): RoutineRecord {
+    update(id: string, patch: RoutineUpdateParams): RoutineRecord {
       const record = findRecord(id)
-      if (patch.intervalMinutes !== undefined && (patch.on !== undefined || patch.match !== undefined)) {
-        throw new Error('on/match and intervalMinutes are mutually exclusive')
-      }
-      if (patch.match !== undefined && patch.on === undefined && record.on === undefined) {
-        throw new Error('match requires an event routine')
-      }
       const definition = validateRoutine({
         id: record.id,
         ...(patch.name ?? record.name ? { name: patch.name ?? record.name } : {}),
-        ...(patch.intervalMinutes !== undefined
-          ? { intervalMinutes: patch.intervalMinutes }
-          : patch.on !== undefined ? { on: patch.on, match: patch.match ?? (patch.on === record.on ? record.match : undefined) }
-            : record.on !== undefined ? { on: record.on, match: patch.match ?? record.match }
-              : { intervalMinutes: record.intervalMinutes }),
+        intervalMinutes: patch.intervalMinutes ?? record.intervalMinutes,
         state: patch.state ?? record.state,
         prompt: patch.prompt ?? record.prompt,
       })
       record.prompt = definition.prompt
       if (definition.name === undefined) delete record.name
       else record.name = definition.name
-      if (definition.intervalMinutes === undefined) { delete record.intervalMinutes; delete record.nextRunAt }
-      else record.intervalMinutes = definition.intervalMinutes
-      if (definition.on === undefined) { delete record.on; delete record.match }
-      else { record.on = definition.on; record.match = definition.match }
+      record.intervalMinutes = definition.intervalMinutes
       const state = patch.state ?? record.state
       if (state === 'paused') {
         record.state = 'paused'
@@ -579,32 +542,15 @@ export function createScheduler(options: CreateSchedulerOptions): Scheduler {
         record.state = 'active'
         const due = record.nextRunAt === undefined ? Number.NaN : Date.parse(record.nextRunAt)
         if (record.nextRunAt === undefined || due <= Date.now()) {
-          if (record.intervalMinutes !== undefined) record.nextRunAt = new Date(Date.now() + record.intervalMinutes * 60_000).toISOString()
+          record.nextRunAt = new Date(Date.now() + record.intervalMinutes * 60_000).toISOString()
         }
       }
       persist()
       saveFile(record)
       return copyRecord(record)
     },
-    async todoChanged(changes): Promise<void> {
-      if (stopped || canRun?.() === false) return
-      const candidates = routines.filter(record => recordWorkspace(record) === workspaceRoot
-        && record.state === 'active' && record.on === 'todo' && record.match !== undefined)
-      for (const record of candidates) {
-        const selected = record.match!.flatMap(matched => {
-          const change = changes.find(item => item.author !== record.botId && ruleMatches(matched, item.event))
-          return change === undefined ? [] : [{ change, matched }]
-        })[0]
-        if (selected === undefined || stopped || canRun?.() === false) continue
-        const transient = copyRecord(record)
-        const text = `[wake:todo ${selected.change.todoId} ${selected.matched} by ${selected.change.author}] ${record.prompt}`
-        try { await wake(transient, text) }
-        catch (error) { log?.('warn', `scheduler failed to wake bot ${record.botId} for todo event`, error) }
-      }
-    },
     run(id: string): RoutineRecord {
       const record = findRecord(id)
-      if (record.intervalMinutes === undefined) throw new Error('event routines cannot be run by timer')
       record.state = 'active'
       delete record.lastError
       record.nextRunAt = new Date().toISOString()

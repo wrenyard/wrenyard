@@ -1,7 +1,6 @@
 /**
- * Session context inspection and auxiliary route preview wire DTOs.
+ * Session context inspection wire DTOs.
  */
-import type { ReasoningEffort } from '@wrenyard/models'
 
 /** Every layer of the main reasoning view except the transient `wy-user`. */
 export type ContextLayerId =
@@ -92,30 +91,3 @@ export interface ContextInspection {
 }
 
 export type SessionContextInspectResult = ContextInspection
-
-/** Params of `session.routes.preview`. */
-export interface SessionRoutesPreviewParams {
-  /** Omitted means a new session; the preview is session-independent. */
-  sessionId?: string
-}
-
-/**
- * One auxiliary role's rank-1 route preview. A role the selector cannot serve
- * carries `error` and no model; the model facts are the catalog display name and
- * window.
- */
-export interface SessionRoutesPreviewRole {
-  /** Auxiliary conversation role, in the fixed order the preview lists them. */
-  role: 'reply' | 'dispatch' | 'document' | 'todo' | 'vcs' | 'project' | 'schedule' | 'search' | 'memory-search' | 'title' | 'status' | 'suggestion' | 'task-output'
-  model?: string
-  modelName?: string
-  contextWindow?: number
-  /** Reasoning effort the rank-1 route would be called at; absent on error. */
-  reasoningEffort?: ReasoningEffort
-  error?: string
-}
-
-/** Result of `session.routes.preview`. */
-export interface SessionRoutesPreviewResult {
-  roles: SessionRoutesPreviewRole[]
-}

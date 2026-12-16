@@ -1,267 +1,220 @@
-import Database from 'better-sqlite3'
-import type { Statement } from 'better-sqlite3'
-import { chmodSync, existsSync, mkdirSync } from 'node:fs'
-import { dirname, join, resolve } from 'node:path'
+import { join, resolve } from 'node:path'
+import { Worker } from 'node:worker_threads'
+import { resolveWrenyardStateRoot } from '@wrenyard/paths'
+import { notifyAppendCommitted } from '../events/append-notify.mts'
+import type { LegacyLedgerMigrationOptions } from './schema.mts'
+import type { RunResult } from './sqlite.mts'
+import { runningFromBundle } from '../layout/suite-root.mts'
+import { DATABASE_WORKER_ROLE, type CompactEventsBatch, type CompactedEventsBatch, type DatabaseCommand, type DatabaseError, type DatabaseOpenOptions, type DatabaseReply, type SqlStep, type SqlStepResult } from './worker-protocol.mts'
 
-import { resolveWrenyardStateRoot as foremanStateRoot } from '@wrenyard/paths'
-import { bootstrapSchema } from './schema.mts'
-import type { ForemanDatabase, RunResult, TransactionCallback } from './types.mts'
-
-let db: ForemanDatabase | undefined
-let openedPath: string | undefined
-let detectedAutoVacuumMode: number | undefined
-
-const PREPARED_STATEMENT_CACHE_LIMIT = 512
-
-const preparedStatements = new WeakMap<ForemanDatabase, Map<string, Statement>>()
+// The release daemon ships as a single file, so its worker bundle is embedded.
+declare const __WRENYARD_DATABASE_WORKER__: string | undefined
 
 const SLOW_QUERY_THRESHOLD_MS = 100
-const SLOW_QUERY_SQL_MAX_CHARS = 200
+let slowQueryLogger: ((info: { op: 'query' | 'get' | 'run'; sql: string; durationMs: number }) => void) | undefined
 
-type SlowQueryLogger = (info: { op: 'query' | 'get' | 'run'; sql: string; durationMs: number }) => void
-let slowQueryLogger: SlowQueryLogger | undefined
-
-/** Registers (or, with null, clears) the observer for synchronous queries at or above the slow threshold. */
-export function setSlowQueryLogger(fn: SlowQueryLogger | null): void {
+export function setSlowQueryLogger(fn: typeof slowQueryLogger | null): void {
   slowQueryLogger = fn ?? undefined
 }
 
-function reportSlowQuery(op: 'query' | 'get' | 'run', sql: string, durationMs: number): void {
-  if (!slowQueryLogger || durationMs < SLOW_QUERY_THRESHOLD_MS) return
-  try {
-    // Only op, truncated SQL, and duration — bound params/values never leave.
-    slowQueryLogger({ op, sql: sql.slice(0, SLOW_QUERY_SQL_MAX_CHARS), durationMs })
-  } catch {
-    // A logging failure must never break a query.
+function toError({ name, message, ...details }: DatabaseError): Error {
+  return Object.assign(new Error(message), { name, ...details })
+}
+
+function startWorker(): Worker {
+  if (typeof __WRENYARD_DATABASE_WORKER__ === 'string') {
+    return new Worker(__WRENYARD_DATABASE_WORKER__, { eval: true, execArgv: [] })
+  }
+  if (runningFromBundle) {
+    // A bundle built without the embedded worker starts the bundled worker
+    // module through the service entry point in the same file.
+    return new Worker(new URL(import.meta.url), { argv: ['run'], workerData: DATABASE_WORKER_ROLE, execArgv: [] })
+  }
+  return new Worker(new URL('./database-worker.mts', import.meta.url), { execArgv: [] })
+}
+
+/** One FIFO and one owning worker per connection. Each transaction is one queue entry. */
+export class DatabaseConnection {
+  private readonly worker: Worker
+  private readonly stopped = new AbortController()
+  private readonly exited: Promise<void>
+  private tail = Promise.resolve()
+  private closing: Promise<void> | undefined
+  private reply: { resolve: (reply: DatabaseReply) => void; reject: (error: Error) => void } | undefined
+
+  private constructor() {
+    this.worker = startWorker()
+    this.worker.on('message', (reply: DatabaseReply) => {
+      const pending = this.reply
+      this.reply = undefined
+      pending?.resolve(reply)
+    })
+    this.worker.on('error', error => this.fail(error))
+    this.exited = new Promise(resolve => {
+      this.worker.once('exit', code => {
+        this.fail(new Error(`Database worker exited with code ${code}`))
+        resolve()
+      })
+    })
+  }
+
+  static async connect(options: DatabaseOpenOptions, onMigrationError?: (error: Error) => void): Promise<DatabaseConnection> {
+    const db = new DatabaseConnection()
+    try {
+      const errors = await db.enqueue<DatabaseError[]>({ op: 'open', options })
+      for (const error of errors) onMigrationError?.(toError(error))
+      return db
+    } catch (error) {
+      await db.close().catch(() => {})
+      throw error
+    }
+  }
+
+  get open(): boolean { return !this.signal.aborted }
+  get signal(): AbortSignal { return this.stopped.signal }
+
+  query<T = unknown>(sql: string, ...params: unknown[]): Promise<T[]> {
+    return this.enqueue({ op: 'query', sql, params })
+  }
+
+  get<T = unknown>(sql: string, ...params: unknown[]): Promise<T | undefined> {
+    return this.enqueue({ op: 'get', sql, params })
+  }
+
+  run(sql: string, ...params: unknown[]): Promise<RunResult> {
+    return this.enqueue({ op: 'run', sql, params })
+  }
+
+  pragma<T = unknown>(source: string, options?: { simple?: boolean }): Promise<T> {
+    return this.enqueue({ op: 'pragma', source, simple: options?.simple === true })
+  }
+
+  transaction(steps: SqlStep[]): Promise<SqlStepResult[]> {
+    return this.enqueue({ op: 'transaction', steps })
+  }
+
+  compactEvents(batch: CompactEventsBatch): Promise<CompactedEventsBatch | undefined> {
+    return this.enqueue({ op: 'compactEvents', batch })
+  }
+
+  /** Wait for the work already admitted to the FIFO. Callers gate new work separately. */
+  idle(): Promise<void> { return this.tail }
+
+  close(): Promise<void> {
+    if (this.closing) return this.closing
+    const wasOpen = this.open
+    this.stopped.abort(new Error('Wrenyard DB connection is closed'))
+    this.closing = this.tail.then(async () => {
+      try {
+        if (wasOpen && this.worker.threadId !== -1) {
+          const reply = await this.send({ op: 'close' })
+          if (!reply.ok) throw toError(reply.error)
+        }
+      } finally {
+        await this.exited
+      }
+    })
+    return this.closing
+  }
+
+  private enqueue<T>(command: DatabaseCommand): Promise<T> {
+    const result = this.tail.then(async () => {
+      this.signal.throwIfAborted()
+      const reply = await this.send(command)
+      this.reportSlowQuery(command, reply.durationMs)
+      if (!reply.ok) throw toError(reply.error)
+      // Already-dispatched writes still report their actual outcome during
+      // close. The retired connection has no active event subscribers.
+      if (reply.appended && this.open) notifyAppendCommitted(this)
+      return reply.result as T
+    })
+    this.tail = result.then(() => {}, () => {})
+    return result
+  }
+
+  private send(command: DatabaseCommand): Promise<DatabaseReply> {
+    return new Promise((resolve, reject) => {
+      this.reply = { resolve, reject }
+      try {
+        this.worker.postMessage(command)
+      } catch (error) {
+        this.reply = undefined
+        reject(error)
+      }
+    })
+  }
+
+  private fail(error: Error): void {
+    this.stopped.abort(error)
+    this.reply?.reject(error)
+    this.reply = undefined
+  }
+
+  private reportSlowQuery(command: DatabaseCommand, durationMs = 0): void {
+    if (!('sql' in command) || durationMs < SLOW_QUERY_THRESHOLD_MS) return
+    try {
+      slowQueryLogger?.({ op: command.op, sql: command.sql.slice(0, 200), durationMs })
+    } catch {
+      // Diagnostics cannot change the outcome of a database operation.
+    }
   }
 }
 
-/**
- * Wrenyard application data queries must use query/get/run below so statements
- * are prepared and values are passed as bound parameters. getDb() exists for
- * transaction internals, migrations, and schema bootstrap only.
- */
-export function initDb(path?: string): ForemanDatabase {
-  const nextPath = normalizeDbPath(path ?? defaultDbPath())
+interface DatabaseSlot {
+  path: string
+  opening: Promise<DatabaseConnection>
+  ready: Promise<DatabaseConnection>
+  db?: DatabaseConnection
+}
 
-  if (db?.open) {
-    if (openedPath !== nextPath) {
-      throw new Error(`Wrenyard DB already initialized at ${openedPath}`)
-    }
+let current: DatabaseSlot | undefined
+let closing: Promise<void> | undefined
+
+export async function initDb(path = join(resolveWrenyardStateRoot(), 'wrenyard.db'), migration?: LegacyLedgerMigrationOptions): Promise<DatabaseConnection> {
+  const nextPath = path === ':memory:' ? path : resolve(path)
+  if (closing) await closing
+  if (current) {
+    if (current.path !== nextPath) throw new Error(`Wrenyard DB already initialized at ${current.path}`)
+    return current.ready
+  }
+  const opening = DatabaseConnection.connect({
+    path: nextPath, kind: 'application', skipLegacyLedger: migration?.skipLegacyLedger,
+    tolerateLegacyMigrationError: migration?.onLegacyMigrationError !== undefined,
+  }, migration?.onLegacyMigrationError)
+  const ready = opening.then(db => {
+    if (current !== slot) throw new Error('Wrenyard DB was closed during initialization')
+    slot.db = db
     return db
-  }
-
-  ensureDbDirectory(nextPath)
-
-  // A fresh file starts in INCREMENTAL mode so free pages can be reclaimed
-  // gradually. An existing database that reports NONE (0) is left untouched:
-  // converting it requires a full VACUUM, which must not run synchronously on
-  // the daemon main thread — that conversion is the startup-only migration in
-  // auto-vacuum-convert.mts.
-  const freshFile = nextPath === ':memory:' || !existsSync(nextPath)
-  const nextDb = new Database(nextPath)
-
-  try {
-    ensureDbFileMode(nextPath)
-    applyPragmas(nextDb, freshFile)
-    bootstrapSchema(nextDb)
-    // Auxiliary run ledger: one row per finished auxiliary run, keyed by its
-    // action id. Created idempotently so existing databases pick it up at open
-    // without touching any other table.
-    nextDb.prepare(`CREATE TABLE IF NOT EXISTS auxiliary_runs (
-      id            TEXT PRIMARY KEY,
-      role          TEXT NOT NULL,
-      caller_origin TEXT NOT NULL DEFAULT 'session',
-      caller_id     TEXT,
-      provider      TEXT,
-      model         TEXT,
-      effort        TEXT,
-      status        TEXT NOT NULL,
-      created_at    TEXT NOT NULL,
-      started_at    TEXT,
-      finished_at   TEXT,
-      usage         TEXT,
-      summary       TEXT,
-      observations  TEXT
-    )`).run()
-    const auxiliaryRunColumns = nextDb.prepare('PRAGMA table_info(auxiliary_runs)').all() as { name: string }[]
-    if (!auxiliaryRunColumns.some((column) => column.name === 'observations')) {
-      nextDb.prepare('ALTER TABLE auxiliary_runs ADD COLUMN observations TEXT').run()
-    }
-    nextDb.prepare(
-      'CREATE INDEX IF NOT EXISTS idx_auxiliary_runs_finished ON auxiliary_runs(COALESCE(finished_at, created_at) DESC, created_at DESC)',
-    ).run()
-  } catch (error) {
-    if (nextDb.open) nextDb.close()
+  }, error => {
+    if (current === slot) current = undefined
     throw error
-  }
-
-  openedPath = nextPath
-  db = nextDb
-
-  return nextDb
+  })
+  const slot: DatabaseSlot = { path: nextPath, opening, ready }
+  current = slot
+  return ready
 }
 
-export function getDb(): ForemanDatabase {
-  if (!db?.open) throw new Error('Wrenyard DB has not been initialized')
-  return db
+export function getDb(): DatabaseConnection {
+  if (!current?.db?.open) throw new Error('Wrenyard DB has not been initialized')
+  return current.db
 }
 
-export function cachedStatement<Params extends unknown[] = unknown[], Result = unknown>(
-  database: ForemanDatabase,
-  sql: string,
-): Statement<Params, Result> {
-  let bySql = preparedStatements.get(database)
-  if (!bySql) {
-    bySql = new Map()
-    preparedStatements.set(database, bySql)
-  }
-  const cached = bySql.get(sql)
-  if (cached) return cached as Statement<Params, Result>
-  if (bySql.size >= PREPARED_STATEMENT_CACHE_LIMIT) bySql.clear()
-  const statement = database.prepare(sql) as Statement<Params, Result>
-  bySql.set(sql, statement)
-  return statement
+export function closeDb(): Promise<void> {
+  const slot = current
+  if (!slot) return closing ?? Promise.resolve()
+  current = undefined
+  const stopped = slot.db?.close() ?? slot.opening.then(db => db.close(), () => {})
+  closing = stopped.finally(() => { closing = undefined })
+  return closing
 }
 
-export function query<T>(sql: string, ...params: unknown[]): T[] {
-  const startedAt = performance.now()
-  const rows = cachedStatement<unknown[], T>(getDb(), sql).all(...params)
-  reportSlowQuery('query', sql, performance.now() - startedAt)
-  return rows
-}
-
-export function get<T>(sql: string, ...params: unknown[]): T | undefined {
-  const startedAt = performance.now()
-  const row = cachedStatement<unknown[], T>(getDb(), sql).get(...params)
-  reportSlowQuery('get', sql, performance.now() - startedAt)
-  return row
-}
-
-export function run(sql: string, ...params: unknown[]): RunResult {
-  const startedAt = performance.now()
-  const result = cachedStatement<unknown[]>(getDb(), sql).run(...params)
-  reportSlowQuery('run', sql, performance.now() - startedAt)
-  return result
-}
-
-export function closeDb(): void {
-  if (db?.open) db.close()
-  db = undefined
-  openedPath = undefined
-  detectedAutoVacuumMode = undefined
-}
-
-export function tx<T>(fn: TransactionCallback<T>): T {
-  const database = getDb()
-  return database.transaction(() => fn(database))()
-}
-
-function defaultDbPath(): string {
-  return join(foremanStateRoot(), 'wrenyard.db')
-}
-
-function normalizeDbPath(path: string): string {
-  if (path === ':memory:') return path
-  return resolve(path)
-}
-
-function ensureDbDirectory(path: string): void {
-  if (path === ':memory:') return
-  const dir = dirname(path)
-  mkdirSync(dir, { recursive: true, mode: 0o700 })
-  chmodBestEffort(dir, 0o700)
-}
-
-function ensureDbFileMode(path: string): void {
-  if (path === ':memory:') return
-  chmodBestEffort(path, 0o600)
-}
-
-function chmodBestEffort(path: string, mode: number): void {
-  try {
-    chmodSync(path, mode)
-  } catch (error) {
-    if (!isIgnorableWindowsChmodError(error)) throw error
-  }
-}
-
-function isIgnorableWindowsChmodError(error: unknown): boolean {
-  if (process.platform !== 'win32' || !error || typeof error !== 'object') return false
-  const code = (error as { code?: unknown }).code
-  return code === 'EPERM' || code === 'EINVAL'
-}
-
-function applyPragmas(database: ForemanDatabase, freshFile: boolean): void {
-  // Set the page layout before WAL initializes the file header; afterwards a
-  // NONE database needs a full VACUUM to adopt incremental reclamation.
-  if (freshFile) {
-    database.pragma('auto_vacuum = INCREMENTAL')
-  }
-  database.pragma('journal_mode = WAL')
-  database.pragma('synchronous = NORMAL')
-  database.pragma('foreign_keys = ON')
-  database.pragma('busy_timeout = 5000')
-  const mode = database.pragma('auto_vacuum', { simple: true })
-  detectedAutoVacuumMode = typeof mode === 'number' ? mode : undefined
-}
-
-/** The auto_vacuum mode detected when the database was opened (0 = NONE). */
-export function detectedAutoVacuum(): number | undefined {
-  return detectedAutoVacuumMode
-}
-
-/**
- * Shutdown fence for suspended cleanup work.
- *
- * Daemon close drains the serialized cleanup chain cooperatively and releases
- * the database afterwards. Until the drain deadline expires the database stays
- * fully usable, so a normal (non-timeout) cleanup always finalizes its audit
- * row. If the deadline wins, the fence is armed and every later statement from
- * a suspended cleanup path — audit finalization included — is refused instead
- * of running against a released or closed connection.
- */
-let suspendedCleanupFence = false
-
-/** Arm or clear the suspended-cleanup fence. */
-export function setSuspendedCleanupFence(armed: boolean): void {
-  suspendedCleanupFence = armed
-}
-
-/**
- * Refuse a cleanup statement once the fence is armed or the process database is
- * already closed. Throws so the caller abandons the suspended run rather than
- * executing SQL against a released database.
- */
-export function assertCleanupDbUsable(operation: string): void {
-  if (suspendedCleanupFence || (db !== undefined && !db.open)) {
-    throw new Error(`cleanup ${operation} refused: database is fenced or released during shutdown`)
-  }
-}
-
-const INCREMENTAL_VACUUM_DEFAULT_CHUNK = 64
-
-/**
- * Reclaim free pages in bounded chunks with an event-loop yield between each
- * `PRAGMA incremental_vacuum(N)` step so a long reclamation never blocks the
- * daemon. Safe under WAL: incremental_vacuum only touches the freelist.
- * Returns the total number of pages reclaimed.
- */
-export async function runIncrementalVacuum(
-  database: ForemanDatabase,
-  pageChunk: number = INCREMENTAL_VACUUM_DEFAULT_CHUNK,
-  shouldStop?: () => boolean,
-): Promise<number> {
+/** Reclaim free pages in bounded requests, honoring the stop check between chunks. */
+export async function runIncrementalVacuum(db: DatabaseConnection, pageChunk = 64, shouldStop?: () => boolean): Promise<number> {
   let reclaimed = 0
-  for (;;) {
-    const moved = database.pragma(`incremental_vacuum(${pageChunk})`) as unknown[]
-    const count = Array.isArray(moved) ? moved.length : 0
-    reclaimed += count
-    await new Promise((resolvePromise) => setImmediate(resolvePromise))
-    // Cooperative stop at the yield boundary: a shutdown drain deadline can
-    // expire while reclamation is suspended here.
-    if (shouldStop?.() === true) break
-    if (count < pageChunk) break
+  while (!shouldStop?.()) {
+    const moved = await db.pragma<unknown[]>(`incremental_vacuum(${pageChunk})`)
+    reclaimed += moved.length
+    if (moved.length < pageChunk) break
   }
   return reclaimed
 }

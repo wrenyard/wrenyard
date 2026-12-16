@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, truncateSync, writeFileSync } from 'node:fs';
-import { open, rm } from 'node:fs/promises';
+import { open, readFile, rm, truncate } from 'node:fs/promises';
 import { join } from 'node:path';
 import type { LedgerEvent, LedgerEventDraft, SessionSummary } from '@wrenyard/protocol/session';
 import {
@@ -77,7 +77,7 @@ export type BeforeAppendResult =
   | { action: 'append'; draft: LedgerEventDraft }
   | { action: 'return-existing'; event: LedgerEvent };
 
-export type BeforeAppendHook = (ctx: BeforeAppendContext) => BeforeAppendResult;
+export type BeforeAppendHook = (ctx: BeforeAppendContext) => BeforeAppendResult | Promise<BeforeAppendResult>;
 
 export interface JsonlPersistenceOptions {
   stateRoot: string;
@@ -159,6 +159,7 @@ export class JsonlSessionPersistence
         throw new SessionAlreadyOwnedError(sessionId);
       }
 
+      mkdirSync(this.sessionsDir, { recursive: true });
       writeFileSync(file, '', 'utf8');
       const createdAt = this.now().toISOString();
       this.index.set(sessionId, {
@@ -223,14 +224,20 @@ export class JsonlSessionPersistence
     return [...this.loadSessionSync(sessionId)];
   }
 
+  /** Read history within an existing exclusive persistence operation. */
+  async readDirect(sessionId: string): Promise<LedgerEvent[]> {
+    assertSessionId(sessionId);
+    return [...await this.loadSession(sessionId)];
+  }
+
   readPage(sessionId: string, afterSeq: number, limit: number): SessionPage<LedgerEvent> {
     assertSessionId(sessionId);
+    if (!existsSync(this.sessionFile(sessionId))) {
+      throw new SessionNotFoundError(sessionId);
+    }
     const cached = this.cache.get(sessionId);
     if (cached !== undefined) {
       return pageEvents(cached.events, afterSeq, limit);
-    }
-    if (!existsSync(this.sessionFile(sessionId))) {
-      throw new SessionNotFoundError(sessionId);
     }
     const summary = this.index.get(sessionId);
     if (
@@ -357,10 +364,10 @@ export class JsonlSessionPersistence
     assertSessionId(sessionId);
     this.cache.pin(sessionId);
     try {
-      const events = this.loadSessionSync(sessionId);
+      const events = await this.loadSession(sessionId);
       let activeDraft = draft;
       if (this.beforeAppend !== undefined) {
-        const decision = this.beforeAppend({
+        const decision = await this.beforeAppend({
           sessionId,
           events,
           draft: activeDraft,
@@ -413,7 +420,7 @@ export class JsonlSessionPersistence
     if (drafts.length === 0) return [];
     this.cache.pin(sessionId);
     try {
-      const events = this.loadSessionSync(sessionId);
+      const events = await this.loadSession(sessionId);
       const stagedEvents: LedgerEvent[] = [];
       const stagedBytes: number[] = [];
       const results: LedgerEvent[] = [];
@@ -424,7 +431,7 @@ export class JsonlSessionPersistence
         let activeDraft = rawDraft;
         if (this.beforeAppend !== undefined) {
           const view = stagedEvents.length === 0 ? events : [...events, ...stagedEvents];
-          const decision = this.beforeAppend({
+          const decision = await this.beforeAppend({
             sessionId,
             events: view,
             draft: activeDraft,
@@ -525,13 +532,33 @@ export class JsonlSessionPersistence
       return [];
     }
     const buffer = readFileSync(file);
-    let bytes = buffer.length;
     const parsed = parseSessionFile(buffer, file);
-    if (parsed.tornFrom !== undefined) {
-      truncateSync(file, parsed.tornFrom);
-      bytes = parsed.tornFrom;
+    if (parsed.tornFrom !== undefined) truncateSync(file, parsed.tornFrom);
+    return this.cacheSession(sessionId, parsed.events, parsed.tornFrom ?? buffer.length);
+  }
+
+  private async loadSession(sessionId: string): Promise<LedgerEvent[]> {
+    const cached = this.cache.get(sessionId);
+    if (cached) return cached.events;
+    const file = this.sessionFile(sessionId);
+    let buffer: Buffer;
+    try {
+      buffer = await readFile(file);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return [];
+      throw error;
     }
-    const events = parsed.events.map((event) => deepFreeze(event));
+    // A synchronous read may have populated the cache while the read was pending.
+    const loaded = this.cache.get(sessionId);
+    if (loaded) return loaded.events;
+    const parsed = parseSessionFile(buffer, file);
+    if (parsed.tornFrom !== undefined) await truncate(file, parsed.tornFrom);
+    return this.cache.get(sessionId)?.events
+      ?? this.cacheSession(sessionId, parsed.events, parsed.tornFrom ?? buffer.length);
+  }
+
+  private cacheSession(sessionId: string, parsed: LedgerEvent[], bytes: number): LedgerEvent[] {
+    const events = parsed.map((event) => deepFreeze(event));
     this.index.rebuildSummaryIfNeeded(sessionId, events, bytes);
     this.cache.set(sessionId, events, bytes);
     return events;

@@ -1,31 +1,21 @@
-# Security Policy
+# Security policy
 
-Wrenyard is one public product in one monorepo. This policy applies to the
-Wrenyard repository and to all code and artifacts produced from it.
+[Report a vulnerability privately](https://github.com/wrenyard/wrenyard/security/advisories/new).
+Include the affected version or commit, platform, steps to reproduce and
+impact. Remove credentials, personal paths and private data from examples
+and logs. Keep exploit details out of public issues.
 
 ## Supported versions
 
-Security fixes target the latest published Wrenyard release. Older versions,
-including legacy `dev.N` previews, should upgrade to it. There are no separately
-maintained dev/stable channels and no backport promise. A plain version number,
-or a normal GitHub release classification, does not by itself guarantee
-production suitability, trusted signing or security, and preview builds should
-not be used for sensitive production workloads.
+Security fixes target the latest Wrenyard release. Older versions have no
+guaranteed backports. See [Signing](docs/release/signing.md) for the checks
+available on each platform.
 
-## Reporting a vulnerability
+## Protecting a deployment
 
-Please report vulnerabilities privately. Do not open public issues containing
-credentials, tokens, or exploit details. Use the repository's
-[private vulnerability reporting](https://github.com/wrenyard/wrenyard/security/advisories/new)
-form so details are visible only to maintainers.
+The daemon can run commands and change repositories as its operating system
+user. Restrict [remote access](docs/guides/self-hosting.md#remote-access-with-cloudflare-tunnel-and-access)
+to trusted users and limit connector membership and bot project access.
 
-## Data handling
-
-Never commit the following to the repository:
-
-- Credentials, tokens, API keys, or certificates
-- Internal endpoints or personal machine paths
-- User data or telemetry from real workloads
-
-If credentials were ever exposed in history, rotate them immediately and
-treat them as compromised.
+Keep `config.json`, tokens, signing keys and real workload data out of Git.
+Rotate exposed credentials immediately, even if the file has been removed.

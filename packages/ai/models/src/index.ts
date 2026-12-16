@@ -8,13 +8,21 @@ export type {
   RegisteredModel,
 } from './types.ts';
 export {
+  INTELLIGENCE_ORDER,
   INTELLIGENCE_TIERS,
+  isReasoningEffort,
+  normalizeIntelligenceTier,
+  normalizeReasoningEffort,
   PROVIDER_DEFAULT_REASONING,
   REASONING_EFFORTS,
   REASONING_EFFORT_NAMES,
   reasoningEffortRank,
   resolveReasoningEffort,
 } from './types.ts';
+export * from './defaults.ts';
+export type QuotaState = 'abundant' | 'sufficient' | 'insufficient' | 'exhausted';
+export { formatBalanceAmount, QUOTA_EVIDENCE_GRACE_MS } from './balance.ts';
+export { parseModelRef } from './model-ref.ts';
 export type { ModelMetadataGap } from './registry.ts';
 export {
   ModelRegistry,

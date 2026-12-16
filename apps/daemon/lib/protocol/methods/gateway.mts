@@ -1,4 +1,4 @@
-import { REASONING_EFFORTS } from '@wrenyard/providers/catalog'
+import { REASONING_EFFORTS } from '@wrenyard/models'
 import type { JsonSchema } from '../jsonrpc.mts'
 
 export type { GatewayConnection as GatewayConnectionResult } from '@wrenyard/ai-protocol'
@@ -37,6 +37,7 @@ export const gatewayConnectionResultSchema = {
         properties: {
           id: { type: 'string' }, publicId: { type: 'string' }, provider: { type: 'string' },
           protocols: { type: 'array', minItems: 1, uniqueItems: true, items: { enum: ['openai_chat', 'openai_responses', 'anthropic_messages'] } },
+          nativeEndpoints: { type: 'array', items: { type: 'string' } },
           displayName: { type: 'string' }, contextWindow: { type: 'integer', minimum: 1 }, maxTokens: { type: 'integer', minimum: 1 },
           maxInputTokens: { type: 'integer', minimum: 1 },
           inputModalities: { type: 'array', items: { type: 'string' } },
@@ -107,6 +108,7 @@ export const gatewaySettingsResultSchema = {
   required: ['savedPortMode', 'tokenSaved', 'portChangePending', 'tokenChangePending', 'effective'],
   additionalProperties: false,
   properties: {
+    defaultWorkerModel: { type: 'string', minLength: 1 },
     savedPortMode: { enum: ['random', 'fixed'] },
     savedPort: { type: 'integer', minimum: 1, maximum: 65535 },
     tokenSaved: { type: 'boolean' },

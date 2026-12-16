@@ -1,6 +1,8 @@
+import { READ_SCOPES } from '@wrenyard/protocol/common'
 import type { JsonSchema } from '../jsonrpc.mts'
 import type {
   CommitLogEntry,
+  ProjectCatalogParams,
   ProjectCommitLogParams,
   ProjectCommitLogResult,
   ProjectCommitParams,
@@ -39,6 +41,7 @@ import type {
 // schemas below stay daemon-owned.
 export type {
   CommitLogEntry,
+  ProjectCatalogParams,
   ProjectCommitLogParams,
   ProjectCommitLogResult,
   ProjectCommitParams,
@@ -100,6 +103,14 @@ export const projectListParamsSchema = {
   additionalProperties: true,
 } as const satisfies JsonSchema
 
+export const projectCatalogParamsSchema = {
+  type: 'object',
+  properties: {
+    scope: { type: 'string', enum: [...READ_SCOPES], description: 'host (default) lists the projects registered on this device; workspace lists every project in the workspace.' },
+  },
+  additionalProperties: true,
+} as const satisfies JsonSchema
+
 export const projectEntrySchema = {
   type: 'object',
   required: ['name', 'path'],
@@ -108,8 +119,14 @@ export const projectEntrySchema = {
     path: { type: 'string', minLength: 1 },
     displayName: { type: 'string' },
     noWorktree: { type: 'boolean' },
+    worktreePool: { type: 'integer', minimum: 1, maximum: 16 },
     gitRemote: { type: 'string' },
     defaultBranch: { type: 'string' },
+    automation: { type: 'object', required: ['ci'], additionalProperties: false, properties: {
+      ci: { type: 'array', items: { type: 'object', required: ['command'], additionalProperties: false, properties: {
+        command: { type: 'string', pattern: '\\S' }, name: { type: 'string', pattern: '\\S' },
+      } } },
+    } },
     implicit: { type: 'boolean' },
   },
   additionalProperties: true,
@@ -118,6 +135,28 @@ export const projectEntrySchema = {
 export const projectListResultSchema = {
   type: 'array',
   items: projectEntrySchema,
+} as const satisfies JsonSchema
+
+export const projectCatalogResultSchema = {
+  type: 'array',
+  items: { type: 'object', required: ['name'], properties: {
+    name: { type: 'string' }, displayName: { type: 'string' },
+    hostVisible: { type: 'boolean', description: 'Present with scope workspace: whether the project is registered on this device.' },
+  }, additionalProperties: false },
+} as const satisfies JsonSchema
+
+export const projectDeliverySettingsResultSchema = {
+  type: 'array',
+  items: {
+    type: 'object',
+    required: ['name', 'defaultBranch', 'autoPush'],
+    properties: {
+      name: { type: 'string', minLength: 1 },
+      defaultBranch: { type: 'string', minLength: 1 },
+      autoPush: { type: 'boolean' },
+    },
+    additionalProperties: false,
+  },
 } as const satisfies JsonSchema
 
 export const projectDescribeParamsSchema = requiredProjectParamsSchema
@@ -132,12 +171,17 @@ export const projectStatusParamsSchema = {
 
 export const worktreeInfoSchema = {
   type: 'object',
-  required: ['id', 'path', 'branch', 'clean'],
+  required: ['id', 'path', 'branch', 'clean', 'pooled', 'state', 'ticket', 'created_at', 'expires_in_days'],
   properties: {
     id: { type: 'string', minLength: 1, description: 'Managed worktree id.' },
     path: { type: 'string', minLength: 1, description: 'Absolute filesystem path of the worktree.' },
     branch: { ...nullableStringSchema, description: 'Branch the worktree is on, or null on a detached HEAD.' },
     clean: { type: 'boolean', description: 'True when the worktree has no uncommitted changes.' },
+    pooled: { type: 'boolean' },
+    state: { enum: ['idle', 'occupied', null] },
+    ticket: nullableStringSchema,
+    created_at: nullableStringSchema,
+    expires_in_days: { anyOf: [{ type: 'integer', minimum: 0 }, { type: 'null' }] },
   },
   additionalProperties: true,
 } as const satisfies JsonSchema
@@ -248,12 +292,15 @@ export const projectWorktreeCreateParamsSchema = {
 
 export const projectWorktreeCreateResultSchema = {
   type: 'object',
-  required: ['project', 'worktree_id', 'path', 'branch'],
+  required: ['project', 'worktree_id', 'path', 'branch', 'cow', 'lfs_cow', 'prewarmed'],
   properties: {
     project: { type: 'string', minLength: 1, description: 'Project the worktree belongs to.' },
     worktree_id: { type: 'string', minLength: 1, description: 'Id of the created worktree.' },
     path: { type: 'string', minLength: 1, description: 'Absolute filesystem path of the created worktree.' },
     branch: { type: 'string', minLength: 1, description: 'Branch the created worktree is on.' },
+    cow: { type: 'boolean' },
+    lfs_cow: { type: 'boolean' },
+    prewarmed: { type: 'array', items: { type: 'string' } },
   },
   additionalProperties: true,
 } as const satisfies JsonSchema
@@ -477,7 +524,7 @@ export const projectRegisterParamsSchema = {
     project: {
       type: 'string',
       minLength: 1,
-      description: "Project id: the path under projects/ and may be nested such as 'gol/arts'. Each '/'-separated segment matches [A-Za-z0-9._-]. This writes projects/<id>/<last segment>.fmproj and refuses an id that already exists.",
+      description: "Project id: the path under projects/ and may be nested such as 'gol/arts'. Each '/'-separated segment matches [A-Za-z0-9._-]. This writes projects/<id>/<last segment>.wyproj and refuses an id that already exists, whether as a .wyproj or as a legacy .fmproj.",
     },
     description: {
       type: 'string',
@@ -486,7 +533,7 @@ export const projectRegisterParamsSchema = {
     },
     display_name: {
       type: 'string',
-      description: 'Optional human-facing display label written to the .fmproj display_name field.',
+      description: 'Optional human-facing display label written to the .wyproj display_name field.',
     },
     checkout_path: {
       type: 'string',
@@ -509,7 +556,7 @@ export const projectRegisterResultSchema = {
   required: ['project', 'file', 'path', 'registered'],
   properties: {
     project: { type: 'string', minLength: 1, description: 'Project id that was registered.' },
-    file: { type: 'string', minLength: 1, description: "Workspace-relative .fmproj path with forward slashes, e.g. 'projects/gol/arts/arts.fmproj'." },
+    file: { type: 'string', minLength: 1, description: "Workspace-relative .wyproj path with forward slashes, e.g. 'projects/gol/arts/arts.wyproj'." },
     path: { ...nullableStringSchema, description: 'Absolute checkout path that was written, or null when none was given.' },
     git_remote: { type: 'string', description: 'Git remote URL recorded, when one was given or detected.' },
     default_branch: { type: 'string', description: 'Default branch recorded, when one was given or detected.' },

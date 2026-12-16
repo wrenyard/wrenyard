@@ -1,5 +1,5 @@
 /**
- * Session ledger wire DTOs: the `session.list` / `session.create` /
+ * Session ledger wire DTOs: the `session.list` /
  * `session.send` / `session.interrupt` / `session.events` surface for the
  * append-only session timeline.
  *
@@ -10,8 +10,6 @@ import type { LedgerEvent, LiveCall, SessionSummary } from './ledger.ts'
 
 export type SessionListParams = Record<string, never>
 export interface SessionListResult { sessions: SessionSummary[] }
-export type SessionCreateParams = Record<string, never>
-export interface SessionCreateResult { sessionId: string }
 export interface SessionSendResult { turn: number }
 export interface SessionInterruptParams { sessionId: string; turn: number }
 export type SessionInterruptResult = Record<string, never>

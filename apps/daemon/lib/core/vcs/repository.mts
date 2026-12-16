@@ -11,7 +11,7 @@
  * holds its own git repository.
  */
 
-import { realpathSync } from 'node:fs'
+import { realpath } from 'node:fs/promises'
 import { posix } from 'node:path'
 
 import { runGit } from './git.mts'
@@ -121,7 +121,7 @@ function capDiff(value: string): string {
 
 /** Unified diff for an untracked file, falling back to a new-file summary. */
 async function untrackedDiff(cwd: string, file: string): Promise<string> {
-  const result = await runGit(cwd, ['diff', '--no-index', '--', '/dev/null', file])
+  const result = await runGit(cwd, ['diff', '--no-index', '--', '/dev/null', file], { work: 'git' })
   if (result.stdout.trim().length > 0) return result.stdout
   return `diff --git a/${file} b/${file}\nnew file: ${file}\n`
 }
@@ -155,8 +155,28 @@ function assertRelativeForwardSlashPath(file: unknown): asserts file is string {
   }
 }
 
+async function resetFiles(cwd: string, files: string[]): Promise<void> {
+  // Leave room below CreateProcessW's 32,767 UTF-16 units for Git and its fixed arguments.
+  const budget = 30_000
+  const args = ['--literal-pathspecs', 'reset', '-q', '--']
+  let batch: string[] = []
+  let size = 0
+  for (const file of files) {
+    // Paths use forward slashes. Allow for quotes, a separator and escaped double quotes.
+    const cost = file.replaceAll('"', '\\"').length + 3
+    if (batch.length && size + cost > budget) {
+      await runGit(cwd, [...args, ...batch], { work: 'git' })
+      batch = []
+      size = 0
+    }
+    batch.push(file)
+    size += cost
+  }
+  if (batch.length) await runGit(cwd, [...args, ...batch], { work: 'git' })
+}
+
 async function stagedPaths(cwd: string): Promise<string[]> {
-  const result = await runGit(cwd, ['diff', '--cached', '--name-only', '-z', '--no-renames'])
+  const result = await runGit(cwd, ['diff', '--cached', '--name-only', '-z', '--no-renames'], { work: 'git' })
   if (result.code !== 0) {
     throw new VcsError('git_status_failed', result.stderr.trim() || 'git diff --cached failed')
   }
@@ -215,7 +235,7 @@ async function attachedBranch(cwd: string): Promise<string | null> {
 }
 
 async function isClean(cwd: string): Promise<boolean> {
-  const result = await runGit(cwd, ['status', '--porcelain'])
+  const result = await runGit(cwd, ['status', '--porcelain'], { work: 'git' })
   return result.code === 0 && result.stdout.trim() === ''
 }
 
@@ -259,8 +279,7 @@ export class GitRepository {
     let ownReal: string
     let toplevelReal: string
     try {
-      ownReal = realpathSync(this.root)
-      toplevelReal = realpathSync(result.stdout.trim())
+      [ownReal, toplevelReal] = await Promise.all([realpath(this.root), realpath(result.stdout.trim())])
     } catch {
       throw failure
     }
@@ -272,7 +291,7 @@ export class GitRepository {
   async status(): Promise<GitStatus> {
     await this.assertOwnRoot()
     const cwd = this.root
-    const result = await runGit(cwd, ['status', '--porcelain=v1', '-z', '--branch', '--untracked-files=all'])
+    const result = await runGit(cwd, ['status', '--porcelain=v1', '-z', '--branch', '--untracked-files=all'], { work: 'git' })
     if (result.code !== 0) {
       throw new VcsError('git_status_failed', result.stderr.trim() || `git status failed in ${cwd}`)
     }
@@ -309,7 +328,7 @@ export class GitRepository {
     args.push('--')
     if (paths.length > 0) args.push(...paths)
 
-    const result = await runGit(cwd, args)
+    const result = await runGit(cwd, args, { work: 'git' })
     if (result.code !== 0 && result.stdout.length === 0) {
       throw new VcsError('git_diff_failed', result.stderr.trim() || `git diff failed in ${cwd}`)
     }
@@ -366,7 +385,8 @@ export class GitRepository {
       throw new VcsError('foreign_staged', `Unrelated paths are already staged: ${foreign.join(', ')}`)
     }
 
-    const add = await runGit(cwd, ['add', '-A', '--', ...files])
+    const add = await runGit(cwd, ['--literal-pathspecs', 'add', '-A', '--pathspec-from-file=-', '--pathspec-file-nul'],
+      { work: 'git', input: files.join('\0') + '\0' })
     if (add.code !== 0) {
       throw new VcsError('add_failed', add.stderr.trim() || 'git add failed')
     }
@@ -375,14 +395,14 @@ export class GitRepository {
     const missing = files.filter((file) => !stagedSet.has(file))
     const extra = [...stagedSet].filter((path) => !fileSet.has(path))
     if (missing.length > 0 || extra.length > 0 || stagedSet.size !== fileSet.size) {
-      await runGit(cwd, ['reset', '-q', '--', ...files])
+      await resetFiles(cwd, files)
       throw new VcsError(
         'staged_mismatch',
         `Staged set does not match the requested files. Missing: [${missing.join(', ')}]; extra: [${extra.join(', ')}]`,
       )
     }
 
-    const commit = await runGit(cwd, ['commit', '-m', message])
+    const commit = await runGit(cwd, ['commit', '-m', message], { work: 'git' })
     if (commit.code !== 0) {
       throw new VcsError('commit_failed', commit.stderr.trim() || commit.stdout.trim() || 'git commit failed')
     }
@@ -411,7 +431,7 @@ export class GitRepository {
       return { pushed: false, branch, reason: 'origin_missing', error: `Checkout has no origin remote: ${cwd}`, summary: `Push failed: no origin remote.` }
     }
 
-    const push = await runGit(cwd, ['push', 'origin', branch])
+    const push = await runGit(cwd, ['push', 'origin', branch], { work: 'git' })
     if (push.code !== 0) {
       const error = push.stderr.trim() || push.stdout.trim() || `git push failed for '${branch}'`
       return { pushed: false, branch, reason: 'push_failed', error, summary: `Push failed: ${error}` }
@@ -422,7 +442,7 @@ export class GitRepository {
   }
 
   /** Fast-forward pull the current attached branch from origin only. Requires a clean tree. */
-  async pull(): Promise<GitPullResult> {
+  async pull(checkChanges?: (paths: readonly string[]) => void): Promise<GitPullResult> {
     await this.assertOwnRoot()
     const cwd = this.root
     if (!(await isGitWorkTree(cwd))) {
@@ -439,7 +459,19 @@ export class GitRepository {
       return { pulled: false, branch, reason: 'origin_missing', error: `Checkout has no origin remote: ${cwd}`, summary: `Pull failed: no origin remote.` }
     }
 
-    const pull = await runGit(cwd, ['pull', '--ff-only', 'origin', branch])
+    let args = ['pull', '--ff-only', 'origin', branch]
+    if (checkChanges) {
+      const fetch = await runGit(cwd, ['fetch', 'origin', branch], { work: 'git' })
+      if (fetch.code !== 0) throw new VcsError('pull_failed', fetch.stderr.trim() || 'git fetch failed')
+      const fetched = await runGit(cwd, ['rev-parse', '--verify', 'FETCH_HEAD'])
+      if (fetched.code !== 0) throw new VcsError('pull_failed', fetched.stderr.trim() || 'git could not resolve the fetched commit')
+      const commit = fetched.stdout.trim()
+      const diff = await runGit(cwd, ['diff', '--name-only', '--no-renames', '-z', 'HEAD', commit], { work: 'git' })
+      if (diff.code !== 0) throw new VcsError('pull_failed', diff.stderr.trim() || 'git could not inspect the fetched changes')
+      checkChanges(diff.stdout.split('\0').filter(Boolean))
+      args = ['merge', '--ff-only', commit]
+    }
+    const pull = await runGit(cwd, args, { work: 'git' })
     if (pull.code !== 0) {
       const error = pull.stderr.trim() || pull.stdout.trim() || `git pull failed for '${branch}'`
       return { pulled: false, branch, reason: 'pull_failed', error, summary: `Pull failed: ${error}` }
