@@ -39,7 +39,7 @@
     "@wrenyard/paths": "workspace:*",
     "class-variance-authority": "^0.7.1",
     "cn": "^0.4.0",
-    "dompurify": "^3.4.17",
+    "dompurify": "^3.5.0",
     "happy-dom": "^21.0.4",
     "lucide-react": "^1.48.0",
     "mermaid": "^11.12.2",
