@@ -1,7 +1,7 @@
 {
   "name": "wrenyard",
-  "version": "1.0.174",
-  "description": "Wrenyard — source-development preview suite for task orchestration, runtime, and desktop visualization",
+  "version": "2.0.219",
+  "description": "Wrenyard — source-development preview suite for task orchestration, runtime, and Web visualization",
   "private": true,
   "license": "MIT",
   "repository": {
@@ -21,11 +21,16 @@
   },
   "scripts": {
     "wrenyard": "node ./bin/wrenyard.mjs",
-    "build": "pnpm --filter @wrenyard/desktop run build",
+    "build": "pnpm --filter @wrenyard/web run build:web",
+    "pack:daemon": "node tools/release/pack.mjs daemon",
+    "pack:rsi": "node tools/release/pack-rsi.mjs",
+    "pack:relay": "node tools/release/pack-relay.mjs",
     "release": "node ./tools/release/release.mjs",
-    "lint": "oxlint && tsc -p tsconfig.json --noEmit && tsc -b apps/desktop",
+    "lint": "oxlint --threads=2 && tsc -p tsconfig.json --noEmit && tsc -p apps/web/tsconfig.web.json",
     "check": "node tools/check.mjs",
-    "test": "vitest run",
+    "test": "vitest run --project spec",
+    "test:e2e": "vitest run --project e2e --passWithNoTests",
+    "ci": "node tools/ci.mjs",
     "dev": "node tools/dev.mjs"
   },
   "devDependencies": {

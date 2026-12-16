@@ -20,7 +20,7 @@ export const bundledSuiteRoot = resolve(moduleDir, runningFromBundle ? __WRENYAR
  * Root directory of the Wrenyard daemon package (`apps/daemon` from source).
  * A bundle has no package tree, so it reports the suite root.
  */
-export const foremanPackageRoot = runningFromBundle ? bundledSuiteRoot : resolve(moduleDir, '../..')
+export const wrenyardPackageRoot = runningFromBundle ? bundledSuiteRoot : resolve(moduleDir, '../..')
 
 /**
  * Marker that identifies a Wrenyard suite root. Both the source checkout and
@@ -49,10 +49,10 @@ export function resolveWrenyardSuiteRoot(options: ResolveWrenyardSuiteRootOption
 /**
  * Read the version of the suite rooted at `root`. The SUITE_VERSION marker,
  * written by the release build into installed suites, takes precedence; the
- * suite's package.json version is the fallback, and '0.0.0' is returned when
+ * suite's package.json version is the fallback, and the default is returned when
  * neither is readable.
  */
-export function readSuiteVersion(root: string): string {
+export function readSuiteVersion(root: string, fallback = '0.0.0'): string {
   try {
     const marker = readFileSync(join(root, 'SUITE_VERSION'), 'utf8').trim()
     if (marker) return marker
@@ -65,8 +65,11 @@ export function readSuiteVersion(root: string): string {
   } catch {
     // Fall through to the default.
   }
-  return '0.0.0'
+  return fallback
 }
+
+/** The running bundle or checkout version is fixed for the life of the process. */
+export const bundledSuiteVersion = readSuiteVersion(bundledSuiteRoot)
 
 function realpathWhenPossible(path: string): string {
   try {

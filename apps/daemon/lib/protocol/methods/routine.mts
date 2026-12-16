@@ -1,3 +1,4 @@
+import { BOT_ID_PATTERN } from '@wrenyard/protocol/agent'
 import type { JsonSchema } from '../jsonrpc.mts'
 import type {
   RoutineCreateParams,
@@ -30,10 +31,6 @@ export type {
   RoutineUpdateResult,
 } from '@wrenyard/protocol/routine'
 
-/** Bot ids are lowercase slugs, 1..32 characters. */
-const BOT_ID_SOURCE = '[a-z0-9][a-z0-9-]{0,31}'
-const BOT_ID_PATTERN = `^${BOT_ID_SOURCE}$`
-
 const routineIdSchema = { type: 'string', pattern: '^[0-9a-f]{8}$' } as const
 const botIdSchema = { type: 'string', pattern: BOT_ID_PATTERN } as const
 const routineStateSchema = {
@@ -43,17 +40,14 @@ const routineStateSchema = {
 
 const routineRecordSchema = {
   type: 'object',
-  required: ['id', 'botId', 'prompt', 'state', 'createdAt', 'runCount'],
+  required: ['id', 'botId', 'prompt', 'intervalMinutes', 'state', 'createdAt', 'runCount'],
   additionalProperties: false,
-  anyOf: [{ required: ['intervalMinutes'] }, { required: ['on', 'match'] }],
   properties: {
     id: routineIdSchema,
     botId: botIdSchema,
     name: { type: 'string', minLength: 1, maxLength: 64 },
     prompt: { type: 'string', minLength: 1, maxLength: 4000 },
     intervalMinutes: { type: 'integer', minimum: 1, maximum: 10080 },
-    on: { type: 'string', enum: ['todo'] },
-    match: { type: 'array', minItems: 1, items: { type: 'string', minLength: 1 } },
     state: routineStateSchema,
     createdAt: { type: 'string', minLength: 1 },
     nextRunAt: { type: 'string', minLength: 1 },
@@ -76,15 +70,11 @@ export const routineListResultSchema = {
 
 export const routineCreateParamsSchema = {
   description: 'Create one routine owned by a bot.',
-  type: 'object', required: ['botId', 'prompt'], additionalProperties: false,
-  anyOf: [{ required: ['intervalMinutes'] }, { required: ['on', 'match'] }],
-  not: { required: ['intervalMinutes', 'on'] },
+  type: 'object', required: ['botId', 'prompt', 'intervalMinutes'], additionalProperties: false,
   properties: {
     botId: botIdSchema,
     prompt: { type: 'string', minLength: 1, maxLength: 4000 },
     intervalMinutes: { type: 'integer', minimum: 1, maximum: 10080 },
-    on: { type: 'string', enum: ['todo'] },
-    match: { type: 'array', minItems: 1, items: { type: 'string', minLength: 1 } },
     name: { type: 'string', minLength: 1, maxLength: 64 },
   },
 } as const satisfies JsonSchema
@@ -99,17 +89,14 @@ export const routineUpdateParamsSchema = {
   type: 'object', required: ['id'], additionalProperties: false,
   anyOf: [
     { required: ['state'] }, { required: ['prompt'] }, { required: ['name'] },
-    { required: ['intervalMinutes'] }, { required: ['on', 'match'] }, { required: ['match'] },
+    { required: ['intervalMinutes'] },
   ],
-  not: { required: ['intervalMinutes', 'on'] },
   properties: {
     id: routineIdSchema,
     state: { type: 'string', enum: ['active', 'paused'] },
     prompt: { type: 'string', minLength: 1, maxLength: 4000 },
     name: { type: 'string', minLength: 1, maxLength: 64 },
     intervalMinutes: { type: 'integer', minimum: 1, maximum: 10080 },
-    on: { type: 'string', enum: ['todo'] },
-    match: { type: 'array', minItems: 1, items: { type: 'string', minLength: 1 } },
   },
 } as const satisfies JsonSchema
 export const routineUpdateResultSchema = {

@@ -1,12 +1,20 @@
-import { lstatSync, readFileSync, rmSync } from 'node:fs'
-import { lstat, readdir, readFile, realpath } from 'node:fs/promises'
+import { createHash } from 'node:crypto'
+import { lstat, readdir, readFile, realpath, rm } from 'node:fs/promises'
 import type { Stats } from 'node:fs'
-import { isAbsolute, join, relative, resolve, sep } from 'node:path'
-import { resolveWrenyardStateRoot } from '@wrenyard/paths'
-import { assertCleanupDbUsable, getDb, runIncrementalVacuum, setSuspendedCleanupFence } from '../../db/connection.mts'
-import type { ForemanDatabase } from '../../db/types.mts'
-import { ProjectManager, foremanWorkspaceFromEnv } from '../project/manager.mts'
-import type { WorktreeInfo } from '../project/manager.mts'
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
+import { resolveWrenyardRouterDir, resolveWrenyardStateRoot, resolveWrenyardTodosDir, workspaceHash } from '@wrenyard/paths'
+import { LEGACY_BOT_SLOTS } from '@wrenyard/protocol'
+import { BOT_ID_PATTERN } from '@wrenyard/protocol/agent'
+import { canPlanTicket, TICKET_TYPES, type TicketType } from '@wrenyard/protocol/common'
+import { STORAGE_CLEANUP_CATEGORIES } from '@wrenyard/protocol/storage'
+import { KEY_PATTERN } from '../ticket/persistence.mts'
+import { ticketAttachmentRetentionDays } from '../ticket/attachments.mts'
+import { loadWorktreeRootConfig } from '../../config/reader.mts'
+import { managedWorktreeRoots, matchesWorktreePath, type ManagedWorktreeRoot } from '../../config/worktree-roots.mts'
+import { getDb, runIncrementalVacuum } from '../../db/connection.mts'
+import type { WrenyardDatabase } from '../../db/types.mts'
+import { applyLegacyEntry, collectLegacyEntries, WORKTREE_METADATA_DIR, type LegacyEntry } from './legacy-state.mts'
+import { ProjectManager, wrenyardWorkspaceFromEnv } from '../project/manager.mts'
 import type {
   CleanupPreviewResult,
   CleanupRunResult,
@@ -21,34 +29,36 @@ import type {
 /**
  * Conservative managed-artifact cleanup for the Wrenyard state root.
  *
- * The service inventories five categories (`artifacts`, `logs`, `clients`,
- * `worktrees`, `debug`) and removes only entries whose ownership and
- * inactivity are proven from durable evidence: a terminal task row, an owned
+ * Filesystem cleanup removes only entries whose ownership and
+ * inactivity are proven from durable evidence: an owned
  * `.wrenyard-artifact.json` closed-log or debug marker whose writer/owner is
  * gone, a terminal `.wrenyard-run.json` run home whose recorded child
- * processes are gone, or a completed bot item plus a merged, clean,
- * referenced-nowhere worktree. Two thresholds apply per category: normal
- * retention, and a lower hard floor that is only used when the category
- * exceeds its byte target. Nothing at or below the floor is ever removed.
+ * processes are gone. Acceptance evidence requires a completed ticket and
+ * todo with no router slot lease. Ticket attachments require the ticket record
+ * of the served workspace and an age past the window of the ticket type;
+ * archived binaries expire by age. Worktree removal belongs to ticket delivery.
+ * Normal retention applies first. The lower floor applies only when the category
+ * exceeds its byte target. Nothing younger than the floor is ever removed.
  * `previewManagedCleanup` never writes; `runManagedCleanup` records a durable
- * audit row before any deletion and revalidates every path at a synchronous
- * deletion boundary. The scanner never follows a symlink and refuses any path
+ * audit row before any deletion and revalidates every path before removal.
+ * The scanner never follows a symlink and refuses any path
  * whose ancestry is not confined by the real state root.
  */
 
 const MIB = 1024 * 1024
+const DAY_MS = 86_400_000
+const CLEANUP_INTERVAL_MS = 6 * 60 * 60_000
+const PI_RUN_ID_RE = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/u
 
-/** DAEMON/Desktop-owned log files; every other writer log stays protected. */
+/** Daemon-owned log files. Logs from other writers stay protected. */
 const MANAGED_LOG_FILES: readonly string[] = [
   'daemon.log',
-  'desktop-daemon-events.log',
   'wrenyard-error.log',
   'wrenyard-out.log',
 ]
 
-/** Client families that own per-run homes under `clients/<family>/runs/<id>`. */
-import { OWNED_RUN_HOME_FAMILIES } from '@wrenyard/agent/native'
-const RUN_HOME_FAMILIES = OWNED_RUN_HOME_FAMILIES
+/** Client families recognized by managed cleanup of historical run homes. */
+const RUN_HOME_FAMILIES = ['opencode', 'codebuddy', 'pi', 'grok', 'kimi'] as const
 
 /** Marker written inside an owned per-run client home. */
 const RUN_MARKER_FILE = '.wrenyard-run.json'
@@ -59,17 +69,13 @@ const DEBUG_DIRECTORY_PREFIX = 'gdbg-'
 /** Closed logs live under the managed per-directory `logs/closed/<id>` layout. */
 const CLOSED_LOG_DIRECTORY = 'closed'
 
-const TASK_ID_RE = /^task_[0-9a-f]{8}$/u
 const WORKTREE_ID_RE = /^[A-Za-z0-9_-]{8}$/u
+/** Ticket attachments live in `<state>/attachments/<wsHash>/<KEY>/`; `_archive` holds other binaries moved out of a workspace for seven days. */
+const ATTACHMENTS_DIRECTORY = 'attachments'
+const ATTACHMENT_ARCHIVE_DIR = '_archive'
+const ATTACHMENT_ARCHIVE_RETENTION_DAYS = 7
+const ATTACHMENT_NAMESPACE_RE = /^[0-9a-f]{12}$/u
 
-/** Task run statuses that prove a task is finished and will not write more output. */
-const TERMINAL_TASK_STATUSES: readonly string[] = ['done', 'failed', 'cancelled', 'interrupted']
-/** Task run statuses that mean a task still owns its worktree. */
-const ACTIVE_TASK_STATUSES: readonly string[] = ['queued', 'running']
-/** Workflow statuses that mean a workflow still owns its worktree. */
-const ACTIVE_WORKFLOW_STATUSES: readonly string[] = ['running', 'paused']
-/** Execution statuses that mean an execution still owns its working directory. */
-const ACTIVE_EXECUTION_STATUSES: readonly string[] = ['queued', 'starting', 'running']
 
 /**
  * Per-category retention/capacity policy. `removes: true` marks a category the
@@ -78,26 +84,33 @@ const ACTIVE_EXECUTION_STATUSES: readonly string[] = ['queued', 'starting', 'run
  * terminal and their recorded processes are gone (retention 0), with no
  * artificial waiting period.
  */
+const CLEANUP_CATEGORY_POLICIES = {
+  logs: { retentionDays: 7, minimumRetentionDays: 1, targetBytes: 256 * MIB, removes: true },
+  evidence: { retentionDays: 7, minimumRetentionDays: 7, targetBytes: 512 * MIB, removes: true },
+  // Each candidate carries the window of its ticket type: execution tickets 7 days, Stories and Epics 30 days; archived binaries 7 days.
+  attachments: { retentionDays: 7, minimumRetentionDays: 7, targetBytes: 512 * MIB, removes: true },
+  worktrees: { retentionDays: 7, minimumRetentionDays: 7, targetBytes: 5 * 1024 * MIB, removes: false },
+  debug: { retentionDays: 7, minimumRetentionDays: 1, targetBytes: 1024 * MIB, removes: true },
+  clients: { retentionDays: 0, minimumRetentionDays: 0, targetBytes: 1024 * MIB, removes: true },
+  // The target is advisory. Database compaction uses the full telemetry window.
+  database: { retentionDays: 31, minimumRetentionDays: 31, targetBytes: 300 * MIB, removes: true },
+  artifacts: { retentionDays: 0, minimumRetentionDays: 0, targetBytes: 0, removes: false },
+  'ticket-chats': { retentionDays: 7, minimumRetentionDays: 7, targetBytes: 512 * MIB, removes: true },
+  'ticket-sessions': { retentionDays: 7, minimumRetentionDays: 7, targetBytes: 512 * MIB, removes: true },
+  'bot-agents': { retentionDays: 7, minimumRetentionDays: 7, targetBytes: 512 * MIB, removes: true },
+  sessions: { retentionDays: 7, minimumRetentionDays: 7, targetBytes: 512 * MIB, removes: false },
+  legacy: { retentionDays: 0, minimumRetentionDays: 0, targetBytes: 0, removes: true },
+} satisfies Record<StorageCleanupCategoryId, Omit<StorageCleanupPolicy['categories'][number], 'id'>>
+
 export const MANAGED_CLEANUP_POLICY: StorageCleanupPolicy = {
-  categories: [
-    { id: 'artifacts', retentionDays: 30, minimumRetentionDays: 7, targetBytes: 512 * MIB, removes: true },
-    { id: 'logs', retentionDays: 7, minimumRetentionDays: 1, targetBytes: 256 * MIB, removes: true },
-    { id: 'clients', retentionDays: 0, minimumRetentionDays: 0, targetBytes: 1024 * MIB, removes: true },
-    { id: 'worktrees', retentionDays: 7, minimumRetentionDays: 7, targetBytes: 5 * 1024 * MIB, removes: true },
-    { id: 'debug', retentionDays: 7, minimumRetentionDays: 1, targetBytes: 1024 * MIB, removes: true },
-    // Database retention compacts payload rows in place; the byte target is
-    // reported for visibility but never triggers capacity-driven eviction of
-    // rows inside the retention window (see finalize).
-    { id: 'database', retentionDays: 31, minimumRetentionDays: 31, targetBytes: 300 * MIB, removes: true },
-  ],
+  categories: STORAGE_CLEANUP_CATEGORIES.map(id => ({ id, ...CLEANUP_CATEGORY_POLICIES[id] })),
 }
 
 /** Small valid-JSON marker that replaces a compacted event payload. */
-const RETENTION_EVENT_MARKER = JSON.stringify({ schema_version: 'foreman.event.v1', retention: 'compacted' })
+const RETENTION_EVENT_MARKER = JSON.stringify({ schema_version: 'wrenyard.event.v1', retention: 'compacted' })
 /** Event rows selected per keyset batch during a retention pass. */
 const DB_EVENT_BATCH_ROWS = 25
 /** Execution rows selected per keyset batch during a retention pass. */
-const DB_EXECUTION_BATCH_ROWS = 1
 /** Soft byte budget for one retention batch, when row sizes are measurable. */
 const DB_BATCH_BYTE_BUDGET = 4 * MIB
 /** Freelist pages reclaimed per incremental_vacuum chunk. */
@@ -108,16 +121,20 @@ export interface ManagedCleanupOptions {
   now?: Date
   /** Override the state root; defaults to the resolved Wrenyard state root. */
   stateRoot?: string
+  /** Authoritative config path of the serving daemon. */
+  configPath?: string
   /** Injected database; defaults to the process database when initialized. */
-  db?: ForemanDatabase
+  db?: WrenyardDatabase
   /** Injected project manager; defaults to one built from the workspace root or env. */
   projectManager?: ProjectManager
   /** Workspace root for the default project manager; defaults to the workspace env. */
   workspaceRoot?: string
-  /** Restrict the operation to these categories; omitted means every category. */
+  /** Restrict the operation to these categories. Legacy cleanup requires explicit selection. */
   categories?: StorageCleanupCategoryId[]
   /** Audit attribution for an executed run; defaults to `rpc`. */
   trigger?: string
+  /** Cancellation of the caller that requested a cleanup run. */
+  signal?: AbortSignal
   /**
    * Override of the database retention window in days. Only a positive finite
    * integer is honoured; 0, negative and non-finite values fall back to the
@@ -132,7 +149,7 @@ export interface ManagedCleanupOptions {
  * marker-owned debug directory from unrecognized siblings, so the removal path
  * can pick the right proof and never treats a lookalike entry as owned.
  */
-type CleanupSubtype = 'run-home' | 'closed-log' | 'debug-dir'
+type CleanupSubtype = 'run-home' | 'closed-log' | 'debug-dir' | 'ticket-attachments' | 'archive-entry'
 
 interface RawCandidate {
   id: string
@@ -141,13 +158,18 @@ interface RawCandidate {
   ownership: string
   logicalBytes: number
   allocatedBytes: number
+  /** Estimated reclaimable payload bytes for in-place database compaction. */
+  estimatedEligibleBytes?: number
   isDir: boolean
   safe: boolean
   safeReason: string
   ageDays?: number
-  metadataPath?: string
-  project?: string
   subtype?: CleanupSubtype
+  record?: SessionRecord
+  legacy?: LegacyEntry
+  stats?: Stats
+  /** This candidate's own retention window in days, when it differs from its category's. */
+  retentionDays?: number
 }
 
 interface FinalCandidate extends RawCandidate {
@@ -157,6 +179,9 @@ interface FinalCandidate extends RawCandidate {
 }
 
 interface Measure {
+  newestMtimeMs?: number
+  hasSymlink?: boolean
+  hasOtherDevice?: boolean
   logicalBytes: number
   allocatedBytes: number
 }
@@ -290,8 +315,6 @@ interface ArtifactMarker {
   created_at: string
   finished_at: string
   owner_pid?: number
-  task_id?: string
-  taskId?: string
   closed?: boolean
 }
 
@@ -305,15 +328,8 @@ function parseArtifactMarker(value: unknown, kind: 'log' | 'debug'): ArtifactMar
   if (typeof marker.created_at !== 'string' || !Number.isFinite(Date.parse(marker.created_at))) return undefined
   if (typeof marker.finished_at !== 'string' || !Number.isFinite(Date.parse(marker.finished_at))) return undefined
   if (marker.owner_pid !== undefined && !isProcessId(marker.owner_pid)) return undefined
-  for (const key of ['task_id', 'taskId'] as const) {
-    if (marker[key] !== undefined && (typeof marker[key] !== 'string' || (marker[key] as string) === '')) return undefined
-  }
   if (marker.closed !== undefined && typeof marker.closed !== 'boolean') return undefined
   return marker as unknown as ArtifactMarker
-}
-
-function artifactTaskId(marker: ArtifactMarker): string | undefined {
-  return marker.task_id ?? marker.taskId
 }
 
 type MarkerRead =
@@ -329,7 +345,12 @@ async function readMarker(stateRoot: string, markerPath: string): Promise<Marker
     return { status: 'invalid' }
   }
   try {
-    return { status: 'ok', value: JSON.parse(await readFile(markerPath, 'utf8')) as unknown }
+    const text = await readFile(markerPath, 'utf8')
+    const current = await inspectPath(stateRoot, markerPath)
+    if (current.error || !sameIdentity(inspection.stats, current.stats) || current.stats.ctimeMs !== inspection.stats.ctimeMs) {
+      return { status: 'invalid' }
+    }
+    return { status: 'ok', value: JSON.parse(text) as unknown }
   } catch {
     return { status: 'invalid' }
   }
@@ -350,7 +371,7 @@ function isMissingError(error: unknown): boolean {
 }
 
 /** Validate every path component from the canonical root without following links. */
-async function inspectPath(stateRoot: string, absolute: string): Promise<PathInspection> {
+async function inspectPath(stateRoot: string, absolute: string, device?: number): Promise<PathInspection> {
   if (!isAbsolute(absolute)) return { error: 'path is not absolute' }
   const rel = relative(stateRoot, resolve(absolute))
   if (rel === '' || rel === '..' || rel.startsWith(`..${sep}`) || isAbsolute(rel)) {
@@ -359,6 +380,11 @@ async function inspectPath(stateRoot: string, absolute: string): Promise<PathIns
 
   const components = rel.split(sep)
   let current = stateRoot
+  try {
+    if (!(await lstat(current)).isDirectory()) return { error: 'root is not a directory' }
+  } catch (error) {
+    return isMissingError(error) ? { missing: true } : { error: 'root inspection failed' }
+  }
   for (let index = 0; index < components.length; index += 1) {
     current = join(current, components[index] as string)
     let stats: Stats
@@ -373,6 +399,7 @@ async function inspectPath(stateRoot: string, absolute: string): Promise<PathIns
         ? { stats, error: 'candidate is a symlink', symlink: true }
         : { error: 'path ancestry contains a symlink', symlink: true }
     }
+    if (device !== undefined && stats.dev !== device) return { error: 'path crosses a filesystem boundary' }
     if (!leaf && !stats.isDirectory()) return { error: 'path ancestry contains a non-directory' }
     if (leaf) return { stats }
   }
@@ -408,18 +435,26 @@ async function listDirectory(stateRoot: string, path: string): Promise<Directory
 const MEASURE_PATH_CONCURRENCY = 16
 
 /** Recursively measure a validated path without following symlinks. */
-async function measurePath(path: string): Promise<Measure> {
+async function measurePath(path: string, device: number): Promise<Measure> {
   const result: Measure = { logicalBytes: 0, allocatedBytes: 0 }
   const stack: string[] = [path]
   const inFlight = new Set<Promise<void>>()
   let firstError: { error: unknown } | undefined
 
   const measureEntry = async (current: string): Promise<void> => {
+    if (cleanupStopRequested) throw new Error('cleanup interrupted by daemon shutdown')
     const stats = await lstat(current)
+    if (stats.dev !== device) {
+      result.hasOtherDevice = true
+      return
+    }
+    result.newestMtimeMs = Math.max(result.newestMtimeMs ?? -Infinity, stats.mtimeMs)
     result.logicalBytes += stats.size
     result.allocatedBytes += stats.blocks * 512
-    if (stats.isDirectory() && !stats.isSymbolicLink()) {
+    if (stats.isSymbolicLink()) result.hasSymlink = true
+    else if (stats.isDirectory()) {
       const names = await readdir(current)
+      if (!sameIdentity(stats, await lstat(current))) throw new Error('directory changed during inventory')
       for (const name of names) stack.push(join(current, name))
     }
   }
@@ -461,111 +496,16 @@ async function inspectAndMeasure(stateRoot: string, path: string): Promise<{ sta
   }
   if (inspection.stats === undefined) return { reason: 'path inspection failed' }
   try {
-    return { stats: inspection.stats, measure: await measurePath(path) }
+    const measure = await measurePath(path, inspection.stats.dev)
+    return { stats: inspection.stats, measure, ...(measure.hasOtherDevice && { reason: 'path crosses a filesystem boundary; protected' }) }
   } catch {
     return { stats: inspection.stats, reason: 'path contents could not be inspected; protected' }
   }
 }
 
-async function isConfined(stateRoot: string, absolute: string): Promise<boolean> {
-  const inspection = await inspectPath(stateRoot, absolute)
-  return inspection.error === undefined && inspection.stats !== undefined
-}
-
-function isSafePathSynchronously(stateRoot: string, absolute: string, leafType: 'directory' | 'file'): boolean {
-  if (!isAbsolute(absolute)) return false
-  const rel = relative(stateRoot, resolve(absolute))
-  if (rel === '' || rel === '..' || rel.startsWith(`..${sep}`) || isAbsolute(rel)) return false
-
-  try {
-    const rootStats = lstatSync(stateRoot)
-    if (rootStats.isSymbolicLink() || !rootStats.isDirectory()) return false
-    const components = rel.split(sep)
-    let current = stateRoot
-    for (let index = 0; index < components.length; index += 1) {
-      current = join(current, components[index] as string)
-      const stats = lstatSync(current)
-      const leaf = index === components.length - 1
-      if (stats.isSymbolicLink()) return false
-      if (!leaf && !stats.isDirectory()) return false
-      if (leaf && (leafType === 'directory' ? !stats.isDirectory() : !stats.isFile())) return false
-    }
-    return true
-  } catch {
-    return false
-  }
-}
-
-/** Re-read a marker synchronously at the deletion boundary; only `ok` is safe. */
-function readMarkerSynchronously(stateRoot: string, markerPath: string): MarkerRead {
-  if (!isSafePathSynchronously(stateRoot, markerPath, 'file')) return { status: 'invalid' }
-  try {
-    return { status: 'ok', value: JSON.parse(readFileSync(markerPath, 'utf8')) as unknown }
-  } catch {
-    return { status: 'invalid' }
-  }
-}
-
-/**
- * Synchronous deletion-boundary check for an owned client run home. It
- * re-reads the marker and re-probes every recorded process with no `await`
- * between this check and the caller's removal, so a home cannot be removed
- * while a surviving client tree still uses it.
- */
-function syncClientRunHomeBlock(stateRoot: string, family: string, runId: string): string | undefined {
-  const { path, markerPath } = clientRunHomePaths(stateRoot, family, runId)
-  if (!isSafePathSynchronously(stateRoot, path, 'directory')) {
-    return 'run home path failed immediate pre-removal validation; protected'
-  }
-  const markerRead = readMarkerSynchronously(stateRoot, markerPath)
-  if (markerRead.status !== 'ok') return 'run home marker became unreadable at the deletion boundary; protected'
-  const marker = parseRunMarker(markerRead.value)
-  if (marker === undefined) return 'run home marker became invalid at the deletion boundary; protected'
-  if (marker.client_family !== family || marker.run_id !== runId) {
-    return 'run home marker identity changed at the deletion boundary; protected'
-  }
-  return runHomeBlockReason(marker)
-}
-
-/** Synchronous deletion-boundary check for a managed closed log directory. */
-function syncClosedLogBlock(stateRoot: string, closedId: string): string | undefined {
-  const path = join(stateRoot, 'logs', CLOSED_LOG_DIRECTORY, closedId)
-  const markerPath = join(path, ARTIFACT_MARKER_FILE)
-  if (!isSafePathSynchronously(stateRoot, path, 'directory')) {
-    return 'closed log path failed immediate pre-removal validation; protected'
-  }
-  const markerRead = readMarkerSynchronously(stateRoot, markerPath)
-  if (markerRead.status !== 'ok') return 'closed log marker became unreadable at the deletion boundary; protected'
-  const marker = parseArtifactMarker(markerRead.value, 'log')
-  if (marker === undefined) return 'closed log marker became invalid at the deletion boundary; protected'
-  if (marker.closed !== true) {
-    if (marker.owner_pid === undefined) return 'log writer closure is no longer proven; protected'
-    const writer = probeLiveness(marker.owner_pid)
-    if (writer !== 'dead') return `log writer process is ${describeLiveness(writer)}; protected`
-  }
-  return undefined
-}
-
-/** Synchronous deletion-boundary check for an owned debug directory. */
-function syncDebugBlock(stateRoot: string, db: ForemanDatabase | undefined, name: string): string | undefined {
-  const path = join(stateRoot, name)
-  const markerPath = join(path, ARTIFACT_MARKER_FILE)
-  if (!isSafePathSynchronously(stateRoot, path, 'directory')) {
-    return 'debug path failed immediate pre-removal validation; protected'
-  }
-  const markerRead = readMarkerSynchronously(stateRoot, markerPath)
-  if (markerRead.status !== 'ok') return 'debug marker became unreadable at the deletion boundary; protected'
-  const marker = parseArtifactMarker(markerRead.value, 'debug')
-  if (marker === undefined) return 'debug marker became invalid at the deletion boundary; protected'
-  const ownerLiveness = marker.owner_pid === undefined ? 'unknown' : probeLiveness(marker.owner_pid)
-  if (marker.owner_pid !== undefined && ownerLiveness !== 'dead') {
-    return `owning process is ${describeLiveness(ownerLiveness)}; protected`
-  }
-  const taskId = artifactTaskId(marker)
-  if (!(taskId !== undefined && isTerminalTask(db, taskId)) && ownerLiveness !== 'dead') {
-    return 'debug ownership is no longer proven terminal; protected'
-  }
-  return undefined
+function sameIdentity(before: Stats | undefined, after: Stats | undefined): after is Stats {
+  return !!before && !!after && before.dev === after.dev && before.ino === after.ino
+    && before.uid === after.uid && before.birthtimeMs === after.birthtimeMs
 }
 
 function ageDaysFromIso(value: string | null | undefined, now: Date): number | undefined {
@@ -581,42 +521,12 @@ function describeAge(days: number | undefined): string {
 
 // ─── Database helpers ───────────────────────────────────────────────
 
-function tryGetDb(injected: ForemanDatabase | undefined): ForemanDatabase | undefined {
+function tryGetDb(injected: WrenyardDatabase | undefined): WrenyardDatabase | undefined {
   if (injected !== undefined) return injected
   try {
     return getDb()
   } catch {
     return undefined
-  }
-}
-
-interface TaskAgeRow {
-  status: string
-  ended_at: string | null
-}
-
-function readTaskRow(db: ForemanDatabase | undefined, id: string): TaskAgeRow | undefined {
-  if (db === undefined) return undefined
-  try {
-    return db.prepare<[string], TaskAgeRow>('SELECT status, ended_at FROM tasks WHERE id = ?').get(id)
-  } catch {
-    return undefined
-  }
-}
-
-/** True when a durable task row exists and is terminal (it will write no more). */
-function isTerminalTask(db: ForemanDatabase | undefined, id: string): boolean {
-  const row = readTaskRow(db, id)
-  return row !== undefined && TERMINAL_TASK_STATUSES.includes(row.status)
-}
-
-function countRows(db: ForemanDatabase | undefined, sql: string, params: string[]): number {
-  if (db === undefined) return -1
-  try {
-    const row = db.prepare<string[], { n: number }>(sql).get(...params)
-    return row?.n ?? 0
-  } catch {
-    return -1
   }
 }
 
@@ -640,11 +550,12 @@ interface DbPageStats {
 }
 
 /** Cheap PRAGMA reads describing the database file footprint. */
-function readDbPageStats(db: ForemanDatabase): DbPageStats | undefined {
+async function readDbPageStats(db: WrenyardDatabase): Promise<DbPageStats | undefined> {
   try {
-    const pageCount = Number(db.pragma('page_count', { simple: true }))
-    const freelistCount = Number(db.pragma('freelist_count', { simple: true }))
-    const pageSize = Number(db.pragma('page_size', { simple: true }))
+    const row = await db.get<DbPageStats>(`SELECT page_count AS pageCount, freelist_count AS freelistCount, page_size AS pageSize
+      FROM pragma_page_count, pragma_freelist_count, pragma_page_size`)
+    if (!row) return undefined
+    const { pageCount, freelistCount, pageSize } = row
     if (!Number.isFinite(pageCount) || !Number.isFinite(freelistCount) || !Number.isFinite(pageSize)) return undefined
     return { pageCount, freelistCount, pageSize }
   } catch {
@@ -658,14 +569,13 @@ function bindPlaceholders(count: number): string {
 }
 
 /** True when a cleanup path must stop and must not issue another statement. */
-function cleanupStopped(): boolean {
-  return cleanupStopRequested || !cleanupDbUsable()
+function cleanupStopped(db: WrenyardDatabase): boolean {
+  return cleanupStopRequested || !cleanupDbUsable(db)
 }
 
 interface RetentionInventory {
   interrupted: boolean
   eligibleEvents: number
-  eligibleExecutions: number
   estimatedEligibleBytes: number
 }
 
@@ -675,9 +585,8 @@ interface RetentionInventory {
  * Every statement is bounded by a fixed raw-row window instead of a
  * full-table aggregate: the inner selection carries no eligibility predicate
  * and reads only the key — `SELECT id FROM events WHERE id > ? ORDER BY id
- * LIMIT n` for events (INTEGER primary key) and `SELECT rowid FROM executions
- * WHERE rowid > ? ORDER BY rowid LIMIT n` for executions, whose id is text —
- * and eligibility, counts and byte estimates are computed only inside that
+ * LIMIT n` using the INTEGER primary key. Eligibility, counts and byte
+ * estimates are computed only inside that
  * window's keys. Windows advance through raw rows even when nothing in them
  * matches, and the loop yields to the event loop between windows, honouring
  * the cooperative stop token and the database fence before and after every
@@ -687,76 +596,38 @@ interface RetentionInventory {
  * run agree: a NULL event payload carries no payload and is not eligible.
  * Returns `undefined` when the inventory could not be read at all.
  */
-async function scanRetentionInventory(db: ForemanDatabase, cutoffIso: string): Promise<RetentionInventory | undefined> {
+async function scanRetentionInventory(db: WrenyardDatabase, cutoffIso: string): Promise<RetentionInventory | undefined> {
   const inventory: RetentionInventory = {
     interrupted: false,
     eligibleEvents: 0,
-    eligibleExecutions: 0,
     estimatedEligibleBytes: 0,
   }
   try {
     let eventCursor = 0
     for (;;) {
-      if (cleanupStopped()) {
+      if (cleanupStopped(db)) {
         inventory.interrupted = true
         return inventory
       }
-      const window = db
-        .prepare<[number, number], { id: number }>(`SELECT id FROM events WHERE id > ? ORDER BY id LIMIT ?`)
-        .all(eventCursor, DB_EVENT_BATCH_ROWS)
+      const window = await db.query<{ id: number }>(`SELECT id FROM events WHERE id > ? ORDER BY id LIMIT ?`, eventCursor, DB_EVENT_BATCH_ROWS)
+      if (cleanupStopped(db)) {
+        inventory.interrupted = true
+        return inventory
+      }
       if (window.length === 0) break
-      await yieldToEventLoop()
-      if (cleanupStopped()) {
-        inventory.interrupted = true
-        return inventory
-      }
       const ids = window.map((row) => row.id)
-      const row = db
-        .prepare<unknown[], { n: number; bytes: number }>(
-          `SELECT COUNT(*) AS n, COALESCE(SUM(LENGTH(data)), 0) AS bytes FROM events
-             WHERE id IN (${bindPlaceholders(ids.length)}) AND created_at < ?
-               AND type IN ('message','tool_call','tool_result')
-               AND data IS NOT NULL AND data != ?`,
-        )
-        .get(...ids, cutoffIso, RETENTION_EVENT_MARKER)
+      const row = await db.get<{ n: number; bytes: number }>(
+        `SELECT COUNT(*) AS n, COALESCE(SUM(MAX(0, OCTET_LENGTH(data) - ?)), 0) AS bytes FROM events
+           WHERE id IN (${bindPlaceholders(ids.length)}) AND created_at < ?
+             AND execution_id IS NULL AND task_id IS NULL AND type IN ('message','tool_call','tool_result')
+             AND data IS NOT NULL AND data != ?`,
+        Buffer.byteLength(RETENTION_EVENT_MARKER), ...ids, cutoffIso, RETENTION_EVENT_MARKER,
+      )
       inventory.eligibleEvents += row?.n ?? 0
       inventory.estimatedEligibleBytes += row?.bytes ?? 0
       eventCursor = ids[ids.length - 1] as number
-      await yieldToEventLoop()
     }
 
-    let executionCursor = 0
-    for (;;) {
-      if (cleanupStopped()) {
-        inventory.interrupted = true
-        return inventory
-      }
-      const window = db
-        .prepare<[number, number], { rowid: number }>(`SELECT rowid FROM executions WHERE rowid > ? ORDER BY rowid LIMIT ?`)
-        .all(executionCursor, DB_EXECUTION_BATCH_ROWS)
-      if (window.length === 0) break
-      await yieldToEventLoop()
-      if (cleanupStopped()) {
-        inventory.interrupted = true
-        return inventory
-      }
-      const rowids = window.map((row) => row.rowid)
-      const row = db
-        .prepare<unknown[], { n: number; bytes: number }>(
-          `SELECT COUNT(*) AS n,
-                  COALESCE(SUM(COALESCE(LENGTH(output), 0) + COALESCE(LENGTH(raw_result), 0) + COALESCE(LENGTH(prompt), 0)), 0) AS bytes
-             FROM executions
-             WHERE rowid IN (${bindPlaceholders(rowids.length)})
-               AND status IN ('done','failed','cancelled','timeout','interrupted')
-               AND ended_at IS NOT NULL AND ended_at < ?
-               AND (output IS NOT NULL OR raw_result IS NOT NULL OR prompt != '')`,
-        )
-        .get(...rowids, cutoffIso)
-      inventory.eligibleExecutions += row?.n ?? 0
-      inventory.estimatedEligibleBytes += row?.bytes ?? 0
-      executionCursor = rowids[rowids.length - 1] as number
-      await yieldToEventLoop()
-    }
     return inventory
   } catch {
     return undefined
@@ -771,7 +642,7 @@ async function scanRetentionInventory(db: ForemanDatabase, cutoffIso: string): P
  */
 async function assessDatabase(
   stateRoot: string,
-  db: ForemanDatabase | undefined,
+  db: WrenyardDatabase | undefined,
   retentionDays: number,
   now: Date,
 ): Promise<RawCandidate> {
@@ -780,7 +651,7 @@ async function assessDatabase(
   if (db === undefined) {
     return protectedCandidate('wrenyard.db', 'database', path, ownership, 'database is unavailable; protected', { logicalBytes: 0, allocatedBytes: 0 })
   }
-  const stats = readDbPageStats(db)
+  const stats = await readDbPageStats(db)
   if (stats === undefined) {
     return protectedCandidate('wrenyard.db', 'database', path, ownership, 'database page stats could not be read; protected', { logicalBytes: 0, allocatedBytes: 0 })
   }
@@ -794,12 +665,12 @@ async function assessDatabase(
   if (inventory.interrupted) {
     return protectedCandidate('wrenyard.db', 'database', path, ownership, 'eligible row inventory was interrupted by daemon shutdown; protected', measure)
   }
-  const { eligibleEvents, eligibleExecutions, estimatedEligibleBytes } = inventory
+  const { eligibleEvents, estimatedEligibleBytes } = inventory
   // ageDays is the retention window itself: the candidate is eligible exactly
   // when rows older than the window exist. finalize treats the database
   // category as eligible only when ageDays >= retentionDays, so reporting the
   // window as the age makes "has eligible rows" the decision.
-  const hasEligible = eligibleEvents + eligibleExecutions > 0
+  const hasEligible = eligibleEvents > 0
   return {
     id: 'wrenyard.db',
     category: 'database',
@@ -807,49 +678,12 @@ async function assessDatabase(
     ownership,
     logicalBytes: allocatedBytes,
     allocatedBytes,
+    estimatedEligibleBytes,
     isDir: false,
     safe: true,
-    safeReason: `${eligibleEvents} event payloads and ${eligibleExecutions} execution payloads older than ${retentionDays}d (≈${estimatedEligibleBytes} B)`,
+    safeReason: `${eligibleEvents} event payloads older than ${retentionDays}d (≈${estimatedEligibleBytes} B)`,
     ageDays: hasEligible ? retentionDays : 0,
   }
-}
-
-/** Why a worktree is still referenced by live work, or `undefined` when idle. */
-function activeReferenceReason(db: ForemanDatabase | undefined, id: string, path: string): string | undefined {
-  if (db === undefined) return 'the database is unavailable, so references cannot be checked'
-  const like = `${path}${sep}%`
-  const taskActive = countRows(
-    db,
-    `SELECT COUNT(*) AS n FROM tasks WHERE worktree = ? AND status IN ('queued','running')`,
-    [id],
-  )
-  if (taskActive !== 0) {
-    return taskActive < 0 ? 'task references could not be read' : 'a queued or running task references this worktree'
-  }
-  const workflowActive = countRows(
-    db,
-    `SELECT COUNT(*) AS n FROM workflows
-       WHERE (worktree = ? OR working_directory = ? OR working_directory LIKE ?)
-         AND status IN ('running','paused')`,
-    [id, path, like],
-  )
-  if (workflowActive !== 0) {
-    return workflowActive < 0
-      ? 'workflow references could not be read'
-      : 'a running or paused workflow references this worktree'
-  }
-  const executionActive = countRows(
-    db,
-    `SELECT COUNT(*) AS n FROM executions
-       WHERE (cwd = ? OR cwd LIKE ?) AND status IN ('queued','starting','running')`,
-    [path, like],
-  )
-  if (executionActive !== 0) {
-    return executionActive < 0
-      ? 'execution references could not be read'
-      : 'a queued, starting or running execution references this worktree'
-  }
-  return undefined
 }
 
 // ─── Category assessment ────────────────────────────────────────────
@@ -861,7 +695,7 @@ function protectedCandidate(
   ownership: string,
   safeReason: string,
   measure: Measure,
-  extra: { isDir?: boolean; metadataPath?: string; subtype?: CleanupSubtype } = {},
+  extra: { isDir?: boolean; subtype?: CleanupSubtype } = {},
 ): RawCandidate {
   return {
     id,
@@ -873,55 +707,359 @@ function protectedCandidate(
     isDir: extra.isDir ?? false,
     safe: false,
     safeReason,
-    ...(extra.metadataPath === undefined ? {} : { metadataPath: extra.metadataPath }),
     ...(extra.subtype === undefined ? {} : { subtype: extra.subtype }),
   }
 }
 
-async function assessArtifact(
-  stateRoot: string,
-  db: ForemanDatabase | undefined,
-  id: string,
-  now: Date,
-): Promise<RawCandidate> {
-  const path = join(stateRoot, 'artifacts', id)
-  const ownership = `artifacts/${id}`
+// Evidence has no workspace hash. A second workspace claiming the same todo id
+// makes ownership ambiguous even when the current workspace has completed it.
+async function otherWorkspaceMayOwn(stateRoot: string, namespace: string, ...parts: string[]): Promise<boolean> {
+  try {
+    const parent = dirname(namespace)
+    const listing = await listDirectory(stateRoot, parent)
+    if (listing.symlinkReason) return true
+    for (const name of listing.names) {
+      const directory = join(parent, name)
+      if (directory !== namespace && /^[0-9a-f]{12}$/.test(name)
+        && !(await inspectPath(stateRoot, join(directory, ...parts))).missing) return true
+    }
+    return false
+  } catch {
+    return true
+  }
+}
+
+async function evidenceBlockReason(stateRoot: string, workspace: string | undefined, key: string, todoId: string): Promise<string | undefined> {
+  if (!workspace) return 'workspace unavailable; protected'
+  const env = { WRENYARD_STATE_HOME: stateRoot }
+  const file = `${todoId}.json`
+  const todos = resolveWrenyardTodosDir(workspace, env)
+  const router = resolveWrenyardRouterDir(workspace, env)
+  if (await otherWorkspaceMayOwn(stateRoot, todos, file) || await otherWorkspaceMayOwn(stateRoot, router, 'slots', file)) {
+    return 'another workspace may own the evidence; protected'
+  }
+  const ticket = await markerObject(workspace, join(workspace, 'tickets', `${key}.json`))
+  if (ticket?.key !== key || ticket.status !== 'done') return 'ticket completion is unproven; protected'
+  const todo = await markerObject(stateRoot, join(todos, file))
+  if (todo?.id !== todoId || todo.ticket_key !== key || todo.status !== 'done') return 'todo completion is unproven; protected'
+  if (!(await inspectPath(stateRoot, join(router, 'slots', file))).missing) return 'router slot is leased or unreadable; protected'
+  return undefined
+}
+
+async function assessEvidence(stateRoot: string, workspace: string | undefined, key: string, todoId: string, now: Date): Promise<RawCandidate> {
+  const id = `${key}/${todoId}`
+  const path = join(stateRoot, 'evidence', key, todoId)
+  const { measure, stats, reason } = await inspectAndMeasure(stateRoot, path)
+  const candidate = protectedCandidate(id, 'evidence', path, `evidence/${id}`, reason ?? 'not a managed evidence directory; protected',
+    measure ?? { logicalBytes: 0, allocatedBytes: 0 }, { isDir: stats?.isDirectory() })
+  if (reason || !candidate.isDir || measure?.newestMtimeMs === undefined || !/^[0-9a-f]{8}$/.test(todoId)) return candidate
+  const block = await evidenceBlockReason(stateRoot, workspace, key, todoId)
+  if (block) return { ...candidate, safeReason: block }
+  return { ...candidate, stats, safe: true, safeReason: 'completed ticket and todo with no slot lease', ageDays: (now.getTime() - measure.newestMtimeMs) / DAY_MS }
+}
+
+async function collectEvidence(stateRoot: string, workspace: string | undefined, now: Date): Promise<RawCandidate[]> {
+  const dir = join(stateRoot, 'evidence')
+  const tickets = await listDirectory(stateRoot, dir)
+  if (tickets.symlinkReason) return [await assessSymlinkedPath(stateRoot, 'evidence', dir, tickets.symlinkReason)]
+  const candidates: RawCandidate[] = []
+  for (const key of tickets.names.filter(name => KEY_PATTERN.test(name))) {
+    const ticketDir = join(dir, key)
+    const inspection = await inspectPath(stateRoot, ticketDir)
+    if (inspection.error) candidates.push(await assessSymlinkedPath(stateRoot, 'evidence', ticketDir, inspection.error))
+    if (inspection.error || !inspection.stats?.isDirectory()) continue
+    for (const todoId of await readdir(ticketDir)) {
+      candidates.push(await assessEvidence(stateRoot, workspace, key, todoId, now))
+    }
+  }
+  return candidates
+}
+
+// ─── Ticket attachments ──────────────────────────────────────────────
+
+type AttachmentPolicy = { block: string } | { retentionDays: number }
+
+/**
+ * The one judgement preview, run and the deletion boundary share. Only the
+ * namespace of the served workspace is ever removed. A ticket directory needs
+ * a readable ticket record whose type sets the window (execution tickets are
+ * protected while executing or in review); an archived binary expires by age.
+ * `id` is the path below the namespace: `<KEY>` or `_archive/<entry>`.
+ */
+async function attachmentPolicy(workspace: string | undefined, namespace: string, id: string[]): Promise<AttachmentPolicy> {
+  if (!workspace) return { block: 'workspace unavailable; protected' }
+  if (namespace !== workspaceHash(workspace)) return { block: 'attachments belong to another workspace; protected' }
+  if (id[0] === ATTACHMENT_ARCHIVE_DIR) {
+    return id.length === 2 ? { retentionDays: ATTACHMENT_ARCHIVE_RETENTION_DAYS } : { block: 'archive entry is invalid; protected' }
+  }
+  const ticket = await markerObject(workspace, join(workspace, 'tickets', `${id[0]}.json`))
+  const type = ticket?.key === id[0] && typeof ticket.type === 'string' && (TICKET_TYPES as readonly string[]).includes(ticket.type)
+    ? ticket.type as TicketType
+    : undefined
+  if (!ticket || !type || id.length !== 1) return { block: 'ticket record is unreadable or invalid; protected' }
+  if (!canPlanTicket(type) && (ticket.status === 'in_progress' || ticket.status === 'in_review')) {
+    return { block: 'ticket is executing or in review; protected' }
+  }
+  return { retentionDays: ticketAttachmentRetentionDays(type) }
+}
+
+/** `attachments/<wsHash>/<KEY>/`: age is the newest file mtime, the window follows the ticket type. */
+async function assessTicketAttachments(stateRoot: string, workspace: string | undefined, namespace: string, key: string, now: Date): Promise<RawCandidate> {
+  const path = join(stateRoot, ATTACHMENTS_DIRECTORY, namespace, key)
   const inspected = await inspectAndMeasure(stateRoot, path)
   const measure = inspected.measure ?? { logicalBytes: 0, allocatedBytes: 0 }
-  const isDir = inspected.stats?.isDirectory() ?? false
+  const policy = await attachmentPolicy(workspace, namespace, [key])
+  const block = inspected.reason ?? ('block' in policy ? policy.block : undefined) ?? (inspected.stats?.isDirectory() ? undefined : 'attachment entry is not a directory')
+  const candidate = protectedCandidate(`${namespace}/${key}`, 'attachments', path, relative(stateRoot, path),
+    block ?? 'attachments of a ticket outside execution and review', measure, { isDir: inspected.stats?.isDirectory(), subtype: 'ticket-attachments' })
+  if (block || !candidate.isDir || measure.newestMtimeMs === undefined || !('retentionDays' in policy)) return candidate
+  return { ...candidate, stats: inspected.stats, safe: true, ageDays: (now.getTime() - measure.newestMtimeMs) / DAY_MS, retentionDays: policy.retentionDays }
+}
 
-  if (inspected.reason !== undefined) {
-    return protectedCandidate(id, 'artifacts', path, ownership, `${inspected.reason}; protected`, measure, { isDir })
+/** One top-level entry below `attachments/<wsHash>/_archive/`: age is its newest mtime, the window is seven days. */
+async function assessArchivedEntry(stateRoot: string, workspace: string | undefined, namespace: string, name: string, now: Date): Promise<RawCandidate> {
+  const path = join(stateRoot, ATTACHMENTS_DIRECTORY, namespace, ATTACHMENT_ARCHIVE_DIR, name)
+  const inspected = await inspectAndMeasure(stateRoot, path)
+  const measure = inspected.measure ?? { logicalBytes: 0, allocatedBytes: 0 }
+  const policy = await attachmentPolicy(workspace, namespace, [ATTACHMENT_ARCHIVE_DIR, name])
+  const block = inspected.reason ?? ('block' in policy ? policy.block : undefined)
+  const candidate = protectedCandidate(`${namespace}/${ATTACHMENT_ARCHIVE_DIR}/${name}`, 'attachments', path, relative(stateRoot, path),
+    block ?? 'archived binary past its staging period', measure, { isDir: inspected.stats?.isDirectory(), subtype: 'archive-entry' })
+  if (block || measure.newestMtimeMs === undefined || !('retentionDays' in policy)) return candidate
+  return { ...candidate, stats: inspected.stats, safe: true, ageDays: (now.getTime() - measure.newestMtimeMs) / DAY_MS, retentionDays: policy.retentionDays }
+}
+
+async function collectAttachments(stateRoot: string, workspace: string | undefined, now: Date): Promise<RawCandidate[]> {
+  const candidates: RawCandidate[] = []
+  const root = join(stateRoot, ATTACHMENTS_DIRECTORY)
+  const scopes = await listDirectory(stateRoot, root)
+  if (scopes.symlinkReason) return [await assessSymlinkedPath(stateRoot, 'attachments', root, scopes.symlinkReason)]
+  for (const namespace of scopes.names) {
+    if (namespace.startsWith('.')) continue
+    if (!ATTACHMENT_NAMESPACE_RE.test(namespace)) {
+      candidates.push(await assessUnrecognized('attachments', stateRoot, namespace))
+      continue
+    }
+    const scope = join(root, namespace)
+    const entries = await listDirectory(stateRoot, scope)
+    if (entries.symlinkReason) {
+      candidates.push(await assessSymlinkedPath(stateRoot, 'attachments', scope, entries.symlinkReason))
+      continue
+    }
+    for (const entry of entries.names) {
+      if (entry.startsWith('.')) continue
+      if (entry === ATTACHMENT_ARCHIVE_DIR) {
+        const archive = join(scope, ATTACHMENT_ARCHIVE_DIR)
+        const archived = await listDirectory(stateRoot, archive)
+        if (archived.symlinkReason) {
+          candidates.push(await assessSymlinkedPath(stateRoot, 'attachments', archive, archived.symlinkReason))
+          continue
+        }
+        for (const name of archived.names) {
+          if (!name.startsWith('.')) candidates.push(await assessArchivedEntry(stateRoot, workspace, namespace, name, now))
+        }
+      } else if (KEY_PATTERN.test(entry)) {
+        candidates.push(await assessTicketAttachments(stateRoot, workspace, namespace, entry, now))
+      } else {
+        candidates.push(await assessUnrecognized('attachments', stateRoot, `${namespace}/${entry}`))
+      }
+    }
   }
-  if (!TASK_ID_RE.test(id)) {
-    return protectedCandidate(id, 'artifacts', path, ownership, 'not a managed task id; protected', measure, { isDir })
+  return candidates
+}
+
+// Ticket records, bot runs, native bot sessions and reviewer runs have separate layouts.
+// The bot's durable conversation ledger is outside the session retention policy.
+const SESSION_RECORD_CATEGORIES = ['ticket-chats', 'ticket-sessions', 'bot-agents'] as const
+type SessionRecordCategory = typeof SESSION_RECORD_CATEGORIES[number]
+
+interface SessionRecord {
+  path: string
+  kind: 'chat-file' | 'chat-dir' | 'ticket-session' | 'bot-run' | 'reviewer' | 'bot-pi' | 'legacy-bot-pi'
+  key?: string
+  botId?: string
+}
+
+async function markerObject(root: string, path: string): Promise<Record<string, unknown> | undefined> {
+  const marker = await readMarker(root, path)
+  if (marker.status !== 'ok' || !marker.value || typeof marker.value !== 'object' || Array.isArray(marker.value)) return undefined
+  return marker.value as Record<string, unknown>
+}
+
+function protectsSessionRecord(ticket: Record<string, unknown> | undefined): boolean {
+  if (!ticket || (ticket.status !== 'done' && ticket.status !== 'todo' && ticket.status !== 'backlog')) return true
+  const meta = ticket.meta as { pending_cleanup?: unknown; pending_instruction?: unknown } | undefined
+  return !!(meta?.pending_cleanup || meta?.pending_instruction) ||
+    (Array.isArray(ticket.sessions) && ticket.sessions.some(ref => ref?.status === 'running'))
+}
+
+async function ticketSessionBlock(stateRoot: string, workspace: string, key: string): Promise<string | undefined> {
+  const ticket = await markerObject(workspace, join(workspace, 'tickets', `${key}.json`))
+  if (ticket?.key !== key || protectsSessionRecord(ticket)) return 'ticket is active, pending, or unverified; protected'
+  const todoId = (ticket.meta as { todo_id?: unknown } | undefined)?.todo_id
+  if (typeof todoId === 'string' && /^[0-9a-f]{8}$/.test(todoId)) {
+    const router = resolveWrenyardRouterDir(workspace, { WRENYARD_STATE_HOME: stateRoot })
+    if (!(await inspectPath(stateRoot, join(router, 'slots', `${todoId}.json`))).missing) return 'router slot is leased or unreadable; protected'
   }
-  if (!isDir) {
-    return protectedCandidate(id, 'artifacts', path, ownership, 'artifact path is not a directory; protected', measure, { isDir })
+  return undefined
+}
+
+async function legacyBotRunBlock(stateRoot: string, workspace: string): Promise<string | undefined> {
+  // Old Pi results have no ticket attribution. Protect them while they could
+  // belong to a running, review or blocked ticket in this workspace.
+  try {
+    const listing = await listDirectory(workspace, join(workspace, 'tickets'))
+    if (listing.symlinkReason) return 'legacy bot run ownership is unverified; protected'
+    for (const name of listing.names) {
+      const key = name.slice(0, -5)
+      if (name.endsWith('.json') && KEY_PATTERN.test(key) && await ticketSessionBlock(stateRoot, workspace, key)) {
+        return 'legacy bot run may belong to a protected ticket; protected'
+      }
+    }
+  } catch {
+    return 'legacy bot run ownership is unverified; protected'
   }
-  const row = readTaskRow(db, id)
-  if (row === undefined) {
-    return protectedCandidate(id, 'artifacts', path, ownership, 'no durable task record; protected', measure, { isDir })
+  return undefined
+}
+
+async function botPiSessionBlock(stateRoot: string, workspace: string, record: SessionRecord): Promise<string | undefined> {
+  const namespace = createHash('sha256').update(workspace).digest('hex')
+  const state = await markerObject(stateRoot, join(stateRoot, 'bot-agents', namespace, 'kernel.json'))
+  if (state?.version !== 1 || !state.bots || typeof state.bots !== 'object') return 'bot wake state is unverified; protected'
+  const bot = (state.bots as Record<string, { queue: { id: string; inflight?: unknown }[] }>)[record.botId!]
+  if (bot && (!Array.isArray(bot.queue) || bot.queue.some(wake => !wake || (record.kind === 'legacy-bot-pi'
+    ? !!wake.inflight : typeof wake.id !== 'string' || encodeURIComponent(wake.id) === basename(record.path))))) {
+    return 'an unfinished bot wake may use the session; protected'
   }
-  if (!TERMINAL_TASK_STATUSES.includes(row.status)) {
-    return protectedCandidate(id, 'artifacts', path, ownership, `task status '${row.status}' is not terminal; protected`, measure, { isDir })
+  return undefined
+}
+
+async function sessionRecordBlock(
+  stateRoot: string, workspace: string, record: SessionRecord, cutoff: number,
+  checkLegacy = () => legacyBotRunBlock(stateRoot, workspace),
+): Promise<string | undefined> {
+  const { stats, error } = await inspectPath(stateRoot, record.path)
+  const file = record.kind === 'chat-file' || record.kind === 'legacy-bot-pi' && basename(record.path) !== '.wrenyard'
+  if (error || !stats || !(file ? stats.isFile() : stats.isDirectory())) {
+    return 'session record path is missing or unsafe; protected'
   }
-  const ageDays = ageDaysFromIso(row.ended_at, now)
-  if (ageDays === undefined) {
-    return protectedCandidate(id, 'artifacts', path, ownership, 'task has no valid terminal time; protected', measure, { isDir })
+  if (stats.mtimeMs >= cutoff) return 'session record changed within the retention window; protected'
+  if (record.botId !== undefined) return botPiSessionBlock(stateRoot, workspace, record)
+  if (record.key) {
+    if (record.kind === 'chat-dir' || record.kind === 'chat-file') {
+      const channelDir = record.kind === 'chat-dir' ? record.path : record.path.slice(0, -6)
+      for (const file of ['bot.json', 'triggers.jsonl']) {
+        if (!(await inspectPath(stateRoot, join(channelDir, file))).missing) return 'durable ticket channel; protected'
+      }
+    }
+    const block = await ticketSessionBlock(stateRoot, workspace, record.key)
+    if (block) return block
+    if (record.kind === 'chat-dir') {
+      const thread = await inspectPath(stateRoot, `${record.path}.jsonl`)
+      if (!thread.missing && (thread.error || !thread.stats?.isFile() || thread.stats.mtimeMs >= cutoff)) {
+        return 'ticket chat changed recently or is unreadable; protected'
+      }
+    }
   }
-  return {
-    id,
-    category: 'artifacts',
-    path,
-    ownership,
-    logicalBytes: measure.logicalBytes,
-    allocatedBytes: measure.allocatedBytes,
-    isDir,
-    safe: true,
-    safeReason: `terminal task done at ${row.ended_at ?? 'unknown'}`,
-    ageDays,
+  if (record.kind !== 'bot-run' && record.kind !== 'reviewer') return undefined
+  const result = await markerObject(stateRoot, join(record.path, 'result.json'))
+  const finishedAt = typeof result?.finished_at === 'string' ? Date.parse(result.finished_at) : NaN
+  // Every Bot runs on the Bot slot; a result written before the slots merged names the Bot it served.
+  const roles: readonly string[] = record.kind === 'reviewer' ? ['reviewer'] : ['bots', ...LEGACY_BOT_SLOTS]
+  if (result?.run_id !== basename(record.path) || typeof result.role !== 'string' || !roles.includes(result.role) || !Number.isFinite(finishedAt) || finishedAt >= cutoff) {
+    return 'bot run has no expired terminal result; protected'
   }
+  if (record.kind === 'reviewer') return undefined
+  if (result.ticket_keys === undefined) return checkLegacy()
+  if (!Array.isArray(result.ticket_keys) || result.ticket_keys.some(key => typeof key !== 'string' || !KEY_PATTERN.test(key))) {
+    return 'bot run ticket ownership is invalid; protected'
+  }
+  for (const key of result.ticket_keys) {
+    const block = await ticketSessionBlock(stateRoot, workspace, key)
+    if (block) return block
+  }
+  return undefined
+}
+
+async function collectSessionRecords(stateRoot: string, workspace: string | undefined, category: SessionRecordCategory, now: Date): Promise<RawCandidate[]> {
+  if (!workspace) return []
+  const candidates: RawCandidate[] = []
+  const cutoff = now.getTime() - CLEANUP_CATEGORY_POLICIES[category].retentionDays * DAY_MS
+  const namespace = category === 'bot-agents' ? createHash('sha256').update(workspace).digest('hex') : workspaceHash(workspace)
+  const root = join(stateRoot, category, namespace)
+  let legacy: Promise<string | undefined> | undefined
+  const checkLegacy = () => (legacy ??= legacyBotRunBlock(stateRoot, workspace))
+  const names = async (path: string): Promise<string[]> => {
+    const listing = await listDirectory(stateRoot, path)
+    if (listing.symlinkReason) candidates.push(await assessSymlinkedPath(stateRoot, category, path, listing.symlinkReason))
+    return listing.names
+  }
+  const assess = async (record: SessionRecord) => {
+    const { path } = record
+    const id = relative(root, path)
+    const ownership = relative(stateRoot, path)
+    const inspected = await inspectAndMeasure(stateRoot, path)
+    const measure = inspected.measure ?? { logicalBytes: 0, allocatedBytes: 0 }
+    const newest = measure.newestMtimeMs
+    const block = inspected.reason ?? (newest === undefined || newest >= cutoff
+      ? 'session record is within the retention window; protected'
+      : await sessionRecordBlock(stateRoot, workspace, record, cutoff, checkLegacy))
+    const candidate = protectedCandidate(id, category, path, ownership, block ?? 'expired session record', measure, { isDir: inspected.stats?.isDirectory() })
+    candidates.push(block || newest === undefined ? candidate : { ...candidate, stats: inspected.stats, safe: true, ageDays: (now.getTime() - newest) / DAY_MS, record })
+  }
+
+  if (category === 'bot-agents') {
+    const rootEntries = await names(root)
+    if (rootEntries.includes('runs')) {
+      const runs = join(root, 'runs')
+      for (const id of (await names(runs)).filter(name => PI_RUN_ID_RE.test(name))) await assess({ path: join(runs, id), kind: 'bot-run' })
+    }
+    if (rootEntries.includes('pi')) {
+      const pi = join(root, 'pi')
+      const botIdPattern = new RegExp(BOT_ID_PATTERN)
+      for (const botId of (await names(pi)).filter(id => botIdPattern.test(id))) {
+        const bot = join(pi, botId)
+        for (const conversation of await names(bot)) {
+          const dir = join(bot, conversation)
+          for (const thread of await names(dir)) {
+            const session = join(dir, thread)
+            for (const entry of await names(session)) {
+              if (entry.endsWith('.jsonl') || entry === '.wrenyard') await assess({ path: join(session, entry), kind: 'legacy-bot-pi', botId })
+              else await assess({ path: join(session, entry), kind: 'bot-pi', botId })
+            }
+          }
+        }
+      }
+    }
+    if (rootEntries.includes('reviewer')) {
+      const reviewer = join(root, 'reviewer')
+      for (const key of (await names(reviewer)).filter(name => KEY_PATTERN.test(name))) {
+        const dir = join(reviewer, key)
+        for (const id of (await names(dir)).filter(name => PI_RUN_ID_RE.test(name))) await assess({ path: join(dir, id), kind: 'reviewer', key })
+      }
+    }
+    return candidates
+  }
+
+  for (const name of await names(root)) {
+    const path = join(root, name)
+    if (category === 'ticket-chats') {
+      const key = name.endsWith('.jsonl') ? name.slice(0, -6) : name
+      if (KEY_PATTERN.test(key)) await assess({ path, key, kind: name === key ? 'chat-dir' : 'chat-file' })
+    } else if (KEY_PATTERN.test(name)) {
+      for (const id of (await names(path)).filter(id => /^[0-9a-f]{64}$/u.test(id))) {
+        await assess({ path: join(path, id), key: name, kind: 'ticket-session' })
+      }
+    }
+  }
+  return candidates
+}
+
+async function assessArtifact(stateRoot: string, id: string): Promise<RawCandidate> {
+  const path = join(stateRoot, 'artifacts', id)
+  const { measure, stats, reason } = await inspectAndMeasure(stateRoot, path)
+  return protectedCandidate(id, 'artifacts', path, `artifacts/${id}`, reason ?? 'artifact inventory only',
+    measure ?? { logicalBytes: 0, allocatedBytes: 0 }, { isDir: stats?.isDirectory() })
 }
 
 async function assessLog(stateRoot: string, id: string, _now: Date): Promise<RawCandidate | undefined> {
@@ -1006,6 +1144,7 @@ async function assessClosedLog(stateRoot: string, closedId: string, now: Date): 
     allocatedBytes: measure.allocatedBytes,
     isDir: true,
     subtype: 'closed-log',
+    stats: inspected.stats,
     safe: true,
     safeReason: 'closed log directory with proven writer closure',
     ageDays,
@@ -1015,13 +1154,12 @@ async function assessClosedLog(stateRoot: string, closedId: string, now: Date): 
 /**
  * A state-root `gdbg-*` directory. The name alone proves nothing: eligibility
  * needs a valid `.wrenyard-artifact.json` (version 1, kind `debug`,
- * producer `wrenyard`, terminal state, finish time) whose owning task is a
- * terminal DB row or whose owning process is proven gone. Missing or
+ * producer `wrenyard`, terminal state, finish time) whose owner process is
+ * proven gone. Missing or
  * incomplete markers stay visible but protected, never adopted or fabricated.
  */
 async function assessDebug(
   stateRoot: string,
-  db: ForemanDatabase | undefined,
   name: string,
   now: Date,
 ): Promise<RawCandidate> {
@@ -1056,13 +1194,8 @@ async function assessDebug(
     return protectedCandidate(name, 'debug', path, ownership, 'debug marker is incomplete or invalid; protected', measure, extra)
   }
   const ownerLiveness = marker.owner_pid === undefined ? 'unknown' : probeLiveness(marker.owner_pid)
-  if (marker.owner_pid !== undefined && ownerLiveness !== 'dead') {
+  if (ownerLiveness !== 'dead') {
     return protectedCandidate(name, 'debug', path, ownership, `owning process is ${describeLiveness(ownerLiveness)}; protected`, measure, extra)
-  }
-  const taskId = artifactTaskId(marker)
-  const terminalTask = taskId !== undefined && isTerminalTask(db, taskId)
-  if (!terminalTask && ownerLiveness !== 'dead') {
-    return protectedCandidate(name, 'debug', path, ownership, 'debug ownership is not proven terminal; protected', measure, extra)
   }
   const ageDays = ageDaysFromIso(marker.finished_at, now)
   if (ageDays === undefined) {
@@ -1077,10 +1210,9 @@ async function assessDebug(
     allocatedBytes: measure.allocatedBytes,
     isDir: true,
     subtype: 'debug-dir',
+    stats: inspected.stats,
     safe: true,
-    safeReason: terminalTask
-      ? `debug directory owned by terminal task ${taskId}`
-      : 'debug directory whose owning process is gone',
+    safeReason: 'debug directory whose owning process is gone',
     ageDays,
   }
 }
@@ -1154,6 +1286,7 @@ async function assessClientRunHome(
     allocatedBytes: measure.allocatedBytes,
     isDir: true,
     subtype: 'run-home',
+    stats: inspected.stats,
     safe: true,
     safeReason: `${state} owned run home (${marker.client_family} run ${marker.run_id}) with no live process`,
     ageDays,
@@ -1179,7 +1312,6 @@ async function assessClientEntry(stateRoot: string, name: string): Promise<RawCa
 
 interface WorktreeMetadata {
   id?: unknown
-  project?: unknown
   path?: unknown
 }
 
@@ -1194,46 +1326,13 @@ async function readWorktreeMetadata(metadataPath: string): Promise<WorktreeMetad
   }
 }
 
-function normalizeMetadataPath(configuredRoot: string, stateRoot: string, value: unknown): string | undefined {
-  if (typeof value !== 'string' || !isAbsolute(value)) return undefined
-  const absolute = resolve(value)
-  for (const root of [resolve(configuredRoot), stateRoot]) {
-    const rel = relative(root, absolute)
-    if (rel !== '' && rel !== '..' && !rel.startsWith(`..${sep}`) && !isAbsolute(rel)) {
-      return join(stateRoot, rel)
-    }
-  }
-  return undefined
-}
-
-function registeredWorktree(
-  pm: ProjectManager | undefined,
-  project: string,
-  id: string,
-  path: string,
-  configuredRoot: string,
-  stateRoot: string,
-): WorktreeInfo | undefined {
-  if (pm === undefined) return undefined
-  try {
-    return pm.listWorktrees(project).find(
-      (worktree) => worktree.id === id && normalizeMetadataPath(configuredRoot, stateRoot, worktree.path) === path,
-    )
-  } catch {
-    return undefined
-  }
-}
-
 async function assessWorktree(
   stateRoot: string,
-  configuredRoot: string,
-  db: ForemanDatabase | undefined,
-  pm: ProjectManager | undefined,
   metadataFileName: string,
-  now: Date,
-): Promise<RawCandidate | undefined> {
+  roots: readonly ManagedWorktreeRoot[],
+): Promise<RawCandidate> {
   const id = metadataFileName.slice(0, -'.json'.length)
-  const metadataPath = join(stateRoot, 'worktrees', '.foreman', metadataFileName)
+  const metadataPath = join(stateRoot, 'worktrees', WORKTREE_METADATA_DIR, metadataFileName)
   const expectedPath = join(stateRoot, 'worktrees', id)
   const ownership = `worktrees/${id}`
   const metadataInspection = await inspectPath(stateRoot, metadataPath)
@@ -1243,60 +1342,30 @@ async function assessWorktree(
     metadataInspection.stats === undefined ||
     !metadataInspection.stats.isFile()
   ) {
-    return protectedCandidate(id, 'worktrees', expectedPath, ownership, 'worktree metadata is not a regular file under validated ancestry; protected', { logicalBytes: 0, allocatedBytes: 0 }, { metadataPath })
+    return protectedCandidate(id, 'worktrees', expectedPath, ownership, 'worktree metadata is not a regular file under validated ancestry; protected', { logicalBytes: 0, allocatedBytes: 0 })
   }
   const metadata = await readWorktreeMetadata(metadataPath)
 
   if (metadata === undefined || metadata.id !== id) {
-    return protectedCandidate(id, 'worktrees', expectedPath, ownership, 'worktree metadata is unreadable or mismatched; protected', { logicalBytes: 0, allocatedBytes: 0 }, { metadataPath })
+    return protectedCandidate(id, 'worktrees', expectedPath, ownership, 'worktree metadata is unreadable or mismatched; protected', { logicalBytes: 0, allocatedBytes: 0 })
   }
   if (!WORKTREE_ID_RE.test(id)) {
-    return protectedCandidate(id, 'worktrees', expectedPath, ownership, 'invalid managed worktree id; protected', { logicalBytes: 0, allocatedBytes: 0 }, { metadataPath })
+    return protectedCandidate(id, 'worktrees', expectedPath, ownership, 'invalid managed worktree id; protected', { logicalBytes: 0, allocatedBytes: 0 })
   }
-  const normalizedMetadataPath = normalizeMetadataPath(configuredRoot, stateRoot, metadata.path)
-  if (normalizedMetadataPath !== expectedPath) {
-    return protectedCandidate(id, 'worktrees', expectedPath, ownership, 'metadata path is not the managed worktree root; protected', { logicalBytes: 0, allocatedBytes: 0 }, { metadataPath })
+  const recorded = metadata.path
+  const root = typeof recorded === 'string' ? roots.find(root => matchesWorktreePath(root, id, recorded)) : undefined
+  if (!root) {
+    return protectedCandidate(id, 'worktrees', expectedPath, ownership, 'metadata path is not the managed worktree root; protected', { logicalBytes: 0, allocatedBytes: 0 })
   }
-  const inspected = await inspectAndMeasure(stateRoot, expectedPath)
-  if (inspected.reason === 'path is missing') {
-    return protectedCandidate(id, 'worktrees', expectedPath, ownership, 'directory missing/metadata retained', { logicalBytes: 0, allocatedBytes: 0 }, { metadataPath })
-  }
-  if (inspected.reason !== undefined) {
-    return protectedCandidate(id, 'worktrees', expectedPath, ownership, `${inspected.reason}; protected`, inspected.measure ?? { logicalBytes: 0, allocatedBytes: 0 }, { metadataPath })
-  }
-  if (inspected.stats === undefined || !inspected.stats.isDirectory()) {
-    return protectedCandidate(id, 'worktrees', expectedPath, ownership, 'worktree path is not a directory; protected', inspected.measure ?? { logicalBytes: 0, allocatedBytes: 0 }, { metadataPath })
-  }
-  const measure = inspected.measure as Measure
-  const protectedAt = (safeReason: string): RawCandidate =>
-    protectedCandidate(id, 'worktrees', expectedPath, ownership, safeReason, measure, { isDir: true, metadataPath })
-
-  if (typeof metadata.project !== 'string' || metadata.project.trim() === '') {
-    return protectedAt('worktree metadata has no project; protected')
-  }
-  const project = metadata.project
-  if (pm === undefined) {
-    return protectedAt('project manager is unavailable, so delivery cannot be proven; protected')
-  }
-  const info = registeredWorktree(pm, project, id, expectedPath, configuredRoot, stateRoot)
-  if (info === undefined) {
-    return protectedAt('worktree is not a registered managed worktree; protected')
-  }
-  const referenceReason = activeReferenceReason(db, id, expectedPath)
-  if (referenceReason !== undefined) {
-    return protectedAt(referenceReason)
-  }
-  if (!info.clean) {
-    return protectedAt('worktree has uncommitted or untracked changes; protected')
-  }
-  if (!pm.worktreeIsMergedIntoTarget(project, id)) {
-    return protectedAt('worktree HEAD is not merged into the project default branch; protected')
-  }
-  return protectedAt('worktree cleanup is unsupported; protected')
+  const path = join(root.real, id)
+  const inspected = await inspectAndMeasure(dirname(root.real), path)
+  return protectedCandidate(id, 'worktrees', path, ownership,
+    inspected.reason ?? 'worktree removal is managed by ticket delivery; protected',
+    inspected.measure ?? { logicalBytes: 0, allocatedBytes: 0 }, { isDir: inspected.stats?.isDirectory() })
 }
 
 async function assessUnrecognized(
-  category: 'artifacts' | 'logs' | 'clients',
+  category: 'artifacts' | 'logs' | 'clients' | 'attachments',
   stateRoot: string,
   id: string,
 ): Promise<RawCandidate> {
@@ -1344,16 +1413,52 @@ async function assessSymlinkedPath(
 async function collectRawCandidates(
   stateRoot: string,
   configuredRoot: string,
-  db: ForemanDatabase | undefined,
+  db: WrenyardDatabase | undefined,
   pm: ProjectManager | undefined,
   now: Date,
   selected: ReadonlySet<StorageCleanupCategoryId>,
   retentionDays: number,
+  configPath?: string,
 ): Promise<RawCandidate[]> {
   const raw: RawCandidate[] = []
 
+  if (selected.has('legacy')) {
+    for (const entry of await collectLegacyEntries(stateRoot, configPath)) {
+      const { measure, reason } = await inspectAndMeasure(entry.root, entry.path)
+      const block = reason ?? (measure?.hasSymlink && entry.action === 'remove' ? 'path contains a symlink; protected' : undefined)
+      raw.push({
+        id: entry.path, category: 'legacy', path: entry.path, ownership: entry.action,
+        logicalBytes: measure?.logicalBytes ?? 0, allocatedBytes: measure?.allocatedBytes ?? 0,
+        ...(entry.action === 'archive-config' && { estimatedEligibleBytes: 0 }),
+        isDir: false, safe: entry.action !== 'report' && block === undefined, safeReason: block ?? entry.reason,
+        legacy: entry,
+      })
+    }
+  }
+
   if (selected.has('database')) {
     raw.push(await assessDatabase(stateRoot, db, retentionDays, now))
+  }
+
+  for (const category of SESSION_RECORD_CATEGORIES) {
+    if (selected.has(category)) raw.push(...await collectSessionRecords(stateRoot, pm?.workspaceRoot, category, now))
+  }
+  if (selected.has('sessions')) {
+    for (const name of ['session', 'sessions']) {
+      const path = join(stateRoot, name)
+      const inspected = await inspectAndMeasure(stateRoot, path)
+      if (inspected.reason === 'path is missing') continue
+      raw.push(protectedCandidate(name, 'sessions', path, name, inspected.reason ?? 'long-lived session storage; protected',
+        inspected.measure ?? { logicalBytes: 0, allocatedBytes: 0 }))
+    }
+  }
+
+  if (selected.has('evidence')) {
+    raw.push(...await collectEvidence(stateRoot, pm?.workspaceRoot, now))
+  }
+
+  if (selected.has('attachments')) {
+    raw.push(...await collectAttachments(stateRoot, pm?.workspaceRoot, now))
   }
 
   if (selected.has('artifacts')) {
@@ -1364,7 +1469,7 @@ async function collectRawCandidates(
     } else {
       for (const name of artifactListing.names) {
         if (name.startsWith('.')) continue
-        raw.push(await assessArtifact(stateRoot, db, name, now))
+        raw.push(await assessArtifact(stateRoot, name))
       }
     }
   }
@@ -1431,20 +1536,21 @@ async function collectRawCandidates(
     }
     for (const name of rootNames) {
       if (!name.startsWith(DEBUG_DIRECTORY_PREFIX)) continue
-      raw.push(await assessDebug(stateRoot, db, name, now))
+      raw.push(await assessDebug(stateRoot, name, now))
     }
   }
 
   if (selected.has('worktrees')) {
-    const metadataDirectory = join(stateRoot, 'worktrees', '.foreman')
+    const metadataDirectory = join(stateRoot, 'worktrees', WORKTREE_METADATA_DIR)
     const metadataListing = await listDirectory(stateRoot, metadataDirectory)
     if (metadataListing.symlinkReason !== undefined) {
       raw.push(await assessSymlinkedPath(stateRoot, 'worktrees', metadataDirectory, metadataListing.symlinkReason))
     } else {
+      // The default root is always managed; the custom ones come from the serving daemon's config.
+      const roots = managedWorktreeRoots(configuredRoot, loadWorktreeRootConfig(configPath))
       for (const name of metadataListing.names) {
         if (!name.endsWith('.json')) continue
-        const candidate = await assessWorktree(stateRoot, configuredRoot, db, pm, name, now)
-        if (candidate !== undefined) raw.push(candidate)
+        raw.push(await assessWorktree(stateRoot, name, roots))
       }
     }
   }
@@ -1476,6 +1582,10 @@ function finalize(raw: RawCandidate[], policy: StorageCleanupPolicy, dbRetention
   for (const categoryPolicy of policy.categories) {
     const categoryCandidates = candidates.filter((candidate) => candidate.category === categoryPolicy.id)
     const totalBytes = totals.get(categoryPolicy.id) ?? 0
+    if (categoryPolicy.id === 'legacy') {
+      for (const candidate of categoryCandidates) candidate.eligible = candidate.safe
+      continue
+    }
     overCapacityById.set(categoryPolicy.id, totalBytes > categoryPolicy.targetBytes)
     if (!categoryPolicy.removes) continue
 
@@ -1484,14 +1594,16 @@ function finalize(raw: RawCandidate[], policy: StorageCleanupPolicy, dbRetention
     const effectiveRetention = categoryPolicy.id === 'database' && dbRetentionDays !== undefined
       ? dbRetentionDays
       : categoryPolicy.retentionDays
+    // A candidate with a window of its own (attachments by ticket type) is held to it as threshold and as floor alike.
+    const windowOf = (candidate: FinalCandidate, fallback: number): number => candidate.retentionDays ?? fallback
     const safeCandidates = categoryCandidates.filter((candidate) => candidate.safe && candidate.ageDays !== undefined)
-    const retentionCandidates = safeCandidates.filter((candidate) => candidate.ageDays! >= effectiveRetention)
+    const retentionCandidates = safeCandidates.filter((candidate) => candidate.ageDays! >= windowOf(candidate, effectiveRetention))
     let remainingBytes = totalBytes
 
     for (const candidate of retentionCandidates) {
       candidate.eligible = true
-      candidate.selectedThreshold = effectiveRetention
-      candidate.reason = `${candidate.safeReason}; ${describeAge(candidate.ageDays)} meets the retention threshold of ${effectiveRetention}d`
+      candidate.selectedThreshold = windowOf(candidate, effectiveRetention)
+      candidate.reason = `${candidate.safeReason}; ${describeAge(candidate.ageDays)} meets the retention threshold of ${candidate.selectedThreshold}d`
       remainingBytes -= candidate.logicalBytes
     }
 
@@ -1500,7 +1612,7 @@ function finalize(raw: RawCandidate[], policy: StorageCleanupPolicy, dbRetention
     // is large.
     if (categoryPolicy.id !== 'database' && remainingBytes > categoryPolicy.targetBytes) {
       const capacityCandidates = safeCandidates
-        .filter((candidate) => !candidate.eligible && candidate.ageDays! >= categoryPolicy.minimumRetentionDays)
+        .filter((candidate) => !candidate.eligible && candidate.ageDays! >= windowOf(candidate, categoryPolicy.minimumRetentionDays))
         .sort((a, b) => (b.ageDays! - a.ageDays!) || a.id.localeCompare(b.id))
       for (const candidate of capacityCandidates) {
         if (remainingBytes <= categoryPolicy.targetBytes) break
@@ -1515,8 +1627,9 @@ function finalize(raw: RawCandidate[], policy: StorageCleanupPolicy, dbRetention
       if (candidate.eligible || !candidate.safe) continue
       if (candidate.ageDays === undefined) {
         candidate.reason = 'no age evidence; protected'
-      } else if (candidate.ageDays < categoryPolicy.minimumRetentionDays) {
-        candidate.reason = `${candidate.safeReason}; ${describeAge(candidate.ageDays)} is below the minimum diagnostic retention of ${categoryPolicy.minimumRetentionDays}d; protected`
+      } else if (candidate.ageDays < windowOf(candidate, categoryPolicy.minimumRetentionDays)) {
+        const floor = windowOf(candidate, categoryPolicy.minimumRetentionDays)
+        candidate.reason = `${candidate.safeReason}; ${describeAge(candidate.ageDays)} is below the minimum diagnostic retention of ${floor}d; protected`
       } else {
         candidate.reason = `${candidate.safeReason}; ${describeAge(candidate.ageDays)} was not selected for capacity; protected`
       }
@@ -1534,7 +1647,8 @@ function finalize(raw: RawCandidate[], policy: StorageCleanupPolicy, dbRetention
     for (const candidate of list) {
       totalBytes += candidate.logicalBytes
       if (candidate.eligible) {
-        eligibleBytes += candidate.logicalBytes
+        eligibleBytes += candidate.estimatedEligibleBytes ?? candidate.logicalBytes
+        protectedBytes += Math.max(0, candidate.logicalBytes - (candidate.estimatedEligibleBytes ?? candidate.logicalBytes))
         eligibleCount += 1
       } else {
         protectedBytes += candidate.logicalBytes
@@ -1581,18 +1695,18 @@ function resolveConfiguredStateRoot(options: ManagedCleanupOptions): string {
   return resolve(options.stateRoot ?? resolveWrenyardStateRoot())
 }
 
-async function canonicalizeStateRoot(configuredRoot: string): Promise<string> {
+async function canonicalizeStateRoot(configuredRoot: string): Promise<{ path: string; stats: Stats }> {
   const stateRoot = await realpath(configuredRoot)
   const stats = await lstat(stateRoot)
   if (stats.isSymbolicLink() || !stats.isDirectory()) {
     throw new Error('configured state root is not a directory')
   }
-  return stateRoot
+  return { path: stateRoot, stats }
 }
 
 function resolveProjectManager(options: ManagedCleanupOptions, stateRoot: string): ProjectManager | undefined {
   if (options.projectManager !== undefined) return options.projectManager
-  const workspaceRoot = options.workspaceRoot ?? foremanWorkspaceFromEnv()
+  const workspaceRoot = options.workspaceRoot ?? wrenyardWorkspaceFromEnv()
   if (workspaceRoot === null || workspaceRoot === undefined) return undefined
   try {
     return new ProjectManager({ workspaceRoot, stateRoot })
@@ -1605,7 +1719,10 @@ function resolveProjectManager(options: ManagedCleanupOptions, stateRoot: string
 function selectedCategories(options: ManagedCleanupOptions): Set<StorageCleanupCategoryId> {
   const recognized = new Set<StorageCleanupCategoryId>(MANAGED_CLEANUP_POLICY.categories.map((category) => category.id))
   const requested = options.categories
-  if (requested === undefined || requested.length === 0) return recognized
+  if (requested === undefined || requested.length === 0) {
+    recognized.delete('legacy')
+    return recognized
+  }
   return new Set(requested.filter((id): id is StorageCleanupCategoryId => recognized.has(id)))
 }
 
@@ -1622,12 +1739,12 @@ export async function previewManagedCleanup(options: ManagedCleanupOptions = {})
   const now = options.now ?? new Date()
   const db = tryGetDb(options.db)
   const configuredRoot = resolveConfiguredStateRoot(options)
-  const stateRoot = await canonicalizeStateRoot(configuredRoot)
+  const { path: stateRoot } = await canonicalizeStateRoot(configuredRoot)
   const pm = resolveProjectManager(options, stateRoot)
   const selected = selectedCategories(options)
   const policy = filteredPolicy(selected)
   const retentionDays = resolveRetentionDays(options)
-  const raw = await collectRawCandidates(stateRoot, configuredRoot, db, pm, now, selected, retentionDays)
+  const raw = await collectRawCandidates(stateRoot, configuredRoot, db, pm, now, selected, retentionDays, options.configPath)
   const finalized = finalize(raw, policy, retentionDays)
 
   let totalLogicalBytes = 0
@@ -1653,23 +1770,16 @@ export async function previewManagedCleanup(options: ManagedCleanupOptions = {})
  *
  * `cleanupStopping` is the admission cutoff: once daemon close begins, no new
  * run is admitted. `cleanupStopRequested` is the cooperative stop token an
- * in-flight run checks at every DB batch and vacuum yield boundary, so a
- * serialized run interrupts instead of running to completion. The hard fence
- * lives in the connection module and is armed only when the bounded drain
- * deadline expires; from then on no suspended cleanup path may issue another
- * statement, including audit finalization.
+ * in-flight run checks before filesystem removals and between DB batches.
+ * The drain deadline fences later SQL from suspended cleanup, including audit
+ * finalization.
  */
 let cleanupStopping = false
 let cleanupStopRequested = false
+let suspendedCleanupFence = false
 
-/** True while a suspended cleanup path may still issue DB statements. */
-function cleanupDbUsable(): boolean {
-  try {
-    assertCleanupDbUsable('continuation')
-    return true
-  } catch {
-    return false
-  }
+function cleanupDbUsable(db: WrenyardDatabase): boolean {
+  return !suspendedCleanupFence && db.open
 }
 
 function delayWithUnref(ms: number): Promise<void> {
@@ -1680,6 +1790,10 @@ function delayWithUnref(ms: number): Promise<void> {
 }
 
 let activeRun: Promise<CleanupRunResult> | undefined
+
+export function isManagedCleanupRunning(): boolean {
+  return activeRun !== undefined
+}
 
 /**
  * Execute an eligible-only cleanup. Runs are serialized inside the process so
@@ -1692,12 +1806,13 @@ export function runManagedCleanup(options: ManagedCleanupOptions = {}): Promise<
   if (cleanupStopping) {
     return Promise.reject(new Error('cleanup is stopping; no new cleanup run is admitted'))
   }
+  const db = tryGetDb(options.db)
   const previous = activeRun
   const next = (async (): Promise<CleanupRunResult> => {
     if (previous !== undefined) {
       await previous.catch(() => undefined)
     }
-    return runManagedCleanupInner(options)
+    return runManagedCleanupInner(options, db)
   })()
   activeRun = next
   return next.finally(() => {
@@ -1706,8 +1821,37 @@ export function runManagedCleanup(options: ManagedCleanupOptions = {}): Promise<
 }
 
 /**
+ * Each interval fire runs every category in its own audited run and first tells
+ * `onRound` that a storage cleanup round began, so periodic work that shares
+ * this cadence can follow it.
+ */
+export function scheduleManagedCleanup(
+  workspaceRoot: () => string | undefined,
+  onError: (category: StorageCleanupCategoryId, error: unknown) => void,
+  onRound?: () => void,
+  configPath?: string,
+): NodeJS.Timeout {
+  let pending = false
+  const timer = setInterval(() => {
+    if (pending || cleanupStopping) return
+    const workspace = workspaceRoot()
+    if (workspace === undefined) return
+    pending = true
+    onRound?.()
+    // Each category gets its own audited run. The managed queue serializes
+    // them in policy order, including when a category fails.
+    void Promise.allSettled(STORAGE_CLEANUP_CATEGORIES.filter(category => category !== 'legacy').map(category =>
+      runManagedCleanup({ categories: [category], workspaceRoot: workspace, configPath, trigger: 'scheduled' })
+        .catch(error => onError(category, error)),
+    )).finally(() => { pending = false })
+  }, CLEANUP_INTERVAL_MS)
+  timer.unref?.()
+  return timer
+}
+
+/**
  * Begin cleanup shutdown: refuse admission of any new run and ask the in-flight
- * serialized run to interrupt itself at its next DB batch or vacuum yield
+ * serialized run to interrupt itself before the next removal or at a DB yield
  * boundary. Idempotent, and safe to call when nothing is running.
  */
 export function stopManagedCleanup(): void {
@@ -1737,7 +1881,7 @@ export async function drainManagedCleanup(timeoutMs: number): Promise<boolean> {
     // The slot advances when a run settles, or holds a newly chained run.
     if (activeRun === pending && Date.now() >= deadline) break
   }
-  setSuspendedCleanupFence(true)
+  suspendedCleanupFence = true
   return false
 }
 
@@ -1749,7 +1893,7 @@ export async function drainManagedCleanup(timeoutMs: number): Promise<boolean> {
 export function resetManagedCleanupShutdown(): void {
   cleanupStopping = false
   cleanupStopRequested = false
-  setSuspendedCleanupFence(false)
+  suspendedCleanupFence = false
 }
 
 interface CleanupAuditOutcome {
@@ -1773,15 +1917,26 @@ interface CleanupAuditPayload {
   outcomes: CleanupAuditOutcome[]
 }
 
-async function runManagedCleanupInner(options: ManagedCleanupOptions): Promise<CleanupRunResult> {
+async function runManagedCleanupInner(options: ManagedCleanupOptions, db: WrenyardDatabase | undefined): Promise<CleanupRunResult> {
   // A run already queued behind another one is interrupted before it touches
   // the database rather than starting work during shutdown.
   if (cleanupStopRequested) throw new Error('cleanup was interrupted by shutdown before any removal')
-  const now = options.now ?? new Date()
-  const db = tryGetDb(options.db)
+  options.signal?.throwIfAborted()
   if (db === undefined) throw new Error('cleanup audit database is unavailable; no paths were removed')
+  const stopped = () => options.signal?.aborted === true || cleanupStopped(db)
+  const interruptedReason = () => options.signal?.aborted ? 'cleanup cancelled by caller; run is partial' : CLEANUP_INTERRUPTED
+  const now = options.now ?? new Date()
   const configuredRoot = resolveConfiguredStateRoot(options)
-  const stateRoot = await canonicalizeStateRoot(configuredRoot)
+  const root = await canonicalizeStateRoot(configuredRoot)
+  const stateRoot = root.path
+  const rootUnchanged = async () => {
+    try {
+      return await realpath(configuredRoot) === stateRoot && sameIdentity(root.stats, await lstat(stateRoot))
+    } catch (error) {
+      if (isMissingError(error)) return false
+      throw error
+    }
+  }
   const pm = resolveProjectManager(options, stateRoot)
   const selected = selectedCategories(options)
   const policy = filteredPolicy(selected)
@@ -1789,7 +1944,8 @@ async function runManagedCleanupInner(options: ManagedCleanupOptions): Promise<C
   const startedAt = now.toISOString()
 
   const retentionDays = resolveRetentionDays(options)
-  const raw = await collectRawCandidates(stateRoot, configuredRoot, db, pm, now, selected, retentionDays)
+  const raw = await collectRawCandidates(stateRoot, configuredRoot, db, pm, now, selected, retentionDays, options.configPath)
+  if (!cleanupDbUsable(db)) throw new Error('cleanup audit database was suspended; no paths were removed')
   const finalized = finalize(raw, policy, retentionDays)
   const auditPayload: CleanupAuditPayload = {
     trigger,
@@ -1808,7 +1964,7 @@ async function runManagedCleanupInner(options: ManagedCleanupOptions): Promise<C
       finishedAt: null,
     })),
   }
-  const record = insertRunRecord(db, startedAt, trigger, auditPayload)
+  const record = await insertRunRecord(db, startedAt, trigger, auditPayload)
   auditPayload.id = record.id
 
   const outcomes: StorageCleanupOutcome[] = []
@@ -1817,27 +1973,22 @@ async function runManagedCleanupInner(options: ManagedCleanupOptions): Promise<C
   let currentFinishedAt = startedAt
 
   for (let index = 0; index < finalized.candidates.length; index += 1) {
-    // Cooperative interruption between candidates: shutdown stops the run
-    // instead of letting it continue through the remaining removals.
-    if (cleanupStopRequested) break
     const candidate = finalized.candidates[index] as FinalCandidate
     const auditOutcome = auditPayload.outcomes[index] as CleanupAuditOutcome
     let outcome: StorageCleanupOutcome
 
-    if (candidate.eligible) {
-      auditOutcome.status = 'pending'
-      auditOutcome.reason = 'removal intent recorded; awaiting immediate revalidation'
+    const attempted = candidate.eligible && !stopped()
+    if (attempted) {
       auditOutcome.startedAt = new Date().toISOString()
-      auditOutcome.finishedAt = null
-      const removal = await removeEligible(stateRoot, configuredRoot, db, pm, candidate, now)
+      const removal = await removeEligible(stateRoot, root.stats.dev, rootUnchanged, db, pm, candidate, now, stopped, interruptedReason, options.configPath)
       outcome = removal.outcome
     } else {
       outcome = {
         id: candidate.id,
         category: candidate.category,
         path: candidate.path,
-        status: 'protected',
-        reason: candidate.reason,
+        status: candidate.eligible ? 'skipped' : 'protected',
+        reason: candidate.eligible ? interruptedReason() : candidate.reason,
         logicalBytes: 0,
         allocatedBytes: 0,
       }
@@ -1857,25 +2008,16 @@ async function runManagedCleanupInner(options: ManagedCleanupOptions): Promise<C
     auditOutcome.finishedAt = currentFinishedAt
     auditPayload.removedLogicalBytes = removedLogicalBytes
     auditPayload.removedAllocatedBytes = removedAllocatedBytes
+    // Keep completed outcomes visible while the next path is still in flight.
+    if (attempted && cleanupDbUsable(db)) await updateRunRecord(db, record.id, auditPayload, currentFinishedAt)
   }
 
   currentFinishedAt = new Date().toISOString()
   auditPayload.finishedAt = currentFinishedAt
-  // A run interrupted by shutdown records every planned-but-unreached removal
-  // with the existing compatible vocabulary: 'skipped' is a valid outcome
-  // status, and the reason states that the run was interrupted and is partial.
-  if (cleanupStopRequested) {
-    for (const pending of auditPayload.outcomes) {
-      if (pending.status !== 'pending') continue
-      pending.status = 'skipped'
-      pending.reason = 'cleanup interrupted by daemon shutdown; run finalized as partial'
-      pending.finishedAt = currentFinishedAt
-    }
-  }
   // The database is still live for a cooperative interrupt, so the audit is
   // finalized here. Once the drain deadline has armed the fence, no statement
   // is issued at all.
-  if (cleanupDbUsable()) updateRunRecord(db, record.id, auditPayload, currentFinishedAt)
+  if (cleanupDbUsable(db)) await updateRunRecord(db, record.id, auditPayload, currentFinishedAt)
   const finishedRecord = { ...record, finishedAt: currentFinishedAt }
 
   return {
@@ -1892,17 +2034,23 @@ async function runManagedCleanupInner(options: ManagedCleanupOptions): Promise<C
   }
 }
 
+const CLEANUP_INTERRUPTED = 'cleanup interrupted by daemon shutdown; run is partial'
+
 interface RemovalResult {
   outcome: StorageCleanupOutcome
 }
 
 async function removeEligible(
   stateRoot: string,
-  configuredRoot: string,
-  db: ForemanDatabase | undefined,
+  rootDevice: number,
+  rootUnchanged: () => Promise<boolean>,
+  db: WrenyardDatabase | undefined,
   pm: ProjectManager | undefined,
   candidate: FinalCandidate,
   now: Date,
+  stopped: () => boolean,
+  interruptedReason: () => string,
+  configPath?: string,
 ): Promise<RemovalResult> {
   const base = { id: candidate.id, category: candidate.category, path: candidate.path }
   const failed = (reason: string): RemovalResult => ({
@@ -1912,19 +2060,79 @@ async function removeEligible(
     outcome: { ...base, status: 'protected', reason, logicalBytes: 0, allocatedBytes: 0 },
   })
 
+  const interrupted = (): RemovalResult => ({
+    outcome: { ...base, status: 'skipped', reason: interruptedReason(), logicalBytes: 0, allocatedBytes: 0 },
+  })
+  const removePath = async (stats: Stats | undefined, measure: Measure, reason: string): Promise<RemovalResult> => {
+    if (stopped()) return interrupted()
+    if (!sameIdentity(candidate.stats, stats) || !await rootUnchanged()) {
+      return protectedOutcome('state root or candidate identity changed; protected')
+    }
+    const current = await inspectPath(stateRoot, candidate.path, rootDevice)
+    if (current.error || !sameIdentity(stats, current.stats) || stats.ctimeMs !== current.stats.ctimeMs
+      || !(candidate.isDir ? current.stats.isDirectory() : current.stats.isFile())) {
+      return protectedOutcome('candidate changed or is no longer confined; protected')
+    }
+    if (stopped()) return interrupted()
+    await rm(candidate.path, { recursive: candidate.isDir })
+    return removedOutcome(base, measure, reason)
+  }
+
   try {
+    if (!await rootUnchanged()) return protectedOutcome('state root changed; protected')
+    if (stopped()) return interrupted()
     switch (candidate.category) {
-      case 'artifacts': {
-        if (!(await isConfined(stateRoot, candidate.path))) return protectedOutcome('path is no longer confined; protected')
-        const refreshed = await assessArtifact(stateRoot, db, candidate.id, now)
-        if (!refreshed.safe || candidate.selectedThreshold === undefined || refreshed.ageDays === undefined || refreshed.ageDays < candidate.selectedThreshold) {
-          return protectedOutcome(`revalidation failed: ${refreshed.safeReason}`)
+      case 'legacy': {
+        if (!candidate.legacy) return protectedOutcome('legacy entry ownership is unproven; protected')
+        const reason = await applyLegacyEntry(candidate.legacy, now, configPath, async () => await rootUnchanged() && !stopped())
+        if (stopped() && !reason) return interrupted()
+        if (!reason) return protectedOutcome('legacy entry changed or could not be proven safe; protected')
+        // A config rewrite reports the action but does not count the backup as reclaimed space.
+        const measure = candidate.legacy.action === 'archive-config' ? { logicalBytes: 0, allocatedBytes: 0 } : candidate
+        return removedOutcome(base, measure, reason)
+      }
+      case 'ticket-chats':
+      case 'ticket-sessions':
+      case 'bot-agents': {
+        if (!pm || !candidate.record || candidate.selectedThreshold === undefined) return protectedOutcome('session record ownership is unproven; protected')
+        const { measure, reason, stats } = await inspectAndMeasure(stateRoot, candidate.path)
+        if (stopped()) return interrupted()
+        if (reason || measure?.newestMtimeMs === undefined) return protectedOutcome(reason ?? 'unreadable session record; protected')
+        const cutoff = now.getTime() - candidate.selectedThreshold * DAY_MS
+        if (measure.newestMtimeMs >= cutoff) return protectedOutcome('session record changed within the retention window; protected')
+        const block = await sessionRecordBlock(stateRoot, pm.workspaceRoot, candidate.record, cutoff)
+        if (block) return protectedOutcome(block)
+        return await removePath(stats, measure, 'removed expired session record')
+      }
+      case 'evidence': {
+        const [key, todoId] = candidate.id.split('/')
+        if (!key || !todoId) return protectedOutcome('invalid evidence identity; protected')
+        const { measure, reason, stats } = await inspectAndMeasure(stateRoot, candidate.path)
+        if (stopped()) return interrupted()
+        if (reason || measure?.newestMtimeMs === undefined) return protectedOutcome(reason ?? 'unreadable evidence; protected')
+        if (candidate.selectedThreshold === undefined || now.getTime() - measure.newestMtimeMs < candidate.selectedThreshold * DAY_MS) {
+          return protectedOutcome('evidence changed within the retention window; protected')
         }
-        if (!isSafePathSynchronously(stateRoot, candidate.path, 'directory')) {
-          return protectedOutcome('artifact path failed immediate pre-removal validation; protected')
+        const block = await evidenceBlockReason(stateRoot, pm?.workspaceRoot, key, todoId)
+        if (block) return protectedOutcome(block)
+        return await removePath(stats, measure, 'removed expired acceptance evidence')
+      }
+      case 'attachments': {
+        const [namespace, ...id] = candidate.id.split('/')
+        // `<KEY>` for a ticket directory, `_archive/<entry>` for an archived binary.
+        const managed = candidate.subtype === 'archive-entry' ? id.length === 2 && id[0] === ATTACHMENT_ARCHIVE_DIR
+          : candidate.subtype === 'ticket-attachments' && id.length === 1
+        if (!pm || !namespace || !managed) return protectedOutcome('attachment entry is not a managed attachment directory; protected')
+        const { measure, reason, stats } = await inspectAndMeasure(stateRoot, candidate.path)
+        if (stopped()) return interrupted()
+        if (reason || measure?.newestMtimeMs === undefined) return protectedOutcome(reason ?? 'unreadable attachments; protected')
+        // The preview judgement again at the deletion boundary: namespace, ticket record, ticket type and window.
+        const policy = await attachmentPolicy(pm.workspaceRoot, namespace, id)
+        if ('block' in policy) return protectedOutcome(policy.block)
+        if (now.getTime() - measure.newestMtimeMs < policy.retentionDays * DAY_MS) {
+          return protectedOutcome('attachments changed within the retention window; protected')
         }
-        rmSync(candidate.path, { recursive: true })
-        return removedOutcome(base, { logicalBytes: refreshed.logicalBytes, allocatedBytes: refreshed.allocatedBytes }, 'removed terminal-task artifacts')
+        return await removePath(stats, measure, candidate.subtype === 'archive-entry' ? 'removed expired archived binary' : 'removed expired ticket attachments')
       }
       case 'logs': {
         if (candidate.subtype !== 'closed-log') {
@@ -1933,37 +2141,12 @@ async function removeEligible(
         const prefix = `${CLOSED_LOG_DIRECTORY}/`
         const closedId = candidate.id.startsWith(prefix) ? candidate.id.slice(prefix.length) : ''
         if (closedId === '') return protectedOutcome('closed log identity is invalid; protected')
-        if (!(await isConfined(stateRoot, candidate.path))) return protectedOutcome('path is no longer confined; protected')
         const refreshed = await assessClosedLog(stateRoot, closedId, now)
+        if (stopped()) return interrupted()
         if (!refreshed.safe || candidate.selectedThreshold === undefined || refreshed.ageDays === undefined || refreshed.ageDays < candidate.selectedThreshold) {
           return protectedOutcome(`revalidation failed: ${refreshed.safeReason}`)
         }
-        const block = syncClosedLogBlock(stateRoot, closedId)
-        if (block !== undefined) return protectedOutcome(block)
-        rmSync(candidate.path, { recursive: true })
-        return removedOutcome(
-          base,
-          { logicalBytes: refreshed.logicalBytes, allocatedBytes: refreshed.allocatedBytes },
-          'removed closed log directory with proven writer closure',
-        )
-      }
-      case 'worktrees': {
-        if (candidate.metadataPath === undefined || pm === undefined) {
-          return protectedOutcome('revalidation failed: missing worktree metadata or project manager')
-        }
-        const metadataFileName = `${candidate.id}.json`
-        const refreshed = await assessWorktree(stateRoot, configuredRoot, db, pm, metadataFileName, now)
-        if (refreshed === undefined || !refreshed.safe || candidate.selectedThreshold === undefined || refreshed.ageDays === undefined || refreshed.ageDays < candidate.selectedThreshold) {
-          return protectedOutcome(`revalidation failed: ${refreshed?.safeReason ?? 'worktree is no longer eligible'}`)
-        }
-        if (refreshed.metadataPath !== candidate.metadataPath || refreshed.project === undefined) {
-          return protectedOutcome('worktree identity changed during revalidation; protected')
-        }
-        const worktree = registeredWorktree(pm, refreshed.project, candidate.id, candidate.path, configuredRoot, stateRoot)
-        if (worktree === undefined || !worktree.clean) {
-          return protectedOutcome('worktree is no longer clean and registered; protected')
-        }
-        return protectedOutcome('worktree cleanup is unsupported; protected')
+        return await removePath(refreshed.stats, refreshed, 'removed closed log directory with proven writer closure')
       }
       case 'clients': {
         if (candidate.subtype !== 'run-home') {
@@ -1979,42 +2162,28 @@ async function removeEligible(
         ) {
           return protectedOutcome('run home identity is invalid; protected')
         }
-        if (!(await isConfined(stateRoot, candidate.path))) return protectedOutcome('path is no longer confined; protected')
         const refreshed = await assessClientRunHome(stateRoot, family, runId, now)
+        if (stopped()) return interrupted()
         if (!refreshed.safe || candidate.selectedThreshold === undefined || refreshed.ageDays === undefined || refreshed.ageDays < candidate.selectedThreshold) {
           return protectedOutcome(`revalidation failed: ${refreshed.safeReason}`)
         }
-        const block = syncClientRunHomeBlock(stateRoot, family, runId)
-        if (block !== undefined) return protectedOutcome(block)
-        rmSync(candidate.path, { recursive: true })
-        return removedOutcome(
-          base,
-          { logicalBytes: refreshed.logicalBytes, allocatedBytes: refreshed.allocatedBytes },
-          'removed terminal owned client run home',
-        )
+        return await removePath(refreshed.stats, refreshed, 'removed terminal owned client run home')
       }
       case 'debug': {
         if (candidate.subtype !== 'debug-dir') {
           return protectedOutcome('debug entry is not an owned debug directory; protected')
         }
-        if (!(await isConfined(stateRoot, candidate.path))) return protectedOutcome('path is no longer confined; protected')
-        const refreshed = await assessDebug(stateRoot, db, candidate.id, now)
+        const refreshed = await assessDebug(stateRoot, candidate.id, now)
+        if (stopped()) return interrupted()
         if (!refreshed.safe || candidate.selectedThreshold === undefined || refreshed.ageDays === undefined || refreshed.ageDays < candidate.selectedThreshold) {
           return protectedOutcome(`revalidation failed: ${refreshed.safeReason}`)
         }
-        const block = syncDebugBlock(stateRoot, db, candidate.id)
-        if (block !== undefined) return protectedOutcome(block)
-        rmSync(candidate.path, { recursive: true })
-        return removedOutcome(
-          base,
-          { logicalBytes: refreshed.logicalBytes, allocatedBytes: refreshed.allocatedBytes },
-          'removed owned debug directory',
-        )
+        return await removePath(refreshed.stats, refreshed, 'removed owned debug directory')
       }
       case 'database': {
         if (db === undefined) return protectedOutcome('database is unavailable; protected')
         const retention = candidate.selectedThreshold ?? resolveRetentionDays({})
-        return removeDatabaseCandidate(db, base, retention, now)
+        return removeDatabaseCandidate(db, base, retention, now, stopped, interruptedReason)
       }
       default:
         return protectedOutcome('category does not permit removal')
@@ -2024,14 +2193,10 @@ async function removeEligible(
   }
 }
 
-const yieldToEventLoop = (): Promise<void> => new Promise((resolvePromise) => setImmediate(resolvePromise))
-
 /**
- * Bounded, resumable database retention pass. It never routes the database
- * file through rmSync/isSafePathSynchronously; instead it compacts payload
- * columns in place using id-keyset scans inside small transactions, yielding
- * to the event loop between selection and update batches and between
- * reclamation chunks.
+ * Bounded, resumable database retention pass. The database worker selects
+ * and compacts payloads in place in bounded batches, then reclaims free pages
+ * in separate requests.
  *
  * Events: rows older than the cutoff whose type is exactly 'message',
  * 'tool_call' or 'tool_result' get `data` rewritten to a small valid-JSON
@@ -2039,141 +2204,60 @@ const yieldToEventLoop = (): Promise<void> => new Promise((resolvePromise) => se
  * exit_code, is_error and created_at stay untouched so sequence allocation
  * and telemetry dedupe remain stable. No other type is touched.
  *
- * Executions: terminal rows (done/failed/cancelled/timeout/interrupted) with
- * ended_at < cutoff get output = NULL, raw_result = NULL, prompt = '' (prompt
- * is NOT NULL); every other column is left alone. Queued/starting/running
- * rows and completions inside the window are never touched.
- *
  * The pass is idempotent (already-compacted rows no longer match) and bounded:
  * every statement first selects a fixed window of raw rows by key — the
- * INTEGER `id` primary key for events, the SQLite rowid for executions — so
+ * INTEGER `id` primary key for events, so
  * LIMIT bounds the raw rows visited rather than the rows matched, eligibility
  * is resolved only inside that window, and updates run in a small transaction
  * capped by a byte budget. The event cursor stops at the last row actually
  * compacted, so an eligible row left unprocessed by the budget is re-selected
  * instead of skipped.
  *
- * Shutdown: the cooperative stop token and the DB fence are checked before
- * every window and after every yield, and reclamation stops at its own yield
- * boundary, so an in-flight pass interrupts as partial while every committed
- * window stays transactional. Once the drain deadline has armed the fence, no
- * further statement is issued.
+ * Caller cancellation and shutdown interrupt compaction and reclamation
+ * between requests. A completed batch stays committed, and the drain fence
+ * prevents a suspended cleanup from issuing further SQL.
  */
 async function removeDatabaseCandidate(
-  db: ForemanDatabase,
+  db: WrenyardDatabase,
   base: { id: string; category: StorageCleanupCategoryId; path: string },
   retentionDays: number,
   now: Date,
+  stopped: () => boolean,
+  interruptedReason: () => string,
 ): Promise<RemovalResult> {
   const interrupted = (): RemovalResult => ({
     outcome: {
       ...base,
       status: 'skipped',
-      reason: 'cleanup interrupted by daemon shutdown; database retention is partial',
+      reason: interruptedReason(),
       logicalBytes: 0,
       allocatedBytes: 0,
     },
   })
-  if (cleanupStopped()) return interrupted()
-  const before = readDbPageStats(db)
+  if (stopped()) return interrupted()
+  const before = await readDbPageStats(db)
   const cutoffIso = new Date(now.getTime() - retentionDays * 86_400_000).toISOString()
   let compactedEvents = 0
-  let slimmedExecutions = 0
 
-  // Raw-window-first keyset scan: the inner selection carries no eligibility
-  // predicate, so LIMIT bounds the raw rows visited rather than the rows
-  // matched, and the cursor resumes at the last processed raw row so a crash
-  // between windows loses no work and never re-touches a compacted row.
   let lastEventId = 0
-  for (;;) {
-    if (cleanupStopped()) break
-    const window = db
-      .prepare<[number, number], { id: number }>(`SELECT id FROM events WHERE id > ? ORDER BY id LIMIT ?`)
-      .all(lastEventId, DB_EVENT_BATCH_ROWS)
-    if (window.length === 0) break
-    await yieldToEventLoop()
-    if (cleanupStopped()) break
-    const ids = window.map((row) => row.id)
-    const rows = db
-      .prepare<unknown[], { id: number; bytes: number }>(
-        `SELECT id, COALESCE(LENGTH(data), 0) AS bytes FROM events
-           WHERE id IN (${bindPlaceholders(ids.length)}) AND created_at < ?
-             AND type IN ('message','tool_call','tool_result')
-             AND data IS NOT NULL AND data != ?
-           ORDER BY id`,
-      )
-      .all(...ids, cutoffIso, RETENTION_EVENT_MARKER)
-    let batchBytes = 0
-    let lastUpdatedEventId = lastEventId
-    if (rows.length > 0) {
-      db.transaction(() => {
-        for (const row of rows) {
-          if (batchBytes >= DB_BATCH_BYTE_BUDGET) break
-          batchBytes += row.bytes
-          db.prepare<[string, number]>(`UPDATE events SET data = ? WHERE id = ?`).run(RETENTION_EVENT_MARKER, row.id)
-          compactedEvents += 1
-          lastUpdatedEventId = row.id
-        }
-      })()
-    }
-    // Advance the cursor to the last row actually compacted so an eligible row
-    // left unprocessed by the byte budget is re-selected on the next window;
-    // when the window matched nothing, or produced no update, the cursor still
-    // clears the raw window so the scan always progresses.
-    lastEventId = lastUpdatedEventId > lastEventId ? lastUpdatedEventId : (ids[ids.length - 1] as number)
-    await yieldToEventLoop()
-  }
-
-  // Executions: raw-window-first as well, keyed on SQLite rowid because the
-  // execution id is text, with at most one raw row per window (the payload
-  // columns can be very large).
-  let lastExecutionRowid = 0
-  for (;;) {
-    if (cleanupStopped()) break
-    const window = db
-      .prepare<[number, number], { rowid: number }>(`SELECT rowid FROM executions WHERE rowid > ? ORDER BY rowid LIMIT ?`)
-      .all(lastExecutionRowid, DB_EXECUTION_BATCH_ROWS)
-    if (window.length === 0) break
-    await yieldToEventLoop()
-    if (cleanupStopped()) break
-    const rowids = window.map((row) => row.rowid)
-    const rows = db
-      .prepare<unknown[], { id: string; bytes: number }>(
-        `SELECT id,
-                COALESCE(LENGTH(output), 0) + COALESCE(LENGTH(raw_result), 0) + COALESCE(LENGTH(prompt), 0) AS bytes
-           FROM executions
-           WHERE rowid IN (${bindPlaceholders(rowids.length)})
-             AND status IN ('done','failed','cancelled','timeout','interrupted')
-             AND ended_at IS NOT NULL AND ended_at < ?
-             AND (output IS NOT NULL OR raw_result IS NOT NULL OR prompt != '')`,
-      )
-      .all(...rowids, cutoffIso)
-    if (rows.length > 0) {
-      db.transaction(() => {
-        for (const row of rows) {
-          db.prepare<[string]>(
-            `UPDATE executions SET output = NULL, raw_result = NULL, prompt = '' WHERE id = ?`,
-          ).run(row.id)
-          slimmedExecutions += 1
-        }
-      })()
-    }
-    lastExecutionRowid = rowids[rowids.length - 1] as number
-    await yieldToEventLoop()
+  while (!stopped()) {
+    const batch = await db.compactEvents({
+      afterId: lastEventId, cutoff: cutoffIso, marker: RETENTION_EVENT_MARKER,
+      rowLimit: DB_EVENT_BATCH_ROWS, byteLimit: DB_BATCH_BYTE_BUDGET,
+    })
+    if (batch === undefined) break
+    lastEventId = batch.cursor
+    compactedEvents += batch.compacted
   }
 
   // Reclaim free pages in yielded chunks; incremental_vacuum is safe under WAL
   // and a no-op when the database is not in INCREMENTAL mode.
   try {
-    // Reclamation also honours the cooperative stop and the fence at its own
-    // yield boundary.
-    if (!cleanupStopped()) {
-      await runIncrementalVacuum(db, DB_VACUUM_PAGE_CHUNK, () => cleanupStopped())
-    }
+    await runIncrementalVacuum(db, DB_VACUUM_PAGE_CHUNK, stopped)
   } catch {
     // Reclamation failure leaves compaction intact; report what was measured.
   }
-  const after = cleanupDbUsable() ? readDbPageStats(db) : undefined
+  const after = cleanupDbUsable(db) ? await readDbPageStats(db) : undefined
   const removedAllocatedBytes = before !== undefined && after !== undefined
     ? Math.max(0, (before.pageCount - after.pageCount) * after.pageSize)
     : 0
@@ -2181,17 +2265,17 @@ async function removeDatabaseCandidate(
     ? Math.max(0, (after.freelistCount - before.freelistCount) * after.pageSize)
     : 0
 
-  if (compactedEvents === 0 && slimmedExecutions === 0) {
-    if (cleanupStopRequested) return interrupted()
+  if (compactedEvents === 0) {
+    if (stopped()) return interrupted()
     return {
       outcome: { ...base, status: 'protected', reason: 'no rows older than the retention window required compaction', logicalBytes: 0, allocatedBytes: 0 },
     }
   }
-  const summary = `compacted ${compactedEvents} event payloads and slimmed ${slimmedExecutions} execution payloads older than ${retentionDays}d`
+  const summary = `compacted ${compactedEvents} event payloads older than ${retentionDays}d`
   return removedOutcome(
     base,
     { logicalBytes: removedAllocatedBytes + freedFreelistBytes, allocatedBytes: removedAllocatedBytes },
-    cleanupStopRequested ? `${summary} (interrupted by daemon shutdown; run is partial)` : summary,
+    stopped() ? `${summary} (${interruptedReason()})` : summary,
   )
 }
 
@@ -2211,17 +2295,18 @@ function removedOutcome(
   }
 }
 
-function insertRunRecord(
-  db: ForemanDatabase,
+async function insertRunRecord(
+  db: WrenyardDatabase,
   startedAt: string,
   trigger: string,
   payload: CleanupAuditPayload,
-): StorageCleanupRunRecord {
+): Promise<StorageCleanupRunRecord> {
   let id: number
   try {
-    const result = db
-      .prepare<[string, string, string, string]>(`INSERT INTO storage_cleanup_run (started_at, finished_at, trigger, record_json) VALUES (?, ?, ?, ?)`)
-      .run(startedAt, startedAt, trigger, JSON.stringify(payload))
+    const result = await db.run(
+      `INSERT INTO storage_cleanup_run (started_at, finished_at, trigger, record_json) VALUES (?, ?, ?, ?)`,
+      startedAt, startedAt, trigger, JSON.stringify(payload),
+    )
     id = Number(result.lastInsertRowid)
   } catch {
     throw new Error('cleanup audit insert failed; no paths were removed')
@@ -2229,29 +2314,27 @@ function insertRunRecord(
 
   const record = { id, startedAt, finishedAt: startedAt, trigger }
   payload.id = id
-  updateRunRecord(db, id, payload, startedAt)
+  await updateRunRecord(db, id, payload, startedAt)
   try {
-    db.prepare(
-      `DELETE FROM storage_cleanup_run WHERE id NOT IN (
-         SELECT id FROM storage_cleanup_run ORDER BY id DESC LIMIT 100
-       )`,
-    ).run()
+    if (!cleanupDbUsable(db)) throw new Error('cleanup database was suspended')
+    await db.run(`DELETE FROM storage_cleanup_run WHERE id NOT IN (
+      SELECT id FROM storage_cleanup_run ORDER BY id DESC LIMIT 100
+    )`)
   } catch {
     throw new Error('cleanup audit retention update failed; no paths were removed')
   }
   return record
 }
 
-function updateRunRecord(
-  db: ForemanDatabase,
+async function updateRunRecord(
+  db: WrenyardDatabase,
   id: number,
   payload: CleanupAuditPayload,
   finishedAt: string,
-): void {
+): Promise<void> {
   try {
-    const result = db
-      .prepare<[string, string, number]>(`UPDATE storage_cleanup_run SET finished_at = ?, record_json = ? WHERE id = ?`)
-      .run(finishedAt, JSON.stringify(payload), id)
+    if (!cleanupDbUsable(db)) throw new Error('cleanup database was suspended')
+    const result = await db.run(`UPDATE storage_cleanup_run SET finished_at = ?, record_json = ? WHERE id = ?`, finishedAt, JSON.stringify(payload), id)
     if (result.changes !== 1) throw new Error('cleanup audit row was not updated')
   } catch {
     throw new Error(`cleanup audit update failed for run ${id}; no further paths will be removed`)

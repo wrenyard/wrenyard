@@ -1,38 +1,30 @@
-export type KnownForemanEventKind =
-  | 'task.run.started'
-  | 'task.run.completed'
-  | 'task.run.failed'
-  | 'task.run.progress'
+export type KnownWrenyardEventKind =
   | 'workflow.run.started'
   | 'workflow.run.completed'
   | 'workflow.run.failed'
   | 'workflow.run.checkpointed'
 
-export type ForemanEventKind = KnownForemanEventKind | (string & {})
+export type WrenyardEventKind = KnownWrenyardEventKind | (string & {})
 
-export type ForemanEventSeverity = 'info' | 'success' | 'warning' | 'error'
+export type WrenyardEventSeverity = 'info' | 'success' | 'warning' | 'error'
 
-export interface ForemanEventRefs {
+export interface WrenyardEventRefs {
   executionId?: string
-  taskId?: string
-  taskRunId?: string
-  workflowId?: string
-  taskgraphId?: string
   sessionId?: string
   project?: string
   connectionId?: string
 }
 
-export interface ForemanEvent {
+export interface WrenyardEvent {
   id: string
-  kind: ForemanEventKind
+  kind: WrenyardEventKind
   source: string
-  severity: ForemanEventSeverity
-  refs: ForemanEventRefs
+  severity: WrenyardEventSeverity
+  refs: WrenyardEventRefs
   data?: Record<string, unknown>
   occurredAt: string
 }
 
-export interface ForemanEventSink {
-  handle(event: ForemanEvent): void | Promise<void>
+export interface WrenyardEventSink {
+  handle(event: WrenyardEvent): void | Promise<void>
 }

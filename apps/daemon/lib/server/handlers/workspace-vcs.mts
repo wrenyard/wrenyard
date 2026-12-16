@@ -11,6 +11,7 @@ import { mapServiceError } from './project.mts'
 
 export interface WorkspaceVcsRpcHandlerOptions {
   workspaceRoot: string
+  onProjectsChanged?: () => Promise<void>
 }
 
 export function registerWorkspaceVcsHandlers(router: RpcRouter, options: WorkspaceVcsRpcHandlerOptions): void {
@@ -52,10 +53,12 @@ export function registerWorkspaceVcsHandlers(router: RpcRouter, options: Workspa
       }
     })
   })
-  router.register('workspace.vcs.pull', async () => {
+  router.register('workspace.vcs.pull', async (_params, _message, context) => {
     return workspaceVcsJsonResult<WorkspaceVcsPullResult>(async () => {
-      const result = await repository.pull()
+      const actor = (context as { actor?: string } | undefined)?.actor
+      const result = await repository.pull(actor?.startsWith('bot:') ? protectBotDefinitions : undefined)
       if (result.pulled) {
+        await options.onProjectsChanged?.()
         return {
           branch: result.branch,
           remote: result.remote,
@@ -73,6 +76,12 @@ export function registerWorkspaceVcsHandlers(router: RpcRouter, options: Workspa
       }
     })
   })
+}
+
+function protectBotDefinitions(paths: readonly string[]): void {
+  if (paths.some(path => /^bots(?:\/[^/]+(?:\/bot\.json)?)?$/iu.test(path))) {
+    throw new Error('Only the user can pull changes to bot permissions.')
+  }
 }
 
 async function workspaceVcsJsonResult<T>(operation: () => unknown | Promise<unknown>): Promise<T> {

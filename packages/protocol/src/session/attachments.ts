@@ -36,7 +36,7 @@ export interface SessionFile {
 
 /**
  * The reserved host of every attachment reference URL. It is a fixed
- * `.invalid` name (RFC 2606), so it can never resolve; the desktop renderer
+ * `.invalid` name (RFC 2606), so it can never resolve; the Web App
  * recognizes it and never opens it externally.
  */
 export const ATTACHMENT_REF_HOST = 'wrenyard.invalid';

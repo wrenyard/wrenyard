@@ -2,7 +2,7 @@
 import { parseArgs } from 'node:util'
 import { requireNoPositionals, requireSinglePositional } from '../helpers.mts'
 import {
-  connectConfiguredForemanClient,
+  connectConfiguredWrenyardClient,
   isHelpRequest,
   servicePayload,
   writeServicePayload,
@@ -42,7 +42,7 @@ export async function handleProjectList(args: string[]): Promise<number> {
   })
   requireNoPositionals(positionals, 'wrenyard project list [--config path] [--json]')
 
-  const client = await connectConfiguredForemanClient(values.config)
+  const client = await connectConfiguredWrenyardClient(values.config)
   try {
     writeServicePayload(servicePayload(await client.project.list()))
     return 0
@@ -64,7 +64,7 @@ export async function handleProjectDescribe(args: string[]): Promise<number> {
   })
   const project = requireSinglePositional(positionals, 'wrenyard project describe <project> [--config path] [--json]')
 
-  const client = await connectConfiguredForemanClient(values.config)
+  const client = await connectConfiguredWrenyardClient(values.config)
   try {
     writeServicePayload(servicePayload(await client.project.describe({ project })))
     return 0
@@ -86,7 +86,7 @@ export async function handleProjectStatus(args: string[]): Promise<number> {
   })
   const project = requireSinglePositional(positionals, 'wrenyard project status <project> [--config path] [--json]')
 
-  const client = await connectConfiguredForemanClient(values.config)
+  const client = await connectConfiguredWrenyardClient(values.config)
   try {
     writeServicePayload(servicePayload(await client.project.status({ project })))
     return 0
@@ -108,7 +108,7 @@ export async function handleProjectPull(args: string[]): Promise<number> {
   })
   const project = requireSinglePositional(positionals, 'wrenyard project pull <project> [--config path] [--json]')
 
-  const client = await connectConfiguredForemanClient(values.config)
+  const client = await connectConfiguredWrenyardClient(values.config)
   try {
     const result = await client.project.pull({ project })
     writeServicePayload(servicePayload(result))
@@ -131,7 +131,7 @@ export async function handleProjectPush(args: string[]): Promise<number> {
   })
   const project = requireSinglePositional(positionals, 'wrenyard project push <project> [--config path] [--json]')
 
-  const client = await connectConfiguredForemanClient(values.config)
+  const client = await connectConfiguredWrenyardClient(values.config)
   try {
     const result = await client.project.push({ project })
     writeServicePayload(servicePayload(result))
@@ -161,7 +161,7 @@ export async function handleProjectDiff(args: string[]): Promise<number> {
   })
   const project = requireSinglePositional(positionals, usage)
 
-  const client = await connectConfiguredForemanClient(values.config)
+  const client = await connectConfiguredWrenyardClient(values.config)
   try {
     const result = await client.project.diff({
       project,
@@ -200,7 +200,7 @@ export async function handleProjectCommit(args: string[]): Promise<number> {
     return 1
   }
 
-  const client = await connectConfiguredForemanClient(values.config)
+  const client = await connectConfiguredWrenyardClient(values.config)
   try {
     const result = await client.project.commit({
       project,
@@ -241,7 +241,7 @@ export async function handleProjectRegister(args: string[]): Promise<number> {
     return 1
   }
 
-  const client = await connectConfiguredForemanClient(values.config)
+  const client = await connectConfiguredWrenyardClient(values.config)
   try {
     const result = await client.project.register({
       project,
@@ -260,15 +260,16 @@ export async function handleProjectRegister(args: string[]): Promise<number> {
 
 export async function handleProjectWorktree(args: string[]): Promise<number> {
   const subcommand = args[0]
+  const usage = 'Usage: wrenyard project worktree <list|create|remove|merge|rebase> ...'
   if (!subcommand || subcommand === '--help' || subcommand === '-h') {
-    console.log('Usage: wrenyard project worktree <list|create|remove|merge> ...')
+    console.log(usage)
     return subcommand ? 0 : 1
   }
   if (subcommand === 'list') return handleProjectWorktreeList(args.slice(1))
   if (subcommand === 'create') return handleProjectWorktreeCreate(args.slice(1))
   if (subcommand === 'remove') return handleProjectWorktreeRemove(args.slice(1))
-  if (subcommand === 'merge') return handleProjectWorktreeMerge(args.slice(1))
-  console.error('Usage: wrenyard project worktree <list|create|remove|merge> ...')
+  if (subcommand === 'merge' || subcommand === 'rebase') return handleProjectWorktreeIntegration(subcommand, args.slice(1))
+  console.error(usage)
   return 1
 }
 
@@ -285,9 +286,15 @@ export async function handleProjectWorktreeList(args: string[]): Promise<number>
   })
   const project = requireSinglePositional(positionals, 'wrenyard project worktree list <project> [--config path] [--json]')
 
-  const client = await connectConfiguredForemanClient(values.config)
+  const client = await connectConfiguredWrenyardClient(values.config)
   try {
-    writeServicePayload(servicePayload(await client.project.worktree.list({ project })))
+    const worktrees = await client.project.worktree.list({ project })
+    if (values.json) writeServicePayload(servicePayload(worktrees))
+    else for (const tree of worktrees) {
+      console.log((tree.pooled
+        ? [tree.id, 'pooled', tree.state, tree.ticket, tree.expires_in_days === null ? null : `剩余 ${tree.expires_in_days} 天`]
+        : [tree.id, tree.branch, tree.path]).filter(Boolean).join('  '))
+    }
     return 0
   } finally {
     client.close()
@@ -295,8 +302,9 @@ export async function handleProjectWorktreeList(args: string[]): Promise<number>
 }
 
 export async function handleProjectWorktreeCreate(args: string[]): Promise<number> {
+  const usage = 'Usage: wrenyard project worktree create <project> [worktree_id] [--config path] [--json]'
   if (isHelpRequest(args)) {
-    console.log('Usage: wrenyard project worktree create <project> <worktree_id> [--config path] [--json]')
+    console.log(usage)
     return 0
   }
   const { values, positionals } = parseArgs({
@@ -305,13 +313,13 @@ export async function handleProjectWorktreeCreate(args: string[]): Promise<numbe
     allowPositionals: true,
     strict: true,
   })
-  if (positionals.length !== 2) {
-    console.error('Usage: wrenyard project worktree create <project> <worktree_id> [--config path] [--json]')
+  if (positionals.length < 1 || positionals.length > 2) {
+    console.error(usage)
     return 1
   }
   const [project, worktreeId] = positionals
 
-  const client = await connectConfiguredForemanClient(values.config)
+  const client = await connectConfiguredWrenyardClient(values.config)
   try {
     writeServicePayload(servicePayload(await client.project.worktree.create({ project, worktree_id: worktreeId })))
     return 0
@@ -333,7 +341,7 @@ export async function handleProjectWorktreeRemove(args: string[]): Promise<numbe
   })
   const worktreeId = requireSinglePositional(positionals, 'wrenyard project worktree remove <worktree_id> [--config path] [--json]')
 
-  const client = await connectConfiguredForemanClient(values.config)
+  const client = await connectConfiguredWrenyardClient(values.config)
   try {
     const result = await client.project.worktree.remove({ worktree_id: worktreeId })
     writeServicePayload(servicePayload(result))
@@ -343,9 +351,10 @@ export async function handleProjectWorktreeRemove(args: string[]): Promise<numbe
   }
 }
 
-export async function handleProjectWorktreeMerge(args: string[]): Promise<number> {
+async function handleProjectWorktreeIntegration(operation: 'merge' | 'rebase', args: string[]): Promise<number> {
+  const usage = `Usage: wrenyard project worktree ${operation} <project> <worktree_id> [--config path] [--json]`
   if (isHelpRequest(args)) {
-    console.log('Usage: wrenyard project worktree merge <project> <worktree_id> [--config path] [--json]')
+    console.log(usage)
     return 0
   }
   const { values, positionals } = parseArgs({
@@ -355,16 +364,17 @@ export async function handleProjectWorktreeMerge(args: string[]): Promise<number
     strict: true,
   })
   if (positionals.length !== 2) {
-    console.error('Usage: wrenyard project worktree merge <project> <worktree_id> [--config path] [--json]')
+    console.error(usage)
     return 1
   }
   const [project, worktreeId] = positionals
 
-  const client = await connectConfiguredForemanClient(values.config)
+  const client = await connectConfiguredWrenyardClient(values.config)
   try {
-    const result = await client.project.worktree.merge({ project, worktree_id: worktreeId })
+    const result = await client.project.worktree[operation]({ project, worktree_id: worktreeId })
     writeServicePayload(servicePayload(result))
-    return result.merged && result.removed ? 0 : 1
+    const success = 'rebased' in result ? result.rebased : result.merged && result.removed
+    return success ? 0 : 1
   } finally {
     client.close()
   }

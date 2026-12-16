@@ -1,0 +1,556 @@
+import type { DecisionCardPayload, EvidenceCardPayload, ProposalDecision } from '../channel.ts'
+import type { TicketAttachment, TicketCreationStatus, TicketDeliveryTarget, TicketE2EInput, TicketE2EItem, TicketReviewFocus, TicketStatus, TicketType } from '../common/index.ts'
+
+export const TICKET_PRIORITIES = ['urgent', 'highest', 'high', 'medium', 'low', 'lowest'] as const
+export const TICKET_RESOLUTIONS = ['done', 'wontfix', 'duplicate'] as const
+export const SPEC_TEST_STATUSES = ['pending', 'passed', 'failed', 'skipped'] as const
+/** Every session a ticket records. `router-worker`, `worker` and `reviewer` are external Pi sessions; a reviewer is read-only. */
+export const TICKET_SESSION_KINDS = ['router-worker', 'manual', 'worker', 'story-bot', 'reviewer', 'planner'] as const
+export const TICKET_SESSION_STATUSES = ['running', 'completed', 'failed', 'interrupted', 'queued'] as const
+/** The role an external Pi session plays for a ticket: a person's working session, a coding Worker or a read-only reviewer. */
+export const EXTERNAL_SESSION_ROLES = ['manual', 'worker', 'reviewer'] as const
+export type ExternalSessionRole = typeof EXTERNAL_SESSION_ROLES[number]
+export type TicketSessionKind = typeof TICKET_SESSION_KINDS[number]
+export const REOPEN_TARGETS = ['todo', 'backlog', 'in_progress'] as const
+
+export const SYNC_WORK_TYPES = ['task', 'bug'] as const
+export interface SyncWorkInput {
+  ref?: string
+  project?: string
+  env?: string | null
+  priority?: TicketPriority
+  spec_paths?: string[]
+  e2e?: TicketE2EInput[]
+  blocked_by?: string[]
+  attachments?: string[]
+  spec_tests?: ProposalSpec[]
+  title: string
+  description?: string
+  type?: typeof SYNC_WORK_TYPES[number]
+  status?: TicketCreationStatus
+  parent?: string
+}
+export type TicketPriority = typeof TICKET_PRIORITIES[number]
+export type TicketResolution = typeof TICKET_RESOLUTIONS[number]
+export type SpecTestStatus = typeof SPEC_TEST_STATUSES[number]
+export interface TicketFile {
+  id: string
+  kind: 'spec' | 'upload' | 'evidence'
+  name: string
+  uri: string
+  mime: string
+  bytes?: number
+  sha256?: string
+  width?: number
+  height?: number
+  duration_ms?: number
+  e2e_id?: string
+  added_by: string
+  added_at: string
+  expired?: boolean
+}
+export type TicketSessionStatus = typeof TICKET_SESSION_STATUSES[number]
+export type ReopenTarget = typeof REOPEN_TARGETS[number]
+
+export interface SpecTestItem {
+  id: string
+  feature: string
+  rule: string
+  rule_description?: string
+  example: string
+  kind: 'example' | 'property'
+  status: SpecTestStatus
+  command?: string
+  spec_path?: string
+  evidence?: string
+  updated_at: string
+}
+export interface SpecSummary extends Record<SpecTestStatus, number> { total: number }
+export interface TicketComment {
+  id: string
+  author: string
+  body: string
+  created_at: string
+  attachments?: string[]
+  evidence?: AcceptanceArtifactMeta[]
+}
+export interface TicketHistoryEntry {
+  id: string
+  timestamp: string
+  actor: string
+  action: 'created' | 'updated' | 'transition' | 'commented' | 'linked' | 'unlinked' | 'spec_updated' | 'session_added' | 'session_updated'
+  summary: string
+  field?: string
+  from?: unknown
+  to?: unknown
+  from_status?: TicketStatus
+  decision?: { id: string; optionId: string }
+  comment_id?: string
+  instruction?: TicketInstruction
+  to_status?: TicketStatus
+  resolution?: TicketResolution | null
+  reason?: string
+}
+export const ACCEPTANCE_MODES = ['cli-render', 'custom'] as const
+export interface TicketAcceptanceSpec {
+  mode: typeof ACCEPTANCE_MODES[number]
+  command?: string
+  expect_output: string[]
+}
+export interface AcceptanceArtifactMeta {
+  kind: 'screenshot' | 'video'
+  uri: string
+  sha256: string
+  bytes: number
+  width?: number
+  height?: number
+}
+export interface TicketFailure { code: string; detail: string; conflicts?: string[] }
+
+export interface IntegrationFailure {
+  code: 'integration_conflict' | 'integration_ci_failed'
+  /** A matching failure reproduced on the isolated target commit. */
+  baseline?: { commit: string; fingerprint: string }
+  target: string
+  conflicts?: string[]
+  command?: string
+  exit?: number | 'timeout'
+  log_uri?: string
+  at: string
+}
+
+export type CiPhase = 'handoff' | 'integration'
+export interface CiItem {
+  source: 'ticket' | 'project'
+  command: string
+  name?: string
+}
+export interface TicketCiResult extends CiItem {
+  status: 'passed' | 'failed' | 'timeout' | 'skipped'
+  exit?: number
+  duration_ms: number
+  log_uri: string
+}
+export interface TicketCiRun {
+  seq: number
+  phase: CiPhase
+  commit: string
+  target?: string
+  started_at: string
+  items: TicketCiResult[]
+}
+export interface TicketCiView {
+  items: (CiItem & {
+    state: TicketCiResult['status'] | 'not_run' | 'running'
+    phase?: CiPhase
+    exit?: number
+    duration_ms?: number
+    log_uri?: string
+  })[]
+  last?: Pick<TicketCiRun, 'phase' | 'target' | 'started_at'>
+  passed: number
+  total: number
+}
+export const TICKET_INSTRUCTION_KINDS = ['approve', 'rework', 'follow_up', 'option'] as const
+export interface TicketInstructionInput {
+  kind: typeof TICKET_INSTRUCTION_KINDS[number]
+  text?: string
+  optionId?: string
+  attachments?: string[]
+}
+export interface TicketInstruction extends TicketInstructionInput {
+  id: string
+  comment_id?: string
+  at: string
+  intent_hash: string
+  candidate_commit: string | null
+  text: string
+}
+export interface TicketApproval {
+  instruction_id: string
+  intent_hash: string
+  delivery_target: TicketDeliveryTarget | null
+  invalidated?: true
+}
+export interface EscalationInput { reason: string; summary: string; suggestedOptions?: string[] }
+export interface TicketEscalation extends EscalationInput {
+  threadRootId: string
+  escalatedBy: 'ticket-bot' | `story-bot:${string}`
+  escalatedAt: string
+}
+export interface TicketReviewOption {
+  id: string
+  label: string
+  kind: 'approve' | 'rework' | 'option'
+}
+export interface TicketReviewSummary {
+  channelMessageId?: string
+  headline?: string
+  question?: string
+  options?: TicketReviewOption[]
+  whatChanged: string
+  whatVerified: string
+  decisionNeeded: boolean
+  reason: string
+}
+export type ReworkVerification = 'media' | 'spec_tests'
+export interface TicketDeliveryMeta {
+  pending_instruction?: TicketInstruction
+  human_approval?: TicketApproval
+  review_required?: true
+  review_reply?: string
+  awaiting_rework_details?: true
+  rework?: { verification?: ReworkVerification }
+  review_summary?: TicketReviewSummary & { candidate_commit: string; intent_hash: string }
+  worker_rounds?: number
+  worker_request?: { id: string; text: string; turnId?: string }
+  last_failure?: TicketFailure
+  integration_failure?: IntegrationFailure
+  ci_runs?: TicketCiRun[]
+  escalation?: TicketEscalation
+  todo_id: string | null
+  worktree_id: string | null
+  branch: string | null
+  candidate_commit: string | null
+  commit: string | null
+  /** The delivery branch tip recorded at delivery; absent on tickets delivered before it was recorded. */
+  delivery_base?: string | null
+  /** A retained worktree from an older manual integration. */
+  worktree_retained?: boolean
+  pending_cleanup?: PendingDeliveryCleanup
+  close_cleanup_requested?: true
+  merged_branch: string | null
+  remote_ref: string | null
+  pushed: boolean
+  merged_at: string | null
+  attempts: number
+  /** Verified candidate awaiting a human review decision. */
+  reviewed_story?: { intent_hash: string; artifacts: AcceptanceArtifactMeta[] }
+  acceptance_evidence: AcceptanceArtifactMeta[]
+}
+export interface DeliveryInput {
+  todo_id?: string
+  commit?: string
+  evidence?: string[]
+  evidence_summary?: string
+  actor?: string
+}
+
+export interface DeliveryResult {
+  commit: string | null
+  candidate: string | null
+  /** The delivery branch tip right before the fast-forward; `delivery_base..commit` is then exactly the delivered work. */
+  base?: string | null
+  mergedBranch?: string
+  pushed: boolean
+  released: boolean
+  evidence: AcceptanceArtifactMeta[]
+  decision?: TicketHistoryEntry['decision']
+}
+
+export interface PendingDeliveryCleanup {
+  branch: string
+  head?: string
+  result: DeliveryResult
+  completion: Pick<DeliveryInput, 'actor' | 'evidence_summary'>
+}
+
+export type TicketSessionOrigin = { by: 'router' } | { by: 'ticket-bot'; turns: string[] } | { by: 'user' } | { by: 'bot'; id: string }
+
+export interface PlannerState {
+  /** Only the initiating device can resume a planner. Older sessions have no owner. */
+  env?: string
+  request: { actor: string; entry: 'ui' | 'cli' | 'bot'; reason?: string }
+  stories: string[]
+  deadline: string
+  reminded?: boolean
+  specs: { path: string; change: 'created' | 'updated' }[]
+  plans: Record<string, { tasks: string[]; covered: string[]; questions: string[] }>
+  pendingSummary?: { thread: SyncThread; text: string }
+  /** Set while the planner waits for an upstream model outage; the round resumes by itself. */
+  pause?: import('./ticket-router.ts').UpstreamPause
+}
+
+/** A rework run links back to the same logical Worker session and transcript. */
+export interface TicketSessionContinuation {
+  readonly runId: string
+  readonly createdAt: string
+  readonly origin?: Extract<TicketSessionOrigin, { by: 'ticket-bot' }>
+}
+
+/** A work session opened inside a ticket. */
+export interface TicketSessionRef {
+  readonly sessionId: string
+  readonly kind: TicketSessionKind
+  readonly planner?: PlannerState
+  readonly piSessionId?: string
+  readonly model: string
+  readonly status: TicketSessionStatus
+  readonly interrupt_reason?: 'daemon_restart'
+  /** Automatic continuations of the current request, independent of the Worker budget. */
+  readonly restart_count?: number
+  /** What a reviewer session checks. */
+  readonly focus?: TicketReviewFocus
+  readonly origin?: TicketSessionOrigin
+  /** The initial run predates recorded origins, even though later Bot turns are known. */
+  readonly legacyStart?: true
+  readonly continuations?: TicketSessionContinuation[]
+  readonly createdAt: string
+  readonly updatedAt: string
+}
+export interface TicketSessionInput {
+  sessionId: string
+  kind?: typeof TICKET_SESSION_KINDS[number]
+  planner?: PlannerState
+  focus?: TicketReviewFocus
+  piSessionId?: string
+  model?: string
+  status?: TicketSessionStatus
+  origin?: TicketSessionOrigin
+  continuation?: TicketSessionContinuation
+}
+
+export type IntentAuthority = 'conversation' | 'autonomous'
+export interface TicketLock { locked_at: string; locked_by: string }
+export type ProposalSpec = Omit<SpecInput, 'status' | 'evidence'> & { status?: 'pending' }
+export interface IntentChanges { title?: string; description?: string; spec_tests?: ProposalSpec[] }
+export interface ProposalCopy { summary: string; impact: string[]; reason: string }
+export interface IntentChangeProposal {
+  id: string
+  author: string
+  created_at: string
+  base_intent_hash: string
+  base_parent: string | null
+  base_type: TicketType
+  original: IntentChanges
+  changes: IntentChanges
+  summary?: string
+  impact?: string[]
+  reason: string
+  status: 'pending' | 'accepted' | 'rejected' | 'stale'
+  resolved_at?: string
+  resolved_by?: string
+  resolution?: ProposalDecision
+  decision_id: string
+  channel_id: string
+}
+
+export type SyncIssue = 'failed' | 'timed_out'
+export type StorySyncState = 'unsynced' | 'syncing' | 'synced' | SyncIssue
+export type SyncThread = { channel_id: string; thread_root_id: string }
+
+export interface TicketSyncRound {
+  env?: string
+  requested_at: string
+  requested_by: string
+  deadline_at?: string
+  failure?: SyncIssue
+  intent_hash?: string
+  planner_session_id?: string
+  questions?: string[]
+  planned_at?: string
+  summary?: string
+}
+
+export interface TicketExternalSource {
+  platform: string
+  submitter: string
+}
+
+export interface Ticket {
+  lock?: TicketLock | null
+  proposals?: IntentChangeProposal[]
+  sync_snapshot?: { intent_hash: string; source: 'delivery' | 'manual' | 'sync' } | null
+  sync_requested?: boolean
+  /** An open round waits for the plan, then for its tasks. */
+  sync_round?: TicketSyncRound | null
+  /** Optional project channel thread of the latest sync round. */
+  sync_thread?: SyncThread
+  /** Projected from a review request, escalation, or unresolved root-channel decision. */
+  needsHumanDecision?: boolean
+  /** The unresolved decision in the ticket's root project channel, when present. */
+  decisionCard?: { channelId: string; messageId: string; text?: string; cardIndex: number; card: DecisionCardPayload; evidence?: EvidenceCardPayload[] }
+  acceptance: TicketAcceptanceSpec | null
+  meta: TicketDeliveryMeta | null
+  key: string
+  /** Null for a ticket that is not bound to any registered project. */
+  project: string | null
+  type: TicketType
+  env?: string
+  deliver_to?: string
+  title: string
+  description: string
+  status: TicketStatus
+  priority: TicketPriority
+  labels: string[]
+  assignee: string | null
+  reporter: string
+  parent: string | null
+  blocks: string[]
+  blocked_by: string[]
+  blocked_reason: string | null
+  resolution: TicketResolution | null
+  spec_paths: string[]
+  spec_tests: SpecTestItem[]
+  /** Absent in records written before E2E acceptance existed; the store normalizes it to []. */
+  e2e?: TicketE2EItem[]
+  /** Why an Epic or Story was cancelled; null once it leaves cancelled. */
+  cancelled_reason?: string | null
+  /** Absent in records written before sessions existed; the store normalizes it to []. */
+  sessions?: TicketSessionRef[]
+  /** Channel bridge: the channel and thread a ticket was raised from, when any. */
+  sourceChannelId?: string
+  sourceThreadId?: string
+  /** External connector provenance when raised by an external member: platform and display name only. */
+  external_source?: TicketExternalSource
+  attachments?: TicketAttachment[]
+  comments: TicketComment[]
+  history: TicketHistoryEntry[]
+  created_at: string
+  updated_at: string
+}
+export interface TicketSummary extends Omit<Ticket, 'description' | 'reporter' | 'spec_tests' | 'history' | 'comments' | 'created_at'> {
+  delivery_target: TicketDeliveryTarget | null
+  spec_summary: SpecSummary
+  syncState?: StorySyncState
+  comment_count: number
+  upstream_paused?: import('./ticket-router.ts').UpstreamPause
+  /** False when this device should omit the ticket from its inbox. */
+  inboxVisible?: false
+  /** When a done ticket last entered done, from its history. Absent for every other status and on devices on older versions. */
+  completed_at?: string
+}
+export interface TicketView extends Ticket {
+  upstream_paused?: TicketSummary['upstream_paused']
+  delivery_target: TicketDeliveryTarget | null
+  /** Root through direct parent. Older daemons only provide parent. */
+  ancestors?: readonly string[]
+  children: TicketSummary[]
+  spec_summary: SpecSummary
+  syncState?: StorySyncState
+  story_key?: string
+  story_tasks?: Pick<Ticket, 'key' | 'parent' | 'type' | 'title' | 'description' | 'status'>[]
+  /** Objective progress of an Epic or Story over its execution tickets. */
+  progress?: IntentProgress
+}
+
+export interface TicketFilter {
+  status?: TicketStatus[]
+  type?: TicketType[]
+  priority?: TicketPriority[]
+  /** A project ID, or null for project-less tickets. Undefined matches every ticket. */
+  project?: string | null
+  labels?: string[]
+  parent?: string | null
+  assignee?: string | null
+  search?: string
+  /** Pass false to hide archived Epics and Stories. Lists include them by default. */
+  includeArchived?: boolean
+}
+export interface TicketQueueRow extends Pick<TicketSummary, 'key' | 'title' | 'project' | 'type' | 'status' | 'priority' | 'env' |
+  'updated_at' | 'completed_at' | 'labels' | 'syncState' | 'inboxVisible' | 'upstream_paused'> {
+  activeSessions: number
+  activeKind?: 'agent' | 'bot' | 'ci'
+  automation?: true
+  gateFailed?: true
+  reviewNeeded?: true
+  decision?: { channelId: string; messageId: string; cardIndex: number; prompt?: string }
+  attentionSince?: string
+  blockedBy?: string[]
+  blockedReason?: string
+  cancelledReason?: string
+}
+
+export interface TicketSummaryFilter extends TicketFilter {
+  keys?: string[]
+  ownerOnly?: boolean
+  attentionOnly?: boolean
+  quickSearch?: string
+}
+
+/** A snapshot omits `removed`. A delta contains only the rows and removals since the requested revision. */
+export type TicketSummaryResult = { revision: string } & (
+  { rows?: never; removed?: never } | { rows: TicketQueueRow[]; removed?: string[] }
+)
+
+export type SpecInput = Omit<SpecTestItem, 'id' | 'updated_at'> & { id?: string }
+export interface SpecEdits {
+  add?: SpecInput[]
+  replace?: boolean
+  changes?: { id: string; status?: SpecTestStatus; evidence?: string }[]
+  remove?: string[]
+}
+export interface TicketLinks { parent?: string | null; blocks?: string[]; blocked_by?: string[] }
+export interface CreateInput extends TicketLinks {
+  env?: string | null
+  deliver_to?: string | null
+  acceptance?: Partial<TicketAcceptanceSpec>
+  title: string
+  description?: string
+  project?: string | null
+  prefix?: string
+  sourceChannelId?: string
+  sourceThreadId?: string
+  external_source?: TicketExternalSource
+  type?: TicketType
+  status?: TicketStatus
+  priority?: TicketPriority
+  reporter?: string
+  assignee?: string
+  labels?: string[]
+  spec_paths?: string[]
+  spec_tests?: SpecInput[]
+  e2e?: TicketE2EInput[]
+}
+export interface UpdateInput {
+  env?: string | null
+  deliver_to?: string | null
+  acceptance?: Partial<TicketAcceptanceSpec>
+  title?: string
+  description?: string
+  type?: TicketType
+  priority?: TicketPriority
+  assignee?: string | null
+  parent?: string | null
+  /** Bind an exclusive worktree, or null to release it. */
+  worktree_id?: string | null
+  labels?: string[]
+  addLabels?: string[]
+  removeLabels?: string[]
+  addPaths?: string[]
+  removePaths?: string[]
+  specs?: SpecEdits
+  /** Replace all E2E declarations before the ticket first enters review. */
+  e2e?: TicketE2EInput[]
+}
+
+export interface TicketFileRead {
+  id: string
+  kind: TicketFile['kind']
+  name: string
+  mime: string
+  text?: string
+  truncated?: boolean
+  url?: string
+}
+
+/** Execution tickets in the subtree, excluding cancelled tickets and cancelled planning branches. */
+export interface IntentProgress {
+  completed: number
+  total: number
+}
+
+export interface IntentNode extends Pick<Ticket, 'key' | 'title' | 'type' | 'status' | 'lock' | 'cancelled_reason'> {
+  children: IntentNode[]
+  /** A sync round is open: the project bot is checking or its tasks are running. */
+  syncing?: boolean
+  syncIssue?: SyncIssue
+  syncState?: StorySyncState
+  progress?: IntentProgress
+}
+
+interface Bug extends Pick<Ticket, 'key' | 'title' | 'status'> { affects: string[] }
+export interface IntentTree { roots: IntentNode[]; bugs: Bug[] }
+
+export interface TicketUploadRefs { uploads?: string[] }
+export interface TicketMessageAttachments extends TicketUploadRefs { attachments?: string[] }

@@ -1,8 +1,11 @@
 /**
  * Typed JSON-RPC params/results and JSON schemas for workspace.doc methods.
  *
- * Ordinary documents are addressed by project, kind and name. The fixed
- * project instruction document uses project and id: 'AGENTS.md'.
+ * Ordinary documents are addressed by project, kind and logical name; they live
+ * in the root library `docs/<kind>/<date>/<slug>.md`, whose frontmatter
+ * `projects` names the owning projects, or in the transitional
+ * `projects/<project>/docs/<kind>/<name>.md`. The fixed project instruction
+ * document uses project and id: 'AGENTS.md'.
  */
 
 import type { JsonSchema } from '../jsonrpc.mts'
@@ -53,7 +56,7 @@ export const workspaceDocListParamsSchema = {
 
 export const workspaceDocListResultSchema = {
   type: 'object',
-  description: 'The documents of the requested project, sorted by kind then name.',
+  description: 'The documents of the requested project, sorted by kind then name: root library documents whose frontmatter projects includes the project, merged with the transitional projects/<project>/docs directory. A root document wins over a transitional document of the same name. Every entry carries the workspace-relative path where it actually lives.',
   required: ['documents'],
   properties: {
     documents: {
@@ -61,11 +64,12 @@ export const workspaceDocListResultSchema = {
       description: 'The matching documents.',
       items: {
         type: 'object',
-        required: ['project', 'kind', 'name', 'title'],
+        required: ['project', 'kind', 'name', 'path', 'title'],
         properties: {
           project: { type: 'string', description: 'The registered project the document belongs to.' },
           kind: docKindProperty,
-          name: { type: 'string', description: 'The document name.' },
+          name: { type: 'string', description: 'The logical document name YYYY-MM-DD-<slug>.' },
+          path: { type: 'string', description: 'The workspace-relative path with forward slashes: docs/<kind directory>/<date>/<slug>.md in the root library, or projects/<project>/docs/<kind directory>/<name>.md in the transitional directory.' },
           title: { type: 'string', description: "The document title: its first '# ' heading, or the name when it has none." },
           status: { type: 'string', description: 'The status header field read from the document, when present.' },
           updated: { type: 'string', description: 'The updated header field read from the document, when present.' },
@@ -83,7 +87,7 @@ export const workspaceDocReadParamsSchema = {
   type: 'object',
   properties: { project: { type: 'string', minLength: 1 }, kind: docKindProperty, name: { type: 'string', minLength: 1, description: DOC_NAME_DESCRIPTION }, id: { type: 'string', const: 'AGENTS.md' } },
   oneOf: [
-    { type: 'object', description: 'Read an ordinary project document.', required: ['project', 'kind', 'name'], properties: { project: { type: 'string', minLength: 1 }, kind: docKindProperty, name: { type: 'string', minLength: 1, description: DOC_NAME_DESCRIPTION } }, additionalProperties: false },
+    { type: 'object', description: 'Read an ordinary project document: the root library document declaring the project first, then the transitional projects/<project>/docs directory.', required: ['project', 'kind', 'name'], properties: { project: { type: 'string', minLength: 1 }, kind: docKindProperty, name: { type: 'string', minLength: 1, description: DOC_NAME_DESCRIPTION } }, additionalProperties: false },
     { type: 'object', description: 'Read the existing registered project AGENTS.md.', required: ['project', 'id'], properties: { project: { type: 'string', minLength: 1 }, id: { type: 'string', const: 'AGENTS.md' } }, additionalProperties: false },
   ],
 } as const satisfies JsonSchema
@@ -101,7 +105,7 @@ export const workspaceDocReadResultSchema = {
 export const workspaceDocCreateParamsSchema = {
   type: 'object',
   description:
-    "Create one document in a registered project. name is a short lowercase slug and the date prefix is added automatically. Refuses with exists when the document already exists, bad_name when name is not a short lowercase slug, unknown_project when the project is not registered and bad_kind when the kind is not spec, report or handoff.",
+    "Create one document in the root library docs/<kind directory>/<today>/<slug>.md for a registered project. name is a short lowercase slug and the date prefix is added automatically. The frontmatter declares the project: it is added when the content has none, otherwise the project joins the existing projects and every other key survives. Refuses with exists when the document already exists, bad_name when name is not a short lowercase slug, unknown_project when the project is not registered, bad_kind when the kind is not spec, report or handoff and bad_frontmatter when the content has frontmatter that is not a readable YAML mapping.",
   required: ['project', 'kind', 'name', 'content'],
   properties: {
     project: { type: 'string', minLength: 1, description: 'The registered project the document belongs to.' },
@@ -139,7 +143,7 @@ export const workspaceDocUpdateParamsSchema = {
   type: 'object',
   properties: { project: { type: 'string', minLength: 1 }, kind: docKindProperty, name: { type: 'string', minLength: 1 }, id: { type: 'string', const: 'AGENTS.md' }, content: { type: 'string' }, base_version: { type: 'string', minLength: 1 } },
   oneOf: [
-    { type: 'object', description: 'Update an ordinary document using its read version.', required: ['project', 'kind', 'name', 'content', 'base_version'], properties: { project: { type: 'string', minLength: 1 }, kind: docKindProperty, name: { type: 'string', minLength: 1 }, content: { type: 'string' }, base_version: { type: 'string', minLength: 1 } }, additionalProperties: false },
+    { type: 'object', description: 'Update an ordinary document using its read version. The root library document is found first, then the transitional projects/<project>/docs directory; new content of a root document must keep the project in its frontmatter projects or the update is refused with bad_frontmatter.', required: ['project', 'kind', 'name', 'content', 'base_version'], properties: { project: { type: 'string', minLength: 1 }, kind: docKindProperty, name: { type: 'string', minLength: 1, description: DOC_NAME_DESCRIPTION }, content: { type: 'string' }, base_version: { type: 'string', minLength: 1 } }, additionalProperties: false },
     { type: 'object', description: 'Replace the existing registered project AGENTS.md using its read version.', required: ['project', 'id', 'content', 'base_version'], properties: { project: { type: 'string', minLength: 1 }, id: { type: 'string', const: 'AGENTS.md' }, content: { type: 'string' }, base_version: { type: 'string', minLength: 1 } }, additionalProperties: false },
   ],
 } as const satisfies JsonSchema
@@ -178,7 +182,7 @@ export const workspaceDocEditParamsSchema = {
   type: 'object',
   properties: { project: { type: 'string', minLength: 1 }, kind: docKindProperty, name: { type: 'string', minLength: 1 }, id: { type: 'string', const: 'AGENTS.md' }, edits: { type: 'array', minItems: 1, items: workspaceDocEditEntrySchema }, base_version: { type: 'string', minLength: 1 } },
   oneOf: [
-  { type: 'object', description: 'Apply ordered literal edits to an ordinary document. Each old must occur exactly once. base_version from doc.read is required.', required: ['project', 'kind', 'name', 'edits', 'base_version'], properties: {
+  { type: 'object', description: 'Apply ordered literal edits to an ordinary document. Each old must occur exactly once. base_version from doc.read is required. The root library document is found first, then the transitional projects/<project>/docs directory; edited content of a root document must keep the project in its frontmatter projects or the edit is refused with bad_frontmatter.', required: ['project', 'kind', 'name', 'edits', 'base_version'], properties: {
     project: { type: 'string', minLength: 1 }, kind: docKindProperty, name: { type: 'string', minLength: 1 }, edits: {
       type: 'array',
       minItems: 1,

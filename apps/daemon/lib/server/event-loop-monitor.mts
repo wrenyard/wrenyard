@@ -1,43 +1,59 @@
 import { monitorEventLoopDelay } from 'node:perf_hooks'
+import type { AdmissionView } from '@wrenyard/protocol/workspace'
+import { roundMs, startStallContext } from '../core/diagnostics/stall-context.mts'
+import { EVENT_LOOP_WINDOW_MS, type EventLoopWindow } from '../core/resources/event-loop-admission.mts'
 
-const DEFAULT_INTERVAL_MS = 30_000
 const DEFAULT_WARN_MS = 200
+const STALL_MS = 500
 
-/**
- * Samples the event-loop delay histogram on an unref'd interval and warns only
- * when the windowed p99 meets the threshold. Only aggregate delay numbers are
- * reported. The returned function clears the timer and disables the histogram.
- */
+/** Sample one histogram for both admission and stall diagnostics. */
 export function startEventLoopDelayMonitor(opts: {
-  log: (level: 'debug' | 'info' | 'warn' | 'error', msg: string, meta?: unknown) => void
+  log: (level: 'warn', msg: string, meta?: unknown) => void
+  admission?: () => AdmissionView
   intervalMs?: number
   warnMs?: number
+  onWindow?: (window: EventLoopWindow) => void
+  onStop?: () => void
 }): () => void {
-  const intervalMs = opts.intervalMs ?? DEFAULT_INTERVAL_MS
+  const intervalMs = opts.intervalMs ?? EVENT_LOOP_WINDOW_MS
   const warnMs = opts.warnMs ?? DEFAULT_WARN_MS
+  const context = startStallContext(opts.log)
   const histogram = monitorEventLoopDelay()
   histogram.enable()
 
+  let lastSample = performance.now()
+  let sequence = 0
   const timer = setInterval(() => {
-    // perf_hooks histogram values are nanoseconds; report milliseconds.
+    const startedAt = lastSample
+    const sampledAt = performance.now()
+    lastSample = sampledAt
+    const elapsedMs = sampledAt - startedAt
+    const lagMs = Math.max(0, elapsedMs - intervalMs)
+    // perf_hooks histogram values are nanoseconds.
+    const { count } = histogram
     const meanMs = histogram.mean / 1e6
     const p99Ms = histogram.percentile(99) / 1e6
     const maxMs = histogram.max / 1e6
     histogram.reset()
-    if (p99Ms >= warnMs) {
-      const round = (value: number): number => Math.round(value * 10) / 10
-      opts.log('warn', 'event loop delay high', {
-        meanMs: round(meanMs),
-        p99Ms: round(p99Ms),
-        maxMs: round(maxMs),
-        windowMs: intervalMs,
-      })
+    opts.onWindow?.({ sequence: ++sequence, sampledAt, count, p99Ms, maxMs, elapsedMs, lagMs })
+    if ((count > 0 && (p99Ms >= warnMs || maxMs >= STALL_MS)) || lagMs >= STALL_MS) {
+      context.window(startedAt, sampledAt, () => ({
+        windowMs: roundMs(elapsedMs), timerLagMs: roundMs(lagMs), count,
+        meanMs: count ? roundMs(meanMs) : null,
+        p99Ms: count ? roundMs(p99Ms) : null,
+        maxMs: count ? roundMs(maxMs) : null,
+        admission: opts.admission?.(),
+      }))
     }
-  }, intervalMs)
-  timer.unref()
+  }, intervalMs).unref()
 
+  let stopped = false
   return () => {
+    if (stopped) return
+    stopped = true
     clearInterval(timer)
     histogram.disable()
+    context.stop()
+    opts.onStop?.()
   }
 }

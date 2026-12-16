@@ -23,7 +23,8 @@
     "apps/**/*.ts",
     "apps/**/*.mts",
     "packages/**/*.ts",
-    "packages/**/*.mts"
+    "packages/**/*.mts",
+    "tests/**/*.ts"
   ],
   "exclude": [
     "**/node_modules",
@@ -32,6 +33,6 @@
     "**/coverage",
     "**/.artifacts",
     "**/release",
-    "apps/desktop/**"
+    "apps/web/**"
   ]
 }

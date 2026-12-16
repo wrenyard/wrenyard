@@ -1,7 +1,9 @@
 import { resolve } from 'node:path'
 import { parseArgs } from 'node:util'
-import { loadForemanServiceConfig, resolveForemanConfigPath, type ForemanServiceConfig } from '../config/index.mts'
-import { ForemanDaemon, writeDaemonLog } from '../daemon/daemon.mts'
+import { isMainThread, workerData } from 'node:worker_threads'
+import { DATABASE_WORKER_ROLE } from '../db/worker-protocol.mts'
+import { loadWrenyardServiceConfig, resolveWrenyardConfigPath, type WrenyardServiceConfig } from '../config/index.mts'
+import { WrenyardDaemon, writeDaemonLog, type WrenyardDaemonDeps } from '../daemon/daemon.mts'
 
 function requireNoPositionals(positionals: string[], usage: string): void {
   if (positionals.length > 0) {
@@ -9,27 +11,32 @@ function requireNoPositionals(positionals: string[], usage: string): void {
   }
 }
 
-const defaultConfigPath = resolveForemanConfigPath()
+const defaultConfigPath = resolveWrenyardConfigPath()
 
 function resolveConfigPath(value: unknown): string {
   return typeof value === 'string' && value.trim() ? resolve(value.trim()) : defaultConfigPath
 }
 
-function applyServiceCliOverrides(config: ForemanServiceConfig, values: Record<string, unknown>): void {
+function applyServiceCliOverrides(config: WrenyardServiceConfig, values: Record<string, unknown>): void {
   if (typeof values['work-dir'] === 'string') config.workspaceRoot = resolve(values['work-dir'])
 }
 
 function loadServiceConfigForDaemon(configPathValue: unknown, values: Record<string, unknown> = {}): {
-  config: ForemanServiceConfig
+  config: WrenyardServiceConfig
   resolvedConfigPath: string
 } {
   const resolvedConfigPath = resolveConfigPath(configPathValue)
-  const config = loadForemanServiceConfig(resolvedConfigPath)
+  const config = loadWrenyardServiceConfig(resolvedConfigPath, { warn: message => writeDaemonLog('warn', message) })
   applyServiceCliOverrides(config, values)
   return { config, resolvedConfigPath }
 }
 
-export async function runForemanService(args = process.argv.slice(2)): Promise<number> {
+export async function runWrenyardService(args = process.argv.slice(2), deps?: WrenyardDaemonDeps): Promise<number> {
+  if (!isMainThread && workerData === DATABASE_WORKER_ROLE) {
+    await import('../db/database-worker.mts')
+    return 0
+  }
+
   const { values, positionals } = parseArgs({
     args,
     options: {
@@ -53,9 +60,10 @@ export async function runForemanService(args = process.argv.slice(2)): Promise<n
   // (WRENYARD_WORKSPACE) unchanged.
   const workspacePinSource = typeof values['work-dir'] === 'string' ? 'cli' as const : undefined
 
-  const daemon = new ForemanDaemon({
+  const daemon = new WrenyardDaemon({
     config,
     configPath: resolvedConfigPath,
+    deps,
     workspacePinSource,
     // Ready logs and the parent-process notification are the named startup
     // notification; run() does not call start() a second time to learn about it.

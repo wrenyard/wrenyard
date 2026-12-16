@@ -2,10 +2,11 @@ packages:
   - "apps/*"
   - "packages/*"
   - "packages/ai/*"
-  - "packages/features/*"
   - "packages/agent/*"
-  - "packages/agent/clients/*"
   - "packages/session/*"
+
+# Keep the virtual store inside each checkout for both CI and local script runs.
+enableGlobalVirtualStore: false
 
 # Build-tool tar 6.x still appears via node-gyp/cacache; force the patched 7.5 line.
 # The override below enforces the Vite 6.4.5 security floor.
@@ -23,7 +24,6 @@ overrides:
   'brace-expansion@>=5.0.0 <5.0.12': 5.0.12
   'undici@>=6.0.0 <6.29.1': 6.29.1
   'source-map-js@>=1.0.0 <1.2.2': 1.2.2
-  'sharp@<0.35.5': 0.35.5
   'js-yaml@>=4.0.0 <4.3.2': 4.3.2
   'qs@>=2.2.5 <6.16.0': 6.16.0
   'hono@<4.13.5': 4.13.5
@@ -31,20 +31,10 @@ overrides:
   'minimatch@>=7.0.0 <11.0.9': 11.0.9
 
 # Pinned workspace dependencies whose install scripts are required for
-# native SQLite, the Electron Desktop runtime and TS/Vite tooling.
+# TS/Vite tooling.
 allowBuilds:
-  '@deepseek-ai/dsh-subprocess-local': true
-  '@google/genai': true
-  # v13 ships Node-API prebuilds for supported Windows/macOS/Linux x64/arm64 targets.
-  # Skip implicit node-gyp rebuild, which otherwise requires Python even for prebuilds.
-  better-sqlite3: false
-  electron: true
-  electron-winstaller: true
   esbuild: true
-  koffi: true
-  node-pty: true
   node: true
-  protobufjs: true
 
 exclude:
   - "**/dist"

@@ -1,20 +1,31 @@
 import { randomBytes } from 'node:crypto'
-import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
-import { rm } from 'node:fs/promises'
+import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, unlinkSync } from 'node:fs'
+import { access, lstat, mkdir, open, readdir, readFile, rm, stat, unlink, writeFile } from 'node:fs/promises'
 import { hostname as osHostname } from 'node:os'
-import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { stringify } from 'yaml'
-import { resolveWrenyardStateRoot as foremanStateRoot } from '@wrenyard/paths'
-import { discoverProjects, findProject as findFmprojProject, invalidateProjectCache, resolveHostPath } from './loader.mts'
+import { isPortablePathSegment, resolveWrenyardStateRoot } from '@wrenyard/paths'
+import type { ReadScope } from '@wrenyard/protocol/common'
+import { loadWorktreeRootConfig } from '../../config/reader.mts'
+import { configuredWorktreeRoots, managedWorktreeRoots, managedWorktreeRootsAsync, matchesWorktreePath, nativeRealpath, nativeRealpathAsync, resolveWorktreeRoot, sameResolvedPath, type ManagedWorktreeRoot, type WorktreeRootConfig } from '../../config/worktree-roots.mts'
+import { canonicalizeNearestExisting } from '../workspace/file-io.mts'
+import { WORKTREE_METADATA_DIR } from '../storage/legacy-state.mts'
+import { discoverProjects, discoverProjectsAsync, findProject as findFmprojProject, invalidateProjectCache, resolveHostPath } from './loader.mts'
+import { hostVisibleProjects, isProjectVisible } from './visibility.mts'
 import {
   GitRepository,
   VcsError,
   runGit,
-  runGitSync,
   type GitCommitFilesResult,
   type GitDiffOptions,
   type GitStatus,
 } from '../vcs/index.mts'
+import { RouterStateStore } from '../router/state-store.mts'
+import { TicketBoard } from '../ticket/store.mts'
+import { persist } from '../ticket/persistence.mts'
+import { TicketError } from '../ticket/types.mts'
+import { GitCommandError } from './git-failure.mts'
+import { cowWorktreeAdd, defaultCowRuntime, finishCowCheckout, planCowCheckout, prewarmCaches, type CheckoutTarget, type CowCheckoutPlan, type CowRuntime } from './worktree-cow.mts'
 import type {
   ProjectDetail,
   ProjectEntry,
@@ -52,23 +63,51 @@ export type {
   WorktreeRemoveResult,
 } from './types.mts'
 
-interface WorktreeMatch {
-  project: ProjectEntry
-  path: string
-}
-
-/** Metadata recorded per managed worktree under `{stateRoot}/worktrees/.foreman/<id>.json`. */
+/** Metadata recorded per managed worktree in the worktree metadata directory. */
 interface WorktreeMetadata {
   id: string
   project: string
   path: string
+  pooled?: false
 }
 
-const WORKTREE_ID_RE = /^[A-Za-z0-9_-]{8}$/u
+export interface PoolOccupant {
+  ticket: string
+  todo_id: string
+  branch: string
+  since: string
+}
+
+export interface PoolSlot extends Omit<WorktreeMetadata, 'pooled'> {
+  pooled: true
+  created_at: string | null
+  root?: string
+  released_at?: string
+  occupied_by: PoolOccupant | null
+}
+
+const DAY_MS = 24 * 60 * 60 * 1000
+const POOL_LIFETIME_MS = 7 * DAY_MS
+
+export function poolSlotExpired(slot: PoolSlot, now = Date.now()): boolean {
+  return slot.created_at !== null && now - Date.parse(slot.created_at) >= POOL_LIFETIME_MS
+}
+
+export const WORKTREE_ID_RE = /^[A-Za-z0-9_-]{8}$/u
 const MANAGED_WORKTREE_BRANCH_PREFIX = 'wrenyard/'
 const PROJECT_ID_SEGMENT_RE = /^[A-Za-z0-9._-]+$/u
-const WORKTREE_METADATA_DIR = '.foreman'
 const DIRTY_TEXT_LIMIT = 64 * 1024
+const creatingWorktrees = new Set<string>()
+const worktreeReads = new Map<string, Set<Promise<void>>>()
+const WORKTREE_READ_CONCURRENCY = 2
+
+interface CreateWorktreeOptions {
+  id?: string
+  startRef?: string
+  recover?: boolean
+  occupant?: PoolOccupant
+  signal?: AbortSignal
+}
 
 function isSafeStateRootDescendant(stateRoot: string, candidate: string, leafType: 'directory' | 'file'): boolean {
   const rel = relative(stateRoot, resolve(candidate))
@@ -93,11 +132,43 @@ function isSafeStateRootDescendant(stateRoot: string, candidate: string, leafTyp
   }
 }
 
-function sameResolvedPath(left: string, right: string): boolean {
-  const a = resolve(left)
-  const b = resolve(right)
-  return process.platform === 'win32' ? a.toLowerCase() === b.toLowerCase() : a === b
+async function pathExists(path: string): Promise<boolean> {
+  try { await access(path); return true } catch { return false }
 }
+
+async function worktreeEntryAsync(path: string) {
+  try { return await lstat(path) } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code
+    if (code !== 'ENOENT' && code !== 'ENOTDIR') throw error
+  }
+}
+
+async function safeMetadataFile(stateRoot: string, candidate: string): Promise<boolean> {
+  const rel = relative(stateRoot, resolve(candidate))
+  if (rel === '' || rel === '..' || rel.startsWith(`..${sep}`) || isAbsolute(rel)) return false
+  try {
+    let current = stateRoot
+    if (!(await lstat(current)).isDirectory()) return false
+    const parts = rel.split(sep)
+    for (const part of parts.slice(0, -1)) {
+      current = join(current, part)
+      if (!(await lstat(current)).isDirectory()) return false
+    }
+    return (await lstat(join(current, parts.at(-1)!))).isFile()
+  } catch {
+    return false
+  }
+}
+
+function worktreeEntry(path: string) {
+  try {
+    return lstatSync(path, { throwIfNoEntry: false })
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOTDIR') throw error
+    return undefined
+  }
+}
+
 const UNTRACKED_TEXT_LIMIT = 8 * 1024
 const UNTRACKED_LARGE_LIMIT = 64 * 1024
 /** Target commits reported for one failed rebase, capped so the result stays bounded. */
@@ -114,7 +185,7 @@ export class ProjectConfigError extends Error {
   }
 }
 
-export function foremanWorkspaceFromEnv(): string | null {
+export function wrenyardWorkspaceFromEnv(): string | null {
   const workspace = process.env.WRENYARD_WORKSPACE?.trim()
   return workspace ? resolve(workspace) : null
 }
@@ -122,7 +193,7 @@ export function foremanWorkspaceFromEnv(): string | null {
 /**
  * Read all managed worktree metadata and return a map from absolute
  * worktree path to the registered project id. Equivalent to iterating
- * every worktree metadata JSON under `{stateRoot}/worktrees/.foreman/`.
+ * every JSON file in the worktree metadata directory.
  */
 export function listAllManagedWorktreePaths(stateRoot: string): Map<string, string> {
   const root = join(stateRoot, 'worktrees', WORKTREE_METADATA_DIR)
@@ -147,24 +218,28 @@ export class ProjectManager {
   readonly workspaceRoot: string
 
   private readonly stateRoot: string
+  private readonly readWorktreeConfig: () => WorktreeRootConfig | undefined
   private readonly hostname: string
   private readonly idGenerator: () => string
   private readonly gitBin: string
+  /** Copy-on-write support of new worktrees; the Router's pool synchronization shares it. */
+  readonly cow: CowRuntime
 
   constructor(options: ProjectManagerOptions = {}) {
-    const workspaceRoot = options.workspaceRoot?.trim() || foremanWorkspaceFromEnv()
+    const workspaceRoot = options.workspaceRoot?.trim() || wrenyardWorkspaceFromEnv()
     if (!workspaceRoot) throw new Error('WRENYARD_WORKSPACE is not set')
 
     this.workspaceRoot = resolve(workspaceRoot)
-    this.stateRoot = resolve(options.stateRoot?.trim() || foremanStateRoot())
+    this.stateRoot = resolve(options.stateRoot?.trim() || resolveWrenyardStateRoot())
+    this.readWorktreeConfig = options.readWorktreeConfig ?? (() => loadWorktreeRootConfig())
     this.hostname = options.hostname?.trim() || osHostname()
     this.idGenerator = options.idGenerator ?? (() => randomBytes(4).toString('hex'))
     this.gitBin = options.gitBin ?? 'git'
+    this.cow = { ...defaultCowRuntime(this.gitBin), ...options.cow }
   }
 
-  listProjects(): ProjectEntry[] {
+  listProjects(fmprojProjects = discoverProjects(this.workspaceRoot)): ProjectEntry[] {
     const projects: ProjectEntry[] = []
-    const fmprojProjects: Map<string, ProjectNode> = discoverProjects(this.workspaceRoot)
     for (const [projectId, node] of fmprojProjects) {
       const project = this.projectEntryFromFmproj(projectId, node)
       if (project) {
@@ -173,6 +248,18 @@ export class ProjectManager {
     }
 
     return projects
+  }
+
+  /** `host` (default) keeps the projects registered on this device; `workspace` keeps every project of the workspace. */
+  visibleProjectNodes(scope: ReadScope = 'host', projects = discoverProjects(this.workspaceRoot)): ProjectNode[] {
+    const visible = hostVisibleProjects(projects, this.hostname)
+    const nodes = [...projects.values()]
+    return scope === 'workspace' ? nodes : nodes.filter(node => isProjectVisible(node.id, visible))
+  }
+
+  /** Whether the project is registered on this device; the catalog reports it for every project with `scope: 'workspace'`. */
+  isProjectOnHost(id: string, projects = discoverProjects(this.workspaceRoot)): boolean {
+    return isProjectVisible(id, hostVisibleProjects(projects, this.hostname))
   }
 
   isNoWorktree(projectName: string): boolean {
@@ -199,11 +286,10 @@ export class ProjectManager {
     return this.getProject(projectName).path
   }
 
-  getProject(name: string): ProjectEntry {
+  getProject(name: string, fmprojProjects = discoverProjects(this.workspaceRoot)): ProjectEntry {
     const projectName = name.trim()
     if (!projectName) throw new Error('project is required')
 
-    const fmprojProjects = discoverProjects(this.workspaceRoot)
     const fmprojProject = fmprojProjects.get(projectName)
     if (!fmprojProject) {
       throw new Error(`Project '${projectName}' is not registered`)
@@ -212,19 +298,18 @@ export class ProjectManager {
     const fmprojEntry = this.projectEntryFromFmproj(projectName, fmprojProject)
     if (fmprojEntry) return fmprojEntry
 
-    const projectFileName = `${projectName.split('/').at(-1)}.fmproj`
+    const projectFile = relative(this.workspaceRoot, fmprojProject.file).replace(/\\/gu, '/')
     throw new Error(
       `Project '${projectName}' has no host path configured for ${this.hostname}. ` +
-      `Add it to projects/${projectName}/${projectFileName} hosts.` +
+      `Add it to ${projectFile} hosts.` +
       hostMappingHint(this.hostname),
     )
   }
 
-  findProject(name: string): ProjectEntry | null {
+  findProject(name: string, fmprojProjects = discoverProjects(this.workspaceRoot)): ProjectEntry | null {
     const projectName = name.trim()
     if (!projectName) return null
 
-    const fmprojProjects = discoverProjects(this.workspaceRoot)
     const fmprojProject = fmprojProjects.get(projectName)
     const fmprojEntry = fmprojProject ? this.projectEntryFromFmproj(projectName, fmprojProject) : null
     if (fmprojEntry) return fmprojEntry
@@ -233,13 +318,12 @@ export class ProjectManager {
   }
 
   /**
-   * Check if a project exists in .fmproj discovery but has no host path
+   * Check if a project exists in `.wyproj` (or legacy `.fmproj`) discovery but has no host path
    * for the current device. Used to distinguish unknown project from
    * known project not available on this device.
    */
   hasProjectButNoLocalCheckout(projectName: string): boolean {
-    const fmprojProjects = discoverProjects(this.workspaceRoot)
-    const node = fmprojProjects.get(projectName.trim())
+    const node = discoverProjects(this.workspaceRoot).get(projectName.trim())
     if (!node) return false
     return resolveHostPath(node.config.hosts, this.hostname) === null
   }
@@ -257,115 +341,422 @@ export class ProjectManager {
       name: projectName,
       path: resolve(hostPath),
       ...(node.config.displayName ? { displayName: node.config.displayName } : {}),
+      ...(node.config.automation ? { automation: node.config.automation } : {}),
       ...(node.config.git?.remote ? { gitRemote: node.config.git.remote } : {}),
       ...(node.config.git?.default_branch ? { defaultBranch: node.config.git.default_branch } : {}),
-      ...(!node.config.git?.remote ? { noWorktree: true } : {}),
+      ...(!node.config.git ? { noWorktree: true } : {}),
+      ...(node.config.worktree?.pool !== undefined ? { worktreePool: node.config.worktree.pool } : {}),
+      ...(node.config.worktree?.prewarm ? { prewarm: node.config.worktree.prewarm } : {}),
       implicit: false,
     }
   }
 
   status(target: { project: string; worktree_id?: string }): Promise<GitStatus>
-  status(projectName?: string): ProjectOverview[] | ProjectDetail
-  status(arg?: string | { project: string; worktree_id?: string }): ProjectOverview[] | ProjectDetail | Promise<GitStatus> {
-    // Checkout status for a `{ project, worktree_id? }` target.
+  status(projectName?: string, signal?: AbortSignal): Promise<ProjectOverview[] | ProjectDetail>
+  async status(arg?: string | { project: string; worktree_id?: string }, signal?: AbortSignal): Promise<ProjectOverview[] | ProjectDetail | GitStatus> {
     if (arg && typeof arg === 'object') {
-      return new GitRepository(this.resolveCheckoutCwd(arg)).status()
+      return new GitRepository(await this.resolveCheckoutCwd(arg)).status()
     }
 
+    const projects = await discoverProjectsAsync(this.workspaceRoot)
     const name = arg?.trim()
     if (name) {
-      const project = this.getProject(name)
-      return {
-        name: project.name,
-        path: project.path,
-        worktrees: this.listWorktrees(project.name),
-      }
+      const project = this.getProject(name, projects)
+      return { name: project.name, path: project.path, worktrees: await this.readProjectWorktrees(project, signal) }
     }
 
-    return this.listProjects().map((project) => ({
-      name: project.name,
-      path: project.path,
-      worktree_count: this.listWorktrees(project.name).length,
-    }))
+    const entries = this.listProjects(projects)
+    const gitProjects = new Set(entries.filter(project => !project.noWorktree).map(project => project.name))
+    const counts = new Map<string, number>()
+    if (gitProjects.size) {
+      const roots = await this.managedWorktreeRootsAsync()
+      for (const metadata of await this.listWorktreeMetadataAsync()) {
+        signal?.throwIfAborted()
+        if (gitProjects.has(metadata.project) && await this.existingMetadataDirectoryAsync(metadata, roots)) {
+          counts.set(metadata.project, (counts.get(metadata.project) ?? 0) + 1)
+        }
+      }
+    }
+    return entries.map(project => ({ name: project.name, path: project.path, worktree_count: counts.get(project.name) ?? 0 }))
   }
 
-  listWorktrees(projectName: string): WorktreeInfo[] {
-    const project = this.getProject(projectName)
+  /** The Router can read the branch for a single managed tree without scanning its siblings. */
+  async worktreeBranch(project: string, id: string): Promise<string | null> {
+    const metadata = await this.readWorktreeMetadataAsync(id)
+    if (metadata?.project !== project || !await this.existingMetadataDirectoryAsync(metadata)) return null
+    return this.attachedBranch(metadata.path)
+  }
+
+  async listWorktrees(projectName: string, signal?: AbortSignal): Promise<WorktreeInfo[]> {
+    const projects = await discoverProjectsAsync(this.workspaceRoot)
+    return this.readProjectWorktrees(this.getProject(projectName, projects), signal)
+  }
+
+  private async readProjectWorktrees(project: ProjectEntry, signal?: AbortSignal): Promise<WorktreeInfo[]> {
     if (project.noWorktree) return []
 
-    const root = this.worktreesRoot()
-    if (!existsSync(root)) return []
-
-    return this.listWorktreeMetadata()
-      .filter((metadata) => metadata.project === project.name && existsSync(metadata.path))
-      .map((metadata) => this.describeWorktree(metadata))
-      .sort((a, b) => a.id.localeCompare(b.id))
+    const roots = await this.managedWorktreeRootsAsync()
+    const metadata = (await this.listWorktreeMetadataAsync(project.name)).sort((a, b) => a.id.localeCompare(b.id))
+    const checkout = await normalizePathAsync(project.path)
+    const results: (WorktreeInfo | undefined)[] = new Array(metadata.length)
+    let next = 0
+    const read = async () => {
+      while (next < metadata.length && !signal?.aborted) {
+        const index = next++
+        const tree = metadata[index]
+        if (await this.existingMetadataDirectoryAsync(tree, roots)) {
+          results[index] = await this.describeWorktree(checkout, tree, signal)
+        }
+      }
+    }
+    await Promise.all(Array.from({ length: WORKTREE_READ_CONCURRENCY }, read))
+    signal?.throwIfAborted()
+    return results.filter(result => result !== undefined)
   }
 
-  async createWorktree(projectName: string, branch?: string): Promise<WorktreeCreateResult> {
-    const project = this.getProject(projectName)
-    if (project.noWorktree) throw new Error(this.worktreeUnsupportedProjectMessage(project))
-    if (!existsSync(project.path)) throw new Error(`Project path does not exist: ${project.path}`)
+  assertWorktreeSupported(projectName: string, projects = discoverProjects(this.workspaceRoot)): void {
+    // Static capability also applies to registered projects without a local host mapping.
+    const name = projectName.trim()
+    const project = projects.get(name)
+    if (project && !project.config.git) {
+      throw new ProjectConfigError('worktree_unsupported_group', `项目 ${name} 没有声明自己的 Git 仓库（git 配置），是纯分组或非 Git 项目，不支持 worktree 配置和命令。请对其下的 Git 子项目操作。`)
+    }
+  }
 
-    const id = this.allocateWorktreeId(project.name)
-    const targetPath = this.worktreePath(id)
-    const requestedBranch = branch?.trim()
-    const branchName = requestedBranch
-      ? validateManagedBranchName(requestedBranch)
-      : `${MANAGED_WORKTREE_BRANCH_PREFIX}${id}`
-
-    mkdirSync(dirname(targetPath), { recursive: true })
-    const args = this.localBranchExists(project.path, branchName)
-      ? ['worktree', 'add', targetPath, branchName]
-      : ['worktree', 'add', '-b', branchName, targetPath]
-
+  async assertWorktreeGitRoot(projectName: string, signal?: AbortSignal): Promise<ProjectEntry> {
+    const projects = await discoverProjectsAsync(this.workspaceRoot)
+    this.assertWorktreeSupported(projectName, projects)
+    const project = this.getProject(projectName, projects)
     try {
-      await this.gitAsync(project.path, args)
-      this.writeWorktreeMetadata({
-        id,
-        project: project.name,
-        path: targetPath,
-      })
-    } catch (e) {
-      await rm(targetPath, { recursive: true, force: true })
-      this.removeWorktreeMetadata(id)
-      throw e
+      const root = await this.gitAsync(project.path, ['rev-parse', '--show-toplevel'], { signal })
+      const [top, checkout] = await Promise.all([nativeRealpathAsync(root.trimEnd()), nativeRealpathAsync(project.path)])
+      if (sameResolvedPath(top, checkout)) return project
+    } catch {
+      // A missing checkout or failed Git probe has the same capability error.
+      signal?.throwIfAborted()
+    }
+    throw new ProjectConfigError('worktree_not_git_root', `项目 ${project.name} 在本机的路径不是 Git 仓库根目录，不能创建 worktree。`)
+  }
+
+  async withWorktreeLock<T>(project: string, signal: AbortSignal | undefined, action: () => Promise<T>): Promise<T> {
+    const lock = await new RouterStateStore(this.workspaceRoot).acquireDeliveryLock(project, signal)
+    try {
+      signal?.throwIfAborted()
+      return await action()
+    } finally { await lock.release() }
+  }
+
+  async createWorktree(projectName: string, branch?: string, options: CreateWorktreeOptions = {}): Promise<WorktreeCreateResult> {
+    // Check capability before creating a directory or touching Git registrations.
+    const project = await this.assertWorktreeGitRoot(projectName, options.signal)
+    const id = options.id ? validateWorktreeId(options.id) : await this.allocateWorktreeId(project.name, await this.managedWorktreeRootsAsync())
+    const branchName = branch?.trim() ? validateManagedBranchName(branch.trim()) : `${MANAGED_WORKTREE_BRANCH_PREFIX}${id}`
+    const creationKey = this.worktreeMetadataPath(id)
+    if (creatingWorktrees.has(creationKey)) throw new Error(`Worktree '${id}' is already being created`)
+    creatingWorktrees.add(creationKey)
+    try {
+      return await this.withWorktreeLock(project.name, options.signal, () => this.createWorktreeAtId(project, id, branchName, options))
+    } finally { creatingWorktrees.delete(creationKey) }
+  }
+
+  private async createWorktreeAtId(project: ProjectEntry, id: string, branchName: string, options: CreateWorktreeOptions): Promise<WorktreeCreateResult> {
+    const { signal } = options
+    const targetPath = this.worktreePath(id, project.name)
+    const metadataPath = this.worktreeMetadataPath(id)
+    const metadata = await this.readWorktreeMetadataAsync(id)
+    const hasMetadata = await worktreeEntryAsync(metadataPath) !== undefined
+    const slot = metadata?.pooled ? metadata : undefined
+    const roots = await this.managedWorktreeRootsAsync()
+    const managed = slot ? this.poolSlotRoots(slot, roots) : roots
+    const managedPath = (path: string) => this.managedWorktreePath(id, path, managed)
+    const paths = this.managedPathsAtId(id, managed)
+    const present: string[] = []
+    for (const path of paths) {
+      if (await worktreeEntryAsync(path)) present.push(path)
+    }
+    const reserved = slot && options.occupant && slot.project === project.name && slot.created_at === null &&
+      slot.occupied_by?.todo_id === options.occupant.todo_id && slot.occupied_by.branch === branchName &&
+      slot.occupied_by.ticket === options.occupant.ticket
+    const conflict = () => new Error(`Worktree '${id}' already exists`)
+    if (hasMetadata && (!metadata || metadata.project !== project.name || slot && !reserved)) throw conflict()
+    const registered = (await this.registeredWorktrees(project.path, signal)).filter(entry => managedPath(entry.path))
+    if (registered.length > 1 || present.length > 1) throw conflict()
+    const [entry] = registered
+    const recorded = present[0]
+    const recoveryPath = recorded ?? (entry && managedPath(entry.path))
+    const recordedMetadataPath = metadata && managedPath(metadata.path)
+    if (hasMetadata && (!recordedMetadataPath || !sameResolvedPath(recordedMetadataPath, recoveryPath || targetPath))) throw conflict()
+    const recovering = options.recover || reserved
+    if ((entry || recorded || hasMetadata && !reserved) && (!recovering ||
+        !entry || entry.branch !== branchName || recorded && (!await this.isSafeManagedDirectoryAsync(recorded, managed) ||
+        !sameResolvedPath(recorded, managedPath(entry.path)!)))) throw conflict()
+    const worktreePath = recoveryPath || (reserved ? slot.path : targetPath)
+    const hadBranch = await this.localBranchExists(project.path, branchName)
+    const attach = (!options.startRef || recovering) && hadBranch
+    const ref = attach ? branchName : options.startRef ?? 'HEAD'
+    let plan: CowCheckoutPlan | undefined
+    let target: CheckoutTarget | undefined
+    let prewarmed: string[] = []
+    let attemptedAdd = false
+    let added = false
+    let branch: string
+    try {
+      if (!recorded) {
+        const root = dirname(worktreePath)
+        await mkdir(root, { recursive: true })
+        if (!(await lstat(root)).isDirectory()) throw new Error('Managed worktree root is unsafe')
+        const real = await nativeRealpathAsync(root)
+        const rootIndex = managed.findIndex(candidate => sameResolvedPath(candidate.path, root) || sameResolvedPath(candidate.real, root))
+        if (rootIndex >= 0) managed[rootIndex] = { path: managed[rootIndex].path, real }
+        const commonGitDir = async () => (await this.gitAsync(project.path, ['rev-parse', '--path-format=absolute', '--git-common-dir'], { signal })).trimEnd()
+        const commonDir = await commonGitDir()
+        const head = await this.revParse(project.path, ref)
+        target = { checkout: project.path, commonDir, worktreePath, prewarm: project.prewarm }
+        plan = await planCowCheckout(this.cow, target, ref)
+        const checkout = await this.assertWorktreeGitRoot(project.name, signal)
+        if (!sameResolvedPath(checkout.path, project.path) || !sameResolvedPath(await commonGitDir(), commonDir) ||
+            await this.revParse(project.path, ref) !== head || await this.localBranchExists(project.path, branchName) !== hadBranch) {
+          throw new ProjectConfigError('worktree_changed', 'The project checkout changed during worktree creation.')
+        }
+        if (await worktreeEntryAsync(worktreePath) || !sameMetadata(await this.readWorktreeMetadataAsync(id), metadata) ||
+            !hasMetadata && await worktreeEntryAsync(metadataPath)) throw conflict()
+        signal?.throwIfAborted()
+        if (entry) await this.gitAsync(project.path, ['worktree', 'prune', '--expire', 'now'], { work: 'git' })
+        const add = cowWorktreeAdd(plan, { attach: Boolean(attach), branch: branchName, path: worktreePath, startRef: options.startRef })
+        // Let an in-flight writer settle before rolling back its Git registration and files.
+        signal?.throwIfAborted()
+        attemptedAdd = true
+        const result = await this.cow.git(project.path, add.args, add.env ? { env: { ...process.env, ...add.env } } : undefined)
+        if (result.code !== 0) throw new Error(result.stderr.trim() || result.stdout.trim() || `git exited with code ${result.code}`)
+        added = true
+        signal?.throwIfAborted()
+        await finishCowCheckout(this.cow, plan, target, ref)
+      }
+      signal?.throwIfAborted()
+      const createdAt = new Date().toISOString()
+      await this.updateWorktreeSubmodules(worktreePath)
+      signal?.throwIfAborted()
+      if (plan && target) prewarmed = await prewarmCaches(this.cow, plan.probe, target)
+      branch = await this.currentBranch(worktreePath) ?? branchName
+      signal?.throwIfAborted()
+      if (options.occupant) {
+        const root = await nativeRealpathAsync(dirname(worktreePath))
+        signal?.throwIfAborted()
+        // The pool reservation can change while the checkout is running.
+        if (!sameMetadata(this.readWorktreeMetadata(id), metadata)) throw conflict()
+        this.writeWorktreeMetadata({ id, project: project.name, path: worktreePath, pooled: true,
+          root, created_at: createdAt, occupied_by: options.occupant })
+      } else if (!hasMetadata) {
+        await this.createWorktreeMetadata({ id, project: project.name, path: worktreePath }, signal)
+      }
+    } catch (error) {
+      // A post-checkout hook can fail after Git registers the new directory.
+      const partial = attemptedAdd && !added && (await this.registeredWorktrees(project.path)).some(entry =>
+        entry.branch === branchName && managedPath(entry.path) === managedPath(worktreePath))
+      if (added || partial) {
+        await this.destroyManagedWorktree(project.path, id, worktreePath, managed)
+        if (!hadBranch && await this.localBranchExists(project.path, branchName)) {
+          await this.gitAsync(project.path, ['branch', '-D', branchName])
+        }
+      }
+      throw error
     }
 
     return {
-      project: project.name,
-      worktree_id: id,
-      path: targetPath,
-      branch: this.currentBranch(targetPath) ?? branchName,
+      project: project.name, worktree_id: id, path: worktreePath, branch,
+      cow: plan?.probe.supported ?? false,
+      lfs_cow: plan !== undefined && plan.mode !== 'standard',
+      prewarmed,
     }
   }
 
-  async removeWorktree(worktreeId: string): Promise<WorktreeRemoveResult> {
+  async updateWorktreeSubmodules(path: string, synchronize = false): Promise<void> {
+    if ((await runGit(path, ['cat-file', '-e', 'HEAD:.gitmodules'], { gitBin: this.gitBin })).code !== 0) return
+    try {
+      if (synchronize) await this.gitAsync(path, ['submodule', 'sync', '--recursive'], { work: 'git' })
+      await this.gitAsync(path, ['submodule', 'update', '--init', '--recursive', ...(synchronize ? ['--force'] : [])], { work: 'git' })
+      if (synchronize) await this.gitAsync(path, ['submodule', 'foreach', '--recursive', 'git clean -ffd'], { work: 'git' })
+    } catch {
+      throw new ProjectConfigError('submodule_init_failed', 'Could not initialize the worktree submodules.')
+    }
+  }
+
+  readPoolSlot(id: string): PoolSlot | undefined {
+    const metadata = this.readWorktreeMetadata(id)
+    return metadata?.pooled ? metadata : undefined
+  }
+
+  async readPoolSlotAsync(id: string): Promise<PoolSlot | undefined> {
+    const metadata = await this.readWorktreeMetadataAsync(id)
+    return metadata?.pooled ? metadata : undefined
+  }
+
+  listPoolSlots(project?: string): PoolSlot[] {
+    return this.listWorktreeMetadata().filter((slot): slot is PoolSlot => slot.pooled === true && (!project || slot.project === project))
+  }
+
+  async listPoolSlotsAsync(project?: string): Promise<PoolSlot[]> {
+    return (await this.listWorktreeMetadataAsync(project)).filter((slot): slot is PoolSlot => slot.pooled === true)
+  }
+
+  reservePoolSlot(project: string, id: string, occupant: PoolOccupant, slot?: PoolSlot): () => void {
+    if (!slot && worktreeEntry(this.worktreeMetadataPath(id))) throw new TicketError('worktree_mismatch', 'The pool slot ID is already in use.')
+    this.writeWorktreeMetadata(slot ? { ...slot, occupied_by: occupant } : this.poolReservation(project, id, occupant))
+    return () => {
+      if (slot) this.writeWorktreeMetadata(slot)
+      else this.cancelPoolReservation(id, occupant)
+    }
+  }
+
+  cancelPoolReservation(id: string, occupant: PoolOccupant): void {
+    const slot = this.readPoolSlot(id)
+    if (slot?.created_at === null && slot.occupied_by?.todo_id === occupant.todo_id && slot.occupied_by.ticket === occupant.ticket) {
+      unlinkSync(this.worktreeMetadataPath(id))
+    }
+  }
+
+  rollbackUnclaimedPoolSlot(id: string, occupant: PoolOccupant): void {
+    const slot = this.readPoolSlot(id)
+    if (slot?.occupied_by?.todo_id !== occupant.todo_id || slot.occupied_by.ticket !== occupant.ticket) return
+    if (slot.created_at === null) this.cancelPoolReservation(id, occupant)
+    else this.writeWorktreeMetadata({ ...slot, occupied_by: null })
+  }
+
+  private poolReservation(project: string, id: string, occupant: PoolOccupant): PoolSlot {
+    const path = this.worktreePath(id, project)
+    const root = this.managedWorktreeRoots().find(root => matchesWorktreePath(root, id, path))?.real
+    return { id, project, path, root, pooled: true, created_at: null, occupied_by: occupant }
+  }
+
+  private poolSlotRegistration(slot: PoolSlot, registrations: Awaited<ReturnType<ProjectManager['registeredWorktrees']>>, roots = this.poolSlotRoots(slot)) {
+    const path = this.managedWorktreePath(slot.id, slot.path, roots)
+    return path ? registrations.find(entry => this.managedWorktreePath(slot.id, entry.path, roots) === path) : undefined
+  }
+
+  poolSlotAvailable(slot: PoolSlot, registrations: Awaited<ReturnType<ProjectManager['registeredWorktrees']>>): boolean {
+    return this.existingMetadataDirectory(slot) && this.poolSlotRegistration(slot, registrations) !== undefined
+  }
+
+  async resolvePoolCheckout(slot: PoolSlot): Promise<{ path: string; branch?: string }> {
+    const project = this.getProject(slot.project, await discoverProjectsAsync(this.workspaceRoot))
+    const roots = this.poolSlotRoots(slot, await this.managedWorktreeRootsAsync())
+    const entry = this.poolSlotRegistration(slot, await this.registeredWorktrees(project.path), roots)
+    const path = await this.resolveWorktreePath(slot.id, slot.project)
+    if (entry && !sameResolvedPath(path, await nativeRealpathAsync(project.path)) && (await worktreeEntryAsync(join(path, '.git')))?.isFile()) {
+      const top = (await this.gitAsync(path, ['rev-parse', '--show-toplevel'])).trimEnd()
+      const common = async (cwd: string) => nativeRealpathAsync((await this.gitAsync(cwd, ['rev-parse', '--path-format=absolute', '--git-common-dir'])).trimEnd())
+      if (sameResolvedPath(await nativeRealpathAsync(path), await nativeRealpathAsync(top)) &&
+          sameResolvedPath(await common(path), await common(project.path))) return { path, branch: entry.branch }
+    }
+    throw new TicketError('worktree_mismatch', 'The pool slot has no matching Git worktree registration.')
+  }
+
+  poolSlotInCurrentRoot(slot: PoolSlot): boolean {
+    const path = this.managedWorktreePath(slot.id, slot.path)
+    return path !== null && path === this.managedWorktreePath(slot.id, this.worktreePath(slot.id, slot.project))
+  }
+
+  async poolSlotShouldRetire(slot: PoolSlot): Promise<boolean> {
+    const limit = this.getProject(slot.project, await discoverProjectsAsync(this.workspaceRoot)).worktreePool
+    return !limit || !this.poolSlotInCurrentRoot(slot) || poolSlotExpired(slot) || (await this.listPoolSlotsAsync(slot.project)).length > limit
+  }
+
+  releasePoolSlot(slot: PoolSlot): void {
+    this.writeWorktreeMetadata({ ...slot, occupied_by: null, released_at: new Date().toISOString() })
+  }
+
+  async destroyPoolSlot(slot: PoolSlot, reserveAgain?: PoolOccupant): Promise<void> {
+    const project = await this.assertWorktreeGitRoot(slot.project)
+    const roots = this.poolSlotRoots(slot, await this.managedWorktreeRootsAsync())
+    try {
+      if (!sameMetadata(this.readPoolSlot(slot.id), slot)) {
+        throw new TicketError('worktree_mismatch', 'The pool slot changed before removal.')
+      }
+      await this.destroyManagedWorktree(project.path, slot.id, slot.path, roots)
+      if (sameMetadata(this.readPoolSlot(slot.id), slot)) {
+        if (reserveAgain) this.writeWorktreeMetadata(this.poolReservation(slot.project, slot.id, reserveAgain))
+        else unlinkSync(this.worktreeMetadataPath(slot.id))
+      }
+    } catch (error) {
+      if (error instanceof TicketError) throw error
+      throw new GitCommandError('pool slot removal', errorMessage(error), 'cleanup_failed')
+    }
+  }
+
+  private async destroyManagedWorktree(checkout: string, id: string, recordedPath: string, roots: ManagedWorktreeRoot[]): Promise<void> {
+    const managedPath = (path: string) => this.managedWorktreePath(id, path, roots)
+    const path = managedPath(recordedPath)
+    const mismatch = () => new TicketError('worktree_mismatch', 'The worktree does not identify a safe managed directory.')
+    if (!path || await worktreeEntryAsync(path) && !await this.isSafeManagedDirectoryAsync(path, roots)) throw mismatch()
+    const registrations = (await this.registeredWorktrees(checkout)).filter(entry => managedPath(entry.path))
+    if (registrations.length > 1 || registrations.some(entry => managedPath(entry.path) !== path)) throw mismatch()
+    if (registrations.length && await worktreeEntryAsync(path)) {
+      if (!await this.isSafeManagedDirectoryAsync(path, roots)) throw mismatch()
+      await this.gitAsync(checkout, ['worktree', 'remove', '--force', registrations[0].path], { work: 'git' })
+    } else if (await worktreeEntryAsync(join(path, '.git'))) {
+      throw mismatch()
+    }
+    if (await worktreeEntryAsync(path)) {
+      if (!await this.isSafeManagedDirectoryAsync(path, roots)) throw mismatch()
+      await rm(path, { recursive: true, force: true })
+    }
+    await this.gitAsync(checkout, ['worktree', 'prune', '--expire', 'now'], { work: 'git' })
+  }
+
+  async removeWorktree(worktreeId: string, signal?: AbortSignal): Promise<WorktreeRemoveResult> {
     const id = validateWorktreeId(worktreeId)
+    const metadata = await this.readWorktreeMetadataAsync(id)
+    if (!metadata) return this.removeWorktreeAtId(id, null, signal)
+    this.assertWorktreeSupported(metadata.project, await discoverProjectsAsync(this.workspaceRoot))
+    if (metadata.pooled && metadata.occupied_by) throw new ProjectConfigError('pool_slot_occupied', '该工作区池槽位正在使用中。')
+    const releaseRouter = metadata.pooled ? await new RouterStateStore(this.workspaceRoot).tryRouterLock() : undefined
+    if (releaseRouter === null) throw new ProjectConfigError('router_locked', 'Router 正在处理工作区池，请稍后重试。')
+    try {
+      return await this.withWorktreeLock(metadata.project, signal, () => this.removeWorktreeAtId(id, metadata, signal))
+    } finally { await releaseRouter?.() }
+  }
+
+  private async removeWorktreeAtId(id: string, expected: WorktreeMetadata | PoolSlot | null, signal?: AbortSignal): Promise<WorktreeRemoveResult> {
     let canonicalRoot: string
     try {
-      canonicalRoot = realpathSync.native(this.stateRoot)
+      canonicalRoot = await nativeRealpathAsync(this.stateRoot)
     } catch {
       return { worktree_id: id, removed: false, error: 'Canonical state root could not be validated' }
     }
 
-    const managedPath = join(canonicalRoot, 'worktrees', id)
     const metadataPath = join(canonicalRoot, 'worktrees', WORKTREE_METADATA_DIR, `${id}.json`)
-    if (!isSafeStateRootDescendant(canonicalRoot, metadataPath, 'file')) {
+    if (!await safeMetadataFile(canonicalRoot, metadataPath)) {
       return { worktree_id: id, removed: false, error: 'Managed worktree metadata path is missing or unsafe' }
     }
-    const metadata = this.readWorktreeMetadata(id, metadataPath)
-    if (
-      metadata === null ||
-      !isAbsolute(metadata.path) ||
-      (!sameResolvedPath(metadata.path, managedPath) && !sameResolvedPath(metadata.path, this.worktreePath(id)))
-    ) {
+    const metadata = await this.readWorktreeMetadataAsync(id, canonicalRoot)
+    if (!sameMetadata(metadata, expected)) {
+      return { worktree_id: id, removed: false, error: 'Worktree metadata changed during removal validation' }
+    }
+    const projects = await discoverProjectsAsync(this.workspaceRoot)
+    if (metadata) this.assertWorktreeSupported(metadata.project, projects)
+    const slot = metadata?.pooled ? metadata : undefined
+    if (slot?.occupied_by) throw new ProjectConfigError('pool_slot_occupied', '该工作区池槽位正在使用中。')
+    if (slot) return TicketBoard.mutateAsync(this.workspaceRoot, async board => {
+      const current = this.readPoolSlot(id)
+      if (!current || current.project !== slot.project || current.path !== slot.path) {
+        throw new ProjectConfigError('worktree_mismatch', 'The pool slot changed before removal.')
+      }
+      if (current.occupied_by || board.list().some(ticket => ticket.meta?.worktree_id === id)) {
+        throw new ProjectConfigError('pool_slot_occupied', '该工作区池槽位正在使用中。')
+      }
+      signal?.throwIfAborted()
+      await this.destroyPoolSlot(current)
+      return { worktree_id: id, removed: true, project: current.project, path: current.path }
+    })
+    const roots = await this.managedWorktreeRootsAsync()
+    const managedPath = metadata === null ? null : this.managedWorktreePath(id, metadata.path, roots)
+    if (metadata === null || managedPath === null) {
       return { worktree_id: id, removed: false, error: 'Worktree metadata does not identify its exact managed path' }
     }
-    if (!isSafeStateRootDescendant(canonicalRoot, managedPath, 'directory')) {
+    if (!await this.isSafeManagedDirectoryAsync(managedPath, roots)) {
       return { worktree_id: id, removed: false, error: 'Managed worktree path is missing or unsafe' }
     }
-    const project = this.findProject(metadata.project)
+    const project = this.findProject(metadata.project, projects)
     if (!project) {
       return {
         worktree_id: id,
@@ -375,33 +766,24 @@ export class ProjectManager {
         error: `Worktree '${id}' metadata references missing project '${metadata.project}'`,
       }
     }
-    if (project.noWorktree) {
-      return {
-        worktree_id: id,
-        removed: false,
-        project: project.name,
-        path: managedPath,
-        error: `Worktree '${id}' metadata references project '${project.name}', which does not support worktrees`,
-      }
-    }
-
     if (
-      !isSafeStateRootDescendant(canonicalRoot, managedPath, 'directory') ||
-      !isSafeStateRootDescendant(canonicalRoot, metadataPath, 'file')
+      !await this.isSafeManagedDirectoryAsync(managedPath, roots) ||
+      !await safeMetadataFile(canonicalRoot, metadataPath)
     ) {
       return { worktree_id: id, removed: false, project: project.name, error: 'Managed worktree paths changed or became unsafe' }
     }
-    const currentMetadata = this.readWorktreeMetadata(id, metadataPath)
-    if (
-      currentMetadata === null ||
-      currentMetadata.project !== metadata.project ||
-      currentMetadata.path !== metadata.path
-    ) {
+    if (!sameMetadata(await this.readWorktreeMetadataAsync(id, canonicalRoot), metadata)) {
       return { worktree_id: id, removed: false, project: project.name, error: 'Worktree metadata changed during removal validation' }
     }
 
     try {
-      await this.gitAsync(project.path, ['worktree', 'remove', managedPath])
+      if (!(await worktreeEntryAsync(join(managedPath, '.git')))?.isFile()) throw new Error(`Worktree '${id}' has no linked Git checkout`)
+      const status = await this.gitAsync(managedPath, ['status', '--porcelain', '-uall', '--ignore-submodules=none'], { signal, work: 'git' })
+      if (status.trim()) throw new Error(`Worktree '${id}' contains modified or untracked files; use --force to delete it`)
+      if (!sameMetadata(await this.readWorktreeMetadataAsync(id, canonicalRoot), metadata) ||
+          !await this.isSafeManagedDirectoryAsync(managedPath, roots)) throw new Error('Worktree changed during removal validation')
+      signal?.throwIfAborted()
+      await this.gitAsync(project.path, ['worktree', 'remove', '--force', managedPath], { work: 'git' })
     } catch (e) {
       return {
         worktree_id: id,
@@ -413,7 +795,7 @@ export class ProjectManager {
     }
 
     try {
-      lstatSync(managedPath)
+      await lstat(managedPath)
       return {
         worktree_id: id,
         removed: false,
@@ -433,7 +815,7 @@ export class ProjectManager {
       }
     }
 
-    if (!isSafeStateRootDescendant(canonicalRoot, metadataPath, 'file')) {
+    if (!await safeMetadataFile(canonicalRoot, metadataPath)) {
       return {
         worktree_id: id,
         removed: true,
@@ -442,12 +824,7 @@ export class ProjectManager {
         error: 'Worktree removed; metadata was retained because its path became unsafe',
       }
     }
-    const finalMetadata = this.readWorktreeMetadata(id, metadataPath)
-    if (
-      finalMetadata === null ||
-      finalMetadata.project !== metadata.project ||
-      finalMetadata.path !== metadata.path
-    ) {
+    if (!sameMetadata(await this.readWorktreeMetadataAsync(id, canonicalRoot), metadata)) {
       return {
         worktree_id: id,
         removed: true,
@@ -457,7 +834,7 @@ export class ProjectManager {
       }
     }
     try {
-      unlinkSync(metadataPath)
+      await unlink(metadataPath)
     } catch {
       return {
         worktree_id: id,
@@ -475,7 +852,88 @@ export class ProjectManager {
     }
   }
 
-  async mergeWorktree(projectName: string, worktreeId: string): Promise<WorktreeMergeResult> {
+  /** A sweep rechecks the kind of candidate before removing it. The Router proves ownership of leftovers. */
+  async removeTicketWorktree(projectName: string, worktreeId: string, expectedBranch?: string, head?: string,
+    recovery?: { kind: 'registered' | 'leftover'; path: string }, generatedOnly?: (path: string) => Promise<boolean>): Promise<string> {
+    const id = validateWorktreeId(worktreeId)
+    const project = this.getProject(projectName, await discoverProjectsAsync(this.workspaceRoot))
+    const root = await nativeRealpathAsync(this.stateRoot)
+    const roots = await this.managedWorktreeRootsAsync()
+    const managedPath = (path: string) => this.managedWorktreePath(id, path, roots)
+    const registrations = (await this.registeredWorktrees(project.path)).filter(worktree => managedPath(worktree.path))
+    const [registered] = registrations
+    const metadataPath = join(root, 'worktrees', WORKTREE_METADATA_DIR, `${id}.json`)
+    const hasMetadata = await worktreeEntryAsync(metadataPath) !== undefined
+    const metadata = hasMetadata && await safeMetadataFile(root, metadataPath) && await this.readWorktreeMetadataAsync(id, root)
+    const recordedPaths = [registered?.path, metadata ? metadata.path : undefined, recovery?.path]
+      .filter((value): value is string => value !== undefined)
+    const path = recordedPaths.length ? managedPath(recordedPaths[0]) : null
+    const hasPath = !!path && await worktreeEntryAsync(path) !== undefined
+    const pathsAgree = recordedPaths.every(value => {
+      const resolved = managedPath(value)
+      return path && resolved && sameResolvedPath(resolved, path)
+    })
+    if (project.noWorktree || registrations.length > 1 || hasMetadata && (!metadata || metadata.project !== project.name) ||
+        !pathsAgree || hasPath && !await this.isSafeManagedDirectoryAsync(path, roots) ||
+        !path && (await Promise.all(this.managedPathsAtId(id, roots).map(worktreeEntryAsync))).some(Boolean)) {
+      throw new TicketError('worktree_mismatch', 'The ticket does not identify a safe managed worktree.')
+    }
+    // Pruning an earlier candidate can already have cleared this candidate's missing directory from Git.
+    if (recovery?.kind === 'leftover' && registered || recovery?.kind === 'registered' && !registered && hasPath) {
+      throw new TicketError('worktree_mismatch', 'The Git registration changed before cleanup.')
+    }
+    const branch = expectedBranch ?? registered?.branch ?? `${MANAGED_WORKTREE_BRANCH_PREFIX}${id}`
+    if (!branch.startsWith(MANAGED_WORKTREE_BRANCH_PREFIX)) throw new TicketError('worktree_mismatch', 'Expected a managed worktree branch.')
+    if (registered) {
+      if (registered.branch !== branch) throw new TicketError('worktree_mismatch', 'The managed worktree branch changed before cleanup.')
+      // Git allows force for initialized submodules, generated bootstrap files and missing directories.
+      // For ordinary worktrees let Git enforce cleanliness again when removal starts.
+      let force = !hasPath
+      if (hasPath) {
+        const dir = (await this.gitAsync(path, ['rev-parse', '--absolute-git-dir'])).trim()
+        force = !!await worktreeEntryAsync(join(dir, 'modules'))
+        if ((await this.gitAsync(path, ['--no-optional-locks', 'status', '--porcelain', '-uall', '--ignore-submodules=none'], { work: 'git' })).trim()) {
+          if (head || !generatedOnly || !await generatedOnly(path)) {
+            throw new TicketError('dirty_worktree', 'Uncommitted work remains in the managed worktree.')
+          }
+          force = true
+        }
+        if (head && (await this.gitAsync(path, ['rev-parse', 'HEAD'])).trim() !== head) {
+          throw new TicketError('candidate_changed', 'The worktree changed before cleanup.')
+        }
+      }
+      try { await this.gitAsync(project.path, ['worktree', 'remove', ...(force ? ['--force'] : []), registered.path], { work: 'git' }) }
+      catch (error) { throw new GitCommandError('worktree removal', errorMessage(error), 'cleanup_failed') }
+    } else if (hasPath && (recovery?.kind !== 'leftover' && !metadata || await worktreeEntryAsync(join(path, '.git')))) {
+      throw new TicketError('worktree_mismatch', 'The managed directory has no matching Git worktree registration.')
+    }
+    if (hasPath && await worktreeEntryAsync(path)) {
+      if (!await this.isSafeManagedDirectoryAsync(path, roots)) throw new TicketError('worktree_mismatch', 'The managed directory changed during cleanup.')
+      await rm(path, { recursive: true, force: true })
+    }
+    await this.gitAsync(project.path, ['worktree', 'prune', '--expire', 'now'], { work: 'git' })
+    if (hasMetadata && await safeMetadataFile(root, metadataPath)) {
+      const current = await this.readWorktreeMetadataAsync(id, root)
+      if (metadata && current?.project === metadata.project && current.path === metadata.path) await unlink(metadataPath)
+    }
+    return branch
+  }
+
+  /** Git registrations, including missing on-disk directories. */
+  async registeredWorktrees(checkout: string, signal?: AbortSignal): Promise<{ path: string; branch?: string }[]> {
+    return (await this.gitAsync(checkout, ['worktree', 'list', '--porcelain', '-z'], { signal })).split('\0\0').filter(Boolean).map(record => {
+      const [path, ...fields] = record.split('\0')
+      return { path: path.slice('worktree '.length), branch: fields.find(field => field.startsWith('branch refs/heads/'))?.slice('branch refs/heads/'.length) }
+    })
+  }
+
+  async mergeWorktree(projectName: string, worktreeId: string, signal?: AbortSignal): Promise<WorktreeMergeResult> {
+    const projects = await discoverProjectsAsync(this.workspaceRoot)
+    this.assertWorktreeSupported(projectName, projects)
+    return this.withWorktreeLock(projectName.trim(), signal, () => this.mergeWorktreeLocked(projectName, worktreeId, signal))
+  }
+
+  private async mergeWorktreeLocked(projectName: string, worktreeId: string, signal?: AbortSignal): Promise<WorktreeMergeResult> {
     const requestedProject = projectName.trim()
     let id: string
     try {
@@ -491,7 +949,10 @@ export class ProjectManager {
       }
     }
 
-    const metadata = this.readWorktreeMetadata(id)
+    const metadata = await this.readWorktreeMetadataAsync(id)
+    if (metadata?.pooled && metadata.project === requestedProject) {
+      throw new ProjectConfigError('pool_slot_managed', '该工作区池槽位由 Router 管理。')
+    }
     const requestedBase = (extra: Partial<WorktreeMergeResult> = {}): WorktreeMergeResult => ({
       project: requestedProject,
       worktree_id: id,
@@ -502,7 +963,7 @@ export class ProjectManager {
 
     let project: ProjectEntry
     try {
-      project = this.getProject(projectName)
+      project = this.getProject(projectName, await discoverProjectsAsync(this.workspaceRoot))
     } catch (error) {
       if (metadata && metadata.project === requestedProject) {
         return requestedBase({
@@ -531,7 +992,7 @@ export class ProjectManager {
         error: `Project '${project.name}' does not support worktrees`,
       })
     }
-    if (!existsSync(project.path)) {
+    if (!await pathExists(project.path)) {
       return base({
         reason: 'project_path_missing',
         error: `Project path does not exist: ${project.path}`,
@@ -556,14 +1017,14 @@ export class ProjectManager {
         error: `Worktree '${id}' belongs to project '${metadata.project}', not '${project.name}'`,
       })
     }
-    if (!existsSync(metadata.path)) {
+    if (!await this.existingMetadataDirectoryAsync(metadata)) {
       return worktreeBase({
         reason: 'worktree_path_missing',
         error: `Managed worktree path does not exist: ${metadata.path}`,
       })
     }
 
-    const branch = this.attachedBranch(metadata.path)
+    const branch = await this.attachedBranch(metadata.path)
     if (!branch) {
       return worktreeBase({
         reason: 'detached_head',
@@ -571,7 +1032,8 @@ export class ProjectManager {
       })
     }
 
-    const dirty = this.dirtyDetails(metadata.path)
+    const worktreeHead = await this.revParse(metadata.path, 'HEAD')
+    const dirty = await this.dirtyDetails(metadata.path)
     if (dirty.dirty) {
       return worktreeBase({
         branch,
@@ -581,12 +1043,12 @@ export class ProjectManager {
       })
     }
 
-    const targetBranch = this.resolveTargetBranch(project)
+    const targetBranch = await this.resolveTargetBranch(project)
     if (!targetBranch) {
       return worktreeBase({
         branch,
         reason: 'target_branch_missing',
-        error: 'No local target branch found. Expected fmproj git.default_branch, main, or master.',
+        error: 'No local target branch found. Expected .wyproj (or legacy .fmproj) git.default_branch, main, or master.',
       })
     }
 
@@ -595,7 +1057,9 @@ export class ProjectManager {
       target_branch: targetBranch,
       ...extra,
     })
-    const baseDirty = this.dirtyDetails(project.path)
+    const priorBaseBranch = await this.attachedBranch(project.path) ?? undefined
+    const priorBaseHead = await this.revParse(project.path, 'HEAD') ?? undefined
+    const baseDirty = await this.dirtyDetails(project.path)
     if (baseDirty.dirty) {
       return targetBase({
         dirty: baseDirty,
@@ -604,7 +1068,7 @@ export class ProjectManager {
       })
     }
 
-    const remoteCheck = this.checkRemoteTarget(project.path, targetBranch)
+    const remoteCheck = await this.checkRemoteTarget(project.path, targetBranch)
     if (remoteCheck.status === 'failed') {
       const reason = remoteCheck.reason === 'remote_ahead'
         ? 'target_branch_remote_ahead'
@@ -618,9 +1082,9 @@ export class ProjectManager {
       })
     }
 
-    const beforeSha = this.revParse(project.path, `refs/heads/${targetBranch}`) ?? undefined
-    const worktreeSha = this.revParse(metadata.path, 'HEAD') ?? undefined
-    const commitCount = this.revListCount(project.path, `${targetBranch}..${branch}`)
+    const beforeSha = await this.revParse(project.path, `refs/heads/${targetBranch}`) ?? undefined
+    const worktreeSha = worktreeHead ?? undefined
+    const commitCount = await this.revListCount(project.path, `${targetBranch}..${branch}`)
     if (commitCount === null) {
       return targetBase({
         before_sha: beforeSha,
@@ -630,7 +1094,7 @@ export class ProjectManager {
         error: `Could not count commits on '${branch}' that are not on '${targetBranch}'`,
       })
     }
-    const commits = this.commitList(project.path, `${targetBranch}..${branch}`)
+    const commits = await this.commitList(project.path, `${targetBranch}..${branch}`)
     if (commitCount === 0) {
       return targetBase({
         before_sha: beforeSha,
@@ -643,11 +1107,18 @@ export class ProjectManager {
       })
     }
 
+    if (!await this.worktreeBindingMatches(metadata, branch, worktreeHead)) {
+      return targetBase({ reason: 'worktree_changed', error: `Worktree '${id}' changed during validation` })
+    }
+    if ((await this.revParse(project.path, `refs/heads/${targetBranch}`) ?? undefined) !== beforeSha) {
+      return targetBase({ reason: 'target_branch_stale', error: `Target branch '${targetBranch}' changed during validation` })
+    }
+    signal?.throwIfAborted()
     try {
-      this.git(metadata.path, ['rebase', targetBranch])
+      await this.gitAsync(metadata.path, ['rebase', targetBranch], { work: 'git' })
     } catch (error) {
       try {
-        this.git(metadata.path, ['rebase', '--abort'])
+        await this.gitAsync(metadata.path, ['rebase', '--abort'], { work: 'git' })
       } catch {
         // Best effort cleanup; the failure result still preserves the original rebase error.
       }
@@ -662,8 +1133,8 @@ export class ProjectManager {
       })
     }
 
-    const rebasedSha = this.revParse(metadata.path, 'HEAD') ?? undefined
-    if (!this.isAncestor(project.path, targetBranch, rebasedSha ?? branch)) {
+    const rebasedSha = await this.revParse(metadata.path, 'HEAD') ?? undefined
+    if (!await this.isAncestor(project.path, targetBranch, rebasedSha ?? branch)) {
       return targetBase({
         before_sha: beforeSha,
         worktree_sha: rebasedSha,
@@ -675,16 +1146,21 @@ export class ProjectManager {
       })
     }
 
-    const priorBaseBranch = this.attachedBranch(project.path) ?? undefined
-    const priorBaseHead = this.revParse(project.path, 'HEAD') ?? undefined
+    if ((await this.revParse(project.path, `refs/heads/${targetBranch}`) ?? undefined) !== beforeSha) {
+      return targetBase({ reason: 'target_branch_stale', error: `Target branch '${targetBranch}' changed during rebase` })
+    }
+    if ((await this.attachedBranch(project.path) ?? undefined) !== priorBaseBranch ||
+        (await this.revParse(project.path, 'HEAD') ?? undefined) !== priorBaseHead || !await this.isClean(project.path)) {
+      return targetBase({ reason: 'base_dirty', error: `Base checkout for '${project.name}' changed during rebase` })
+    }
     let checkedOutTarget = false
     try {
-      this.git(project.path, ['checkout', targetBranch])
+      await this.gitAsync(project.path, ['checkout', targetBranch], { work: 'git' })
       checkedOutTarget = true
-      this.git(project.path, ['merge', '--ff-only', rebasedSha ?? branch])
+      await this.gitAsync(project.path, ['merge', '--ff-only', rebasedSha ?? branch], { work: 'git' })
     } catch (error) {
       const restore = checkedOutTarget
-        ? this.restoreBaseCheckout(project.path, targetBranch, priorBaseBranch, priorBaseHead)
+        ? await this.restoreBaseCheckout(project.path, targetBranch, priorBaseBranch, priorBaseHead)
         : undefined
       return targetBase({
         before_sha: beforeSha,
@@ -700,8 +1176,8 @@ export class ProjectManager {
       })
     }
 
-    const afterSha = this.revParse(project.path, `refs/heads/${targetBranch}`) ?? undefined
-    const removeResult = await this.removeWorktree(id)
+    const afterSha = await this.revParse(project.path, `refs/heads/${targetBranch}`) ?? undefined
+    const removeResult = await this.removeWorktreeAtId(id, metadata)
     if (!removeResult.removed) {
       return targetBase({
         before_sha: beforeSha,
@@ -724,7 +1200,7 @@ export class ProjectManager {
     let branchDeleteError: string | undefined
     if (branch !== targetBranch) {
       try {
-        this.git(project.path, ['branch', '-d', branch])
+        await this.gitAsync(project.path, ['branch', '-d', branch])
       } catch (error) {
         branchDeleted = false
         branchDeleteError = errorMessage(error)
@@ -769,7 +1245,13 @@ export class ProjectManager {
    * before returning, together with the conflicting paths and the target-branch
    * commits that touched them.
    */
-  rebaseWorktree(projectName: string, worktreeId: string): WorktreeRebaseResult {
+  async rebaseWorktree(projectName: string, worktreeId: string, signal?: AbortSignal): Promise<WorktreeRebaseResult> {
+    const projects = await discoverProjectsAsync(this.workspaceRoot)
+    this.assertWorktreeSupported(projectName, projects)
+    return this.withWorktreeLock(projectName.trim(), signal, () => this.rebaseWorktreeLocked(projectName, worktreeId, signal))
+  }
+
+  private async rebaseWorktreeLocked(projectName: string, worktreeId: string, signal?: AbortSignal): Promise<WorktreeRebaseResult> {
     const requestedProject = projectName.trim()
     let id: string
     try {
@@ -784,7 +1266,10 @@ export class ProjectManager {
       }
     }
 
-    const metadata = this.readWorktreeMetadata(id)
+    const metadata = await this.readWorktreeMetadataAsync(id)
+    if (metadata?.pooled && metadata.project === requestedProject) {
+      throw new ProjectConfigError('pool_slot_managed', '该工作区池槽位由 Router 管理。')
+    }
     const requestedBase = (extra: Partial<WorktreeRebaseResult> = {}): WorktreeRebaseResult => ({
       project: requestedProject,
       worktree_id: id,
@@ -794,7 +1279,7 @@ export class ProjectManager {
 
     let project: ProjectEntry
     try {
-      project = this.getProject(projectName)
+      project = this.getProject(projectName, await discoverProjectsAsync(this.workspaceRoot))
     } catch (error) {
       if (metadata && metadata.project === requestedProject) {
         return requestedBase({
@@ -820,7 +1305,7 @@ export class ProjectManager {
         error: `Project '${project.name}' does not support worktrees`,
       })
     }
-    if (!existsSync(project.path)) {
+    if (!await pathExists(project.path)) {
       return base({
         reason: 'project_path_missing',
         error: `Project path does not exist: ${project.path}`,
@@ -838,14 +1323,14 @@ export class ProjectManager {
         error: `Worktree '${id}' belongs to project '${metadata.project}', not '${project.name}'`,
       })
     }
-    if (!existsSync(metadata.path)) {
+    if (!await this.existingMetadataDirectoryAsync(metadata)) {
       return base({
         reason: 'worktree_path_missing',
         error: `Managed worktree path does not exist: ${metadata.path}`,
       })
     }
 
-    const branch = this.attachedBranch(metadata.path)
+    const branch = await this.attachedBranch(metadata.path)
     if (!branch) {
       return base({
         reason: 'detached_head',
@@ -853,7 +1338,8 @@ export class ProjectManager {
       })
     }
 
-    const dirty = this.dirtyDetails(metadata.path)
+    const worktreeHead = await this.revParse(metadata.path, 'HEAD')
+    const dirty = await this.dirtyDetails(metadata.path)
     if (dirty.dirty) {
       return base({
         reason: 'worktree_dirty',
@@ -861,11 +1347,11 @@ export class ProjectManager {
       })
     }
 
-    const targetBranch = this.resolveTargetBranch(project)
+    const targetBranch = await this.resolveTargetBranch(project)
     if (!targetBranch) {
       return base({
         reason: 'target_branch_missing',
-        error: 'No local target branch found. Expected fmproj git.default_branch, main, or master.',
+        error: 'No local target branch found. Expected .wyproj (or legacy .fmproj) git.default_branch, main, or master.',
       })
     }
 
@@ -874,9 +1360,9 @@ export class ProjectManager {
       ...extra,
     })
 
-    const beforeSha = this.revParse(metadata.path, 'HEAD') ?? undefined
-    const targetSha = this.revParse(project.path, `refs/heads/${targetBranch}`) ?? undefined
-    if (targetSha !== undefined && beforeSha !== undefined && this.isAncestor(metadata.path, targetSha, beforeSha)) {
+    const beforeSha = worktreeHead ?? undefined
+    const targetSha = await this.revParse(project.path, `refs/heads/${targetBranch}`) ?? undefined
+    if (targetSha !== undefined && beforeSha !== undefined && await this.isAncestor(metadata.path, targetSha, beforeSha)) {
       return targetBase({
         rebased: true,
         before_sha: beforeSha,
@@ -884,12 +1370,19 @@ export class ProjectManager {
       })
     }
 
+    if (!await this.worktreeBindingMatches(metadata, branch, worktreeHead)) {
+      return targetBase({ reason: 'worktree_changed', error: `Worktree '${id}' changed during validation` })
+    }
+    if ((await this.revParse(project.path, `refs/heads/${targetBranch}`) ?? undefined) !== targetSha) {
+      return targetBase({ reason: 'target_branch_stale', error: `Target branch '${targetBranch}' changed during validation` })
+    }
+    signal?.throwIfAborted()
     try {
-      this.git(metadata.path, ['rebase', targetBranch])
+      await this.gitAsync(metadata.path, ['rebase', targetBranch], { work: 'git' })
     } catch (error) {
-      const conflicts = this.unmergedPaths(metadata.path)
+      const conflicts = await this.unmergedPaths(metadata.path)
       try {
-        this.git(metadata.path, ['rebase', '--abort'])
+        await this.gitAsync(metadata.path, ['rebase', '--abort'], { work: 'git' })
       } catch {
         // Best effort cleanup; the failure result still reports the conflict.
       }
@@ -897,12 +1390,12 @@ export class ProjectManager {
         before_sha: beforeSha,
         reason: 'rebase_conflict',
         conflicts,
-        target_commits: this.conflictTargetCommits(project.path, beforeSha, targetBranch, conflicts),
+        target_commits: await this.conflictTargetCommits(project.path, beforeSha, targetBranch, conflicts),
         error: errorMessage(error),
       })
     }
 
-    const headSha = this.revParse(metadata.path, 'HEAD') ?? undefined
+    const headSha = await this.revParse(metadata.path, 'HEAD') ?? undefined
     return targetBase({
       rebased: true,
       ...(beforeSha === undefined ? {} : { before_sha: beforeSha }),
@@ -915,21 +1408,21 @@ export class ProjectManager {
    * target branch head is already an ancestor of the worktree head. Resolves to
    * false on any missing input and never touches the base checkout or target.
    */
-  worktreeContainsTarget(projectName: string, worktreeId: string): boolean {
+  async worktreeContainsTarget(projectName: string, worktreeId: string): Promise<boolean> {
     let id: string
     try {
       id = validateWorktreeId(worktreeId)
     } catch {
       return false
     }
-    const project = this.findProject(projectName)
+    const project = this.findProject(projectName, await discoverProjectsAsync(this.workspaceRoot))
     if (!project || project.noWorktree) return false
-    const metadata = this.readWorktreeMetadata(id)
-    if (!metadata || metadata.project !== project.name || !existsSync(metadata.path)) return false
-    const targetBranch = this.resolveTargetBranch(project)
+    const metadata = await this.readWorktreeMetadataAsync(id)
+    if (!metadata || metadata.project !== project.name || !await this.existingMetadataDirectoryAsync(metadata)) return false
+    const targetBranch = await this.resolveTargetBranch(project)
     if (!targetBranch) return false
-    const targetSha = this.revParse(project.path, `refs/heads/${targetBranch}`)
-    const head = this.revParse(metadata.path, 'HEAD')
+    const targetSha = await this.revParse(project.path, `refs/heads/${targetBranch}`)
+    const head = await this.revParse(metadata.path, 'HEAD')
     if (!targetSha || !head) return false
     return this.isAncestor(metadata.path, targetSha, head)
   }
@@ -939,29 +1432,35 @@ export class ProjectManager {
    * is fully merged into the target branch (worktree HEAD is an ancestor of
    * the target branch head). Fails closed on invalid or missing inputs.
    */
-  worktreeIsMergedIntoTarget(projectName: string, worktreeId: string): boolean {
+  async worktreeIsMergedIntoTarget(projectName: string, worktreeId: string): Promise<boolean> {
     let id: string
     try {
       id = validateWorktreeId(worktreeId)
     } catch {
       return false
     }
-    const project = this.findProject(projectName)
+    const project = this.findProject(projectName, await discoverProjectsAsync(this.workspaceRoot))
     if (!project || project.noWorktree) return false
-    const metadata = this.readWorktreeMetadata(id)
-    if (!metadata || metadata.project !== project.name || !existsSync(metadata.path)) return false
-    const targetBranch = this.resolveTargetBranch(project)
+    const metadata = await this.readWorktreeMetadataAsync(id)
+    if (!metadata || metadata.project !== project.name || !await this.existingMetadataDirectoryAsync(metadata)) return false
+    const targetBranch = await this.resolveTargetBranch(project)
     if (!targetBranch) return false
-    const targetSha = this.revParse(project.path, `refs/heads/${targetBranch}`)
-    const worktreeHead = this.revParse(metadata.path, 'HEAD')
+    const targetSha = await this.revParse(project.path, `refs/heads/${targetBranch}`)
+    const worktreeHead = await this.revParse(metadata.path, 'HEAD')
     if (!targetSha || !worktreeHead) return false
     return this.isAncestor(metadata.path, worktreeHead, targetSha)
   }
 
+  private async worktreeBindingMatches(metadata: WorktreeMetadata | PoolSlot, branch: string, head: string | null): Promise<boolean> {
+    return sameMetadata(await this.readWorktreeMetadataAsync(metadata.id), metadata) &&
+      await this.existingMetadataDirectoryAsync(metadata) && await this.attachedBranch(metadata.path) === branch &&
+      await this.revParse(metadata.path, 'HEAD') === head && await this.isClean(metadata.path)
+  }
+
   /** Unmerged paths recorded by an in-progress rebase, or an empty list. */
-  private unmergedPaths(path: string): string[] {
+  private async unmergedPaths(path: string): Promise<string[]> {
     try {
-      return this.git(path, ['diff', '--name-only', '--diff-filter=U'])
+      return (await this.gitAsync(path, ['diff', '--name-only', '--diff-filter=U']))
         .split(/\r?\n/u)
         .map((line) => line.trim())
         .filter(Boolean)
@@ -975,24 +1474,24 @@ export class ProjectManager {
    * with the paths each of them changed. Capped so the result stays bounded; a
    * git failure yields an empty list rather than failing the rebase result.
    */
-  private conflictTargetCommits(
+  private async conflictTargetCommits(
     repoPath: string,
     worktreeHead: string | undefined,
     targetBranch: string,
     paths: string[],
-  ): WorktreeRebaseCommit[] {
+  ): Promise<WorktreeRebaseCommit[]> {
     if (paths.length === 0) return []
     const anchor = worktreeHead ?? targetBranch
     let mergeBase: string
     try {
-      mergeBase = this.git(repoPath, ['merge-base', anchor, targetBranch]).trim()
+      mergeBase = (await this.gitAsync(repoPath, ['merge-base', anchor, targetBranch])).trim()
     } catch {
       return []
     }
     if (!mergeBase) return []
     let commits: Array<{ sha: string; subject: string }>
     try {
-      commits = this.git(repoPath, ['log', '--format=%H%x09%s', `${mergeBase}..${targetBranch}`, '--', ...paths])
+      commits = (await this.gitAsync(repoPath, ['log', '--format=%H%x09%s', `${mergeBase}..${targetBranch}`, '--', ...paths], { work: 'git' }))
         .split(/\r?\n/u)
         .filter(Boolean)
         .map((line) => {
@@ -1007,7 +1506,7 @@ export class ProjectManager {
       if (result.length >= REBASE_CONFLICT_COMMIT_LIMIT) break
       let files: string[] = []
       try {
-        files = this.git(repoPath, ['diff-tree', '--no-commit-id', '--name-only', '-r', commit.sha, '--', ...paths])
+        files = (await this.gitAsync(repoPath, ['diff-tree', '--no-commit-id', '--name-only', '-r', commit.sha, '--', ...paths], { work: 'git' }))
           .split(/\r?\n/u)
           .map((line) => line.trim())
           .filter(Boolean)
@@ -1020,6 +1519,7 @@ export class ProjectManager {
   }
 
   async pushProject(options: { project?: string; worktreeId?: string }): Promise<ProjectGitPushResult> {
+    const projects = await discoverProjectsAsync(this.workspaceRoot)
     const requestedProject = options.project?.trim() ?? ''
     const rawWorktreeId = options.worktreeId?.trim() ?? ''
 
@@ -1045,7 +1545,7 @@ export class ProjectManager {
         })
       }
 
-      const metadata = this.readWorktreeMetadata(id)
+      const metadata = await this.readWorktreeMetadataAsync(id)
       if (!metadata) {
         return this.gitPushFailure({
           project: requestedProject || undefined,
@@ -1064,7 +1564,7 @@ export class ProjectManager {
         })
       }
 
-      const project = this.findProject(metadata.project)
+      const project = this.findProject(metadata.project, projects)
       if (!project) {
         return this.gitPushFailure({
           project: metadata.project,
@@ -1074,7 +1574,7 @@ export class ProjectManager {
           error: `Worktree '${id}' metadata references missing project '${metadata.project}'`,
         })
       }
-      if (!existsSync(metadata.path)) {
+      if (!await this.existingMetadataDirectoryAsync(metadata)) {
         return this.gitPushFailure({
           project: project.name,
           worktree_id: id,
@@ -1089,7 +1589,7 @@ export class ProjectManager {
 
     let project: ProjectEntry
     try {
-      project = this.getProject(requestedProject)
+      project = this.getProject(requestedProject, projects)
     } catch (error) {
       return this.gitPushFailure({
         project: requestedProject,
@@ -1097,7 +1597,7 @@ export class ProjectManager {
         error: errorMessage(error),
       })
     }
-    if (!existsSync(project.path)) {
+    if (!await pathExists(project.path)) {
       return this.gitPushFailure({
         project: project.name,
         path: project.path,
@@ -1110,10 +1610,11 @@ export class ProjectManager {
   }
 
   async pullProject(projectName: string): Promise<ProjectGitPullResult> {
+    const projects = await discoverProjectsAsync(this.workspaceRoot)
     const requestedProject = projectName.trim()
     let project: ProjectEntry
     try {
-      project = this.getProject(requestedProject)
+      project = this.getProject(requestedProject, projects)
     } catch (error) {
       return this.gitPullFailure({
         project: requestedProject,
@@ -1127,7 +1628,7 @@ export class ProjectManager {
       path: project.path,
     }
 
-    if (!existsSync(project.path)) {
+    if (!await pathExists(project.path)) {
       return this.gitPullFailure({
         ...base,
         reason: 'project_path_missing',
@@ -1150,7 +1651,7 @@ export class ProjectManager {
       return this.gitPullFailure({
         ...base,
         branch: result.branch,
-        dirty: this.dirtyDetails(project.path),
+        dirty: await this.dirtyDetails(project.path),
         reason: result.reason,
         error: result.error,
       })
@@ -1185,22 +1686,21 @@ export class ProjectManager {
    * resolves through `resolveWorktreePath`; a project target resolves to its
    * base checkout.
    */
-  resolveCheckoutCwd(target: { project: string; worktree_id?: string }): string {
+  async resolveCheckoutCwd(target: { project: string; worktree_id?: string }): Promise<string> {
     const project = target.project?.trim() ?? ''
     if (!project) throw new Error('project is required')
-    const entry = this.getProject(project)
+    const entry = this.getProject(project, await discoverProjectsAsync(this.workspaceRoot))
     const worktreeId = target.worktree_id?.trim() ?? ''
     if (worktreeId) {
-      if (entry.noWorktree) throw new Error(this.worktreeUnsupportedProjectMessage(entry))
       return this.resolveWorktreePath(worktreeId, project)
     }
-    if (!existsSync(entry.path)) throw new Error(`Project path does not exist: ${entry.path}`)
-    return this.resolveBasePath(project)
+    if (!await pathExists(entry.path)) throw new Error(`Project path does not exist: ${entry.path}`)
+    return entry.path
   }
 
   /** Working-tree status of a project or worktree checkout. */
   async diff(target: { project: string; worktree_id?: string }, options: GitDiffOptions = {}): Promise<string> {
-    return new GitRepository(this.resolveCheckoutCwd(target)).diff(options)
+    return new GitRepository(await this.resolveCheckoutCwd(target)).diff(options)
   }
 
   /** Commit exactly the named files in a project or worktree checkout. */
@@ -1210,26 +1710,34 @@ export class ProjectManager {
   ): Promise<GitCommitFilesResult> {
     const project = target.project?.trim() ?? ''
     if (project && !target.worktree_id?.trim()) {
-      const entry = this.getProject(project)
+      const entry = this.getProject(project, await discoverProjectsAsync(this.workspaceRoot))
       if (entry.noWorktree !== true) {
         throw new Error(`commit must target a managed worktree for project '${entry.name}'`)
       }
     }
-    return new GitRepository(this.resolveCheckoutCwd(target)).commitFiles(input)
+    return new GitRepository(await this.resolveCheckoutCwd(target)).commitFiles(input)
   }
 
-  resolveWorktreePath(worktreeId: string, projectName: string): string {
+  async resolveWorktreePath(worktreeId: string, projectName: string, binding?: { ticket: string; checkoutRoot: string }): Promise<string> {
     const id = validateWorktreeId(worktreeId)
+    const projects = await discoverProjectsAsync(this.workspaceRoot)
     const requestedProject = projectName.trim()
     if (!requestedProject) throw new Error('project is required')
 
-    const project = this.getProject(requestedProject)
-    if (project.noWorktree) throw new Error(this.worktreeUnsupportedProjectMessage(project))
-    if (!existsSync(project.path)) throw new Error(`Project path does not exist: ${project.path}`)
+    const project = this.getProject(requestedProject, projects)
+    this.assertWorktreeSupported(project.name, projects)
+    if (!await pathExists(project.path)) throw new Error(`Project path does not exist: ${project.path}`)
 
-    const metadata = this.readWorktreeMetadata(id)
+    const metadata = await this.readWorktreeMetadataAsync(id)
     if (!metadata) throw new Error(`Worktree '${id}' was not found`)
-    if (!existsSync(metadata.path)) throw new Error(`Managed worktree path does not exist: ${metadata.path}`)
+    if (binding && metadata.pooled && metadata.occupied_by?.ticket !== binding.ticket) throw new Error('Worktree belongs to another ticket.')
+    if (!await pathExists(metadata.path)) throw new Error(`Managed worktree path does not exist: ${metadata.path}`)
+    const currentRoots = await this.managedWorktreeRootsAsync()
+    const roots = metadata.pooled ? this.poolSlotRoots(metadata, currentRoots) : currentRoots
+    const managedPath = this.managedWorktreePath(id, metadata.path, roots)
+    if (managedPath === null || !await this.isSafeManagedDirectoryAsync(managedPath, roots)) {
+      throw new Error(`Worktree '${id}' has an unsafe managed path`)
+    }
     if (metadata.project !== project.name) {
       throw new Error(`Worktree '${id}' belongs to project '${metadata.project}', not '${project.name}'`)
     }
@@ -1239,19 +1747,19 @@ export class ProjectManager {
     // directory mirrored beneath that same worktree root. Realpath both sides
     // so a tracked or locally substituted symlink component cannot redirect
     // task execution outside the managed worktree root.
-    const mainTop = normalizePath(this.git(project.path, ['rev-parse', '--show-toplevel']).trim())
-    const projectRoot = normalizePath(project.path)
+    const mainTop = await normalizePathAsync(binding?.checkoutRoot ?? (await this.gitAsync(project.path, ['rev-parse', '--show-toplevel'])).trim())
+    const projectRoot = await normalizePathAsync(project.path)
     const component = relative(mainTop, projectRoot)
     if (isAbsolute(component) || component.split(/[/\\]/u).includes('..')) {
       throw new Error(`Project '${project.name}' path '${project.path}' is not inside git top-level '${mainTop}'`)
     }
 
-    const worktreeRoot = normalizePath(metadata.path)
+    const worktreeRoot = await normalizePathAsync(metadata.path)
     const componentPath = component === '.' ? metadata.path : join(metadata.path, component)
-    if (!existsSync(componentPath)) {
+    if (!await pathExists(componentPath)) {
       throw new Error(`Managed worktree component path does not exist: ${componentPath}`)
     }
-    const normalizedComponent = normalizePath(componentPath)
+    const normalizedComponent = await normalizePathAsync(componentPath)
     const componentRelative = relative(worktreeRoot, normalizedComponent)
     if (isAbsolute(componentRelative) || componentRelative.split(/[/\\]/u).includes('..')) {
       throw new Error(
@@ -1261,125 +1769,272 @@ export class ProjectManager {
     return normalizedComponent
   }
 
-  private findWorktree(worktreeId: string): WorktreeMatch | null {
-    const metadata = this.readWorktreeMetadata(worktreeId)
-    if (metadata && existsSync(metadata.path)) {
-      const project = this.findProject(metadata.project)
-      if (project && !project.noWorktree) return { project, path: metadata.path }
+  private async describeWorktree(checkout: string, metadata: WorktreeMetadata | PoolSlot, signal?: AbortSignal): Promise<WorktreeInfo> {
+    let pending = worktreeReads.get(checkout)
+    while (pending && pending.size >= WORKTREE_READ_CONCURRENCY) {
+      await Promise.race(pending)
+      pending = worktreeReads.get(checkout)
     }
-    return null
+    signal?.throwIfAborted()
+    const reads = pending ?? new Set<Promise<void>>()
+    worktreeReads.set(checkout, reads)
+    const reading = this.readWorktreeStatus(metadata, signal)
+    const finished = reading.then(() => {}, () => {}).finally(() => {
+      reads.delete(finished)
+      if (!reads.size) worktreeReads.delete(checkout)
+    })
+    reads.add(finished)
+    return reading
   }
 
-  private describeWorktree(metadata: WorktreeMetadata): WorktreeInfo {
+  private async readWorktreeStatus(metadata: WorktreeMetadata | PoolSlot, signal?: AbortSignal): Promise<WorktreeInfo> {
+    const slot = metadata.pooled ? metadata : undefined
     return {
       id: metadata.id,
       path: metadata.path,
-      branch: this.currentBranch(metadata.path),
-      clean: this.isClean(metadata.path),
+      branch: await this.attachedBranch(metadata.path, signal),
+      clean: await this.isClean(metadata.path, signal),
+      pooled: slot !== undefined,
+      state: slot ? (slot.occupied_by ? 'occupied' : 'idle') : null,
+      ticket: slot?.occupied_by?.ticket ?? null,
+      created_at: slot?.created_at ?? null,
+      expires_in_days: slot?.created_at ? Math.max(0, Math.floor((Date.parse(slot.created_at) + POOL_LIFETIME_MS - Date.now()) / DAY_MS)) : null,
     }
   }
 
-  private allocateWorktreeId(projectName: string): string {
+  private async allocateWorktreeId(projectName: string, roots: ManagedWorktreeRoot[]): Promise<string> {
     for (let attempt = 0; attempt < 20; attempt += 1) {
       const id = validateWorktreeId(this.idGenerator())
-      if (!this.findWorktree(id)) return id
+      const metadata = this.worktreeMetadataPath(id)
+      if (creatingWorktrees.has(metadata)) continue
+      const present = await Promise.all([metadata, ...this.managedPathsAtId(id, roots)].map(worktreeEntryAsync))
+      if (!present.some(Boolean) && !creatingWorktrees.has(metadata)) return id
     }
     throw new Error(`Could not allocate a unique worktree id for project '${projectName}'`)
   }
 
-  private worktreesRoot(): string {
-    return join(this.stateRoot, 'worktrees')
+  /**
+   * Every directory whose direct children are managed worktrees: the default
+   * `<stateRoot>/worktrees`, then the configured custom roots. Each is also
+   * known by its real path.
+   */
+  managedWorktreeRoots(): ManagedWorktreeRoot[] {
+    return managedWorktreeRoots(this.stateRoot, this.readWorktreeConfig())
   }
 
-  private worktreePath(worktreeId: string): string {
-    return join(this.worktreesRoot(), validateWorktreeId(worktreeId))
+  managedWorktreeRootsAsync(): Promise<ManagedWorktreeRoot[]> {
+    return managedWorktreeRootsAsync(this.stateRoot, this.readWorktreeConfig())
+  }
+
+  privateWorktreeRoots(): string[] {
+    const config = this.readWorktreeConfig()
+    return [...new Set(configuredWorktreeRoots(config).flatMap(path => {
+      try { return [path, nativeRealpath(path)] } catch { return [path] }
+    }))]
+  }
+
+  /** Where a project's worktrees are created: its configured root, else the global one, else `<stateRoot>/worktrees`. */
+  worktreesRoot(projectName?: string): string {
+    return resolveWorktreeRoot(this.readWorktreeConfig(), projectName) ?? join(this.stateRoot, 'worktrees')
+  }
+
+  worktreePath(worktreeId: string, projectName?: string): string {
+    return join(this.worktreesRoot(projectName), validateWorktreeId(worktreeId))
+  }
+
+  /** The path recorded locally for this project, including a tree already removed from disk. */
+  recordedWorktreePath(project: string, id: string): string | null {
+    const metadata = this.readWorktreeMetadata(id)
+    if (!metadata || metadata.project !== project) return null
+    return this.managedWorktreePath(id, metadata.path, metadata.pooled ? this.poolSlotRoots(metadata) : undefined)
+  }
+
+  /** The possible locations of an ID, with aliases of the same root counted once. */
+  async managedWorktreePaths(worktreeId: string): Promise<string[]> {
+    const id = validateWorktreeId(worktreeId)
+    const [slot, roots] = await Promise.all([this.readPoolSlotAsync(id), this.managedWorktreeRootsAsync()])
+    return this.managedPathsAtId(id, slot ? this.poolSlotRoots(slot, roots) : roots)
+  }
+
+  private managedPathsAtId(id: string, roots: ManagedWorktreeRoot[]): string[] {
+    return roots.map(root => join(root.real, id))
+      .filter((path, index, all) => all.findIndex(other => sameResolvedPath(other, path)) === index)
+  }
+
+  /** The recorded path of a worktree when it is `<managed root>/<id>`, else null. */
+  private managedWorktreePath(id: string, path: string, roots = this.managedWorktreeRoots()): string | null {
+    if (!WORKTREE_ID_RE.test(id)) return null
+    const root = roots.find(root => matchesWorktreePath(root, id, path))
+    return root ? join(root.real, id) : null
+  }
+
+  private poolSlotRoots(slot: PoolSlot, managed = this.managedWorktreeRoots()): ManagedWorktreeRoot[] {
+    if (!slot.root || this.managedWorktreePath(slot.id, slot.path, managed)) return managed
+    // The creation record lets a registered slot retire after its root is removed from the configuration.
+    return [...managed, { path: dirname(slot.path), real: slot.root }]
+  }
+
+  private existingMetadataDirectory(metadata: WorktreeMetadata | PoolSlot, managed = this.managedWorktreeRoots()): boolean {
+    const roots = metadata.pooled ? this.poolSlotRoots(metadata, managed) : managed
+    const path = this.managedWorktreePath(metadata.id, metadata.path, roots)
+    return path !== null && this.isSafeManagedDirectory(path, roots)
+  }
+
+  private async existingMetadataDirectoryAsync(metadata: WorktreeMetadata | PoolSlot, managed?: ManagedWorktreeRoot[]): Promise<boolean> {
+    managed ??= await this.managedWorktreeRootsAsync()
+    const roots = metadata.pooled ? this.poolSlotRoots(metadata, managed) : managed
+    const path = this.managedWorktreePath(metadata.id, metadata.path, roots)
+    return path !== null && this.isSafeManagedDirectoryAsync(path, roots)
+  }
+
+  private async isSafeManagedDirectoryAsync(path: string, roots: ManagedWorktreeRoot[]): Promise<boolean> {
+    try {
+      const parent = dirname(path)
+      const root = roots.find(root => sameResolvedPath(parent, root.real))
+      return root !== undefined && (await lstat(parent)).isDirectory() && (await lstat(path)).isDirectory() &&
+        sameResolvedPath(await nativeRealpathAsync(path), join(root.real, basename(path)))
+    } catch {
+      return false
+    }
+  }
+
+  /** Verify the directory and its root at their canonical paths. */
+  private isSafeManagedDirectory(path: string, roots = this.managedWorktreeRoots()): boolean {
+    try {
+      const parent = dirname(path)
+      return lstatSync(parent).isDirectory() && lstatSync(path).isDirectory() &&
+        roots.some(root => sameResolvedPath(parent, root.real) &&
+          sameResolvedPath(nativeRealpath(path), join(root.real, basename(path))))
+    } catch {
+      return false
+    }
   }
 
   private worktreeMetadataRoot(): string {
-    return join(this.worktreesRoot(), WORKTREE_METADATA_DIR)
+    return join(this.stateRoot, 'worktrees', WORKTREE_METADATA_DIR)
   }
 
   private worktreeMetadataPath(worktreeId: string): string {
     return join(this.worktreeMetadataRoot(), `${validateWorktreeId(worktreeId)}.json`)
   }
 
-  private writeWorktreeMetadata(metadata: WorktreeMetadata): void {
-    mkdirSync(this.worktreeMetadataRoot(), { recursive: true })
-    writeFileSync(this.worktreeMetadataPath(metadata.id), `${JSON.stringify(metadata, null, 2)}\n`, 'utf-8')
+  private writeWorktreeMetadata(metadata: PoolSlot): void {
+    const root = this.worktreeMetadataRoot()
+    mkdirSync(dirname(root), { recursive: true })
+    if (!lstatSync(dirname(root)).isDirectory()) throw new Error('Managed worktree metadata path is unsafe')
+    mkdirSync(root, { recursive: true })
+    if (!lstatSync(root).isDirectory()) throw new Error('Managed worktree metadata path is unsafe')
+    persist(root, { [`${validateWorktreeId(metadata.id)}.json`]: metadata })
   }
 
-  private readWorktreeMetadata(worktreeId: string, path = this.worktreeMetadataPath(worktreeId)): WorktreeMetadata | null {
-    if (!existsSync(path)) return null
+  private async createWorktreeMetadata(metadata: WorktreeMetadata, signal?: AbortSignal): Promise<void> {
+    const root = this.worktreeMetadataRoot()
+    await mkdir(dirname(root), { recursive: true })
+    if (!(await lstat(dirname(root))).isDirectory()) throw new Error('Managed worktree metadata path is unsafe')
+    await mkdir(root, { recursive: true })
+    if (!(await lstat(root)).isDirectory()) throw new Error('Managed worktree metadata path is unsafe')
+    signal?.throwIfAborted()
+    const path = this.worktreeMetadataPath(metadata.id)
+    const file = await open(path, 'wx')
     try {
-      const metadata = JSON.parse(readFileSync(path, 'utf-8')) as { id?: unknown; project?: unknown; path?: unknown }
-      if (metadata.id === worktreeId && typeof metadata.project === 'string' && typeof metadata.path === 'string') {
-        return {
-          id: worktreeId,
-          project: metadata.project,
-          path: metadata.path,
-        }
-      }
+      try { await file.writeFile(`${JSON.stringify(metadata, null, 2)}\n`, 'utf-8') }
+      finally { await file.close() }
+    } catch (error) {
+      await unlink(path)
+      throw error
+    }
+  }
+
+  private readWorktreeMetadata(worktreeId: string, path?: string): WorktreeMetadata | PoolSlot | null {
+    if (!WORKTREE_ID_RE.test(worktreeId)) return null
+    try {
+      const root = nativeRealpath(this.stateRoot)
+      path ??= join(root, 'worktrees', WORKTREE_METADATA_DIR, `${worktreeId}.json`)
+      if (!isSafeStateRootDescendant(root, path, 'file')) return null
+      return parseWorktreeMetadata(worktreeId, readFileSync(path, 'utf-8'))
     } catch {
       return null
     }
-    return null
   }
 
-  private listWorktreeMetadata(): WorktreeMetadata[] {
+  private async readWorktreeMetadataAsync(id: string, root?: string): Promise<WorktreeMetadata | PoolSlot | null> {
+    if (!WORKTREE_ID_RE.test(id)) return null
+    try {
+      root ??= await nativeRealpathAsync(this.stateRoot)
+      const path = join(root, 'worktrees', WORKTREE_METADATA_DIR, `${id}.json`)
+      if (!await safeMetadataFile(root, path)) return null
+      return parseWorktreeMetadata(id, await readFile(path, 'utf-8'))
+    } catch {
+      return null
+    }
+  }
+
+  private async listWorktreeMetadataAsync(project?: string): Promise<(WorktreeMetadata | PoolSlot)[]> {
+    const root = await nativeRealpathAsync(this.stateRoot).catch(() => undefined)
+    if (!root) return []
+    const dir = join(root, 'worktrees', WORKTREE_METADATA_DIR)
+    const entries = await readdir(dir, { withFileTypes: true }).catch(error => {
+      if (error.code !== 'ENOENT') throw error
+      return []
+    })
+    const result: (WorktreeMetadata | PoolSlot)[] = []
+    for (const entry of entries) {
+      if (!entry.isFile() || !entry.name.endsWith('.json')) continue
+      const metadata = await this.readWorktreeMetadataAsync(entry.name.slice(0, -'.json'.length), root)
+      if (metadata && (project === undefined || metadata.project === project)) result.push(metadata)
+    }
+    return result
+  }
+
+  private listWorktreeMetadata(): (WorktreeMetadata | PoolSlot)[] {
     const root = this.worktreeMetadataRoot()
     if (!existsSync(root)) return []
     return readdirSync(root, { withFileTypes: true })
       .filter((entry) => entry.isFile() && entry.name.endsWith('.json'))
       .map((entry) => this.readWorktreeMetadata(entry.name.slice(0, -'.json'.length)))
-      .filter((metadata): metadata is WorktreeMetadata => metadata !== null)
+      .filter(metadata => metadata !== null)
   }
 
-  private removeWorktreeMetadata(worktreeId: string): void {
+  private async currentBranch(path: string): Promise<string | null> {
     try {
-      unlinkSync(this.worktreeMetadataPath(worktreeId))
-    } catch {
-      return
-    }
-  }
-
-  private currentBranch(path: string): string | null {
-    try {
-      const branch = this.git(path, ['branch', '--show-current']).trim()
+      const branch = (await this.gitAsync(path, ['branch', '--show-current'])).trim()
       if (branch) return branch
-      const head = this.git(path, ['rev-parse', '--short', 'HEAD']).trim()
+      const head = (await this.gitAsync(path, ['rev-parse', '--short', 'HEAD'])).trim()
       return head || null
     } catch {
       return null
     }
   }
 
-  private attachedBranch(path: string): string | null {
+  private async attachedBranch(path: string, signal?: AbortSignal): Promise<string | null> {
     try {
-      const branch = this.git(path, ['symbolic-ref', '--quiet', '--short', 'HEAD']).trim()
+      const branch = (await this.gitAsync(path, ['symbolic-ref', '--quiet', '--short', 'HEAD'], { signal })).trim()
       return branch || null
     } catch {
+      signal?.throwIfAborted()
       return null
     }
   }
 
-  private isClean(path: string): boolean {
+  private async isClean(path: string, signal?: AbortSignal): Promise<boolean> {
     try {
-      return this.git(path, ['status', '--porcelain']).trim() === ''
+      return (await this.gitAsync(path, ['status', '--porcelain'], { signal, work: 'git' })).trim() === ''
     } catch {
+      signal?.throwIfAborted()
       return false
     }
   }
 
-  private localBranchExists(path: string, branch: string): boolean {
+  private async localBranchExists(path: string, branch: string): Promise<boolean> {
     try {
-      this.git(path, ['rev-parse', '--verify', `refs/heads/${branch}`])
+      await this.gitAsync(path, ['rev-parse', '--verify', `refs/heads/${branch}`])
       return true
     } catch {
       return false
     }
   }
 
-  private resolveTargetBranch(project: ProjectEntry): string | null {
+  private async resolveTargetBranch(project: ProjectEntry): Promise<string | null> {
     const candidates = [
       project.defaultBranch,
       'main',
@@ -1387,44 +2042,46 @@ export class ProjectManager {
     ].filter((branch): branch is string => Boolean(branch?.trim()))
 
     for (const branch of candidates) {
-      if (this.localBranchExists(project.path, branch)) return branch
+      if (await this.localBranchExists(project.path, branch)) return branch
     }
     return null
   }
 
-  private dirtyDetails(path: string): WorktreeDirtyDetails {
-    const entries = parsePorcelainStatus(this.git(path, ['status', '--porcelain=v1', '--untracked-files=all']))
+  private async dirtyDetails(path: string): Promise<WorktreeDirtyDetails> {
+    const entries = parsePorcelainStatus(await this.gitAsync(path, ['status', '--porcelain=v1', '--untracked-files=all'], { work: 'git' }))
     const files = unique(entries.flatMap((entry) => entry.original_path ? [entry.original_path, entry.path] : [entry.path]))
+    const untracked: WorktreeUntrackedContent[] = []
+    for (const entry of entries) {
+      if (entry.status === '??') untracked.push(await this.untrackedContent(path, entry.path))
+    }
     return {
       dirty: entries.length > 0,
       status: entries.map(formatDirtyStatus),
       files,
       entries,
-      tracked_diff: boundedText(this.git(path, ['diff', '--']), DIRTY_TEXT_LIMIT),
-      staged_diff: boundedText(this.git(path, ['diff', '--cached', '--']), DIRTY_TEXT_LIMIT),
-      untracked_text: entries
-        .filter((entry) => entry.status === '??')
-        .map((entry) => this.untrackedContent(path, entry.path)),
+      tracked_diff: boundedText(await this.gitAsync(path, ['diff', '--'], { work: 'git' }), DIRTY_TEXT_LIMIT),
+      staged_diff: boundedText(await this.gitAsync(path, ['diff', '--cached', '--'], { work: 'git' }), DIRTY_TEXT_LIMIT),
+      untracked_text: untracked,
     }
   }
 
-  private untrackedContent(root: string, relativePath: string): WorktreeUntrackedContent {
+  private async untrackedContent(root: string, relativePath: string): Promise<WorktreeUntrackedContent> {
     const path = join(root, relativePath)
     try {
-      const stat = statSync(path)
-      if (!stat.isFile()) {
+      const info = await stat(path)
+      if (!info.isFile()) {
         return { path: relativePath, omitted: true, reason: 'not_file' }
       }
-      if (stat.size > UNTRACKED_LARGE_LIMIT) {
-        return { path: relativePath, size: stat.size, omitted: true, reason: 'large' }
+      if (info.size > UNTRACKED_LARGE_LIMIT) {
+        return { path: relativePath, size: info.size, omitted: true, reason: 'large' }
       }
-      const buffer = readFileSync(path)
+      const buffer = await readFile(path)
       if (buffer.includes(0)) {
-        return { path: relativePath, size: stat.size, omitted: true, reason: 'binary' }
+        return { path: relativePath, size: info.size, omitted: true, reason: 'binary' }
       }
       return {
         path: relativePath,
-        size: stat.size,
+        size: info.size,
         content: boundedText(buffer.toString('utf-8'), UNTRACKED_TEXT_LIMIT),
         ...(buffer.length > UNTRACKED_TEXT_LIMIT ? { omitted: true, reason: 'truncated' } : {}),
       }
@@ -1433,15 +2090,15 @@ export class ProjectManager {
     }
   }
 
-  private checkRemoteTarget(path: string, branch: string): WorktreeRemoteCheck {
-    if (!this.remoteExists(path, 'origin')) {
+  private async checkRemoteTarget(path: string, branch: string): Promise<WorktreeRemoteCheck> {
+    if (!await this.remoteExists(path, 'origin')) {
       return { status: 'skipped', remote: 'origin', branch, reason: 'origin remote not configured' }
     }
 
     const remoteRef = `refs/remotes/origin/${branch}`
-    const remoteShaBeforeFetch = this.revParse(path, remoteRef) ?? undefined
+    const remoteShaBeforeFetch = await this.revParse(path, remoteRef) ?? undefined
     try {
-      this.git(path, ['fetch', 'origin', branch])
+      await this.gitAsync(path, ['fetch', 'origin', branch], { work: 'git' })
     } catch (error) {
       const message = errorMessage(error)
       if (!remoteShaBeforeFetch && message.match(/couldn't find remote ref|could not find remote ref/iu)) {
@@ -1455,8 +2112,8 @@ export class ProjectManager {
       }
     }
 
-    const localSha = this.revParse(path, `refs/heads/${branch}`) ?? undefined
-    const remoteSha = this.revParse(path, remoteRef) ?? undefined
+    const localSha = await this.revParse(path, `refs/heads/${branch}`) ?? undefined
+    const remoteSha = await this.revParse(path, remoteRef) ?? undefined
     if (!remoteSha) {
       return { status: 'skipped', remote: 'origin', branch, local_sha: localSha, reason: `origin/${branch} was not found` }
     }
@@ -1476,8 +2133,8 @@ export class ProjectManager {
 
     // Compute both ancestry counts from the exact captured SHAs so a concurrent
     // fetch mutating refs/remotes/origin/<branch> cannot skew the decision.
-    const remoteAheadBy = this.revListCount(path, `${localSha}..${remoteSha}`)
-    const localAheadBy = this.revListCount(path, `${remoteSha}..${localSha}`)
+    const remoteAheadBy = await this.revListCount(path, `${localSha}..${remoteSha}`)
+    const localAheadBy = await this.revListCount(path, `${remoteSha}..${localSha}`)
     if (remoteAheadBy === null || localAheadBy === null) {
       return {
         status: 'failed',
@@ -1551,7 +2208,7 @@ export class ProjectManager {
       return this.gitPushFailure({
         ...base,
         branch: result.branch,
-        dirty: this.dirtyDetails(path),
+        dirty: await this.dirtyDetails(path),
         reason: result.reason,
         error: result.error,
       })
@@ -1601,26 +2258,26 @@ export class ProjectManager {
     }
   }
 
-  private remoteExists(path: string, remote: string): boolean {
+  private async remoteExists(path: string, remote: string): Promise<boolean> {
     try {
-      this.git(path, ['remote', 'get-url', remote])
+      await this.gitAsync(path, ['remote', 'get-url', remote])
       return true
     } catch {
       return false
     }
   }
 
-  private revParse(path: string, ref: string): string | null {
+  private async revParse(path: string, ref: string): Promise<string | null> {
     try {
-      return this.git(path, ['rev-parse', '--verify', ref]).trim() || null
+      return (await this.gitAsync(path, ['rev-parse', '--verify', ref])).trim() || null
     } catch {
       return null
     }
   }
 
-  private revListCount(path: string, range: string): number | null {
+  private async revListCount(path: string, range: string): Promise<number | null> {
     try {
-      const value = this.git(path, ['rev-list', '--count', range]).trim()
+      const value = (await this.gitAsync(path, ['rev-list', '--count', range])).trim()
       const count = Number(value)
       return Number.isInteger(count) ? count : null
     } catch {
@@ -1628,9 +2285,9 @@ export class ProjectManager {
     }
   }
 
-  private commitList(path: string, range: string): WorktreeMergeCommit[] {
+  private async commitList(path: string, range: string): Promise<WorktreeMergeCommit[]> {
     try {
-      return this.git(path, ['log', '--format=%H%x00%s', range])
+      return (await this.gitAsync(path, ['log', '--format=%H%x00%s', range], { work: 'git' }))
         .split(/\r?\n/u)
         .filter(Boolean)
         .map((line) => {
@@ -1642,26 +2299,26 @@ export class ProjectManager {
     }
   }
 
-  private isAncestor(path: string, ancestor: string, descendant: string): boolean {
+  private async isAncestor(path: string, ancestor: string, descendant: string): Promise<boolean> {
     try {
-      this.git(path, ['merge-base', '--is-ancestor', ancestor, descendant])
+      await this.gitAsync(path, ['merge-base', '--is-ancestor', ancestor, descendant])
       return true
     } catch {
       return false
     }
   }
 
-  private restoreBaseCheckout(path: string, targetBranch: string, priorBranch?: string, priorHead?: string): WorktreeBaseRestore {
+  private async restoreBaseCheckout(path: string, targetBranch: string, priorBranch?: string, priorHead?: string): Promise<WorktreeBaseRestore> {
     const ref = priorBranch ?? priorHead
     if (!ref) return { status: 'unavailable' }
     if (priorBranch === targetBranch) return { status: 'not_needed', ref: priorBranch }
 
     try {
       if (priorBranch) {
-        this.git(path, ['checkout', priorBranch])
+        await this.gitAsync(path, ['checkout', priorBranch], { work: 'git' })
         return { status: 'restored', ref: priorBranch }
       }
-      this.git(path, ['checkout', '--detach', priorHead as string])
+      await this.gitAsync(path, ['checkout', '--detach', priorHead as string], { work: 'git' })
       return { status: 'restored', ref: priorHead }
     } catch (error) {
       return {
@@ -1672,16 +2329,11 @@ export class ProjectManager {
     }
   }
 
-  private git(cwd: string, args: string[]): string {
-    const result = runGitSync(cwd, args, { gitBin: this.gitBin })
-    if (result.code !== 0) {
-      throw new Error(result.stderr.trim() || result.stdout.trim() || `git exited with code ${result.code}`)
-    }
-    return result.stdout
-  }
-
-  private async gitAsync(cwd: string, args: string[]): Promise<string> {
-    const result = await runGit(cwd, args, { gitBin: this.gitBin })
+  private async gitAsync(cwd: string, args: string[], options?: { signal?: AbortSignal; work?: 'git' }): Promise<string> {
+    const signal = options?.signal
+    signal?.throwIfAborted()
+    const result = await runGit(cwd, args, { gitBin: this.gitBin, ...options })
+    signal?.throwIfAborted()
     if (result.code !== 0) {
       throw new Error(result.stderr.trim() || result.stdout.trim() || `git exited with code ${result.code}`)
     }
@@ -1689,17 +2341,17 @@ export class ProjectManager {
   }
 
   /** Run git and return its trimmed stdout, or null when the command fails. */
-  private gitOutput(cwd: string, args: string[]): string | null {
-    const result = runGitSync(cwd, args, { gitBin: this.gitBin })
+  private async gitOutputAsync(cwd: string, args: string[]): Promise<string | null> {
+    const result = await runGit(cwd, args, { gitBin: this.gitBin })
     if (result.code !== 0) return null
     return result.stdout.trim() || null
   }
 
-  commitLog(projectName: string, limit: number): { project: string; commits: Array<{ sha: string; authored_at: string; author_name: string; subject: string }> } {
+  async commitLog(projectName: string, limit: number): Promise<{ project: string; commits: Array<{ sha: string; authored_at: string; author_name: string; subject: string }> }> {
     const l = Number.isInteger(limit) && limit >= 1 && limit <= 100 ? Math.floor(limit) : 20
-    const project = this.getProject(projectName)
+    const project = this.getProject(projectName, await discoverProjectsAsync(this.workspaceRoot))
     const args = ['log', `--max-count=${l}`, '--format=%H%x1f%aI%x1f%an%x1f%s']
-    const output = this.git(project.path, args)
+    const output = await this.gitAsync(project.path, args)
     const lines = output.split(/\r?\n/u).filter(Boolean)
     const commits = lines.map((line) => {
       const [sha, authored_at, author_name, ...subjectParts] = line.split('\x1f')
@@ -1714,9 +2366,9 @@ export class ProjectManager {
   }
 
   /**
-   * Register a new project by writing its `.fmproj` metadata. Refuses an id
-   * that is already discovered or whose target file already exists, and never
-   * writes any file other than the one `.fmproj`.
+   * Register a new project by writing its `.wyproj` metadata. Refuses an id
+   * that is already discovered or whose `.wyproj` or legacy `.fmproj` already
+   * exists, and never writes any file other than the one `.wyproj`.
    */
   async registerProject(input: {
     project: string
@@ -1726,16 +2378,14 @@ export class ProjectManager {
     git_remote?: string
     default_branch?: string
   }): Promise<ProjectRegisterResult> {
-    const project = input.project?.trim() ?? ''
+    const project = input.project?.trimStart() ?? ''
     const segments = project.split('/')
-    const validId = project.length > 0 && segments.every((segment) => (
-      segment.length > 0 && segment !== '.' && segment !== '..' && PROJECT_ID_SEGMENT_RE.test(segment)
-    ))
+    const validId = segments.every(segment => PROJECT_ID_SEGMENT_RE.test(segment) && isPortablePathSegment(segment))
     if (!validId) {
       throw new ProjectConfigError(
         'invalid_project_id',
         `Project id '${input.project}' is invalid: use one or more '/'-separated segments of ` +
-        `[A-Za-z0-9._-] with no empty, '.' or '..' segment.`,
+        `[A-Za-z0-9._-] without Windows device names or trailing dots or spaces.`,
       )
     }
 
@@ -1745,11 +2395,21 @@ export class ProjectManager {
     }
 
     const lastSegment = segments[segments.length - 1] as string
-    const projectDir = join(this.workspaceRoot, 'projects', ...segments)
-    const filePath = join(projectDir, `${lastSegment}.fmproj`)
+    const projectsDir = join(this.workspaceRoot, 'projects')
+    const projectDir = join(projectsDir, ...segments)
+    // Discovery uses the spelling on disk, including any existing parent directories.
+    const [realRoot, realDir] = await Promise.all([
+      canonicalizeNearestExisting(projectsDir), canonicalizeNearestExisting(projectDir),
+    ])
+    const actualId = relative(realRoot, realDir).split(sep).join('/')
+    if (actualId !== project && actualId.toLowerCase() === project.toLowerCase()) {
+      throw new ProjectConfigError('invalid_project_id', `Project id '${project}' differs in case from the directory. Use '${actualId}'.`)
+    }
+    const filePath = join(projectDir, `${lastSegment}.wyproj`)
+    const legacyFilePath = join(projectDir, `${lastSegment}.fmproj`)
 
-    const discovered = discoverProjects(this.workspaceRoot)
-    if (discovered.has(project) || existsSync(filePath)) {
+    const discovered = await discoverProjectsAsync(this.workspaceRoot)
+    if (discovered.has(project) || await pathExists(filePath) || await pathExists(legacyFilePath)) {
       throw new ProjectConfigError('project_exists', `Project '${project}' is already registered.`)
     }
 
@@ -1759,7 +2419,7 @@ export class ProjectManager {
       if (!isAbsolute(raw)) {
         throw new ProjectConfigError('not_absolute', `Checkout path '${input.checkout_path}' must be an absolute path.`)
       }
-      if (!existsSync(raw) || !statSync(raw).isDirectory()) {
+      if (!await pathExists(raw) || !(await stat(raw)).isDirectory()) {
         throw new ProjectConfigError('checkout_missing', `Checkout path '${raw}' does not exist or is not a directory.`)
       }
       checkoutPath = resolve(raw)
@@ -1768,7 +2428,7 @@ export class ProjectManager {
     let gitRemote = input.git_remote?.trim() || undefined
     let defaultBranch = input.default_branch?.trim() || undefined
     if (checkoutPath !== undefined) {
-      const isWorkTree = this.gitOutput(checkoutPath, ['rev-parse', '--is-inside-work-tree']) === 'true'
+      const isWorkTree = await this.gitOutputAsync(checkoutPath, ['rev-parse', '--is-inside-work-tree']) === 'true'
       if (isWorkTree) {
         const repository = new GitRepository(checkoutPath)
         if (gitRemote === undefined) {
@@ -1794,8 +2454,13 @@ export class ProjectManager {
       yamlValue.hosts = { [this.hostname]: checkoutPath }
     }
 
-    mkdirSync(projectDir, { recursive: true })
-    writeFileSync(filePath, stringify(yamlValue), 'utf-8')
+    await mkdir(projectDir, { recursive: true })
+    try {
+      await writeFile(filePath, stringify(yamlValue), { encoding: 'utf-8', flag: 'wx' })
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error
+      throw new ProjectConfigError('project_exists', `Project '${project}' is already registered.`)
+    }
     invalidateProjectCache()
 
     return {
@@ -1808,12 +2473,24 @@ export class ProjectManager {
     }
   }
 
-  private worktreeUnsupportedProjectMessage(project: ProjectEntry): string {
-    if (!project.gitRemote) {
-      return `Project "${project.name}" does not declare git.remote in its .fmproj metadata, so Foreman treats it as non-git and will not create worktrees for it.`
-    }
-    return `Project "${project.name}" does not support worktrees.`
-  }
+}
+
+function sameMetadata(left: WorktreeMetadata | PoolSlot | null | undefined, right: WorktreeMetadata | PoolSlot | null): boolean {
+  return JSON.stringify(left) === JSON.stringify(right)
+}
+
+function parseWorktreeMetadata(id: string, content: string): WorktreeMetadata | PoolSlot | null {
+  const metadata = JSON.parse(content) as Partial<PoolSlot>
+  if (metadata.id !== id || typeof metadata.project !== 'string' || typeof metadata.path !== 'string' || !isAbsolute(metadata.path)) return null
+  const base = { id, project: metadata.project, path: resolve(metadata.path) }
+  if (metadata.pooled !== true) return base
+  const { created_at, released_at, occupied_by } = metadata
+  const poolRoot = typeof metadata.root === 'string' && isAbsolute(metadata.root) ? resolve(metadata.root) : undefined
+  if (created_at !== null && (typeof created_at !== 'string' || !Number.isFinite(Date.parse(created_at)))) return null
+  if (released_at !== undefined && (typeof released_at !== 'string' || !Number.isFinite(Date.parse(released_at)))) return null
+  if (occupied_by !== null && (!occupied_by || typeof occupied_by.ticket !== 'string' || typeof occupied_by.branch !== 'string' ||
+      !/^[0-9a-f]{8}$/u.test(occupied_by.todo_id) || typeof occupied_by.since !== 'string')) return null
+  return { ...base, pooled: true, root: poolRoot, created_at, released_at, occupied_by }
 }
 
 function preferredHostKey(hostname: string): string | null {
@@ -1875,19 +2552,16 @@ function validateManagedBranchName(value: string): string {
   return name
 }
 
-function nativeRealpath(path: string): string {
-  const resolved = realpathSync.native(path)
-  if (resolved.startsWith('\\\\?\\UNC\\')) return `\\\\${resolved.slice(8)}`
-  if (resolved.startsWith('\\\\?\\')) return resolved.slice(4)
-  return resolved
-}
-
 function normalizePath(path: string): string {
   try {
     return nativeRealpath(path)
   } catch {
     return resolve(path)
   }
+}
+
+async function normalizePathAsync(path: string): Promise<string> {
+  try { return await nativeRealpathAsync(path) } catch { return resolve(path) }
 }
 
 function parsePorcelainStatus(output: string): WorktreeDirtyFile[] {

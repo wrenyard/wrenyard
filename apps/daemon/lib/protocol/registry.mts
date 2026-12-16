@@ -1,80 +1,46 @@
+import { ticketSessionMethods, type TicketSessionParams, type TicketSessionResults } from './methods/ticket-session.mts'
+import { ticketMethods, type TicketParams, type TicketResults } from './methods/ticket.mts'
+import type { ModelSettingsSetParams, ModelSettingsSnapshot } from '@wrenyard/protocol'
+import { modelSettingsGetSchema, modelSettingsResultSchema, modelSettingsSetSchema } from './methods/model-settings.mts'
 import type { JsonSchema } from './jsonrpc.mts'
 import type {
-  RemoteHostListParams,
-  RemoteHostListResult,
-  RemoteHostMutationResult,
-  RemoteHostRecord,
-  RemoteHostRenameParams,
-  RemoteHostSaveParams,
-  WorkspaceInitializeParams,
-  WorkspaceInitializeResult,
-  WorkspaceInspectParams,
-  WorkspaceInspectResult,
   WorkspaceSwitchParams,
   WorkspaceSwitchResult,
+  WorkspaceSyncParams,
+  WorkspaceSyncResult,
 } from '@wrenyard/protocol/workspace'
+import { workspaceSyncStatusSchema } from '@wrenyard/protocol/daemon'
 export type {
-  RemoteHostListParams,
-  RemoteHostListResult,
-  RemoteHostMutationResult,
-  RemoteHostRecord,
-  RemoteHostRenameParams,
-  RemoteHostSaveParams,
-  WorkspaceInitializeOutcome,
-  WorkspaceInitializeParams,
-  WorkspaceInitializeResult,
-  WorkspaceInspectOutcome,
-  WorkspaceInspectParams,
-  WorkspaceInspectResult,
   WorkspaceSwitchOutcome,
   WorkspaceSwitchParams,
   WorkspaceSwitchResult,
+  WorkspaceSyncParams,
+  WorkspaceSyncResult,
 } from '@wrenyard/protocol/workspace'
 import {
   sessionListParamsSchema, sessionListResultSchema,
-  sessionCreateParamsSchema, sessionCreateResultSchema,
   sessionSendParamsSchema, sessionSendResultSchema,
   sessionInterruptParamsSchema, sessionInterruptResultSchema,
   sessionEventsParamsSchema, sessionEventsResultSchema,
   sessionContextInspectParamsSchema, sessionContextInspectResultSchema,
-  sessionRoutesPreviewParamsSchema, sessionRoutesPreviewResultSchema,
   sessionMediaReadParamsSchema, sessionMediaReadResultSchema,
-  sessionDeleteParamsSchema, sessionDeleteResultSchema,
-  sessionRenameParamsSchema, sessionRenameResultSchema,
-  sessionTitleRegenerateParamsSchema, sessionTitleRegenerateResultSchema,
   sessionUpdateMetadataParamsSchema, sessionUpdateMetadataResultSchema,
-  sessionPromptSuggestParamsSchema, sessionPromptSuggestResultSchema,
-  sessionPromptCancelParamsSchema, sessionPromptCancelResultSchema,
   type SessionListParams, type SessionListResult,
-  type SessionCreateParams, type SessionCreateResult,
   type SessionSendParams, type SessionSendResult,
   type SessionInterruptParams, type SessionInterruptResult,
   type SessionEventsParams, type SessionEventsResult,
   type SessionContextInspectParams, type SessionContextInspectResult,
-  type SessionRoutesPreviewParams, type SessionRoutesPreviewResult,
   type SessionMediaReadParams, type SessionMediaReadResult,
-  type SessionDeleteParams, type SessionDeleteResult,
-  type SessionRenameParams, type SessionRenameResult,
-  type SessionTitleRegenerateParams, type SessionTitleRegenerateResult,
   type SessionUpdateMetadataParams, type SessionUpdateMetadataResult,
-  type SessionPromptSuggestParams, type SessionPromptSuggestResult,
-  type SessionPromptCancelParams, type SessionPromptCancelResult,
 } from './methods/session.mts'
 export type {
   SessionListParams, SessionListResult,
-  SessionCreateParams, SessionCreateResult,
   SessionSendParams, SessionSendResult,
   SessionInterruptParams, SessionInterruptResult,
   SessionEventsParams, SessionEventsResult,
   SessionContextInspectParams, SessionContextInspectResult,
-  SessionRoutesPreviewParams, SessionRoutesPreviewResult,
   SessionMediaReadParams, SessionMediaReadResult,
-  SessionDeleteParams, SessionDeleteResult,
-  SessionRenameParams, SessionRenameResult,
-  SessionTitleRegenerateParams, SessionTitleRegenerateResult,
   SessionUpdateMetadataParams, SessionUpdateMetadataResult,
-  SessionPromptSuggestParams, SessionPromptSuggestResult,
-  SessionPromptCancelParams, SessionPromptCancelResult,
 } from './methods/session.mts'
 import {
   routineListParamsSchema, routineListResultSchema,
@@ -90,6 +56,7 @@ import {
 } from './methods/routine.mts'
 import {
   agentListParamsSchema, agentListResultSchema,
+  agentPermissionsListResultSchema, agentPermissionUpdateParamsSchema, agentPermissionUpdateResultSchema,
   agentGetParamsSchema, agentGetResultSchema,
   agentCreateParamsSchema, agentCreateResultSchema,
   agentMemoryListParamsSchema, agentMemoryListResultSchema,
@@ -99,6 +66,7 @@ import {
   agentGroupSendParamsSchema, agentGroupSendResultSchema,
   type AgentBotSummary,
   type AgentListParams, type AgentListResult,
+  type AgentPermissionsListResult, type AgentPermissionUpdateParams, type AgentPermissionUpdateResult,
   type AgentGetParams, type AgentGetResult,
   type AgentCreateParams, type AgentCreateResult,
   type AgentMemoryListParams, type AgentMemoryListResult,
@@ -120,6 +88,22 @@ export type {
   AgentGroupSendParams, AgentGroupSendResult,
   GroupMessage,
 } from './methods/agent.mts'
+import {
+  connectorDeleteParamsSchema, connectorDeleteResultSchema,
+  connectorListParamsSchema, connectorListResultSchema,
+  connectorSaveParamsSchema, connectorSaveResultSchema,
+  connectorSetEnabledParamsSchema, connectorSetEnabledResultSchema,
+  type ConnectorDeleteParams, type ConnectorDeleteResult,
+  type ConnectorListParams, type ConnectorListResult,
+  type ConnectorSaveParams, type ConnectorSaveResult,
+  type ConnectorSetEnabledParams, type ConnectorSetEnabledResult,
+} from './methods/connector.mts'
+export type {
+  ConnectorDeleteParams, ConnectorDeleteResult,
+  ConnectorListParams, ConnectorListResult,
+  ConnectorSaveParams, ConnectorSaveResult,
+  ConnectorSetEnabledParams, ConnectorSetEnabledResult,
+} from './methods/connector.mts'
 export type {
   RoutineState, RoutineRecord,
   RoutineListParams, RoutineListResult,
@@ -129,16 +113,14 @@ export type {
   RoutineDeleteParams, RoutineDeleteResult,
 } from './methods/routine.mts'
 import {
-  activitySnapshotParamsSchema,
-  activitySnapshotResultSchema,
-  type ActivitySnapshotParams,
-  type ActivitySnapshotV1,
-} from './methods/activity.mts'
-import {
   daemonShutdownParamsSchema,
   daemonShutdownResultSchema,
   daemonStatusParamsSchema,
   daemonStatusResultSchema,
+  updateStatusParamsSchema,
+  updateStatusResultSchema,
+  type UpdateStatusParams,
+  type UpdateStatusResult,
   type DaemonShutdownParams,
   type DaemonShutdownResult,
   type DaemonStatusParams,
@@ -204,8 +186,11 @@ import {
 } from './methods/provider.mts'
 export type { ProviderConfigureParams, ProviderConfigureResult, ProviderListParams, ProviderListResult, ProviderQuotaParams, ProviderQuotaResult, ProviderSignInParams, ProviderSignInResult } from './methods/provider.mts'
 import {
+  projectCatalogParamsSchema,
+  projectCatalogResultSchema,
   projectCommitParamsSchema,
   projectCommitResultSchema,
+  projectDeliverySettingsResultSchema,
   projectDescribeParamsSchema,
   projectDescribeResultSchema,
   projectDiffParamsSchema,
@@ -230,6 +215,7 @@ import {
   projectWorktreeRebaseResultSchema,
   projectWorktreeRemoveParamsSchema,
   projectWorktreeRemoveResultSchema,
+  type ProjectCatalogParams,
   type ProjectCommitParams,
   type ProjectCommitResult,
   type ProjectDescribeParams,
@@ -257,128 +243,13 @@ import {
   type ProjectWorktreeRemoveParams,
   type ProjectWorktreeRemoveResult,
 } from './methods/project.mts'
+import type { ProjectCatalogResult, ProjectDeliverySettingsResult } from '@wrenyard/protocol/project'
 import {
   projectCommitLogParamsSchema,
   projectCommitLogResultSchema,
   type ProjectCommitLogParams,
   type ProjectCommitLogResult,
 } from './methods/project.mts'
-import {
-  statsTodayParamsSchema,
-  statsTodayResultSchema,
-  statsSummaryParamsSchema,
-  statsSummaryResultSchema,
-  type StatsTodayParams,
-  type StatsTodayResult,
-  type StatsSummaryParams,
-  type StatsSummaryResult,
-} from './methods/stats.mts'
-import {
-  taskDefinitionDescribeParamsSchema,
-  taskDefinitionDescribeResultSchema,
-  taskDefinitionListParamsSchema,
-  taskDefinitionListResultSchema,
-  taskRunCancelParamsSchema,
-  taskRunCancelResultSchema,
-  taskRunCreateParamsSchema,
-  taskRunCreateResultSchema,
-  taskRunEventsParamsSchema,
-  taskRunEventsResultSchema,
-  taskRunListParamsSchema,
-  taskRunListResultSchema,
-  taskRunCompileParamsSchema,
-  taskRunCompileResultSchema,
-  taskRunOutputParamsSchema,
-  taskRunOutputResultSchema,
-  taskRunStatusParamsSchema,
-  taskRunStatusResultSchema,
-  taskRunWaitParamsSchema,
-  taskRunWaitResultSchema,
-  taskUsageLiveListParamsSchema,
-  taskUsageLiveListResultSchema,
-  type TaskDefinitionDescribeParams,
-  type TaskDefinitionDescribeResult,
-  type TaskDefinitionListParams,
-  type TaskDefinitionListResult,
-  type TaskRunCancelParams,
-  type TaskRunCancelResult,
-  type TaskRunCompileParams,
-  type TaskRunCompileResult,
-  type TaskRunCreateParams,
-  type TaskRunCreateResult,
-  type TaskRunEventsParams,
-  type TaskRunEventsResult,
-  type TaskRunListParams,
-  type TaskRunListResult,
-  type TaskRunOutputParams,
-  type TaskRunOutputResult,
-  type TaskRunStatusParams,
-  type TaskRunStatusResult,
-  type TaskRunWaitParams,
-  type TaskRunWaitResult,
-  type TaskUsageLiveListParams,
-  type TaskUsageLiveListResult,
-} from './methods/task.mts'
-import {
-  taskRoutingTestParamsSchema,
-  taskRoutingTestResultSchema,
-  taskRoutingTestTasksParamsSchema,
-  taskRoutingTestTasksResultSchema,
-  taskSettingsSaveParamsSchema,
-  taskSettingsSaveResultSchema,
-  taskSettingsSnapshotParamsSchema,
-  taskSettingsSnapshotResultSchema,
-  type TaskRoutingTestParams,
-  type TaskRoutingTestResult,
-  type TaskRoutingTestTasksParams,
-  type TaskRoutingTestTasksResult,
-  type TaskSettingsSaveParams,
-  type TaskSettingsSaveResult,
-  type TaskSettingsSnapshotParams,
-  type TaskSettingsSnapshotResult,
-} from './methods/task.mts'
-import {
-  taskgraphCreateParamsSchema,
-  taskgraphCreateResultSchema,
-  taskgraphListParamsSchema,
-  taskgraphListResultSchema,
-  taskgraphPatchParamsSchema,
-  taskgraphPatchResultSchema,
-  taskgraphStatusParamsSchema,
-  taskgraphStatusResultSchema,
-  taskgraphEventsParamsSchema,
-  taskgraphEventsResultSchema,
-  taskgraphSignalParamsSchema,
-  taskgraphSignalResultSchema,
-  taskgraphNodeInspectParamsSchema,
-  taskgraphNodeInspectResultSchema,
-  taskgraphInspectParamsSchema,
-  taskgraphInspectResultSchema,
-  taskgraphWaitParamsSchema,
-  taskgraphWaitResultSchema,
-  taskgraphSlipParamsSchema,
-  taskgraphSlipResultSchema,
-  type TaskGraphCreateParams,
-  type TaskGraphCreateResult,
-  type TaskGraphListParams,
-  type TaskGraphListResult,
-  type TaskGraphPatchParams,
-  type TaskGraphPatchResult,
-  type TaskGraphStatusParams,
-  type TaskGraphStatusResult,
-  type TaskGraphEventsParams,
-  type TaskGraphEventsResult,
-  type TaskGraphSignalParams,
-  type TaskGraphSignalResult,
-  type TaskGraphNodeInspectParams,
-  type TaskGraphNodeInspectResult,
-  type TaskGraphInspectParams,
-  type TaskGraphInspectResult,
-  type TaskGraphWaitParams,
-  type TaskGraphWaitResult,
-  type TaskGraphSlipParams,
-  type TaskGraphSlipResult,
-} from './methods/taskgraph.mts'
 import {
   workspaceDocListParamsSchema,
   workspaceDocListResultSchema,
@@ -404,25 +275,46 @@ import {
   type WorkspaceDocDeleteResult,
 } from './methods/workspace-doc.mts'
 import {
-  todoListParamsSchema,
-  todoListResultSchema,
-  todoGetParamsSchema,
-  todoGetResultSchema,
-  todoCreateParamsSchema,
-  todoCreateResultSchema,
-  todoUpdateParamsSchema,
-  todoUpdateResultSchema,
-  todoTagParamsSchema, todoTagResultSchema, todoUntagParamsSchema, todoCommentParamsSchema, todoCommentResultSchema, todoUncommentParamsSchema,
-  type TodoListParams,
-  type TodoListResult,
-  type TodoGetParams,
-  type TodoGetResult,
-  type TodoCreateParams,
-  type TodoCreateResult,
-  type TodoUpdateParams,
-  type TodoUpdateResult,
-  type TodoAddTagsInput, type TodoRemoveTagInput, type TodoAppendCommentInput, type TodoDeleteCommentInput, type TodoTagResult, type TodoCommentResult,
-} from './methods/workspace-todo.mts'
+  channelCreateParamsSchema, channelCreateResultSchema,
+  channelListParamsSchema, channelListResultSchema,
+  channelReadMarkParamsSchema, channelReadMarkResultSchema,
+  channelGetParamsSchema, channelGetResultSchema,
+  channelUpdateParamsSchema, channelUpdateResultSchema,
+  channelAttachmentUploadParamsSchema, channelAttachmentUploadResultSchema,
+  channelMessagePostParamsSchema, channelMessagePostResultSchema,
+  channelMessageListParamsSchema, channelMessageListResultSchema,
+  channelThreadReplyParamsSchema, channelThreadReplyResultSchema,
+  channelThreadListParamsSchema, channelThreadListResultSchema,
+  channelCardActionParamsSchema, channelCardActionResultSchema,
+  channelCardPostParamsSchema, channelCardPostResultSchema,
+  type ChannelCreateParams, type ChannelCreateResult,
+  type ChannelListParams, type ChannelListResult,
+  type ChannelReadMarkParams, type ChannelReadMarkResult,
+  type ChannelGetParams, type ChannelGetResult,
+  type ChannelUpdateParams, type ChannelUpdateResult,
+  type ChannelAttachmentUploadParams, type ChannelAttachmentUploadResult,
+  type ChannelMessagePostParams, type ChannelMessagePostResult,
+  type ChannelMessageListParams, type ChannelMessageListResult,
+  type ChannelThreadReplyParams, type ChannelThreadReplyResult,
+  type ChannelThreadListParams, type ChannelThreadListResult,
+  type ChannelCardActionParams, type ChannelCardActionResult,
+  type ChannelCardPostParams, type ChannelCardPostResult,
+} from './methods/channel.mts'
+export type {
+  ChannelRecord, ChannelMessage, ChannelAuthorKind, ChannelThreadSummary, RichCardKind, RichCardPayload,
+  ChannelCreateParams, ChannelCreateResult,
+  ChannelListParams, ChannelListResult,
+  ChannelReadMarkParams, ChannelReadMarkResult,
+  ChannelGetParams, ChannelGetResult,
+  ChannelUpdateParams, ChannelUpdateResult,
+  ChannelAttachmentUploadParams, ChannelAttachmentUploadResult,
+  ChannelMessagePostParams, ChannelMessagePostResult,
+  ChannelMessageListParams, ChannelMessageListResult,
+  ChannelThreadReplyParams, ChannelThreadReplyResult,
+  ChannelThreadListParams, ChannelThreadListResult,
+  ChannelCardActionParams, ChannelCardActionResult,
+  ChannelCardPostParams, ChannelCardPostResult,
+} from './methods/channel.mts'
 import {
   workspaceVcsStatusParamsSchema,
   workspaceVcsStatusResultSchema,
@@ -457,54 +349,6 @@ export type {
   WorkspaceVcsPullParams,
   WorkspaceVcsPullResult,
 } from './methods/workspace-vcs.mts'
-import {
-  execCancelParamsSchema,
-  execCancelResultSchema,
-  execEventsParamsSchema,
-  execEventsResultSchema,
-  execGetParamsSchema,
-  execGetResultSchema,
-  execStartParamsSchema,
-  execStartResultSchema,
-  type ExecCancelParams,
-  type ExecCancelResult,
-  type ExecEventsParams,
-  type ExecEventsResult,
-  type ExecGetParams,
-  type ExecGetResult,
-  type ExecStartParams,
-  type ExecStartResult,
-} from './methods/exec.mts'
-import {
-  componentsActionParamsSchema,
-  componentsActionResultSchema,
-  componentsListParamsSchema,
-  componentsListResultSchema,
-  type ComponentsActionParams,
-  type ComponentsActionResult,
-  type ComponentsListParams,
-  type ComponentsListResult,
-} from './methods/components.mts'
-import {
-  clientListParamsSchema,
-  clientListResultSchema,
-  clientActionParamsSchema,
-  clientActionResultSchema,
-  type ClientListParams,
-  type ClientListResult,
-  type ClientAction,
-  type ClientActionParams,
-  type ClientActionResult,
-} from './methods/client.mts'
-export type {
-  ClientListEntry,
-  ClientListParams,
-  ClientListResult,
-  ClientReadiness,
-  ClientAction,
-  ClientActionParams,
-  ClientActionResult,
-} from './methods/client.mts'
 import {
   storageUsageParamsSchema,
   storageUsageResultSchema,
@@ -543,10 +387,6 @@ export type {
   CleanupRunResult,
 } from './methods/storage.mts'
 
-export type {
-  ActivitySnapshotParams,
-  ActivitySnapshotV1,
-} from './methods/activity.mts'
 export type {
   DaemonShutdownParams,
   DaemonShutdownResult,
@@ -620,111 +460,6 @@ export {
   workspaceDocDeleteParamsSchema,
   workspaceDocDeleteResultSchema,
 } from './methods/workspace-doc.mts'
-export type {
-  Todo,
-  TodoStatus,
-  TodoCreateInput,
-  TodoUpdateInput,
-  TodoListParams,
-  TodoListResult,
-  TodoGetParams,
-  TodoGetResult,
-  TodoCreateParams,
-  TodoCreateResult,
-  TodoUpdateParams,
-  TodoUpdateResult,
-  TodoAddTagsInput,
-  TodoRemoveTagInput,
-  TodoAppendCommentInput,
-  TodoDeleteCommentInput,
-  TodoTagResult,
-  TodoCommentResult,
-} from './methods/workspace-todo.mts'
-export {
-  todoListParamsSchema,
-  todoListResultSchema,
-  todoGetParamsSchema,
-  todoGetResultSchema,
-  todoCreateParamsSchema,
-  todoCreateResultSchema,
-  todoUpdateParamsSchema,
-  todoUpdateResultSchema,
-  todoTagParamsSchema, todoTagResultSchema, todoUntagParamsSchema, todoCommentParamsSchema, todoCommentResultSchema, todoUncommentParamsSchema,
-} from './methods/workspace-todo.mts'
-export type {
-  ExecCancelParams,
-  ExecCancelResult,
-  ExecEventsParams,
-  ExecEventsResult,
-  ExecGetParams,
-  ExecGetResult,
-  ExecStartParams,
-  ExecStartResult,
-} from './methods/exec.mts'
-export type {
-  StatsTodayParams,
-  StatsTodayResult,
-  StatsSummaryParams,
-  StatsSummaryResult,
-} from './methods/stats.mts'
-export type {
-  TaskDefinitionDescribeParams,
-  TaskDefinitionDescribeResult,
-  TaskDefinitionListParams,
-  TaskDefinitionListResult,
-  TaskRunCancelParams,
-  TaskRunCancelResult,
-  TaskRunCompileParams,
-  TaskRunCompileResult,
-  TaskRunCreateParams,
-  TaskRunCreateResult,
-  TaskRunEventsParams,
-  TaskRunEventsResult,
-  TaskRunListParams,
-  TaskRunListResult,
-  TaskRunOutputParams,
-  TaskRunOutputResult,
-  TaskRunStatusParams,
-  TaskRunStatusResult,
-  TaskRunWaitParams,
-  TaskRunWaitResult,
-  TaskUsageLive,
-  TaskUsageLiveRecord,
-  TaskUsageLiveListParams,
-  TaskUsageLiveListResult,
-} from './methods/task.mts'
-export type {
-  TaskRoutingTestParams,
-  TaskRoutingTestResult,
-  TaskRoutingTestTasksParams,
-  TaskRoutingTestTasksResult,
-  TaskSettingsSaveParams,
-  TaskSettingsSaveResult,
-  TaskSettingsSnapshotParams,
-  TaskSettingsSnapshotResult,
-} from './methods/task.mts'
-export type {
-  TaskGraphCreateParams,
-  TaskGraphCreateResult,
-  TaskGraphListParams,
-  TaskGraphListResult,
-  TaskGraphPatchParams,
-  TaskGraphPatchResult,
-  TaskGraphStatusParams,
-  TaskGraphStatusResult,
-  TaskGraphEventsParams,
-  TaskGraphEventsResult,
-  TaskGraphSignalParams,
-  TaskGraphSignalResult,
-  TaskGraphNodeInspectParams,
-  TaskGraphNodeInspectResult,
-  TaskGraphInspectParams,
-  TaskGraphInspectResult,
-  TaskGraphWaitParams,
-  TaskGraphWaitResult,
-  TaskGraphSlipParams,
-  TaskGraphSlipResult,
-} from './methods/taskgraph.mts'
 
 // ── workspace.switch ──────────────────────────────────────────────────
 // The daemon-owned idle-only workspace hot switch. Its wire types live in
@@ -755,101 +490,14 @@ export const workspaceSwitchResultSchema = {
   additionalProperties: false,
 } as const satisfies JsonSchema
 
-// ── remote.host.* / workspace.inspect / workspace.initialize ──────────
-// Remote-connection management is owned by the daemon config, exactly like
-// workspace.switch is owned by the daemon lifecycle. The wire types live in
-// @wrenyard/protocol/workspace; only the JSON schemas remain declared here.
+// ── workspace.sync ────────────────────────────────────────────────────
 
-const remoteHostRecordSchema = {
+export const workspaceSyncParamsSchema = {
   type: 'object',
-  required: ['alias', 'displayName'],
-  additionalProperties: false,
-  properties: {
-    alias: { type: 'string', minLength: 1, maxLength: 255 },
-    displayName: { type: 'string', minLength: 1, maxLength: 255 },
-    platform: { type: 'string', minLength: 1, maxLength: 64 },
-    arch: { type: 'string', minLength: 1, maxLength: 64 },
-    daemonVersion: { type: 'string', minLength: 1, maxLength: 64 },
-  },
-} as const satisfies JsonSchema
-
-const remoteHostListResultSchema = {
-  type: 'object',
-  required: ['hosts'],
-  additionalProperties: false,
-  properties: { hosts: { type: 'array', maxItems: 100, items: remoteHostRecordSchema } },
-} as const satisfies JsonSchema
-
-export const remoteHostListParamsSchema = {
-  type: 'object',
-  properties: {},
   additionalProperties: false,
 } as const satisfies JsonSchema
 
-export const remoteHostSaveParamsSchema = {
-  type: 'object',
-  required: ['alias', 'platform', 'arch', 'daemonVersion', 'ready'],
-  additionalProperties: false,
-  properties: {
-    alias: { type: 'string', minLength: 1, maxLength: 255 },
-    displayName: { type: 'string', minLength: 1, maxLength: 255 },
-    platform: { type: 'string', minLength: 1, maxLength: 64 },
-    arch: { type: 'string', minLength: 1, maxLength: 64 },
-    daemonVersion: { type: 'string', minLength: 1, maxLength: 64 },
-    ready: { const: true, description: 'Caller attestation that validation and remote readiness succeeded.' },
-  },
-} as const satisfies JsonSchema
-
-export const remoteHostRenameParamsSchema = {
-  type: 'object',
-  required: ['alias', 'displayName'],
-  additionalProperties: false,
-  properties: {
-    alias: { type: 'string', minLength: 1, maxLength: 255 },
-    displayName: { type: 'string', minLength: 1, maxLength: 255 },
-  },
-} as const satisfies JsonSchema
-
-export const remoteHostMutationResultSchema = remoteHostListResultSchema
-
-export const workspaceInspectParamsSchema = {
-  type: 'object',
-  properties: { root: { type: 'string', minLength: 1, maxLength: 4096 } },
-  additionalProperties: false,
-} as const satisfies JsonSchema
-
-export const workspaceInspectResultSchema = {
-  type: 'object',
-  required: ['ok', 'outcome', 'root', 'exists', 'readOnly'],
-  additionalProperties: false,
-  properties: {
-    ok: { type: 'boolean' },
-    outcome: { enum: ['configured', 'missing', 'invalid'] },
-    root: { type: 'string', maxLength: 4096 },
-    exists: { type: 'boolean' },
-    readOnly: { type: 'boolean' },
-    message: { type: 'string' },
-  },
-} as const satisfies JsonSchema
-
-export const workspaceInitializeParamsSchema = {
-  type: 'object',
-  required: ['root'],
-  additionalProperties: false,
-  properties: { root: { type: 'string', minLength: 1, maxLength: 4096 } },
-} as const satisfies JsonSchema
-
-export const workspaceInitializeResultSchema = {
-  type: 'object',
-  required: ['ok', 'outcome'],
-  additionalProperties: false,
-  properties: {
-    ok: { type: 'boolean' },
-    outcome: { enum: ['initialized', 'exists', 'busy', 'invalid', 'unavailable', 'error'] },
-    root: { type: 'string', maxLength: 4096 },
-    message: { type: 'string' },
-  },
-} as const satisfies JsonSchema
+export const workspaceSyncResultSchema = workspaceSyncStatusSchema
 
 export interface MethodSchema<TParams = unknown, TResult = unknown> {
   params: JsonSchema
@@ -860,13 +508,15 @@ export interface MethodSchema<TParams = unknown, TResult = unknown> {
   _result?: TResult
 }
 
-export interface ForemanMethodParams {
-  'activity.snapshot': ActivitySnapshotParams
+export interface WrenyardMethodParams extends TicketParams, TicketSessionParams {
   'daemon.shutdown': DaemonShutdownParams
+  'update.status': UpdateStatusParams
   'daemon.status': DaemonStatusParams
   'health.ping': HealthPingParams
   'gateway.connection': GatewayConnectionParams
   'gateway.settings': GatewaySettingsParams
+  'config.models.get': Record<string, never>
+  'config.models.set': ModelSettingsSetParams
   'gateway.settings.save': GatewaySettingsSaveParams
   'gateway.health': GatewayHealthParams
   'provider.list': ProviderListParams
@@ -874,27 +524,12 @@ export interface ForemanMethodParams {
   'provider.quota': ProviderQuotaParams
   'provider.signIn': ProviderSignInParams
   'event.list': EventListParams
-  'stats.today': StatsTodayParams
-  'stats.summary': StatsSummaryParams
   'storage.usage': StorageUsageParams
   'storage.cleanup.preview': CleanupPreviewParams
   'storage.cleanup.run': CleanupRunParams
-  'task.definition.list': TaskDefinitionListParams
-  'task.definition.describe': TaskDefinitionDescribeParams
-  'task.settings.snapshot': TaskSettingsSnapshotParams
-  'task.settings.save': TaskSettingsSaveParams
-  'task.settings.routingTest': TaskRoutingTestParams
-  'task.settings.routingTestTasks': TaskRoutingTestTasksParams
-  'task.run.create': TaskRunCreateParams
-  'task.run.list': TaskRunListParams
-  'task.run.status': TaskRunStatusParams
-  'task.run.output': TaskRunOutputParams
-  'task.run.compile': TaskRunCompileParams
-  'task.run.wait': TaskRunWaitParams
-  'task.run.cancel': TaskRunCancelParams
-  'task.run.events': TaskRunEventsParams
-  'task.usage.liveList': TaskUsageLiveListParams
   'project.list': ProjectListParams
+  'project.catalog': ProjectCatalogParams
+  'project.deliverySettings': ProjectListParams
   'project.describe': ProjectDescribeParams
   'project.status': ProjectStatusParams
   'project.pull': ProjectPullParams
@@ -908,69 +543,34 @@ export interface ForemanMethodParams {
   'project.worktree.rebase': ProjectWorktreeRebaseParams
   'project.commitLog': ProjectCommitLogParams
   'project.register': ProjectRegisterParams
-  'taskgraph.create': TaskGraphCreateParams
-  'taskgraph.patch': TaskGraphPatchParams
-  'taskgraph.status': TaskGraphStatusParams
-  'taskgraph.events': TaskGraphEventsParams
-  'taskgraph.signal': TaskGraphSignalParams
-  'taskgraph.node.inspect': TaskGraphNodeInspectParams
-  'taskgraph.inspect': TaskGraphInspectParams
-  'taskgraph.list': TaskGraphListParams
-  'taskgraph.wait': TaskGraphWaitParams
-  'taskgraph.slip': TaskGraphSlipParams
   'workspace.doc.list': WorkspaceDocListParams
   'workspace.doc.read': WorkspaceDocReadParams
   'workspace.doc.create': WorkspaceDocCreateParams
   'workspace.doc.update': WorkspaceDocUpdateParams
   'workspace.doc.edit': WorkspaceDocEditParams
   'workspace.doc.delete': WorkspaceDocDeleteParams
-  'todo.list': TodoListParams
-  'todo.get': TodoGetParams
-  'todo.create': TodoCreateParams
-  'todo.update': TodoUpdateParams
-  'todo.tag': TodoAddTagsInput
-  'todo.untag': TodoRemoveTagInput
-  'todo.comment': TodoAppendCommentInput
-  'todo.uncomment': TodoDeleteCommentInput
   'workspace.vcs.status': WorkspaceVcsStatusParams
   'workspace.vcs.diff': WorkspaceVcsDiffParams
   'workspace.vcs.commit': WorkspaceVcsCommitParams
   'workspace.vcs.push': WorkspaceVcsPushParams
   'workspace.vcs.pull': WorkspaceVcsPullParams
   'workspace.switch': WorkspaceSwitchParams
-  'workspace.inspect': WorkspaceInspectParams
-  'workspace.initialize': WorkspaceInitializeParams
-  'remote.host.list': RemoteHostListParams
-  'remote.host.save': RemoteHostSaveParams
-  'remote.host.rename': RemoteHostRenameParams
-  'exec.start': ExecStartParams
-  'exec.get': ExecGetParams
-  'exec.events': ExecEventsParams
-  'exec.cancel': ExecCancelParams
-  'components.list': ComponentsListParams
-  'components.action': ComponentsActionParams
-  'client.list': ClientListParams
-  'client.action': ClientActionParams
+  'workspace.sync': WorkspaceSyncParams
   'session.list': SessionListParams
-  'session.create': SessionCreateParams
   'session.send': SessionSendParams
   'session.interrupt': SessionInterruptParams
   'session.events': SessionEventsParams
   'session.context.inspect': SessionContextInspectParams
-  'session.routes.preview': SessionRoutesPreviewParams
   'session.media.read': SessionMediaReadParams
-  'session.delete': SessionDeleteParams
-  'session.rename': SessionRenameParams
-  'session.title.regenerate': SessionTitleRegenerateParams
   'session.updateMetadata': SessionUpdateMetadataParams
-  'session.prompt.suggest': SessionPromptSuggestParams
-  'session.prompt.cancel': SessionPromptCancelParams
   'routine.list': RoutineListParams
   'routine.create': RoutineCreateParams
   'routine.update': RoutineUpdateParams
   'routine.run': RoutineRunParams
   'routine.delete': RoutineDeleteParams
   'agent.list': AgentListParams
+  'agent.permissions.list': AgentListParams
+  'agent.permissions.update': AgentPermissionUpdateParams
   'agent.get': AgentGetParams
   'agent.create': AgentCreateParams
   'agent.memory.list': AgentMemoryListParams
@@ -978,15 +578,33 @@ export interface ForemanMethodParams {
   'agent.wake': AgentWakeParams
   'agent.group.events': AgentGroupEventsParams
   'agent.group.send': AgentGroupSendParams
+  'channel.create': ChannelCreateParams
+  'channel.list': ChannelListParams
+  'channel.read.mark': ChannelReadMarkParams
+  'channel.get': ChannelGetParams
+  'channel.update': ChannelUpdateParams
+  'channel.attachment.upload': ChannelAttachmentUploadParams
+  'channel.message.post': ChannelMessagePostParams
+  'channel.message.list': ChannelMessageListParams
+  'channel.thread.reply': ChannelThreadReplyParams
+  'channel.thread.list': ChannelThreadListParams
+  'channel.card.action': ChannelCardActionParams
+  'channel.card.post': ChannelCardPostParams
+  'connector.list': ConnectorListParams
+  'connector.save': ConnectorSaveParams
+  'connector.setEnabled': ConnectorSetEnabledParams
+  'connector.delete': ConnectorDeleteParams
 }
 
-export interface ForemanMethodResults {
-  'activity.snapshot': ActivitySnapshotV1
+export interface WrenyardMethodResults extends TicketResults, TicketSessionResults {
   'daemon.shutdown': DaemonShutdownResult
+  'update.status': UpdateStatusResult
   'daemon.status': DaemonStatusResult
   'health.ping': HealthPingResult
   'gateway.connection': GatewayConnectionResult
   'gateway.settings': GatewaySettingsResult
+  'config.models.get': ModelSettingsSnapshot
+  'config.models.set': ModelSettingsSnapshot
   'gateway.settings.save': GatewaySettingsSaveResult
   'gateway.health': GatewayHealthResult
   'provider.list': ProviderListResult
@@ -994,27 +612,12 @@ export interface ForemanMethodResults {
   'provider.quota': ProviderQuotaResult
   'provider.signIn': ProviderSignInResult
   'event.list': EventListResult
-  'stats.today': StatsTodayResult
-  'stats.summary': StatsSummaryResult
   'storage.usage': StorageUsageResult
   'storage.cleanup.preview': CleanupPreviewResult
   'storage.cleanup.run': CleanupRunResult
-  'task.definition.list': TaskDefinitionListResult
-  'task.definition.describe': TaskDefinitionDescribeResult
-  'task.settings.snapshot': TaskSettingsSnapshotResult
-  'task.settings.save': TaskSettingsSaveResult
-  'task.settings.routingTest': TaskRoutingTestResult
-  'task.settings.routingTestTasks': TaskRoutingTestTasksResult
-  'task.run.create': TaskRunCreateResult
-  'task.run.list': TaskRunListResult
-  'task.run.status': TaskRunStatusResult
-  'task.run.output': TaskRunOutputResult
-  'task.run.compile': TaskRunCompileResult
-  'task.run.wait': TaskRunWaitResult
-  'task.run.cancel': TaskRunCancelResult
-  'task.run.events': TaskRunEventsResult
-  'task.usage.liveList': TaskUsageLiveListResult
   'project.list': ProjectListResult
+  'project.catalog': ProjectCatalogResult
+  'project.deliverySettings': ProjectDeliverySettingsResult
   'project.describe': ProjectDescribeResult
   'project.status': ProjectStatusResult
   'project.pull': ProjectPullResult
@@ -1028,69 +631,34 @@ export interface ForemanMethodResults {
   'project.worktree.rebase': ProjectWorktreeRebaseResult
   'project.commitLog': ProjectCommitLogResult
   'project.register': ProjectRegisterResult
-  'taskgraph.create': TaskGraphCreateResult
-  'taskgraph.patch': TaskGraphPatchResult
-  'taskgraph.status': TaskGraphStatusResult
-  'taskgraph.events': TaskGraphEventsResult
-  'taskgraph.signal': TaskGraphSignalResult
-  'taskgraph.node.inspect': TaskGraphNodeInspectResult
-  'taskgraph.inspect': TaskGraphInspectResult
-  'taskgraph.list': TaskGraphListResult
-  'taskgraph.wait': TaskGraphWaitResult
-  'taskgraph.slip': TaskGraphSlipResult
   'workspace.doc.list': WorkspaceDocListResult
   'workspace.doc.read': WorkspaceDocReadResult
   'workspace.doc.create': WorkspaceDocCreateResult
   'workspace.doc.update': WorkspaceDocUpdateResult
   'workspace.doc.edit': WorkspaceDocUpdateResult
   'workspace.doc.delete': WorkspaceDocDeleteResult
-  'todo.list': TodoListResult
-  'todo.get': TodoGetResult
-  'todo.create': TodoCreateResult
-  'todo.update': TodoUpdateResult
-  'todo.tag': TodoTagResult
-  'todo.untag': TodoTagResult
-  'todo.comment': TodoCommentResult
-  'todo.uncomment': TodoCommentResult
   'workspace.vcs.status': WorkspaceVcsStatusResult
   'workspace.vcs.diff': WorkspaceVcsDiffResult
   'workspace.vcs.commit': WorkspaceVcsCommitResult
   'workspace.vcs.push': WorkspaceVcsPushResult
   'workspace.vcs.pull': WorkspaceVcsPullResult
   'workspace.switch': WorkspaceSwitchResult
-  'workspace.inspect': WorkspaceInspectResult
-  'workspace.initialize': WorkspaceInitializeResult
-  'remote.host.list': RemoteHostListResult
-  'remote.host.save': RemoteHostMutationResult
-  'remote.host.rename': RemoteHostMutationResult
-  'exec.start': ExecStartResult
-  'exec.get': ExecGetResult
-  'exec.events': ExecEventsResult
-  'exec.cancel': ExecCancelResult
-  'components.list': ComponentsListResult
-  'components.action': ComponentsActionResult
-  'client.list': ClientListResult
-  'client.action': ClientActionResult
+  'workspace.sync': WorkspaceSyncResult
   'session.list': SessionListResult
-  'session.create': SessionCreateResult
   'session.send': SessionSendResult
   'session.interrupt': SessionInterruptResult
   'session.events': SessionEventsResult
   'session.context.inspect': SessionContextInspectResult
-  'session.routes.preview': SessionRoutesPreviewResult
   'session.media.read': SessionMediaReadResult
-  'session.delete': SessionDeleteResult
-  'session.rename': SessionRenameResult
-  'session.title.regenerate': SessionTitleRegenerateResult
   'session.updateMetadata': SessionUpdateMetadataResult
-  'session.prompt.suggest': SessionPromptSuggestResult
-  'session.prompt.cancel': SessionPromptCancelResult
   'routine.list': RoutineListResult
   'routine.create': RoutineCreateResult
   'routine.update': RoutineUpdateResult
   'routine.run': RoutineRunResult
   'routine.delete': RoutineDeleteResult
   'agent.list': AgentListResult
+  'agent.permissions.list': AgentPermissionsListResult
+  'agent.permissions.update': AgentPermissionUpdateResult
   'agent.get': AgentGetResult
   'agent.create': AgentCreateResult
   'agent.memory.list': AgentMemoryListResult
@@ -1098,23 +666,38 @@ export interface ForemanMethodResults {
   'agent.wake': AgentWakeResult
   'agent.group.events': AgentGroupEventsResult
   'agent.group.send': AgentGroupSendResult
+  'channel.create': ChannelCreateResult
+  'channel.list': ChannelListResult
+  'channel.read.mark': ChannelReadMarkResult
+  'channel.get': ChannelGetResult
+  'channel.update': ChannelUpdateResult
+  'channel.attachment.upload': ChannelAttachmentUploadResult
+  'channel.message.post': ChannelMessagePostResult
+  'channel.message.list': ChannelMessageListResult
+  'channel.thread.reply': ChannelThreadReplyResult
+  'channel.thread.list': ChannelThreadListResult
+  'channel.card.action': ChannelCardActionResult
+  'channel.card.post': ChannelCardPostResult
+  'connector.list': ConnectorListResult
+  'connector.save': ConnectorSaveResult
+  'connector.setEnabled': ConnectorSetEnabledResult
+  'connector.delete': ConnectorDeleteResult
 }
 
-export type ForemanMethod = keyof ForemanMethodParams & keyof ForemanMethodResults
-export type MethodParams<TMethod extends ForemanMethod> = ForemanMethodParams[TMethod]
-export type MethodResult<TMethod extends ForemanMethod> = ForemanMethodResults[TMethod]
+export type WrenyardMethod = keyof WrenyardMethodParams & keyof WrenyardMethodResults
+export type MethodParams<TMethod extends WrenyardMethod> = WrenyardMethodParams[TMethod]
+export type MethodResult<TMethod extends WrenyardMethod> = WrenyardMethodResults[TMethod]
 
 export const methodRegistry: {
-  readonly [TMethod in ForemanMethod]: MethodSchema<MethodParams<TMethod>, MethodResult<TMethod>>
+  readonly [TMethod in WrenyardMethod]: MethodSchema<MethodParams<TMethod>, MethodResult<TMethod>>
 } = {
-  'activity.snapshot': {
-    params: activitySnapshotParamsSchema,
-    result: activitySnapshotResultSchema,
-  },
+  ...ticketMethods,
+  ...ticketSessionMethods,
   'daemon.shutdown': {
     params: daemonShutdownParamsSchema,
     result: daemonShutdownResultSchema,
   },
+  'update.status': { params: updateStatusParamsSchema, result: updateStatusResultSchema },
   'daemon.status': {
     params: daemonStatusParamsSchema,
     result: daemonStatusResultSchema,
@@ -1126,6 +709,14 @@ export const methodRegistry: {
   'gateway.connection': {
     params: gatewayConnectionParamsSchema,
     result: gatewayConnectionResultSchema,
+  },
+  'config.models.get': {
+    params: modelSettingsGetSchema,
+    result: modelSettingsResultSchema,
+  },
+  'config.models.set': {
+    params: modelSettingsSetSchema,
+    result: modelSettingsResultSchema,
   },
   'gateway.settings': {
     params: gatewaySettingsParamsSchema,
@@ -1162,14 +753,6 @@ export const methodRegistry: {
     params: eventListParamsSchema,
     result: eventListResultSchema,
   },
-  'stats.today': {
-    params: statsTodayParamsSchema,
-    result: statsTodayResultSchema,
-  },
-  'stats.summary': {
-    params: statsSummaryParamsSchema,
-    result: statsSummaryResultSchema,
-  },
   'storage.usage': {
     params: storageUsageParamsSchema,
     result: storageUsageResultSchema,
@@ -1185,70 +768,18 @@ export const methodRegistry: {
     result: storageCleanupRunResultSchema,
     description: 'Execute eligible managed-artifact cleanup',
   },
-  'task.definition.list': {
-    params: taskDefinitionListParamsSchema,
-    result: taskDefinitionListResultSchema,
-  },
-  'task.definition.describe': {
-    params: taskDefinitionDescribeParamsSchema,
-    result: taskDefinitionDescribeResultSchema,
-  },
-  'task.settings.snapshot': {
-    params: taskSettingsSnapshotParamsSchema,
-    result: taskSettingsSnapshotResultSchema,
-  },
-  'task.settings.save': {
-    params: taskSettingsSaveParamsSchema,
-    result: taskSettingsSaveResultSchema,
-  },
-  'task.settings.routingTest': {
-    params: taskRoutingTestParamsSchema,
-    result: taskRoutingTestResultSchema,
-  },
-  'task.settings.routingTestTasks': {
-    params: taskRoutingTestTasksParamsSchema,
-    result: taskRoutingTestTasksResultSchema,
-  },
-  'task.run.create': {
-    params: taskRunCreateParamsSchema,
-    result: taskRunCreateResultSchema,
-  },
-  'task.run.list': {
-    params: taskRunListParamsSchema,
-    result: taskRunListResultSchema,
-  },
-  'task.run.status': {
-    params: taskRunStatusParamsSchema,
-    result: taskRunStatusResultSchema,
-  },
-  'task.run.output': {
-    params: taskRunOutputParamsSchema,
-    result: taskRunOutputResultSchema,
-  },
-  'task.run.compile': {
-    params: taskRunCompileParamsSchema,
-    result: taskRunCompileResultSchema,
-  },
-  'task.run.wait': {
-    params: taskRunWaitParamsSchema,
-    result: taskRunWaitResultSchema,
-  },
-  'task.run.cancel': {
-    params: taskRunCancelParamsSchema,
-    result: taskRunCancelResultSchema,
-  },
-  'task.run.events': {
-    params: taskRunEventsParamsSchema,
-    result: taskRunEventsResultSchema,
-  },
-  'task.usage.liveList': {
-    params: taskUsageLiveListParamsSchema,
-    result: taskUsageLiveListResultSchema,
-    description: 'Batched cumulative live usage for active gateway executions. One call returns usage for every requested execution id, keyed by execution identity; IPC-only, read-only, never per-id calls.',
-  },
   'project.list': {
     params: projectListParamsSchema,
     result: projectListResultSchema,
+  },
+  'project.catalog': {
+    params: projectCatalogParamsSchema,
+    result: projectCatalogResultSchema,
+  },
+  'project.deliverySettings': {
+    params: projectListParamsSchema,
+    result: projectDeliverySettingsResultSchema,
+    description: 'Read delivery branch settings for all registered projects, regardless of local checkout availability.',
   },
   'project.describe': {
     params: projectDescribeParamsSchema,
@@ -1311,102 +842,38 @@ export const methodRegistry: {
   'project.register': {
     params: projectRegisterParamsSchema,
     result: projectRegisterResultSchema,
-    description: "Register a project by writing projects/<id>/<last segment>.fmproj. The id is '/'-separated segments matching [A-Za-z0-9._-] and may be nested such as gol/arts; the command refuses an id that already exists. When omitted, the git remote and default branch are detected from the checkout.",
-  },
-  'taskgraph.create': {
-    params: taskgraphCreateParamsSchema,
-    result: taskgraphCreateResultSchema,
-  },
-  'taskgraph.patch': {
-    params: taskgraphPatchParamsSchema,
-    result: taskgraphPatchResultSchema,
-  },
-  'taskgraph.status': {
-    params: taskgraphStatusParamsSchema,
-    result: taskgraphStatusResultSchema,
-  },
-  'taskgraph.events': {
-    params: taskgraphEventsParamsSchema,
-    result: taskgraphEventsResultSchema,
-  },
-  'taskgraph.signal': {
-    params: taskgraphSignalParamsSchema,
-    result: taskgraphSignalResultSchema,
-  },
-  'taskgraph.node.inspect': {
-    params: taskgraphNodeInspectParamsSchema,
-    result: taskgraphNodeInspectResultSchema,
-  },
-  'taskgraph.inspect': {
-    params: taskgraphInspectParamsSchema,
-    result: taskgraphInspectResultSchema,
-  },
-  'taskgraph.list': {
-    params: taskgraphListParamsSchema,
-    result: taskgraphListResultSchema,
-  },
-  'taskgraph.wait': {
-    params: taskgraphWaitParamsSchema,
-    result: taskgraphWaitResultSchema,
-  },
-  'taskgraph.slip': {
-    params: taskgraphSlipParamsSchema,
-    result: taskgraphSlipResultSchema,
+    description: "Register a project by writing projects/<id>/<last segment>.wyproj. The id is '/'-separated segments matching [A-Za-z0-9._-] and may be nested such as gol/arts; the command refuses an id that already exists, whether as a .wyproj or as a legacy .fmproj. When omitted, the git remote and default branch are detected from the checkout.",
   },
   'workspace.doc.list': {
     params: workspaceDocListParamsSchema,
     result: workspaceDocListResultSchema,
-    description: 'List the documents of one registered project, optionally limited to one kind, sorted by kind then name. Read-only.',
+    description: 'List the documents of one registered project, optionally limited to one kind, sorted by kind then name. Root library documents whose frontmatter projects includes the project are merged with the transitional projects/<project>/docs directory; a root document wins over a transitional document of the same name, and every entry carries its workspace-relative path. Read-only.',
   },
   'workspace.doc.read': {
     params: workspaceDocReadParamsSchema,
     result: workspaceDocReadResultSchema,
-    description: 'Read one ordinary project document by project/kind/name, or the existing registered project AGENTS.md by project/id: "AGENTS.md". Returns a version token for update or edit. Read-only.',
+    description: 'Read one ordinary project document by project/kind/name, trying the root library document that declares the project first and the transitional projects/<project>/docs directory next, or the existing registered project AGENTS.md by project/id: "AGENTS.md". Returns a version token for update or edit. Read-only.',
   },
   'workspace.doc.create': {
     params: workspaceDocCreateParamsSchema,
     result: workspaceDocCreateResultSchema,
-    description: 'Create one document in a registered project. name is a short lowercase slug and the date prefix is added automatically. Refuses with exists when the document already exists, bad_name when name is not a short lowercase slug, unknown_project when the project is not registered and bad_kind when the kind is not spec, report or handoff.',
+    description: 'Create one document in the root library docs/<kind directory>/<today>/<slug>.md for a registered project. name is a short lowercase slug and the date prefix is added automatically. The frontmatter declares the project: added when the content has none, otherwise the project joins the existing projects and every other key survives. Refuses with exists when the document already exists, bad_name when name is not a short lowercase slug, unknown_project when the project is not registered, bad_kind when the kind is not spec, report or handoff and bad_frontmatter when the content has frontmatter that is not a readable YAML mapping.',
   },
   'workspace.doc.update': {
     params: workspaceDocUpdateParamsSchema,
     result: workspaceDocUpdateResultSchema,
-    description: 'Overwrite an existing ordinary project document or the existing registered project AGENTS.md addressed by id: "AGENTS.md". base_version comes from doc.read; stale versions conflict.',
+    description: 'Overwrite an existing ordinary project document or the existing registered project AGENTS.md addressed by id: "AGENTS.md". base_version comes from doc.read; stale versions conflict. A root library document must keep the project in its frontmatter projects or the update is refused with bad_frontmatter.',
   },
   'workspace.doc.edit': {
     params: workspaceDocEditParamsSchema,
     result: workspaceDocUpdateResultSchema,
-    description: 'Apply ordered unique literal edits to an existing ordinary project document or the existing registered project AGENTS.md addressed by id: "AGENTS.md". Ordinary base_version is optional; AGENTS.md requires it and nonempty edits/old text.',
+    description: 'Apply ordered unique literal edits to an existing ordinary project document or the existing registered project AGENTS.md addressed by id: "AGENTS.md". Ordinary base_version is optional; AGENTS.md requires it and nonempty edits/old text. A root library document must keep the project in its frontmatter projects or the edit is refused with bad_frontmatter.',
   },
   'workspace.doc.delete': {
     params: workspaceDocDeleteParamsSchema,
     result: workspaceDocDeleteResultSchema,
     description: "Delete exactly one document of a registered project. name is a full name returned by workspace.doc.list or workspace.doc.create and base_version comes from workspace.doc.read, so a document changed since it was read is not deleted. Refuses with missing when the document does not exist, not_a_file when it is not a regular document, and conflict when base_version no longer matches.",
   },
-  'todo.list': {
-    params: todoListParamsSchema,
-    result: todoListResultSchema,
-    description: 'List workspace todos (compact by default), optionally filtered by status or project. Read-only.',
-  },
-  'todo.get': {
-    params: todoGetParamsSchema,
-    result: todoGetResultSchema,
-    description: 'Read one workspace todo by its id. Refuses with missing when no such todo exists. Read-only.',
-  },
-  'todo.create': {
-    params: todoCreateParamsSchema,
-    result: todoCreateResultSchema,
-    description: "Create one workspace todo. The daemon generates the short stable id; there is no caller-selectable filesystem root. Refuses with bad_title, bad_status, bad_dependency/dependency_self/dependency_cycle or bad_attachment on invalid input.",
-  },
-  'todo.update': {
-    params: todoUpdateParamsSchema,
-    result: todoUpdateResultSchema,
-    description: "Update one existing workspace todo by id. Absent fields are kept, id and created are immutable and updated is refreshed. Refuses with missing when no such todo exists.",
-  },
-  'todo.tag': { params: todoTagParamsSchema, result: todoTagResultSchema, description: 'Add tags to a todo idempotently.' },
-  'todo.untag': { params: todoUntagParamsSchema, result: todoTagResultSchema, description: 'Remove one exact tag from a todo.' },
-  'todo.comment': { params: todoCommentParamsSchema, result: todoCommentResultSchema, description: 'Append a comment authored by the authenticated caller.' },
-  'todo.uncomment': { params: todoUncommentParamsSchema, result: todoCommentResultSchema, description: 'Delete a comment authored by the authenticated caller.' },
   'workspace.vcs.status': {
     params: workspaceVcsStatusParamsSchema,
     result: workspaceVcsStatusResultSchema,
@@ -1435,71 +902,14 @@ export const methodRegistry: {
   'workspace.switch': {
     params: workspaceSwitchParamsSchema,
     result: workspaceSwitchResultSchema,
-    description: 'Idle-only workspace hot switch. Rebinds every daemon workspace-scoped service (tasks, taskgraphs, task settings, workspace documents, rpc routes, session host and scheduler) to the requested root and persists workspace.root, keeping the daemon process, instance lock, database, execution runtime and IPC endpoint alive. Refuses with busy while any task, workflow, execution, taskgraph, session turn or in-flight workspace operation remains, and never mutates config on a refused or failed switch.',
+    description: 'Idle-only workspace hot switch. Rebinds every daemon workspace-scoped service (ticket routing, workspace documents, RPC routes, sessions, bots and scheduler) to the requested root and persists workspace.root, keeping the daemon process, instance lock, database, execution runtime and IPC endpoint alive. Refuses with busy while any execution, session turn or in-flight workspace operation remains, and never mutates config on a refused or failed switch.',
   },
-  'workspace.inspect': {
-    params: workspaceInspectParamsSchema,
-    result: workspaceInspectResultSchema,
-    description: 'Read-only remote-safe inspection of a workspace root on the daemon host. When no root is given the daemon inspects its own workspace root. The client never stats a remote path locally.',
-  },
-  'workspace.initialize': {
-    params: workspaceInitializeParamsSchema,
-    result: workspaceInitializeResultSchema,
-    description: 'Remote-safe initialization of a new workspace directory on the daemon host. Only a new or empty directory may be created; a nonempty destination is refused with exists, and the daemon owns the authoritative workspace.root write.',
-  },
-  'remote.host.list': {
-    params: remoteHostListParamsSchema,
-    result: remoteHostListResultSchema,
-    description: 'List the saved remote hosts from the daemon config. Read-only; never returns a password, private key or other secret.',
-  },
-  'remote.host.save': {
-    params: remoteHostSaveParamsSchema,
-    result: remoteHostMutationResultSchema,
-    description: 'Remember a remote host in the daemon config. Requires ready: true, the caller attestation that validation, compatibility and remote readiness all succeeded; a failed probe or confirmation must never reach this method.',
-  },
-  'remote.host.rename': {
-    params: remoteHostRenameParamsSchema,
-    result: remoteHostMutationResultSchema,
-    description: 'Rename a saved remote host display name. Refuses with not_found when the alias is not saved.',
-  },
-  'exec.start': {
-    params: execStartParamsSchema,
-    result: execStartResultSchema,
-  },
-  'exec.get': {
-    params: execGetParamsSchema,
-    result: execGetResultSchema,
-  },
-  'exec.events': {
-    params: execEventsParamsSchema,
-    result: execEventsResultSchema,
-  },
-  'exec.cancel': {
-    params: execCancelParamsSchema,
-    result: execCancelResultSchema,
-  },
-  'components.list': {
-    params: componentsListParamsSchema,
-    result: componentsListResultSchema,
-    description: 'Machine-local operation component status (agent-browser, Cua Driver).',
-  },
-  'components.action': {
-    params: componentsActionParamsSchema,
-    result: componentsActionResultSchema,
-    description: 'User-triggered operation component action: refresh, install, update, repair, authorize, uninstall, enable or disable.',
-  },
-  'client.list': {
-    params: clientListParamsSchema,
-    result: clientListResultSchema,
-    description: 'Read-only listing of every supported agent client with its detected installation, install/upgrade state, executable path, derived readiness and host.',
-  },
-  'client.action': {
-    params: clientActionParamsSchema,
-    result: clientActionResultSchema,
-    description: 'Install or upgrade an agent client through its npm package as a background job; returns the refreshed client entry.',
+  'workspace.sync': {
+    params: workspaceSyncParamsSchema,
+    result: workspaceSyncResultSchema,
+    description: "Run one workspace sync round now and return its status. The daemon commits only the allowlisted official workspace paths (tickets/, bots/, docs/, memories/, MEMORY.md, instructions/, projects/, AGENTS.md, .gitignore), skipping files larger than 10 MB, then fetches origin, fast-forwards or rebases while stashing and restoring every other local change, and pushes the current branch without force. A round already in progress is followed by one more round so the result includes the caller's latest edits. Returns enabled: false without touching Git when workspace sync is disabled.",
   },
   'session.list': { params: sessionListParamsSchema, result: sessionListResultSchema },
-  'session.create': { params: sessionCreateParamsSchema, result: sessionCreateResultSchema },
   'session.send': { params: sessionSendParamsSchema, result: sessionSendResultSchema },
   'session.interrupt': { params: sessionInterruptParamsSchema, result: sessionInterruptResultSchema },
   'session.events': { params: sessionEventsParamsSchema, result: sessionEventsResultSchema },
@@ -1507,37 +917,13 @@ export const methodRegistry: {
     params: sessionContextInspectParamsSchema,
     result: sessionContextInspectResultSchema,
   },
-  'session.routes.preview': {
-    params: sessionRoutesPreviewParamsSchema,
-    result: sessionRoutesPreviewResultSchema,
-  },
   'session.media.read': {
     params: sessionMediaReadParamsSchema,
     result: sessionMediaReadResultSchema,
   },
-  'session.delete': {
-    params: sessionDeleteParamsSchema,
-    result: sessionDeleteResultSchema,
-  },
-  'session.rename': {
-    params: sessionRenameParamsSchema,
-    result: sessionRenameResultSchema,
-  },
-  'session.title.regenerate': {
-    params: sessionTitleRegenerateParamsSchema,
-    result: sessionTitleRegenerateResultSchema,
-  },
   'session.updateMetadata': {
     params: sessionUpdateMetadataParamsSchema,
     result: sessionUpdateMetadataResultSchema,
-  },
-  'session.prompt.suggest': {
-    params: sessionPromptSuggestParamsSchema,
-    result: sessionPromptSuggestResultSchema,
-  },
-  'session.prompt.cancel': {
-    params: sessionPromptCancelParamsSchema,
-    result: sessionPromptCancelResultSchema,
   },
   'routine.list': { params: routineListParamsSchema, result: routineListResultSchema },
   'routine.create': { params: routineCreateParamsSchema, result: routineCreateResultSchema },
@@ -1545,6 +931,8 @@ export const methodRegistry: {
   'routine.run': { params: routineRunParamsSchema, result: routineRunResultSchema },
   'routine.delete': { params: routineDeleteParamsSchema, result: routineDeleteResultSchema },
   'agent.list': { params: agentListParamsSchema, result: agentListResultSchema },
+  'agent.permissions.list': { params: agentListParamsSchema, result: agentPermissionsListResultSchema },
+  'agent.permissions.update': { params: agentPermissionUpdateParamsSchema, result: agentPermissionUpdateResultSchema },
   'agent.get': { params: agentGetParamsSchema, result: agentGetResultSchema },
   'agent.create': { params: agentCreateParamsSchema, result: agentCreateResultSchema },
   'agent.memory.list': { params: agentMemoryListParamsSchema, result: agentMemoryListResultSchema },
@@ -1552,14 +940,54 @@ export const methodRegistry: {
   'agent.wake': { params: agentWakeParamsSchema, result: agentWakeResultSchema },
   'agent.group.events': { params: agentGroupEventsParamsSchema, result: agentGroupEventsResultSchema },
   'agent.group.send': { params: agentGroupSendParamsSchema, result: agentGroupSendResultSchema },
+  'channel.create': {
+    params: channelCreateParamsSchema,
+    result: channelCreateResultSchema,
+    description: 'Create a topic channel. Refuses with channel_owner_required without a non-empty ownerBotId, channel_name_invalid/channel_name_taken on a bad or duplicate name, and channel_field_invalid on any other field.',
+  },
+  'channel.list': { params: channelListParamsSchema, result: channelListResultSchema, description: 'List channels, oldest first, with their unread channel IDs.' },
+  'channel.read.mark': { params: channelReadMarkParamsSchema, result: channelReadMarkResultSchema, description: 'Mark a channel read through its latest message. Human callers only.' },
+  'channel.get': { params: channelGetParamsSchema, result: channelGetResultSchema, description: 'Read one channel. Refuses with channel_not_found. Read-only.' },
+  'channel.update': {
+    params: channelUpdateParamsSchema,
+    result: channelUpdateResultSchema,
+    description: 'Update channel metadata. Root project channels reject changes to name and ownerBotId (channel_field_invalid). Pass topic null to clear the topic.',
+  },
+  'channel.attachment.upload': { params: channelAttachmentUploadParamsSchema, result: channelAttachmentUploadResultSchema, description: 'Stage a verified attachment for a message in this channel.' },
+  'channel.message.post': { params: channelMessagePostParamsSchema, result: channelMessagePostResultSchema, description: channelMessagePostParamsSchema.description },
+  'channel.message.list': { params: channelMessageListParamsSchema, result: channelMessageListResultSchema, description: 'List one page of the channel main feed with thread reply summaries, oldest first: the newest limit messages, or the page before a message id. hasMore tells whether earlier messages remain. Thread replies are never part of the main feed. Read-only.' },
+  'channel.thread.reply': { params: channelThreadReplyParamsSchema, result: channelThreadReplyResultSchema, description: 'Reply in the thread of a main-feed message. Refuses with thread_root_not_found or thread_root_invalid (threads do not nest).' },
+  'channel.thread.list': { params: channelThreadListParamsSchema, result: channelThreadListResultSchema, description: 'Read one thread: its root message and every reply, oldest first. Read-only.' },
+  'channel.card.action': { params: channelCardActionParamsSchema, result: channelCardActionResultSchema, description: 'Approve or reopen the ticket on a card, or select a decision option.' },
+  'channel.card.post': { params: channelCardPostParamsSchema, result: channelCardPostResultSchema, description: channelCardPostParamsSchema.description },
+  'connector.list': {
+    params: connectorListParamsSchema,
+    result: connectorListResultSchema,
+    description: 'List every external connector of this device with its status. Reports only whether each credential field is configured; IPC-only and never a Bot tool.',
+  },
+  'connector.save': {
+    params: connectorSaveParamsSchema,
+    result: connectorSaveResultSchema,
+    description: 'Create one external connector, or update the one with the given id. Validates like the config loader, writes connectors.json atomically with mode 0600 and applies the change at once. An omitted or blank credential field keeps the stored value. IPC-only and never a Bot tool.',
+  },
+  'connector.setEnabled': {
+    params: connectorSetEnabledParamsSchema,
+    result: connectorSetEnabledResultSchema,
+    description: 'Switch one external connector on or off and apply it at once. IPC-only and never a Bot tool.',
+  },
+  'connector.delete': {
+    params: connectorDeleteParamsSchema,
+    result: connectorDeleteResultSchema,
+    description: 'Remove one external connector and stop it. IPC-only and never a Bot tool.',
+  },
 }
 
-export function isForemanMethod(method: string): method is ForemanMethod {
+export function isWrenyardMethod(method: string): method is WrenyardMethod {
   return Object.prototype.hasOwnProperty.call(methodRegistry, method)
 }
 
 export function getMethodSchema(method: string): MethodSchema | undefined {
-  if (!isForemanMethod(method)) return undefined
+  if (!isWrenyardMethod(method)) return undefined
   return methodRegistry[method]
 }
 

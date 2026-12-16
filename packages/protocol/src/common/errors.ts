@@ -11,10 +11,9 @@ export const JSON_RPC_ERROR_CODES = {
   INTERNAL_ERROR: -32603,
 } as const
 
-export const FOREMAN_PROTOCOL_ERROR_CODES = {
+export const WRENYARD_PROTOCOL_ERROR_CODES = {
   UNAUTHORIZED: -32000,
   DAEMON_UNAVAILABLE: -32001,
-  TASK_NOT_FOUND: -32002,
   SESSION_NOT_FOUND: -32003,
   WORKER_NOT_FOUND: -32004,
   OPERATION_CANCELLED: -32006,
@@ -23,7 +22,7 @@ export const FOREMAN_PROTOCOL_ERROR_CODES = {
 
 export const PROTOCOL_ERROR_CODES = {
   ...JSON_RPC_ERROR_CODES,
-  ...FOREMAN_PROTOCOL_ERROR_CODES,
+  ...WRENYARD_PROTOCOL_ERROR_CODES,
 } as const
 
 export type ProtocolErrorCode = typeof PROTOCOL_ERROR_CODES[keyof typeof PROTOCOL_ERROR_CODES]
@@ -64,37 +63,32 @@ export const NOT_IMPLEMENTED = {
 } as const satisfies ProtocolErrorDefinition
 
 export const UNAUTHORIZED = {
-  code: FOREMAN_PROTOCOL_ERROR_CODES.UNAUTHORIZED,
+  code: WRENYARD_PROTOCOL_ERROR_CODES.UNAUTHORIZED,
   message: 'Unauthorized',
 } as const satisfies ProtocolErrorDefinition
 
 export const DAEMON_UNAVAILABLE = {
-  code: FOREMAN_PROTOCOL_ERROR_CODES.DAEMON_UNAVAILABLE,
+  code: WRENYARD_PROTOCOL_ERROR_CODES.DAEMON_UNAVAILABLE,
   message: 'Daemon unavailable',
 } as const satisfies ProtocolErrorDefinition
 
-export const TASK_NOT_FOUND = {
-  code: FOREMAN_PROTOCOL_ERROR_CODES.TASK_NOT_FOUND,
-  message: 'Task not found',
-} as const satisfies ProtocolErrorDefinition
-
 export const SESSION_NOT_FOUND = {
-  code: FOREMAN_PROTOCOL_ERROR_CODES.SESSION_NOT_FOUND,
+  code: WRENYARD_PROTOCOL_ERROR_CODES.SESSION_NOT_FOUND,
   message: 'Session not found',
 } as const satisfies ProtocolErrorDefinition
 
 export const WORKER_NOT_FOUND = {
-  code: FOREMAN_PROTOCOL_ERROR_CODES.WORKER_NOT_FOUND,
+  code: WRENYARD_PROTOCOL_ERROR_CODES.WORKER_NOT_FOUND,
   message: 'Worker not found',
 } as const satisfies ProtocolErrorDefinition
 
 export const OPERATION_CANCELLED = {
-  code: FOREMAN_PROTOCOL_ERROR_CODES.OPERATION_CANCELLED,
+  code: WRENYARD_PROTOCOL_ERROR_CODES.OPERATION_CANCELLED,
   message: 'Operation cancelled',
 } as const satisfies ProtocolErrorDefinition
 
 export const OPERATION_TIMEOUT = {
-  code: FOREMAN_PROTOCOL_ERROR_CODES.OPERATION_TIMEOUT,
+  code: WRENYARD_PROTOCOL_ERROR_CODES.OPERATION_TIMEOUT,
   message: 'Operation timeout',
 } as const satisfies ProtocolErrorDefinition
 

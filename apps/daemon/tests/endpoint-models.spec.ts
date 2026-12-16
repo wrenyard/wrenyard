@@ -3,7 +3,7 @@ import { describe, expect, it } from 'vitest'
 import { parseModelList } from '../lib/daemon/services/endpoint-models.mts'
 import {
   anthropicOpus55,
-  gatewayHy4,
+  gatewayModelV4,
   kimiK31Pro,
   magpieCodexRoute,
   magpieRoutingGroup,
@@ -91,10 +91,11 @@ describe('model list normalization', () => {
     }])
   })
 
-  it('reads HY4 metadata from the Wrenyard gateway', () => {
-    expect(parseModelList(gatewayHy4)).toEqual([{
-      id: 'tencent/hy4',
-      displayName: 'HY4',
+  it('reads model metadata from the Wrenyard gateway', () => {
+    expect(parseModelList(gatewayModelV4)).toEqual([{
+      id: 'acme/model-v4',
+      displayName: 'Model V4',
+      contextWindow: 1_048_576,
       maxInputTokens: 1_048_576,
       maxOutputTokens: 65_536,
       reasoningEfforts: ['none', 'high'],

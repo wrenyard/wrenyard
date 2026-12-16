@@ -1,16 +1,17 @@
-import type { ForemanEvent, ForemanEventSink } from './event-types.mts'
+import type { WrenyardEvent, WrenyardEventSink } from './event-types.mts'
+import { randomUUID } from 'node:crypto'
 
-export class ForemanEventBus {
-  private readonly sinks = new Set<ForemanEventSink>()
+export class WrenyardEventBus {
+  private readonly sinks = new Set<WrenyardEventSink>()
 
-  subscribe(sink: ForemanEventSink): () => void {
+  subscribe(sink: WrenyardEventSink): () => void {
     this.sinks.add(sink)
     return () => {
       this.sinks.delete(sink)
     }
   }
 
-  async publish(event: ForemanEvent): Promise<void> {
+  async publish(event: WrenyardEvent): Promise<void> {
     const settled = await Promise.allSettled(
       [...this.sinks].map((sink) => Promise.resolve().then(() => sink.handle(event))),
     )
@@ -18,7 +19,7 @@ export class ForemanEventBus {
     for (const result of settled) {
       if (result.status === 'rejected') {
         const message = result.reason instanceof Error ? result.reason.message : String(result.reason)
-        process.stderr.write(`[foreman-events] sink failed: ${message}\n`)
+        process.stderr.write(`[wrenyard-events] sink failed: ${message}\n`)
       }
     }
   }
@@ -28,16 +29,22 @@ export class ForemanEventBus {
   }
 }
 
-const defaultForemanEventBus = new ForemanEventBus()
+const defaultWrenyardEventBus = new WrenyardEventBus()
 
-export function getForemanEventBus(): ForemanEventBus {
-  return defaultForemanEventBus
+export function getWrenyardEventBus(): WrenyardEventBus {
+  return defaultWrenyardEventBus
 }
 
-export async function publishForemanEvent(event: ForemanEvent): Promise<void> {
-  await defaultForemanEventBus.publish(event)
+export async function publishWrenyardEvent(event: WrenyardEvent): Promise<void> {
+  await defaultWrenyardEventBus.publish(event)
 }
 
-export function resetForemanEventBusForTest(): void {
-  defaultForemanEventBus.clear()
+export function resetWrenyardEventBusForTest(): void {
+  defaultWrenyardEventBus.clear()
+}
+
+/** Tells the Web App to read a workspace's tickets again; with a key, only the reads of that ticket. */
+export function publishTicketBoardChanged(workspace: string, key?: string): Promise<void> {
+  return publishWrenyardEvent({ id: randomUUID(), kind: 'ticket.board_changed', source: 'ticket-board', severity: 'info', refs: {},
+    data: { workspace, key }, occurredAt: new Date().toISOString() })
 }

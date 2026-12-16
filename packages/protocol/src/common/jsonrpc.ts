@@ -1,7 +1,7 @@
 /**
  * JSON-RPC 2.0 envelopes.
  *
- * The wire shape is unchanged from the existing Foreman protocol: a `2.0`
+ * The wire shape is unchanged from the existing Wrenyard protocol: a `2.0`
  * version tag, a method name, optional params, and an id of
  * `string | number | null`. Error codes keep the standard JSON-RPC numeric
  * values in this module; protocol-specific codes live in `./errors.ts`.

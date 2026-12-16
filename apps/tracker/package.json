@@ -1,0 +1,17 @@
+{
+  "name": "@wrenyard/tracker",
+  "version": "0.0.0",
+  "description": "Wrenyard — node directory of the mesh: one Cloudflare Worker over one D1 table that devices announce their addresses to",
+  "private": true,
+  "license": "MIT",
+  "type": "module",
+  "scripts": {
+    "test": "vitest run --root ../.. apps/tracker/tests"
+  },
+  "engines": {
+    "node": ">=24.19.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0"
+  }
+}

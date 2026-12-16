@@ -1,19 +1,27 @@
+import type { CiCommand } from '@wrenyard/protocol/project'
+import type { WorktreeRootConfig } from '../../config/worktree-roots.mts'
+import type { CowRuntime } from './worktree-cow.mts'
+
 export interface FmprojConfig {
   name: string
   description: string
   /** Optional authoritative human-facing display label from the top-level
-   *  `.fmproj` `display_name` field. Display metadata only; project name,
+   *  `.wyproj` (or legacy `.fmproj`) `display_name` field. Display metadata only; project name,
    *  id, and path semantics are unchanged. */
   displayName?: string
   git?: { remote: string; default_branch?: string }
   hosts?: Record<string, string>
+  automation?: { ci: CiCommand[] }
+  worktree?: { pool?: number; prewarm?: string[]; bootstrap?: { copy?: string[]; symlink?: string[] } }
 }
 
 export interface ProjectNode {
-  /** Exact project id derived from the `.fmproj` path under `projects/`. */
+  /** Exact project id derived from the `.wyproj` (or legacy `.fmproj`) path under `projects/`. */
   id: string
   flatName: string
   dirPath: string
+  /** Absolute path of the `.wyproj`, or legacy `.fmproj`, that defined this node. */
+  file: string
   config: FmprojConfig
   parent: ProjectNode | null
   children: ProjectNode[]
@@ -23,11 +31,14 @@ export interface ProjectEntry {
   name: string
   path: string
   /** Optional authoritative human-facing display label from the project's
-   *  `.fmproj` `display_name`; display metadata only. */
+   *  `.wyproj` (or legacy `.fmproj`) `display_name`; display metadata only. */
   displayName?: string
   noWorktree?: boolean
+  worktreePool?: number
+  prewarm?: string[]
   gitRemote?: string
   defaultBranch?: string
+  automation?: FmprojConfig['automation']
   implicit?: boolean
 }
 
@@ -36,6 +47,11 @@ export interface WorktreeInfo {
   path: string
   branch: string | null
   clean: boolean
+  pooled: boolean
+  state: 'idle' | 'occupied' | null
+  ticket: string | null
+  created_at: string | null
+  expires_in_days: number | null
 }
 
 export interface ProjectOverview {
@@ -55,6 +71,9 @@ export interface WorktreeCreateResult {
   worktree_id: string
   path: string
   branch: string
+  cow: boolean
+  lfs_cow: boolean
+  prewarmed: string[]
 }
 
 export interface WorktreeRemoveResult {
@@ -189,14 +208,17 @@ export interface ProjectGitPushResult {
 export interface ProjectManagerOptions {
   workspaceRoot?: string
   stateRoot?: string
+  readWorktreeConfig?: () => WorktreeRootConfig | undefined
   hostname?: string
   idGenerator?: () => string
   gitBin?: string
+  /** Overrides of the copy-on-write runtime; tests inject the platform and the commands. */
+  cow?: Partial<CowRuntime>
 }
 
 export interface ProjectRegisterResult {
   project: string
-  /** Workspace-relative `.fmproj` path with forward slashes. */
+  /** Workspace-relative `.wyproj` path with forward slashes. */
   file: string
   /** Absolute checkout path, or null when none was given. */
   path: string | null

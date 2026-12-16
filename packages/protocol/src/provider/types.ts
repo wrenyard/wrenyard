@@ -2,14 +2,8 @@ import type { ReasoningEffort } from '@wrenyard/models'
 /**
  * Provider feature wire DTOs.
  *
- * These are declared independently of any runtime package: the shapes are
- * structural and describe exactly what crosses the IPC boundary. There is no
- * import from `@wrenyard/providers` (or any other runtime package) here.
- *
- * `ProviderQuotaSnapshot` structurally preserves the provider-owned
- * `QuotaSnapshot` observation (`packages/ai/provider/src/base/quota-snapshot.ts`),
- * including the nested `windows` and `balances` shapes, so a provider adapter
- * observation can cross the wire unchanged.
+ * These structural types preserve the provider observation fields on the IPC
+ * boundary, including the nested windows and balances.
  */
 
 /** USD per million tokens: [cached, input, output]. */

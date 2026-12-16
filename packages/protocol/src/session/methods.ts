@@ -4,12 +4,8 @@ import type { AttachmentInput } from './attachments.ts'
 import type {
   ContextInspection,
   SessionContextInspectParams,
-  SessionRoutesPreviewParams,
-  SessionRoutesPreviewResult,
 } from './context.ts'
 import type {
-  SessionCreateParams,
-  SessionCreateResult,
   SessionEventsParams,
   SessionEventsResult,
   SessionInterruptParams,
@@ -31,9 +27,9 @@ export interface SessionSendParams {
   sessionId: string
   text: string
   model:
-    | { provider: string; model: string; reasoningEffort: SessionReasoningEffort; fast?: boolean }
+    | { provider: string; model: string; reasoningEffort?: SessionReasoningEffort; fast?: boolean }
     /** Auto selects the shared automatic route resolution at send time. */
-    | { auto: true }
+    | { auto: true; reasoningEffort?: SessionReasoningEffort }
   attachments?: AttachmentInput[]
   /** Optional provenance of a bot-originated send; absent on ordinary sends. */
   sender?: { botId: string }
@@ -57,33 +53,6 @@ export interface SessionMediaReadResult {
   dataUrl?: string
 }
 
-/** Params of `session.delete`. */
-export interface SessionDeleteParams {
-  sessionId: string
-}
-
-/** Result of `session.delete`: empty on success. */
-export type SessionDeleteResult = Record<string, never>
-
-/** Params of `session.rename`: one session and its new manual title. */
-export interface SessionRenameParams {
-  sessionId: string
-  title: string
-}
-
-/** Result of `session.rename`: empty on success. */
-export type SessionRenameResult = Record<string, never>
-
-/** Params of `session.title.regenerate`: the session whose title to generate again. */
-export interface SessionTitleRegenerateParams {
-  sessionId: string
-}
-
-/** Result of `session.title.regenerate`: the new manual title. */
-export interface SessionTitleRegenerateResult {
-  title: string
-}
-
 /**
  * Params of `session.updateMetadata`: one session and the list flags to change.
  * A field that is omitted keeps its prior value; at least one must be present.
@@ -96,31 +65,6 @@ export interface SessionUpdateMetadataParams {
 
 /** Result of `session.updateMetadata`: empty on success. */
 export type SessionUpdateMetadataResult = Record<string, never>
-
-/**
- * Params of `session.prompt.suggest`: one session and the caller-owned request
- * id that correlates its cancel and lets a late result be dropped. The context
- * is read from the session itself — the renderer never supplies conversation
- * text.
- */
-export interface SessionPromptSuggestParams {
-  sessionId: string
-  requestId: string
-}
-
-/** Result of `session.prompt.suggest`: one short suggestion, when there is one. */
-export interface SessionPromptSuggestResult {
-  suggestion?: string
-}
-
-/** Params of `session.prompt.cancel`: the request to abort. */
-export interface SessionPromptCancelParams {
-  sessionId: string
-  requestId: string
-}
-
-/** Result of `session.prompt.cancel`: empty on success. */
-export type SessionPromptCancelResult = Record<string, never>
 
 /** The gateway protocol a selectable main reasoning model runs through. */
 export type SessionInferenceMode = 'openai_chat' | 'openai_responses' | 'anthropic_messages'
@@ -178,17 +122,10 @@ export interface SessionModelEntry {
 
 export interface SessionMethods {
   'session.list': RpcMethod<SessionListParams, SessionListResult>
-  'session.create': RpcMethod<SessionCreateParams, SessionCreateResult>
   'session.send': RpcMethod<SessionSendParams, SessionSendResult>
   'session.interrupt': RpcMethod<SessionInterruptParams, SessionInterruptResult>
   'session.events': RpcMethod<SessionEventsParams, SessionEventsResult>
   'session.context.inspect': RpcMethod<SessionContextInspectParams, ContextInspection>
-  'session.routes.preview': RpcMethod<SessionRoutesPreviewParams, SessionRoutesPreviewResult>
   'session.media.read': RpcMethod<SessionMediaReadParams, SessionMediaReadResult>
-  'session.delete': RpcMethod<SessionDeleteParams, SessionDeleteResult>
-  'session.rename': RpcMethod<SessionRenameParams, SessionRenameResult>
-  'session.title.regenerate': RpcMethod<SessionTitleRegenerateParams, SessionTitleRegenerateResult>
   'session.updateMetadata': RpcMethod<SessionUpdateMetadataParams, SessionUpdateMetadataResult>
-  'session.prompt.suggest': RpcMethod<SessionPromptSuggestParams, SessionPromptSuggestResult>
-  'session.prompt.cancel': RpcMethod<SessionPromptCancelParams, SessionPromptCancelResult>
 }

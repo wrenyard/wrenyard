@@ -3,85 +3,72 @@ import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync 
 import { basename, dirname, join } from 'node:path'
 import {
   type ConfigRecord,
-  createDefaultForemanConfigData,
-  type ForemanConfigData,
-  type GatewayConfigData,
-  mergeForemanConfigData,
+  createDefaultWrenyardConfigData,
+  type WrenyardConfigData,
+  mergeWrenyardConfigData,
 } from './data.mts'
+import { resolveWrenyardConfigPath, resolveWriteWrenyardConfigPath } from '@wrenyard/paths'
 import {
-  resolveWrenyardConfigPath as resolveForemanConfigPath,
-  resolveWriteWrenyardConfigPath as resolveWriteForemanConfigPath,
-} from '@wrenyard/paths'
-import {
-  FOREMAN_PROVIDER_MIGRATION_MARKER_ENTRY,
-  hasForemanProviderMigrationMarker,
-  markForemanProviderMigration,
-  migrateForemanChatGPTReferences,
-} from './chatgpt-migration.mts'
-import { migrateGlobalRoutingExclusions } from './routing-exclusions-migration.mts'
-import {
-  normalizeForemanServiceConfig,
-  type NormalizeForemanConfigOptions,
+  normalizeWrenyardServiceConfig,
+  type NormalizeWrenyardConfigOptions,
 } from './normalize.mts'
-import type { ForemanServiceConfig } from './types.mts'
+import type { WrenyardServiceConfig } from './types.mts'
+import { FileDurabilityError, FileMutationQueue, readOptionalText, replaceFile } from '../core/workspace/file-io.mts'
 
-export interface ForemanConfigStore {
+export interface WrenyardConfigStore {
   read(configPath: string): ConfigRecord | null
   write(configPath: string, data: ConfigRecord): void
+  readAsync?(configPath: string): Promise<ConfigRecord | null>
+  updateAsync?(configPath: string, update: (data: ConfigRecord) => void): Promise<void>
 }
 
-export class JsonForemanConfigStore implements ForemanConfigStore {
+const configWrites = new FileMutationQueue()
+
+function parseConfig(configPath: string, content: string): ConfigRecord {
+  const trimmed = content.trim()
+  if (!trimmed) return {}
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(trimmed)
+  } catch (cause) {
+    throw new Error(`Invalid config JSON at ${configPath}`, { cause })
+  }
+  if (parsed === null || Array.isArray(parsed) || typeof parsed !== 'object') {
+    throw new Error(`Invalid config JSON at ${configPath}: root must be an object`)
+  }
+  return parsed as ConfigRecord
+}
+
+export class JsonWrenyardConfigStore implements WrenyardConfigStore {
   read(configPath: string): ConfigRecord | null {
     if (!existsSync(configPath)) return null
 
-    const content = readFileSync(configPath, 'utf-8')
-    const trimmed = content.trim()
-    if (!trimmed) return {}
+    return parseConfig(configPath, readFileSync(configPath, 'utf-8'))
+  }
 
-    let parsed: unknown
-    try {
-      parsed = JSON.parse(trimmed)
-    } catch (cause) {
-      throw new Error(
-        `Invalid config JSON at ${configPath}`,
-        cause instanceof Error ? { cause } : undefined,
-      )
-    }
+  async readAsync(configPath: string): Promise<ConfigRecord | null> {
+    const content = await readOptionalText(configPath)
+    return content === null ? null : parseConfig(configPath, content)
+  }
 
-    if (parsed === null || Array.isArray(parsed) || typeof parsed !== 'object') {
-      throw new Error(
-        `Invalid config JSON at ${configPath}: root must be an object`,
-      )
-    }
-
-    // One-time persisted provider-identity migration. A document without the
-    // marker predates the `anthropic` -> `claude-coding` (subscription) /
-    // `anthropic-api` -> `anthropic` (API) split, so legacy provider refs are
-    // rewritten exactly once and the migration marker is persisted in the same
-    // atomic write. A document that already carries the marker — or a modern
-    // document with no legacy reference at all — is left byte-identical, so
-    // canonical `anthropic` API references are never re-interpreted as the
-    // subscription provider on subsequent reads.
-    // Both migrations are aggregated into one atomic write so a document that
-    // needs either is persisted exactly once.
-    let migratedRecord: ConfigRecord | null = null
-    if (!hasForemanProviderMigrationMarker(parsed)) {
-      const migrated = migrateForemanChatGPTReferences(parsed)
-      if (migrated.changed) {
-        migratedRecord = markForemanProviderMigration(migrated.record).record as ConfigRecord
+  updateAsync(configPath: string, update: (data: ConfigRecord) => void): Promise<void> {
+    return configWrites.run(configPath, async () => {
+      const before = await readOptionalText(configPath)
+      const data = before === null ? {} : parseConfig(configPath, before)
+      update(data)
+      try {
+        await replaceFile(configPath, JSON.stringify(data, null, 2) + '\n', {
+          beforeRename: async () => {
+            if (await readOptionalText(configPath) !== before) {
+              throw Object.assign(new Error('Configuration changed before saving. Read it again before retrying.'), { code: 'conflict' })
+            }
+          },
+        })
+      } catch (error) {
+        if (error instanceof FileDurabilityError || (error as NodeJS.ErrnoException).code === 'conflict') throw error
+        throw Object.assign(new Error('Configuration save failed before publishing the change.', { cause: error }), { code: 'write_failed' })
       }
-    }
-
-    const relocated = migrateGlobalRoutingExclusions(migratedRecord ?? (parsed as ConfigRecord))
-    if (relocated.changed) {
-      return relocated.record as ConfigRecord
-    }
-
-    if (migratedRecord !== null) {
-      return migratedRecord
-    }
-
-    return parsed as ConfigRecord
+    })
   }
 
   write(configPath: string, data: ConfigRecord): void {
@@ -93,9 +80,10 @@ export class JsonForemanConfigStore implements ForemanConfigStore {
     // config. The formatted JSON shape (+ trailing newline) is unchanged.
     const tempPath = join(dir, `.${basename(configPath)}.${process.pid}.${randomBytes(6).toString('hex')}.tmp`)
     try {
-      writeFileSync(tempPath, JSON.stringify({ ...data, ...FOREMAN_PROVIDER_MIGRATION_MARKER_ENTRY }, null, 2) + '\n', {
+      writeFileSync(tempPath, JSON.stringify(data, null, 2) + '\n', {
         encoding: 'utf-8',
         mode: 0o600,
+        flag: 'wx',
       })
       renameSync(tempPath, configPath)
     } catch (error) {
@@ -109,96 +97,124 @@ export class JsonForemanConfigStore implements ForemanConfigStore {
   }
 }
 
+/** Refresh the daemon's validated config asynchronously, including external edits. */
+export function watchServiceConfig(configPath: string, initial: WrenyardServiceConfig) {
+  const manager = new WrenyardConfigManager()
+  let current = initial
+  let pending: Promise<void> | undefined
+  let closed = false
+  async function refresh(): Promise<void> {
+    if (pending) {
+      await pending
+      return refresh()
+    }
+    if (closed) return
+    pending = manager.loadServiceConfigAsync(configPath).then(({ config }) => {
+      if (!closed) current = config
+    }).catch(() => {
+      // Retain the last validated snapshot during incomplete or invalid edits.
+    }).finally(() => { pending = undefined })
+    await pending
+  }
+  const timer = setInterval(() => { if (!pending) void refresh() }, 1_000)
+  timer.unref()
+  return {
+    read: () => current,
+    refresh,
+    close: () => { closed = true; clearInterval(timer) },
+  }
+}
+
 export interface LoadServiceConfigResult {
   configPath: string
-  config: ForemanServiceConfig
+  config: WrenyardServiceConfig
 }
 
 export interface LoadDataResult {
   configPath: string
-  data: ForemanConfigData
+  data: WrenyardConfigData
 }
 
-export class ForemanConfigManager {
-  private store: ForemanConfigStore
+export class WrenyardConfigManager {
+  private store: WrenyardConfigStore
   private env: NodeJS.ProcessEnv
 
-  constructor(options?: { store?: ForemanConfigStore; env?: NodeJS.ProcessEnv }) {
-    this.store = options?.store ?? new JsonForemanConfigStore()
+  constructor(options?: { store?: WrenyardConfigStore; env?: NodeJS.ProcessEnv }) {
+    this.store = options?.store ?? new JsonWrenyardConfigStore()
     this.env = options?.env ?? process.env
   }
 
   resolvePath(configPathValue?: unknown): string {
-    return resolveForemanConfigPath(configPathValue, this.env)
+    return resolveWrenyardConfigPath(configPathValue, this.env)
   }
 
   // Explicit config paths are honored; otherwise the current Wrenyard config
   // location is used for both reads and writes.
   resolveWritePath(configPathValue?: unknown): string {
-    return resolveWriteForemanConfigPath(configPathValue, this.env)
+    return resolveWriteWrenyardConfigPath(configPathValue, this.env)
   }
 
   loadUserData(configPathValue?: unknown): LoadDataResult {
     const configPath = this.resolvePath(configPathValue)
-    const raw = this.store.read(configPath)
-    const data = raw ?? {}
-    return { configPath, data: data as ForemanConfigData }
+    const data = this.store.read(configPath) ?? {}
+    return { configPath, data }
   }
 
   loadData(configPathValue?: unknown): LoadDataResult {
     const configPath = this.resolvePath(configPathValue)
-    // Freshly generated defaults are pre-marked: a first-run config uses
-    // canonical provider ids, so it must never trigger a legacy rewrite. The
-    // marker rides on the defaults only and is overlaid by on-disk data.
-    const defaults = {
-      ...createDefaultForemanConfigData({ env: this.env }),
-      ...FOREMAN_PROVIDER_MIGRATION_MARKER_ENTRY,
-    } as ForemanConfigData
+    const defaults = createDefaultWrenyardConfigData({ env: this.env })
     const raw = this.store.read(configPath)
-    const overlay = raw ?? ({} as ForemanConfigData)
-    const data = mergeForemanConfigData(defaults, overlay)
+    const overlay = raw ?? {}
+    const data = mergeWrenyardConfigData(defaults, overlay)
     return { configPath, data }
   }
 
-  loadServiceConfig(configPathValue?: unknown): LoadServiceConfigResult {
+  async loadUserDataAsync(configPathValue?: unknown): Promise<LoadDataResult> {
     const configPath = this.resolvePath(configPathValue)
-    const { data } = this.loadData(configPathValue)
+    const data = this.store.readAsync ? await this.store.readAsync(configPath) : this.store.read(configPath)
+    return { configPath, data: data ?? {} }
+  }
+
+  async loadServiceConfigAsync(configPathValue?: unknown): Promise<LoadServiceConfigResult> {
+    const { configPath, data } = await this.loadUserDataAsync(configPathValue)
+    const defaults = createDefaultWrenyardConfigData({ env: this.env })
+    return this.normalize(configPath, mergeWrenyardConfigData(defaults, data))
+  }
+
+  loadServiceConfig(configPathValue?: unknown, warn?: NormalizeWrenyardConfigOptions['warn']): LoadServiceConfigResult {
+    const { configPath, data } = this.loadData(configPathValue)
+    return this.normalize(configPath, data, warn)
+  }
+
+  private normalize(configPath: string, data: WrenyardConfigData, warn?: NormalizeWrenyardConfigOptions['warn']): LoadServiceConfigResult {
     const configDir = dirname(configPath)
-    const config = normalizeForemanServiceConfig(data as ConfigRecord, {
+    const config = normalizeWrenyardServiceConfig(data, {
       configDir,
       env: this.env,
-    } satisfies NormalizeForemanConfigOptions)
+      warn,
+    } satisfies NormalizeWrenyardConfigOptions)
     return { configPath, config }
   }
 
-  saveUserData(configPathValue: unknown, data: ForemanConfigData): void {
+  async updateUserDataAsync(configPathValue: unknown, update: (data: WrenyardConfigData) => void): Promise<void> {
+    const path = this.resolveWritePath(configPathValue)
+    if (this.store.updateAsync) await this.store.updateAsync(path, update)
+    else this.updateUserData(configPathValue, update)
+  }
+
+  saveUserData(configPathValue: unknown, data: WrenyardConfigData): void {
     const configPath = this.resolveWritePath(configPathValue)
-    this.store.write(configPath, data as ConfigRecord)
+    this.store.write(configPath, data)
   }
 
   updateUserData(
     configPathValue: unknown,
-    updater: (data: ForemanConfigData) => void,
+    updater: (data: WrenyardConfigData) => void,
   ): void {
     // Explicit config paths are honored; otherwise reads and writes both target
     // the current Wrenyard config location.
     const { data } = this.loadUserData(configPathValue)
     updater(data)
-    this.store.write(this.resolveWritePath(configPathValue), data as ConfigRecord)
-  }
-
-  /**
-   * Apply one mutation to the persisted top-level gateway settings. The write
-   * goes through the same atomic mode-0600 store as every other config change
-   * and preserves unrelated user configuration. The data is never logged and no
-   * helper returns the token value.
-   */
-  updateGatewayData(
-    configPathValue: unknown,
-    updater: (gateway: GatewayConfigData) => GatewayConfigData,
-  ): void {
-    this.updateUserData(configPathValue, (data: ForemanConfigData) => {
-      data.gateway = updater(data.gateway ?? {})
-    })
+    this.store.write(this.resolveWritePath(configPathValue), data)
   }
 }

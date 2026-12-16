@@ -6,7 +6,7 @@
  * this module has no node:fs/node:path imports.
  */
 
-import type { DocumentCommitContext } from '@wrenyard/harness'
+import type { DocumentCommitContext } from '../../daemon/services/document-authority.mts'
 import { INVALID_PARAMS, ProtocolError } from '@wrenyard/protocol/common'
 import type {
   WorkspaceDocListParams, WorkspaceDocListResult,

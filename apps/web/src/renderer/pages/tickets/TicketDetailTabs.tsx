@@ -1,0 +1,393 @@
+import { useInfiniteQuery, useQueries } from '@tanstack/react-query';
+import { canPlanTicket, ticketElapsedLabel, ticketSessionStatuses } from '@wrenyard/protocol/common';
+import { ChevronRight, File, FileText, FileType, Film, Plus, X } from 'lucide-react';
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { cn } from 'cn';
+import type { WorkspaceBridge, WorkspaceResult } from '../../../workspace-bridge';
+import { openLightbox, useLightboxItem } from '../../components/lightbox-store';
+import { evidenceIdentity, EvidenceGallery, galleryItem, useTicketArtifacts } from './EvidenceGallery';
+import { TicketDescription } from './TicketAttachmentMedia';
+import { ticketReviewMedia } from './TicketReviewCard';
+import { parseCiAnsi } from '../../lib/ci-ansi';
+import { pushSidePanel } from '../../lib/side-panel';
+import { useVerifiedMedia } from '../../lib/use-evidence-source';
+import { apiFetch } from '../../lib/web-transport';
+import { DEVICE_OFFLINE_NOTICE, offlineOwner, type OfflineOwner } from '../../lib/offline-owner';
+import { useDevices } from '../../lib/queries';
+import { ticketPreviewUrl } from '../../../ticket-evidence';
+import { StatusDot, StatusLabel, type StatusTone } from '../../components/status-label';
+import { sessionTone } from './TicketSessionCard';
+import { manualPromptQuery, sessionTitle } from './session-title';
+import type { CiReveal } from './TicketThread';
+import { InspectorRows, InspectorSection } from './InspectorSection';
+import { TicketChangesSection } from './TicketChangesSection';
+import { useNow } from '../../hooks/use-now';
+import { uploadTicketFiles, useTicketFiles, TicketFilePicker } from './TicketFilePicker';
+import { useIntentMutation } from './IntentLock';
+import { WorkStatusIcon } from '../../components/WorkStatusIcon';
+import { useTicketSummaries } from '../../lib/ticket-queries';
+import { workPrerequisites, workStatus, type WorkTicket } from '../board/model';
+import type { TicketViewState, DetailTab } from './workbench-state';
+
+type Ticket = WorkspaceResult<'ticket.get'>;
+type CiItem = Ticket['ci']['items'][number];
+type TicketFile = Ticket['files'][number];
+type Sessions = WorkspaceResult<'ticket.session.list'>;
+export interface SessionReveal { sessionId: string; nonce: number }
+
+
+function ciFailed(item: CiItem) { return item.state === 'failed' || item.state === 'timeout'; }
+function reveals(reveal: CiReveal | undefined, items: readonly CiItem[], index: number) {
+  const item = items[index];
+  if (!reveal || !item || reveal.command !== item.command) return false;
+  if (reveal.source !== undefined && reveal.source !== item.source) return false;
+  const sourceIndex = items.slice(0, index).filter(other => other.source === item.source).length;
+  return reveal.index === undefined || reveal.index === sourceIndex;
+}
+function duration(milliseconds: number) {
+  const tenths = Math.round(milliseconds / 100);
+  if (tenths < 600) return `${(tenths / 10).toFixed(1)}s`;
+  const seconds = Math.round(milliseconds / 1000);
+  return `${Math.floor(seconds / 60)}m ${seconds % 60}s`;
+}
+const ciAnsiColors: Record<number, string | undefined> = {
+  30: 'text-neutral-950 dark:text-neutral-400', 31: 'text-red-900 dark:text-red-400', 32: 'text-green-900 dark:text-green-400',
+  33: 'text-yellow-900 dark:text-yellow-400', 34: 'text-blue-900 dark:text-blue-400', 35: 'text-fuchsia-900 dark:text-fuchsia-400',
+  36: 'text-cyan-900 dark:text-cyan-400', 37: 'text-neutral-800 dark:text-neutral-200', 90: 'text-neutral-700 dark:text-neutral-300',
+  91: 'text-red-800 dark:text-red-300', 92: 'text-green-800 dark:text-green-300', 93: 'text-yellow-800 dark:text-yellow-300',
+  94: 'text-blue-700 dark:text-blue-300', 95: 'text-fuchsia-800 dark:text-fuchsia-300', 96: 'text-cyan-800 dark:text-cyan-300', 97: 'text-neutral-600 dark:text-white',
+};
+
+function CiLog({ api, generation, ticketKey, uri, enabled }: {
+  api: WorkspaceBridge['ticket']['ci']; generation: number; ticketKey: string; uri: string; enabled: boolean;
+}) {
+  const log = useInfiniteQuery({
+    queryKey: ['workspace', generation, 'ticket', ticketKey, 'ci-log', uri], initialPageParam: 0,
+    queryFn: ({ pageParam: cursor }) => api.log({ key: ticketKey, uri, cursor }), getNextPageParam: page => page.nextCursor ?? undefined, enabled,
+  });
+  const output = useRef<HTMLPreElement>(null);
+  const pages = log.data?.pages;
+  const spans = useMemo(() => parseCiAnsi(pages?.flatMap(page => page.chunks) ?? []), [pages]);
+  useEffect(() => { if (output.current) output.current.scrollTop = output.current.scrollHeight; }, [pages]);
+  if (pages?.some(page => page.expired)) return <p className="text-xs text-muted-foreground">日志已过期（7 天）</p>;
+  return <div className="space-y-1.5">
+    {log.hasNextPage && <button type="button" disabled={log.isFetchingNextPage} onClick={() => void log.fetchNextPage()} className="min-h-8 text-xs text-primary disabled:opacity-60">加载更多输出</button>}
+    {log.isFetching && !pages?.length && <p role="status" className="text-xs text-muted-foreground">正在读取日志…</p>}
+    {log.isError && <p role="alert" className="text-xs text-destructive">无法读取 CI 日志</p>}
+    {!!pages?.length && <pre ref={output} className="max-h-80 overflow-auto rounded-lg bg-surface-container-low p-2.5 font-mono text-[11px] leading-[1.55] break-words whitespace-pre-wrap">
+      {spans.length ? spans.map(({ stream, text, color, bold, dim }, index) => <span key={index} className={cn(
+        (color !== undefined && ciAnsiColors[color]) || (stream === 'err' ? 'text-red-800 dark:text-red-400' : 'text-foreground/85'), bold && 'font-bold', dim && 'opacity-85')}>{text}</span>) : '无输出'}
+    </pre>}
+  </div>;
+}
+const ciStates: Record<CiItem['state'], { tone: StatusTone; label: string }> = {
+  passed: { tone: 'success', label: '通过' }, failed: { tone: 'danger', label: '失败' }, timeout: { tone: 'danger', label: '超时' },
+  skipped: { tone: 'muted', label: '跳过' }, running: { tone: 'running', label: '运行中' }, not_run: { tone: 'idle', label: '未运行' },
+};
+function CiRow({ item, index, api, generation, ticketKey, offline, view }: {
+  item: CiItem; index: number; api: WorkspaceBridge; generation: number; ticketKey: string; offline: boolean; view?: TicketViewState;
+}) {
+  const rowKey = `${item.source}:${index}:${item.command}:${item.state}`;
+  const [open, setOpen] = useState(() => view?.checks.get(rowKey) ?? ciFailed(item));
+  const state = ciStates[item.state];
+  return <details data-ci-command="" data-ci-index={index} open={open} className="group/ci-row scroll-m-4" onToggle={event => {
+    view?.checks.set(rowKey, event.currentTarget.open);
+    setOpen(event.currentTarget.open);
+  }}>
+    <summary title={item.command} className="flex min-h-9 cursor-pointer list-none items-center gap-2.5 rounded-md px-1 marker:hidden hover:bg-surface-container-low">
+      <span className="inline-flex w-4 shrink-0 justify-center"><StatusDot tone={item.state === 'running' && offline ? 'muted' : state.tone} aria-label={state.label} /></span>
+      <code className="min-w-0 flex-1 truncate font-mono text-[12.5px]">{item.command}</code>
+      <span className="shrink-0 rounded-sm bg-surface-container px-1 text-[10px] text-muted-foreground">{item.source === 'ticket' ? '单据' : '项目'}</span>
+      {item.state === 'failed' && item.exit !== undefined && <span className="shrink-0 text-[11px] text-destructive">退出 {item.exit}</span>}
+      {item.state === 'not_run' ? <span className="shrink-0 text-[11px] text-muted-foreground">{state.label}</span>
+        : item.duration_ms !== undefined && <span className="shrink-0 font-mono text-[11px] tabular-nums text-muted-foreground">{duration(item.duration_ms)}</span>}
+      <ChevronRight className="size-3.5 shrink-0 text-muted-foreground group-open/ci-row:rotate-90" aria-hidden="true" />
+    </summary>
+    <div className="min-w-0 space-y-2 pb-3 pl-6.5">
+      {item.log_uri ? (offline ? <p role="status" className="text-xs text-muted-foreground">{DEVICE_OFFLINE_NOTICE}</p> : <CiLog api={api.ticket.ci} generation={generation} ticketKey={ticketKey} uri={item.log_uri} enabled={open} />) : <p className="text-xs text-muted-foreground">无输出</p>}
+    </div>
+  </details>;
+}
+export function TicketCiPanel({ ticket, api, generation, reveal, offline = false, view }: {
+  ticket: Ticket; api: WorkspaceBridge; generation: number; reveal?: CiReveal; offline?: boolean; view?: TicketViewState;
+}) {
+  const { ci = { items: [], passed: 0, total: 0 } } = ticket;
+  const disclosure = useRef<HTMLDetailsElement>(null);
+  const [all, setAll] = useState(view?.showAll ?? false);
+  const items = ci.items.map((item, index) => ({ item, index })).sort((a, b) => Number(ciFailed(b.item)) - Number(ciFailed(a.item)));
+  const target = reveal ? ci.items.findIndex((_, index) => reveals(reveal, ci.items, index)) : -1;
+  useLayoutEffect(() => {
+    const details = disclosure.current;
+    if (!reveal || !details) return;
+    if (!all && items.slice(5).some(row => row.index === target)) {
+      setAll(true);
+      if (view) view.showAll = true;
+      return;
+    }
+    details.open = true;
+    const row = details.querySelector<HTMLDetailsElement>(`[data-ci-index="${target}"]`);
+    if (row) row.open = true;
+    (row ?? details).querySelector('summary')?.focus({ preventScroll: true });
+    (row ?? details).scrollIntoView?.({ block: 'start' });
+  }, [reveal, target, all]);
+  if (!ci.items.length) return null;
+  const failed = ci.items.filter(ciFailed).length;
+  const pending = ci.total - ci.passed - failed;
+  const last = ci.last;
+  const date = last ? new Date(last.started_at) : undefined;
+  const time = date && Number.isFinite(date.getTime()) ? date.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', hour12: false }) : '';
+  const latest = last ? `最近一次：${[last.target, time].filter(Boolean).join(' · ')}` : '尚未运行';
+  return <InspectorSection name="自动化测试" count={`${ci.passed}/${ci.total}`} disclosureRef={disclosure}
+    running={!offline && items.some(({ item }) => item.state === 'running') && <StatusDot tone="running" aria-label="运行中" />}
+    action={items.length > 5 && <button type="button" className="px-1 text-xs text-muted-foreground hover:text-foreground"
+      onClick={() => { setAll(!all); if (view) view.showAll = !all; }}>{all ? '收起' : '查看全部'}</button>}>
+    <div className="flex h-[2.5px] gap-px overflow-hidden bg-surface-container-low" aria-hidden="true">
+      {ci.passed > 0 && <span className="bg-success" style={{ width: `${ci.passed / ci.total * 100}%` }} />}
+      {failed > 0 && <span className="bg-destructive" style={{ width: `${failed / ci.total * 100}%` }} />}
+      {pending > 0 && <span className="bg-muted-foreground/20" style={{ width: `${pending / ci.total * 100}%` }} />}
+    </div>
+    <section aria-label="CI 命令" className="min-w-0 space-y-0.5 pt-1">
+      <p className="text-[11px] text-muted-foreground">{latest}</p>
+      {(all ? items : items.slice(0, 5)).map(({ item, index }) => <CiRow view={view} key={`${item.source}-${index}-${item.command}-${item.state}`} item={item} index={index} api={api} generation={generation} ticketKey={ticket.key} offline={offline} />)}
+    </section>
+  </InspectorSection>;
+}
+
+function E2eCard({ item, ticket, files, hasEvidence }: { item: NonNullable<Ticket['e2e']>[number]; ticket: Ticket; files: TicketFile[]; hasEvidence: boolean }) {
+  const tone = item.status === 'passed' ? 'success' : item.status === 'failed' ? 'danger' : 'warning';
+  const label = item.status === 'passed' ? '已通过' : item.status === 'failed' ? '未通过' : '未完成';
+  const [expanded, setExpanded] = useState(false);
+  const judge = item.checked_by === 'user' || item.checked_by === 'human' ? '你' : item.checked_by === 'ticket-bot' ? '单据助手' : item.checked_by;
+  return <article className="space-y-1.5 rounded-md p-1 hover:bg-surface-container-low">
+    <header className="flex items-baseline gap-2"><StatusDot tone={tone} />
+      <div className="min-w-0 flex-1"><h4 className="text-[13px] leading-5 font-medium">{item.title}</h4>
+        {item.description && <button type="button" aria-expanded={expanded} onClick={() => setExpanded(!expanded)}
+          className={cn('w-full text-left text-xs leading-5 text-muted-foreground', !expanded && 'line-clamp-2')}>{item.description}</button>}
+      </div><span className="text-[11px] text-muted-foreground">{label}</span>
+    </header>
+    {item.note && <p className="text-xs text-muted-foreground">{judge && `${judge}：`}{item.note}</p>}
+    {files.length > 0 && <div data-lightbox-root="" className="grid grid-cols-4 gap-1.5">{files.slice(0, 4).map((file, index) => <MediaPreview key={file.id} ticket={ticket} file={file} overflow={index === 3 ? files.length - 4 : 0} />)}</div>}
+    {!hasEvidence && item.status === 'pending' && <p className="text-xs text-muted-foreground/70">等待证据</p>}
+  </article>;
+}
+function MediaPreview({ ticket, file, overflow }: { ticket: Ticket; file: TicketFile; overflow: number }) {
+  const source = file.sha256 ? ticketPreviewUrl(ticket.key, { sha256: file.sha256 }) : undefined;
+  const { src, failed, offline } = useVerifiedMedia(source);
+  const video = file.mime.startsWith('video/');
+  const register = useLightboxItem(src && !failed ? { src, name: file.name, mediaType: video ? 'video' : 'image' } : undefined);
+  if (offline || file.expired || failed) return <div role="status" className="grid h-12 place-items-center rounded-sm bg-surface-container text-[10px] text-muted-foreground">{offline ? DEVICE_OFFLINE_NOTICE : '已过期'}</div>;
+  return <button ref={register} type="button" aria-label={`${video ? '播放视频' : '放大图片'} · ${file.name}`} className="relative h-12 overflow-hidden rounded-sm bg-surface-container" onClick={event => openLightbox(event.currentTarget)}>
+    {src && (video ? <video src={src} muted playsInline preload="metadata" className="size-full object-cover" /> : <img src={src} alt={file.name} loading="lazy" className="size-full object-cover" />)}
+    {overflow > 0 && <span className="absolute inset-0 grid place-items-center bg-foreground/55 text-xs font-semibold text-background">+{overflow}</span>}
+  </button>;
+}
+function fileSize(bytes: number | undefined) {
+  if (bytes === undefined) return '';
+  if (bytes < 1024) return `${bytes} B`;
+  const units = ['KB', 'MB', 'GB'];
+  let value = bytes / 1024;
+  let unit = 0;
+  while (value >= 1024 && unit < units.length - 1) { value /= 1024; unit++; }
+  return `${value.toFixed(value >= 10 ? 0 : 1)} ${units[unit]}`;
+}
+function AttachmentRow({ ticket, file, api, generation, offline }: { ticket: Ticket; file: TicketFile; api: WorkspaceBridge; generation: number; offline: boolean }) {
+  const [error, setError] = useState('');
+  const image = file.mime.startsWith('image/');
+  const thumbnail = image && file.kind !== 'evidence' && file.sha256 ? ticketPreviewUrl(ticket.key, { sha256: file.sha256 }) : undefined;
+  const { src } = useVerifiedMedia(thumbnail);
+  const video = file.mime.startsWith('video/');
+  const text = file.mime.startsWith('text/');
+  const Icon = file.mime === 'application/pdf' ? FileType : text || file.kind === 'spec' ? FileText : video ? Film : File;
+  async function download() {
+    try {
+      const result = await api.ticket.file.read({ key: ticket.key, id: file.id });
+      if (!result.url) throw new Error('此文件不可下载');
+      const response = await apiFetch(result.url);
+      if (!response.ok) throw new Error(`下载附件失败（HTTP ${response.status}）`);
+      const url = URL.createObjectURL(await response.blob());
+      const link = document.createElement('a');
+      link.href = url; link.download = file.name; document.body.append(link);
+      try { link.click(); } finally { link.remove(); URL.revokeObjectURL(url); }
+    } catch (reason) { setError(reason instanceof Error ? reason.message : '无法打开附件'); }
+  }
+  return <li className={cn('min-w-0', file.expired && 'opacity-60')}>
+    <button type="button" title={offline ? DEVICE_OFFLINE_NOTICE : file.uri.replace(/^workspace:\/\//, '')} disabled={offline} className="flex min-h-9 w-full min-w-0 items-center gap-2 px-1 py-1 text-left disabled:opacity-60" onClick={() => {
+      if (image || video || text) pushSidePanel({ view: 'ticket-file', generation, ticketKey: ticket.key, fileId: file.id, name: file.name }); else void download();
+    }}>
+      <span className="grid size-6 shrink-0 place-items-center overflow-hidden rounded-sm bg-surface-container text-muted-foreground">{image && src ? <img src={src} alt="" className="size-6 object-cover" /> : <Icon className="size-3.5" />}</span>
+      <span className="min-w-0 flex-1"><span className="block truncate text-xs">{file.name}</span>{error && <span role="alert" className="block text-xs text-destructive">{error}</span>}</span>
+      <span className="shrink-0 font-mono text-[11px] text-muted-foreground">{file.expired ? '已过期' : fileSize(file.bytes)}</span>
+    </button>
+  </li>;
+}
+
+export function TicketInspector({ ticket, api, generation, reveal, sessions, sessionsPending, sessionsError, offline, showDecision, tab, highlighted, view }: {
+  ticket: Ticket; api: WorkspaceBridge; generation: number; reveal?: CiReveal; sessions: Sessions; sessionsPending: boolean; sessionsError?: string;
+  offline?: OfflineOwner; showDecision: boolean; tab?: DetailTab; highlighted?: string; view: TicketViewState;
+}) {
+  const planning = canPlanTicket(ticket.type);
+  const canAdd = !offline && !!api.ticket.attachment?.upload && !!api.ticket.update;
+  const verification = !planning && (!tab || tab === 'verification');
+  const relations = !tab || tab === 'relations';
+  const { artifacts } = useTicketArtifacts(id => api.ticket.runtime.get({ id }), generation, ticket, verification && !offline);
+  const seen = new Set(showDecision ? ticketReviewMedia(ticket, artifacts, true).map(evidenceIdentity) : []);
+  const files = ticket.files ?? [];
+  const byId = new Map(files.map(file => [file.id, file]));
+  const acceptance = planning ? [] : (ticket.e2e ?? []).map(item => {
+    const linked = item.evidence.map(id => byId.get(id)).filter(file => file !== undefined);
+    const previews = linked.filter(file => { const id = file.sha256 ?? file.uri; if (seen.has(id)) return false; seen.add(id); return true; });
+    return <E2eCard key={item.id} item={item} ticket={ticket} files={previews} hasEvidence={linked.length > 0} />;
+  });
+  const evidence = planning ? [] : artifacts.flatMap(artifact => { if (seen.has(artifact.sha256)) return []; seen.add(artifact.sha256); return [galleryItem(ticket.key, artifact)]; });
+  return <>
+    {relations && !planning && <TicketChangesSection ticket={ticket} api={api} generation={generation} offline={offline} />}
+    {verification && <TicketCiPanel view={view} ticket={ticket} api={api} generation={generation} reveal={reveal} offline={!!offline} />}
+    {verification && (acceptance.length > 0 || evidence.length > 0) && <InspectorSection name="验收证据" count={`${(ticket.e2e ?? []).filter(item => item.status === 'passed').length}/${(ticket.e2e ?? []).length}`}>
+      <div className="space-y-3">{acceptance}{evidence.length > 0 && <EvidenceGallery items={evidence} strip inset thumbnails />}</div>
+    </InspectorSection>}
+    {relations && (files.length > 0 || canAdd) && <AttachmentsSection ticket={ticket} api={api} generation={generation} files={files} canAdd={canAdd} offline={!!offline} />}
+    {tab === 'sessions' && !sessions.length && !sessionsPending && !sessionsError && <p className="py-8 text-center text-muted-foreground">无</p>}
+    {(!tab || tab === 'sessions') && (sessions.length > 0 || sessionsPending || sessionsError) &&
+      <TicketSessionsPanel api={api} ticketKey={ticket.key} generation={generation} sessions={sessions} pending={sessionsPending} error={sessionsError} highlighted={highlighted} offline={!!offline} paused={!!ticket.upstream_paused} />}
+    {relations && <RelatedTickets ticket={ticket} api={api} generation={generation} />}
+    {relations && <TicketLabelsSection ticket={ticket} api={api} generation={generation} canEdit={!offline && !!api.ticket.update} />}
+  </>;
+}
+
+export function TicketSessionsPanel({ api, ticketKey, generation, sessions, pending, error, highlighted, offline, paused }: {
+  api: WorkspaceBridge; ticketKey: string; generation: number; sessions: Sessions; pending: boolean; error?: string; highlighted?: string; offline: boolean; paused: boolean;
+}) {
+  const now = useNow();
+  const manual = sessions.filter(session => session.kind === 'manual');
+  const prompts = useQueries({ queries: manual.map(({ sessionId }) => manualPromptQuery({ api, ticketKey, generation, sessionId }, !offline)) });
+  const byId = new Map(manual.map(({ sessionId }, i) => [sessionId, prompts[i].data]));
+  const rows = sessions.toSorted((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt));
+  return <InspectorSection name="会话" count={sessions.length}>
+    {error !== undefined && <p role="alert" className="text-xs text-destructive">{error}</p>}
+    {rows.length > 0 && <InspectorRows label="会话记录">{rows.map(session => {
+      const elapsed = session.status === 'running' ? now - Date.parse(session.createdAt) : session.elapsedMs;
+      const role = session.kind === 'manual' ? '你' : session.kind === 'reviewer' ? 'Reviewer' : session.kind === 'story-bot' ? 'Story Bot'
+        : session.kind === 'planner' ? '规划员' : 'Worker';
+      const title = sessionTitle(session, undefined, byId.get(session.sessionId));
+      const details = [role, session.round !== undefined ? `第 ${session.round} 轮` : undefined, session.toolCalls !== undefined ? `${session.toolCalls} 次工具调用` : undefined].filter(Boolean).join(' · ');
+      return <li key={session.sessionId} data-session-id={session.sessionId} data-highlighted={session.sessionId === highlighted || undefined} className="rounded-md data-[highlighted=true]:bg-primary/10">
+        <button type="button" disabled={offline} title={offline ? DEVICE_OFFLINE_NOTICE : [title, session.model].join(' · ')} className="flex min-h-11 w-full min-w-0 items-center gap-2.5 px-1 py-1.5 text-left disabled:opacity-60"
+          onClick={() => pushSidePanel({ view: 'transcript', ticketKey, sessionId: session.sessionId, generation })}>
+          {paused && session.kind === 'router-worker' && session.status === 'running' ? <StatusLabel tone="muted" label="任务暂停" />
+            : session.status === 'running' && !offline ? <svg data-session-running="" role="img" aria-label="运行中" viewBox="0 0 14 14" fill="none" stroke="currentColor"
+            className="size-3.5 shrink-0 animate-[spin_1.1s_linear_infinite] motion-reduce:animate-none [[data-motion=reduce]_&]:animate-none">
+            <circle cx="7" cy="7" r="6" opacity="0.18" /><path d="M7 1a6 6 0 0 1 6 6" />
+          </svg>
+            : <StatusDot tone={sessionTone(session.status, offline)} aria-label={ticketSessionStatuses[session.status]} />}
+          <span className="min-w-0 flex-1"><span className="block truncate text-[13px] font-medium">{title}</span>{details && <span className="block truncate text-[11px] text-muted-foreground">{details}</span>}</span>
+          {elapsed !== undefined && Number.isFinite(elapsed) && <span className="shrink-0 font-mono text-[11px] tabular-nums text-muted-foreground">{ticketElapsedLabel(elapsed)}</span>}
+        </button>
+      </li>;
+    })}</InspectorRows>}
+    {!rows.length && !error && pending && <p role="status" className="text-xs text-muted-foreground">正在读取会话…</p>}
+  </InspectorSection>;
+}
+
+function AttachmentsSection({ ticket, api, generation, files, canAdd, offline }: { ticket: Ticket; api: WorkspaceBridge; generation: number; files: TicketFile[]; canAdd: boolean; offline: boolean }) {
+  const mutation = useIntentMutation(generation, ticket.key);
+  const selection = useTicketFiles(!canAdd || mutation.isPending);
+  function add() {
+    mutation.mutate(async () => {
+      const uploads = await uploadTicketFiles(api.ticket, selection.files);
+      return api.ticket.update({ key: ticket.key, uploads });
+    }, { onSuccess: selection.clear });
+  }
+  return <InspectorSection name="附件" count={files.length} action={canAdd && <TicketFilePicker compact inset selection={selection} disabled={mutation.isPending} />}>
+    {canAdd && selection.files.length > 0 && <button type="button" disabled={mutation.isPending} className="text-xs text-primary disabled:opacity-60" onClick={add}>{mutation.isPending ? '正在上传…' : `上传 ${selection.files.length} 个附件`}</button>}
+    {offline && <p className="text-xs text-muted-foreground">{DEVICE_OFFLINE_NOTICE}</p>}
+    <InspectorRows label="附件文件">{files.map(file => <AttachmentRow key={file.id} ticket={ticket} file={file} api={api} generation={generation} offline={offline} />)}</InspectorRows>
+  </InspectorSection>;
+}
+
+function TicketLabelsSection({ ticket, api, generation, canEdit }: { ticket: Ticket; api: WorkspaceBridge; generation: number; canEdit: boolean }) {
+  const [editing, setEditing] = useState(false);
+  const [draft, setDraft] = useState('');
+  const mutation = useIntentMutation(generation, ticket.key);
+  // The controls wait for the write alone. The refresh that follows it stays in flight in the background, so an
+  // edit made right after another one is not dropped while the earlier one refreshes (gate h19).
+  const [writing, setWriting] = useState(false);
+  const update = (labels: { addLabels?: string[]; removeLabels?: string[] }) => {
+    setWriting(true);
+    mutation.mutate(() => api.ticket.update({ key: ticket.key, ...labels }).finally(() => setWriting(false)));
+  };
+  if (!ticket.labels.length && !canEdit) return null;
+  return <InspectorSection name="标签" count={ticket.labels.length} action={canEdit && <button type="button" aria-label="添加标签" title="添加标签" disabled={writing} className="grid size-6 place-items-center rounded-sm hover:bg-surface-container" onClick={() => setEditing(true)}><Plus className="size-3.5" /></button>}>
+    <div className="flex flex-wrap gap-1.5">{ticket.labels.map(label => <span key={label} className="group/label inline-flex items-center gap-1 rounded-sm bg-surface-container px-1.5 py-0.5 text-[11px]">{label}{canEdit && <button type="button" aria-label={`删除标签 ${label}`} className="text-muted-foreground hover:text-destructive [@media(hover:hover)]:opacity-0 group-hover/label:opacity-100 focus:opacity-100" disabled={writing} onClick={() => update({ removeLabels: [label]})}><X className="size-3" /></button>}</span>)}
+      {canEdit && editing && <form onSubmit={event => { event.preventDefault(); const label = draft.trim(); if (label) update({ addLabels: [label] }); setDraft(''); setEditing(false); }}><input autoFocus aria-label="新标签" value={draft} disabled={writing} onChange={event => setDraft(event.target.value)} onBlur={() => { if (!draft) setEditing(false); }} className="h-7 w-28 rounded-sm border border-border bg-surface-canvas px-1.5 text-xs outline-none focus:border-primary" placeholder="回车添加" /></form>}
+    </div>
+  </InspectorSection>;
+}
+
+function RelatedTickets({ ticket, api, generation }: { ticket: Ticket; api: WorkspaceBridge; generation: number }) {
+  const children = ticket.type === 'story' ? ticket.story_tasks ?? [] : ticket.children;
+  const parentKey = ticket.story_key ?? ticket.parent;
+  const related = [
+    ...(parentKey ? [{ key: parentKey, relation: ticket.story_key ? '父单 · 随父单执行' : '父单' }] : []),
+    ...children.map(child => ({ key: child.key, relation: '子单' })),
+    ...(ticket.blocked_by ?? []).map(key => ({ key, relation: '被阻塞' })),
+    ...(ticket.blocks ?? []).map(key => ({ key, relation: '阻塞' })),
+  ];
+  const live = useTicketSummaries(api.ticket, generation, { keys: related.map(row => row.key) }, related.length > 0);
+  const devices = useDevices();
+  const byKey = new Map(live.data?.map(row => [row.key, row]));
+  const prerequisites = new Map<string, Pick<WorkTicket, 'status'>>(byKey);
+  prerequisites.set(ticket.key, ticket);
+  const missing = [...new Set(live.data?.flatMap(workPrerequisites))].filter(key => !prerequisites.has(key));
+  const extra = useTicketSummaries(api.ticket, generation, { keys: missing }, missing.length > 0);
+  for (const row of extra.data ?? []) prerequisites.set(row.key, row);
+  if (!related.length) return null;
+  return <InspectorSection name="相关单据" count={related.length}>
+    <ul aria-label="相关单据列表" className="min-w-0 space-y-0.5">{related.map(({ key, relation }) => {
+      const row = byKey.get(key);
+      const title = row?.title ?? children.find(child => child.key === key)?.title ?? key;
+      const status = row && workStatus(row, Boolean(offlineOwner(row, devices)), prerequisites);
+      return <li key={`${relation}-${key}`}>
+        <button type="button" className="flex w-full min-w-0 items-center gap-2 rounded-lg px-2 py-2 text-left hover:bg-surface-container-low"
+          onClick={() => pushSidePanel({ view: 'ticket', ticketKey: key, generation })}>
+          <WorkStatusIcon status={status === 'queued' && row?.status === 'backlog' ? 'backlog' : status} />
+          <span className="flex min-w-0 flex-1 flex-col gap-1">
+            <span className="truncate text-[13.5px] font-medium leading-snug" title={title}>{title}</span>
+            <span className="flex min-w-0 items-center gap-2 text-xs text-muted-foreground">
+              <span className="shrink-0 font-mono">{key}</span><span className="truncate">{relation}</span>
+            </span>
+          </span>
+        </button>
+      </li>;
+    })}</ul>
+  </InspectorSection>;
+}
+
+export function TicketDescriptionSection({ ticket }: { ticket: Ticket }) {
+  return ticket.description?.trim() ? <section aria-label="描述" className="mt-7 min-w-0 text-sm leading-6"><TicketDescription ticket={ticket} /></section> : null;
+}
+
+export function TicketDetailTabs({ ticket, current, setCurrent, discussionCount, sessionCount }: {
+  ticket: Ticket; current: DetailTab; setCurrent: (tab: DetailTab) => void; sessionCount: number; discussionCount: number;
+}) {
+  const parentKey = ticket.story_key;
+  const total = (ticket.ci?.total ?? 0) + (ticket.e2e?.length ?? 0);
+  const passed = (ticket.ci?.passed ?? 0) + (ticket.e2e?.filter(row => row.status === 'passed').length ?? 0);
+  const tabs: { id: DetailTab; label: string; count?: number | string }[] = [
+    { id: 'discussion', label: '讨论', count: parentKey ? undefined : discussionCount },
+    { id: 'sessions', label: '会话', count: parentKey ? undefined : sessionCount },
+    { id: 'verification', label: '测试与证据', count: total ? `${passed}/${total}` : undefined },
+    { id: 'relations', label: '变更与关联' },
+  ];
+  return <section aria-label="单据详情分页" className="mt-7 flex min-w-0 flex-col">
+    <div role="tablist" aria-label="详情分页" className="flex min-w-0 overflow-x-auto">
+      {tabs.map((tab, index) => <button key={tab.id} id={`ticket-${ticket.key}-${tab.id}`} type="button" role="tab" aria-selected={current === tab.id}
+        aria-controls={`ticket-${ticket.key}-${tab.id}-panel`} tabIndex={current === tab.id ? 0 : -1}
+        className={cn('relative h-10 shrink-0 px-1.5 text-[13px] font-medium after:absolute after:inset-x-1.5 after:bottom-0 after:h-[1.5px] after:bg-transparent', current === tab.id ? 'text-foreground after:bg-primary' : 'text-muted-foreground hover:text-foreground')}
+        onClick={() => setCurrent(tab.id)} onKeyDown={event => {
+          const next = { ArrowLeft: (index + tabs.length - 1) % tabs.length, ArrowRight: (index + 1) % tabs.length, Home: 0, End: tabs.length - 1 }[event.key];
+          if (next === undefined) return;
+          event.preventDefault(); setCurrent(tabs[next].id); event.currentTarget.parentElement?.querySelectorAll<HTMLButtonElement>('[role="tab"]')[next]?.focus();
+        }}>{tab.label}{tab.count !== undefined && <span className="ml-1.5 font-mono text-[11px] tabular-nums text-muted-foreground">{tab.count}</span>}</button>)}
+    </div>
+  </section>;
+}

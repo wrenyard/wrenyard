@@ -1,12 +1,8 @@
 #!/usr/bin/env node
-// Canonical local/CI packaging entry. It builds this platform's Desktop
-// installer, derives the matching remote daemon bootstrap payload from the same
-// staged closure, and smokes the assembled application. It never publishes,
-// never mutates tracked files and never writes a version commit; release.mjs
-// wraps it with version bookkeeping. Running on a tag validates the tag against
-// the root version (a mismatched tag fails closed before any output is produced).
+// Independent native release targets. Each owns its staging and output directory.
 
 import fs from 'node:fs';
+import { randomUUID } from 'node:crypto';
 import os from 'node:os';
 import path from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
@@ -14,23 +10,24 @@ import { fileURLToPath } from 'node:url';
 import { createRequire } from 'node:module';
 import { entryFor } from './platform.mjs';
 import { packageVersion, releaseTagFromEnv, validateNativeTarget, validateReleaseTag } from './release-context.mjs';
-import { buildRemotePayload } from './remote-payload.mjs';
 import { scanText } from '../check-secrets.mjs';
 
 const RELEASE_DIR = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(RELEASE_DIR, '..', '..');
-const target = entryFor();
 const PACK_DIR = path.join(ROOT, '.artifacts', 'pack');
-// electron-builder copies this staging tree from `extraResources` into
-// <resources>/wrenyard of the packaged app.
-const STAGE_DIR = path.join(PACK_DIR, 'wrenyard');
+const PI_PACKAGE_NAMES = ['@earendil-works/pi-coding-agent', '@mariozechner/pi-coding-agent'];
 const OUTPUT_DIR = path.join(ROOT, 'release');
 // Keep <resources>\wrenyard\** under 240 chars on Windows without LongPathsEnabled.
 const MAX_SUITE_RELATIVE_PATH = 180;
 
 function run(command, args, options = {}) {
   console.log(`[pack] $ ${command} ${args.join(' ')}`);
-  const windowsPackageManager = process.platform === 'win32' && (command === 'pnpm' || command === 'npm');
+  if (process.platform === 'win32' && command === 'pnpm') {
+    // Run the workspace's pnpm directly so native builds work with either a .cmd shim or a standalone pnpm.
+    args = [path.join(ROOT, 'node_modules', 'pnpm', 'bin', 'pnpm.cjs'), ...args];
+    command = process.execPath;
+  }
+  const windowsPackageManager = process.platform === 'win32' && command === 'npm';
   // `replaceEnv` starts from the supplied env alone; the default merge would
   // re-add inherited process.env keys the caller deliberately deleted.
   const env = options.replaceEnv ? { ...(options.env ?? {}) } : { ...process.env, ...(options.env ?? {}) };
@@ -302,111 +299,194 @@ export function assertSafeReleasePayload(stage, label, buildTmp, worktree) {
   walk(root);
   if (violations.length) throw new Error(`unsafe staged ${label} payload:\n${violations.join('\n')}`);
 }
-// Desktop extraResources layout: SEA CLI, pinned Node, the daemon bundle tree,
+// Daemon suite layout: SEA CLI, pinned Node, the daemon bundle tree,
 // the suite root marker and legal files. Bootstrap scripts, release-manifest
 // and pnpm workspace files are deliberately absent.
 function writeStage(stage, version, sea) {
-  copyFile(sea, path.join(stage, `wrenyard${target.exeSuffix}`), 0o755);
-  copyFile(pinnedNodeBinary(), path.join(stage, 'runtime', `node${target.exeSuffix}`), 0o755);
+  const { exeSuffix } = entryFor();
+  copyFile(sea, path.join(stage, `wrenyard${exeSuffix}`), 0o755);
+  copyFile(pinnedNodeBinary(), path.join(stage, 'runtime', `node${exeSuffix}`), 0o755);
   copyFile(path.join(ROOT, 'contracts', 'versions.json'), path.join(stage, 'contracts', 'versions.json'));
   for (const name of ['LICENSE', 'NOTICE', 'THIRD_PARTY_NOTICES.md']) copyFile(path.join(ROOT, name), path.join(stage, name));
+  const commit = gitStdout(['rev-parse', '--verify', 'HEAD'])?.trim();
+  if (commit) fs.writeFileSync(path.join(stage, 'SUITE_COMMIT'), `${commit}\n`);
   fs.writeFileSync(path.join(stage, 'SUITE_VERSION'), `${version}\n`);
+}
+// The installed pi CLI package: WRENYARD_PI_PACKAGE_DIR, a workspace-resolvable
+// pi package, or the package behind the `pi` executable on PATH.
+function isPiPackageDir(dir) {
+  try {
+    return PI_PACKAGE_NAMES.includes(readJson(path.join(dir, 'package.json')).name);
+  } catch {
+    return false;
+  }
+}
+function piOnPath() {
+  const names = process.platform === 'win32' ? ['pi.cmd', 'pi.exe', 'pi'] : ['pi'];
+  for (const dir of (process.env.PATH ?? process.env.Path ?? '').split(path.delimiter).filter(Boolean)) {
+    for (const name of names) {
+      const candidate = path.join(dir, name);
+      if (fs.existsSync(candidate) && fs.statSync(candidate).isFile()) return candidate;
+    }
+  }
+  return undefined;
+}
+function packageDirOf(file) {
+  for (let dir = path.dirname(file); ; dir = path.dirname(dir)) {
+    if (isPiPackageDir(dir)) return dir;
+    if (path.dirname(dir) === dir) return undefined;
+  }
+}
+// Windows npm shims are scripts naming the package entry relative to %dp0%.
+function packageDirOfShim(shim) {
+  const text = fs.readFileSync(shim, 'utf8');
+  const match = /node_modules[\\/](@[^\\/"]+[\\/]pi-coding-agent)[\\/]/u.exec(text);
+  if (!match) return undefined;
+  const dir = path.join(path.dirname(shim), 'node_modules', ...match[1].split(/[\\/]/u));
+  return isPiPackageDir(dir) ? fs.realpathSync(dir) : undefined;
+}
+export function resolvePiPackageDir(env = process.env) {
+  const explicit = env.WRENYARD_PI_PACKAGE_DIR?.trim();
+  if (explicit) {
+    if (!path.isAbsolute(explicit) || !isPiPackageDir(explicit)) throw new Error('WRENYARD_PI_PACKAGE_DIR must be an absolute pi-coding-agent package directory');
+    return fs.realpathSync(explicit);
+  }
+  for (const name of PI_PACKAGE_NAMES) {
+    const dir = findPackageDir(name, ROOT);
+    if (dir) return dir;
+  }
+  const shim = piOnPath();
+  if (shim) {
+    const dir = packageDirOf(fs.realpathSync(shim)) ?? packageDirOfShim(shim);
+    if (dir) return dir;
+  }
+  throw new Error('cannot locate the pi runtime to bundle: install pi-coding-agent or set WRENYARD_PI_PACKAGE_DIR');
+}
+// Keep only this platform's `<os>-<arch>` prebuilt directories.
+function pruneForeignPrebuilds(root) {
+  const current = `${process.platform}-${process.arch}`;
+  const triplet = /^(?:darwin|linux|win32|freebsd|android)-[a-z0-9]+$/u;
+  const walk = (dir) => {
+    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+      if (!entry.isDirectory()) continue;
+      const child = path.join(dir, entry.name);
+      if (entry.name === 'prebuilds') {
+        for (const build of fs.readdirSync(child)) {
+          if (triplet.test(build.replace(/\.node$/u, '')) && build.replace(/\.node$/u, '') !== current) fs.rmSync(path.join(child, build), { recursive: true, force: true });
+        }
+      } else walk(child);
+    }
+  };
+  walk(root);
+}
+// POSIX launcher: resolves its own location and runs the bundled pi entry on
+// the suite's pinned Node runtime staged beside it (<resources>/wrenyard).
+function posixPiLauncher(entry) {
+  return [
+    '#!/bin/sh',
+    '# Bundled pi launcher. It runs the bundled pi CLI on the pinned Node runtime',
+    '# shipped in the sibling wrenyard/ resources directory.',
+    'set -e',
+    'bin_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)',
+    'pi_root=$(dirname -- "$bin_dir")',
+    'node="$pi_root/../wrenyard/runtime/node"',
+    'if [ ! -x "$node" ]; then',
+    '  echo "pi: bundled Node runtime is missing" >&2',
+    '  exit 127',
+    'fi',
+    `exec "$node" "$pi_root/${entry}" "$@"`,
+    '',
+  ].join('\n');
+}
+function windowsPiLauncher(entry) {
+  const windowsEntry = entry.replaceAll('/', '\\');
+  return [
+    '@echo off',
+    'rem Bundled pi launcher on the pinned Node runtime in the sibling wrenyard resources.',
+    'setlocal',
+    'set "NODE_EXE=%~dp0..\\..\\wrenyard\\runtime\\node.exe"',
+    'if not exist "%NODE_EXE%" (',
+    '  echo pi: bundled Node runtime is missing 1>&2',
+    '  exit /b 127',
+    ')',
+    `"%NODE_EXE%" "%~dp0..\\${windowsEntry}" %*`,
+    '',
+  ].join('\r\n');
+}
+// pi/: the installed pi CLI package and its production dependency closure,
+// copied symlink-free under node_modules/ (so payload gates treat it as
+// third-party), plus a first-party bin/pi launcher with only relative paths.
+export function stagePiRuntime(stage, packageDir = resolvePiPackageDir()) {
+  const manifest = readJson(path.join(packageDir, 'package.json'));
+  const binEntry = typeof manifest.bin === 'string' ? manifest.bin : manifest.bin?.pi;
+  if (typeof binEntry !== 'string' || !fs.existsSync(path.join(packageDir, binEntry))) throw new Error(`${manifest.name} declares no usable pi bin entry`);
+  fs.rmSync(stage, { recursive: true, force: true });
+  const nodeModules = path.join(stage, 'runtime', 'node_modules');
+  const packageTarget = path.join(nodeModules, ...manifest.name.split('/'));
+  fs.cpSync(packageDir, packageTarget, {
+    recursive: true, force: true, dereference: true,
+    filter: (entry) => !['node_modules', '.bin'].includes(path.basename(entry)),
+  });
+  const { dependencies = {}, optionalDependencies = {} } = manifest;
+  const roots = [...Object.keys(dependencies), ...Object.keys(optionalDependencies)]
+    .filter((name) => name in dependencies || findPackageDir(name, packageDir))
+    .map((name) => [name, packageDir]);
+  copyDependencyClosure(roots, nodeModules);
+  pruneDependencyDevFiles(nodeModules);
+  pruneNativePackages(nodeModules);
+  pruneForeignPrebuilds(nodeModules);
+  const entry = path.posix.join('runtime', 'node_modules', manifest.name, binEntry.replaceAll('\\', '/').replace(/^\.\//u, ''));
+  ensureDir(path.join(stage, 'bin'));
+  if (process.platform === 'win32') fs.writeFileSync(path.join(stage, 'bin', 'pi.cmd'), windowsPiLauncher(entry));
+  else fs.writeFileSync(path.join(stage, 'bin', 'pi'), posixPiLauncher(entry), { mode: 0o755 });
+  fs.writeFileSync(path.join(stage, 'PI_VERSION'), `${manifest.version}\n`);
+  return { version: manifest.version, entry };
+}
+// The bundled launcher must exist, be executable and reach a runnable pi entry.
+export function assertStagedPi(stage, label = 'resources/pi') {
+  const launcher = path.join(stage, 'bin', process.platform === 'win32' ? 'pi.cmd' : 'pi');
+  if (!fs.existsSync(launcher) || !fs.statSync(launcher).isFile()) throw new Error(`${label} is missing its bin/pi launcher`);
+  if (process.platform !== 'win32' && (fs.statSync(launcher).mode & 0o111) === 0) throw new Error(`${label} bin/pi is not executable`);
+  return launcher;
+}
+// `bin/pi --version` must print the staged version through the bundled Node.
+export function smokeBundledPi(stage, version, homeDir, label = 'resources/pi') {
+  const launcher = assertStagedPi(stage, label);
+  ensureDir(homeDir);
+  const env = { PATH: process.platform === 'win32' ? process.env.PATH ?? '' : '/usr/bin:/bin', HOME: homeDir, USERPROFILE: homeDir, PI_CODING_AGENT_DIR: path.join(homeDir, 'pi-agent'), ...(process.platform === 'win32' ? { SystemRoot: process.env.SystemRoot ?? '' } : {}) };
+  const command = process.platform === 'win32' ? `"${launcher}"` : launcher;
+  const result = spawnSync(command, ['--version'], { env, encoding: 'utf8', timeout: 60_000, shell: process.platform === 'win32' });
+  if (result.error) throw result.error;
+  const output = `${result.stdout ?? ''}${result.stderr ?? ''}`.trim();
+  if (result.status !== 0 || !output.split(/\r?\n/u).some((line) => line.trim() === version || line.trim().endsWith(` ${version}`))) {
+    throw new Error(`${label} bin/pi --version failed (exit ${result.status}): ${JSON.stringify(output.slice(-500))}`);
+  }
 }
 // Build the SEA bundle consumed by build-sea.mjs, then the SEA executable.
 function buildSea(tmp) {
   run(process.execPath, [path.join(ROOT, 'apps', 'cli', 'tools', 'build.mjs')], { cwd: path.join(ROOT, 'apps', 'cli') });
-  const sea = path.join(tmp, `wrenyard${target.exeSuffix}`);
+  const sea = path.join(tmp, `wrenyard${entryFor().exeSuffix}`);
   run(process.execPath, [path.join(RELEASE_DIR, 'build-sea.mjs'), '--cli', path.join(ROOT, 'apps', 'cli', 'dist', 'wrenyard-sea.cjs'), '--output', sea]);
   return sea;
 }
-// daemon/: the daemon bundle, its external-dependency manifest and only those
-// external packages (native modules and the DSH runtime it loads from disk).
+// daemon/: the pure-JavaScript daemon bundle and its package manifest. SQLite
+// comes from the node:sqlite built-in, so the payload carries no node_modules.
 export function stageDaemon(stage) {
   run('pnpm', ['--filter', '@wrenyard/daemon', 'run', 'build']);
   const bundle = path.join(ROOT, 'apps', 'daemon', 'dist');
   const daemonDir = path.join(stage, 'daemon');
   copyFile(path.join(bundle, 'daemon.mjs'), path.join(daemonDir, 'daemon.mjs'));
   copyFile(path.join(bundle, 'package.json'), path.join(daemonDir, 'package.json'));
-  const nodeModules = path.join(daemonDir, 'node_modules');
-  const harness = path.join(ROOT, 'packages', 'harness');
-  const { dependencies } = readJson(path.join(bundle, 'package.json'));
-  copyDependencyClosure([
-    ...Object.keys(dependencies).map((name) => [name, name === 'better-sqlite3' ? path.join(ROOT, 'packages', 'execution') : harness]),
-  ], nodeModules);
-  pruneDependencyDevFiles(nodeModules);
-  pruneNativePackages(nodeModules);
+  if (fs.existsSync(path.join(daemonDir, 'node_modules'))) throw new Error('daemon payload must not contain node_modules');
 }
-// Build the Desktop bundle, then let electron-builder produce this platform's
-// installer(s). The artifact names are driven by WRENYARD_RELEASE_TRIPLET so no
-// Chinese product name ever appears in a public asset. afterPack stays enabled
-// (never swapped for a stub pack): it is the Desktop package safety gate on
-// every target, restores Linux execute bits, and ad-hoc signs macOS bundles.
-function electronBuilderFlag() {
-  if (process.platform === 'darwin') return '--mac';
-  if (process.platform === 'linux') return '--linux';
-  return '--win';
-}
-function buildInstaller() {
-  run('pnpm', ['--filter', '@wrenyard/desktop', 'run', 'build']);
-  run('pnpm', ['--filter', '@wrenyard/desktop', 'exec', 'electron-builder', electronBuilderFlag(), '--publish', 'never'], {
-    env: { WRENYARD_RELEASE_TRIPLET: target.triplet },
-  });
-}
-// The installers this platform's pack run must produce.
-export function expectedArtifactNames(version, triplet = target.triplet) {
-  if (triplet === 'win32-x64') return [`wrenyard-desktop-${version}-win32-x64-setup.exe`];
-  if (triplet === 'linux-x64') return [`wrenyard-desktop-${version}-linux-x64.AppImage`];
-  return [`wrenyard-desktop-${version}-darwin-arm64.dmg`, `wrenyard-desktop-${version}-darwin-arm64.zip`];
-}
-/** Full SEA/daemon staging is required; a `.pack-stub` placeholder is forbidden. */
-function assertFullStagedRuntime(stage, label = 'resources/wrenyard') {
-  if (!fs.existsSync(stage) || !fs.statSync(stage).isDirectory()) {
-    throw new Error(`${label} must be a full staged runtime directory`);
-  }
-  if (fs.existsSync(path.join(stage, '.pack-stub'))) {
-    throw new Error(`${label} is a .pack-stub; full SEA/daemon staging is required`);
-  }
-}
-function assertArtifacts(outputDir, version) {
-  for (const name of expectedArtifactNames(version)) {
-    if (!fs.existsSync(path.join(outputDir, name))) throw new Error(`electron-builder produced no ${name} in ${outputDir}`);
-  }
-}
-// Locate the unpacked application electron-builder assembled before packaging.
-function findAssembledApp(releaseDir, triplet = target.triplet) {
-  const dirs = fs.readdirSync(releaseDir, { withFileTypes: true }).filter((entry) => entry.isDirectory());
-  if (triplet === 'win32-x64' || triplet === 'linux-x64') {
-    const expected = triplet === 'win32-x64' ? 'win-unpacked' : 'linux-unpacked';
-    const unpacked = dirs.find((entry) => entry.name === expected);
-    if (!unpacked) throw new Error(`Desktop build produced no ${expected} application`);
-    return path.join(releaseDir, unpacked.name);
-  }
-  for (const entry of dirs) {
-    if (!entry.name.startsWith('mac')) continue;
-    const dir = path.join(releaseDir, entry.name);
-    const app = fs.readdirSync(dir, { withFileTypes: true }).find((child) => child.isDirectory() && child.name.endsWith('.app'));
-    if (app) return path.join(dir, app.name);
-  }
-  throw new Error('Desktop build produced no macOS application bundle');
-}
-// The SEA inside the assembled app, resolved through the documented layout.
-export function packagedSeaPath(appDir, triplet = target.triplet) {
-  const resources = triplet === 'darwin-arm64' ? path.join(appDir, 'Contents', 'Resources') : path.join(appDir, 'resources');
-  const sea = path.join(resources, 'wrenyard', `wrenyard${triplet === 'win32-x64' ? '.exe' : ''}`);
-  if (!fs.existsSync(sea)) throw new Error(`assembled app is missing the bundled CLI: ${sea}`);
-  return sea;
-}
-// Inherited daemon pointers from a developer shell or a Wrenyard task must
-// never reach the isolated smoke.
 const INHERITED_SMOKE_KEYS = [
-  'WRENYARD_IPC_PATH', 'WRENYARD_TASK_RUN_ID',
-  'FOREMAN_OPENCODE_BIN', 'HOST', 'PORT',
+  'WRENYARD_IPC_PATH', 'WRENYARD_WEB_DIR',
+  'HOST', 'PORT',
   'XDG_CONFIG_HOME', 'XDG_STATE_HOME',
 ];
 // Isolated HOME plus private Wrenyard roots and an explicit IPC path, so the
-// smoke never touches a developer's real daemon or config. The gateway binds a
-// random port, so only the IPC path and workspace root are isolated. The config
-// keys mirror apps/daemon/lib/config normalize (service.ipc.path, workspace.root).
+// smoke never touches a developer's real daemon or config. The config keys
+// mirror apps/daemon/lib/config normalize (service.ipc.path, workspace.root).
 function isolatedSmokeEnv(homeDir) {
   const configHome = path.join(homeDir, 'config', 'wrenyard');
   const stateHome = path.join(homeDir, 'state');
@@ -414,10 +494,9 @@ function isolatedSmokeEnv(homeDir) {
   ensureDir(configHome);
   ensureDir(stateHome);
   ensureDir(workspaceRoot);
-  const ipcPath = target.triplet === 'win32-x64'
+  const ipcPath = process.platform === 'win32'
     ? `\\\\.\\pipe\\wrenyard-pack-${process.pid}`
-    : path.join(homeDir, 'ipc', 'wrenyard.sock');
-  if (target.triplet !== 'win32-x64') ensureDir(path.dirname(ipcPath));
+    : `/tmp/wrenyard-pack-${randomUUID()}.sock`;
   const config = {
     service: { ipc: { path: ipcPath } },
     workspace: { root: workspaceRoot },
@@ -435,6 +514,7 @@ function isolatedSmokeEnv(homeDir) {
     WRENYARD_CONFIG_HOME: configHome,
     WRENYARD_CONFIG: configPath,
     WRENYARD_STATE_HOME: stateHome,
+    WRENYARD_WEB_PORT: '0',
     WRENYARD_WORKSPACE: workspaceRoot,
   };
   for (const key of INHERITED_SMOKE_KEYS) delete env[key];
@@ -480,7 +560,7 @@ function waitForChildExit(child, timeoutMs) {
 // foreground `daemon run` whose `daemon status --json` contract reports healthy.
 // The daemon is an owned child here; the smoke stops it over IPC and awaits the
 // real exit instead of using the removed detached `daemon start`.
-export async function smokeAssembledApp(seaPath, version, homeDir) {
+export async function smokeDaemonSuite(seaPath, version, homeDir) {
   const env = isolatedSmokeEnv(homeDir);
   const smoke = (args, timeoutMs) => run(seaPath, args, { env, replaceEnv: true, timeoutMs });
   const versionOutput = smoke(['--version'], 30_000).trim();
@@ -507,7 +587,12 @@ export async function smokeAssembledApp(seaPath, version, homeDir) {
       }
       try {
         const status = parseTrailingJson(smoke(['daemon', 'status', '--json'], 30_000));
-        if (statusHealthy(status)) return;
+        if (statusHealthy(status) && status.web?.enabled) {
+          const page = await fetch(status.web.url, { signal: AbortSignal.timeout(5000) });
+          const expected = fs.readFileSync(path.resolve(path.dirname(seaPath), '../web/index.html'), 'utf8');
+          if (page.ok && await page.text() === expected) return;
+          throw new Error('Packaged daemon did not serve the bundled web entry');
+        }
         lastError = new Error(`isolated daemon is not healthy: ${JSON.stringify(status).slice(0, 500)}`);
       } catch (error) {
         lastError = error;
@@ -530,52 +615,57 @@ export async function smokeAssembledApp(seaPath, version, homeDir) {
   }
 }
 
+export function assertDaemonPayload(payload) {
+  const exe = entryFor().exeSuffix;
+  for (const rel of [`wrenyard/wrenyard${exe}`, `wrenyard/runtime/node${exe}`, 'wrenyard/daemon/daemon.mjs', 'web/index.html']) {
+    if (!fs.statSync(path.join(payload, rel), { throwIfNoEntry: false })?.isFile()) throw new Error(`Missing daemon payload file: ${rel}`);
+  }
+  assertStagedPi(path.join(payload, 'pi'));
+  assertSingleSuiteMarker(path.join(payload, 'wrenyard'));
+  const entry = fs.readFileSync(path.join(payload, 'web/index.html'), 'utf8');
+  const assets = [...entry.matchAll(/(?:src|href)="\/(browser-assets\/[^"?#]+)"/gu)];
+  if (!assets.some(([, rel]) => rel.endsWith('.js'))) throw new Error('Missing Web SPA entry script');
+  for (const [, rel] of assets) {
+    if (!fs.statSync(path.join(payload, 'web', rel), { throwIfNoEntry: false })?.isFile()) throw new Error(`Missing SPA asset: ${rel}`);
+  }
+}
+
 async function main() {
   const version = packageVersion();
   const tag = releaseTagFromEnv();
   if (tag) validateReleaseTag(tag, version);
   validateHeadTag(version);
+  const target = entryFor();
   validateNativeTarget(target.triplet);
-  fs.rmSync(OUTPUT_DIR, { recursive: true, force: true });
-  fs.rmSync(PACK_DIR, { recursive: true, force: true });
+  if (process.argv[2] !== 'daemon' || process.argv.length !== 3) throw new Error('usage: pack.mjs daemon');
+  const output = path.join(OUTPUT_DIR, 'daemon');
   ensureDir(PACK_DIR);
-  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'wrenyard-pack-'));
+  const tmp = fs.mkdtempSync(path.join(PACK_DIR, 'daemon-'));
+  const payload = path.join(tmp, 'payload');
+  const suite = path.join(payload, 'wrenyard');
+  const piDir = path.join(payload, 'pi');
   try {
+    for (const name of ['TMPDIR', 'TMP', 'TEMP']) process.env[name] = tmp;
     const sea = buildSea(tmp);
-    stageDaemon(STAGE_DIR);
-    writeStage(STAGE_DIR, version, sea);
-    assertFullStagedRuntime(STAGE_DIR, 'staged resources/wrenyard');
-    assertNoSymlinks(STAGE_DIR, 'payload');
-    assertSingleSuiteMarker(STAGE_DIR);
-    const measured = assertSuitePathLengths(STAGE_DIR);
-    console.log(`[pack] longest payload relative path: ${measured.max} characters (${measured.maxPath})`);
-    assertSafeReleasePayload(STAGE_DIR, 'payload', tmp, ROOT);
-    buildInstaller();
-    assertArtifacts(OUTPUT_DIR, version);
-    // Remote daemon bootstrap payload for this target, built from the same
-    // staged resources/wrenyard closure the Desktop app ships (no second source
-    // build). It lands next to the installers so the release job uploads it.
-    const remote = buildRemotePayload({
-      stageDir: STAGE_DIR,
-      version,
-      targetTriplet: target.triplet,
-      sourceTriplet: target.triplet,
-      outDir: OUTPUT_DIR,
-    });
-    console.log(`[pack] remote payload ${remote.name} (${remote.bytes} bytes)`);
-    const appDir = findAssembledApp(OUTPUT_DIR);
-    const packagedResources = target.triplet === 'darwin-arm64'
-      ? path.join(appDir, 'Contents', 'Resources')
-      : path.join(appDir, 'resources');
-    assertFullStagedRuntime(path.join(packagedResources, 'wrenyard'), 'resources/wrenyard');
-    // The final assembled app must be symlink-free too, not only the stage tree.
-    if (target.triplet === 'win32-x64') assertNoSymlinks(appDir, 'assembled app');
-    await smokeAssembledApp(packagedSeaPath(appDir), version, path.join(tmp, 'smoke-home'));
-    console.log(`[pack] built ${version} for ${target.triplet} in ${OUTPUT_DIR}`);
+    stageDaemon(suite);
+    writeStage(suite, version, sea);
+    const pi = stagePiRuntime(piDir);
+    run('pnpm', ['--filter', '@wrenyard/web', 'run', 'build:web']);
+    fs.cpSync(path.join(ROOT, 'apps/web/out/web'), path.join(payload, 'web'), { recursive: true });
+    assertDaemonPayload(payload);
+    assertSuitePathLengths(suite);
+    assertSuitePathLengths(piDir);
+    assertNoSymlinks(payload, 'daemon payload');
+    assertSafeReleasePayload(payload, 'daemon', tmp, ROOT);
+    smokeBundledPi(piDir, pi.version, path.join(tmp, 'pi-home'));
+    await smokeDaemonSuite(path.join(suite, `wrenyard${target.exeSuffix}`), version, path.join(tmp, 'home'));
+    ensureDir(OUTPUT_DIR);
+    fs.rmSync(output, { recursive: true, force: true });
+    fs.renameSync(payload, output);
   } finally {
-    fs.rmSync(tmp, { recursive: true, force: true });
-    fs.rmSync(PACK_DIR, { recursive: true, force: true });
+    fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 3 });
   }
+  console.log(`[pack] built daemon ${version} for ${target.triplet} in ${output}`);
 }
 
 const isMain = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);

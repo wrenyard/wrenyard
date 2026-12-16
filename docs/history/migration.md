@@ -1,35 +1,15 @@
-# Migration history
+# Upgrading Wrenyard
 
-Historical notes for users upgrading from early previews.
+For [managed nodes](../guides/self-hosting.md#automatic-updates-for-managed-nodes),
+check `selfUpdate` in `wrenyard daemon status --json`. The launcher switches
+versions and resumes paused work automatically.
 
-Wrenyard is one public product in one monorepo. This note records the
-migration to the unified `wrenyard` identity.
+## Source installations
 
-## Unified release, state, and paths
-
-Release artifacts, local state, and install paths are consolidated under the
-unified `wrenyard` identity. Each release publishes three Desktop installers
-(Windows `setup.exe`, macOS `.dmg` and macOS in-app-update `.zip`); there is no
-suite zip and no one-click bootstrap script. Legacy release/state paths and
-legacy compatibility commands are not part of the public contract; consumers of
-an early `1.0.0-dev.N` preview should use the `wrenyard` command surface only.
-No user-specific machine paths are used by the public contract.
-
-## Signing
-
-Preview builds are signed ad-hoc on macOS and unsigned by default on Windows.
-Trusted release signing is future work and never runs in this repository.
-
-## Upgrading from a release with external client configuration
-
-Earlier preview releases could point your own Claude Code, Codex, Grok Build or
-Claude App configuration at the Wrenyard gateway from the Desktop “客户端”
-(Clients) page. That feature is removed, and there is no automatic restoration.
-
-- **Before upgrading,** open the old Desktop, go to the Clients page and click
-  **Restore** for each configured client.
-- **If you already upgraded,** the page is gone. Manually remove the base URL
-  and credential-helper entries Wrenyard wrote from each affected tool's
-  configuration so it stops pointing at `127.0.0.1:8787/gateway/...`.
-
-The canonical public source is `https://github.com/wrenyard/wrenyard`.
+1. Build the new revision in a separate checkout with `pnpm install --frozen-lockfile`
+   and `pnpm pack:rsi`.
+2. Stop the daemon through its service manager or run `wrenyard daemon stop`.
+3. Replace `release/rsi/` as a unit so the CLI, daemon and Web App match.
+   Keep the workspace, configuration and state directories in place.
+4. Start the service or run `wrenyard daemon run`. Verify the installation
+   with `wrenyard doctor` and `wrenyard daemon status --json`.

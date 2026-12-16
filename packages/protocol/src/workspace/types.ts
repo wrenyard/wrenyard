@@ -1,9 +1,4 @@
-/**
- * Typed params/results for the daemon-owned workspace and remote host
- * methods: workspace.switch, workspace.inspect, workspace.initialize and
- * remote.host.list/save/rename. Relocated verbatim from the daemon protocol
- * registry so the wire types live next to the rest of the IDL.
- */
+import type { WorkspaceSyncStatus } from '../daemon/types.ts'
 
 // ── workspace.switch ──────────────────────────────────────────────────
 // The daemon-owned idle-only workspace hot switch. Declared inline next to the
@@ -41,86 +36,11 @@ export interface WorkspaceSwitchResult {
   message?: string
 }
 
-// ── remote.host.* / workspace.inspect / workspace.initialize ──────────
-// Remote-connection management is owned by the daemon config, exactly like
-// workspace.switch is owned by the daemon lifecycle. These methods are declared
-// inline: the daemon is the authority for the saved-host registry, and the
-// remote-safe workspace operations let Desktop inspect/initialize the active
-// workspace without ever stat'ing or creating a remote path locally. None of
-// these ever carry a password, private key or other secret.
+// ── workspace.sync ────────────────────────────────────────────────────
+// Runs one daemon workspace sync round now: commit the allowlisted official
+// workspace paths, integrate origin while keeping other local files, and push.
 
-/** One saved remote host, as presented over IPC. `displayName` is always resolved. */
-export interface RemoteHostRecord {
-  /** Concrete SSH `Host` alias; never a wildcard or negated pattern. */
-  alias: string
-  /** Resolved user-facing display name (falls back to the alias). */
-  displayName: string
-  /** Verified remote operating system, present only after a ready connection. */
-  platform?: string
-  /** Verified remote CPU architecture, present only after a ready connection. */
-  arch?: string
-  /** Verified remote daemon product version at save time. */
-  daemonVersion?: string
-}
+export interface WorkspaceSyncParams {}
 
-/** The saved remote host list. */
-export interface RemoteHostListResult {
-  hosts: RemoteHostRecord[]
-}
-
-export type RemoteHostListParams = Record<string, never>
-
-/**
- * Remember a host only after a validated, compatible, ready remote connection.
- * `ready: true` is the caller's attestation that validation and remote readiness
- * succeeded; a host is never saved from a probe or a failed confirmation.
- */
-export interface RemoteHostSaveParams {
-  alias: string
-  displayName?: string
-  platform: string
-  arch: string
-  daemonVersion: string
-  ready: true
-}
-
-export interface RemoteHostRenameParams {
-  alias: string
-  displayName: string
-}
-
-export type RemoteHostMutationResult = RemoteHostListResult
-
-/** Remote-safe inspection of the active daemon's workspace root. */
-export interface WorkspaceInspectParams {
-  /** Optional candidate root; when omitted the daemon inspects its own root. */
-  root?: string
-}
-
-export type WorkspaceInspectOutcome = 'configured' | 'missing' | 'invalid'
-
-export interface WorkspaceInspectResult {
-  ok: boolean
-  outcome: WorkspaceInspectOutcome
-  /** Canonical root inspected (the daemon's own root when none was requested). */
-  root: string
-  /** Whether the root exists as a directory on the daemon's host. */
-  exists: boolean
-  /** True when the root is pinned by the daemon environment and not editable. */
-  readOnly: boolean
-  message?: string
-}
-
-/** Remote-safe initialization of a new workspace directory on the daemon host. */
-export interface WorkspaceInitializeParams {
-  root: string
-}
-
-export type WorkspaceInitializeOutcome = 'initialized' | 'exists' | 'busy' | 'invalid' | 'unavailable' | 'error'
-
-export interface WorkspaceInitializeResult {
-  ok: boolean
-  outcome: WorkspaceInitializeOutcome
-  root?: string
-  message?: string
-}
+/** Status of the round that ran for this request (or of the follow-up round). */
+export type WorkspaceSyncResult = WorkspaceSyncStatus

@@ -3,16 +3,16 @@ import { POWERSHELL_COMMAND_LINE_ENV } from './shared.mts'
 
 export function resolveCliArgs(argv: string[] = process.argv.slice(2), rawPowerShellLine = process.env[POWERSHELL_COMMAND_LINE_ENV]): string[] {
   if (!rawPowerShellLine) return argv
-  const parsed = parsePowerShellForemanArgs(rawPowerShellLine)
+  const parsed = parsePowerShellWrenyardArgs(rawPowerShellLine)
   return parsed ?? argv
 }
 
-export function parsePowerShellForemanArgs(line: string): string[] | null {
+export function parsePowerShellWrenyardArgs(line: string): string[] | null {
   const tokens = tokenizePowerShellLine(line)
   if (tokens.length === 0) return null
   let start = 0
   if (tokens[start] === '&') start += 1
-  if (tokens[start] && isForemanCommandToken(tokens[start])) return tokens.slice(start + 1)
+  if (tokens[start] && isWrenyardCommandToken(tokens[start])) return tokens.slice(start + 1)
   return null
 }
 
@@ -74,7 +74,7 @@ function tokenizePowerShellLine(line: string): string[] {
   return tokens
 }
 
-function isForemanCommandToken(token: string): boolean {
+function isWrenyardCommandToken(token: string): boolean {
   const command = token.replace(/\\/gu, '/').split('/').pop()?.toLowerCase()
-  return command === 'foreman' || command === 'foreman.ps1' || command === 'foreman.cmd' || command === 'foreman.exe'
+  return command === 'wrenyard' || command === 'wrenyard.ps1' || command === 'wrenyard.cmd' || command === 'wrenyard.exe'
 }

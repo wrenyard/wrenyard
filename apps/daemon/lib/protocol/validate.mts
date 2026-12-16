@@ -20,8 +20,8 @@ import type {
 } from './jsonrpc.mts'
 import {
   getMethodSchema,
-  isForemanMethod,
-  type ForemanMethod,
+  isWrenyardMethod,
+  type WrenyardMethod,
   type MethodParams,
   type MethodResult,
 } from './registry.mts'
@@ -121,7 +121,27 @@ export function parseJsonRpcMessage(input: unknown): JsonRpcMessage {
   } as JsonRpcRequest
 }
 
-export function parseMethodParams<TMethod extends ForemanMethod>(
+function stripLegacySpecTimeouts(items: unknown[]): unknown[] {
+  return items.map(item => {
+    if (!isRecord(item) || !hasOwn(item, 'timeout_ms')) return item
+    const { timeout_ms: _timeout, ...definition } = item
+    return definition
+  })
+}
+
+function normalizeLegacySpecParams(method: string, params: unknown): unknown {
+  if (!isRecord(params)) return params
+  // Only definitions accepted the old field. Spec result patches still use the strict schema.
+  if (method === 'ticket.create' && Array.isArray(params.spec_tests)) {
+    return { ...params, spec_tests: stripLegacySpecTimeouts(params.spec_tests) }
+  }
+  if (method === 'ticket.update' && isRecord(params.specs) && Array.isArray(params.specs.add)) {
+    return { ...params, specs: { ...params.specs, add: stripLegacySpecTimeouts(params.specs.add) } }
+  }
+  return params
+}
+
+export function parseMethodParams<TMethod extends WrenyardMethod>(
   method: TMethod,
   params: unknown,
 ): MethodParams<TMethod>
@@ -132,17 +152,27 @@ export function parseMethodParams(method: string, params: unknown): unknown {
     throw new ProtocolError(METHOD_NOT_FOUND, { method })
   }
 
-  const value = params === undefined ? {} : params
+  const value = normalizeLegacySpecParams(method, params === undefined ? {} : params)
   const validate = compileSchema(schema)
   if (validate(value)) return value
 
+  if (method === 'ticket.diff' || method === 'ticket.changes') {
+    throw new ProtocolError(INVALID_PARAMS, { code: 'invalid_argument', method })
+  }
+  const proposalField = method === 'ticket.proposal.create' && validate.errors?.map(error =>
+    error.keyword === 'required' ? error.params.missingProperty : error.instancePath.split('/')[1],
+  ).find(field => field === 'summary' || field === 'impact')
+  if (proposalField) {
+    const message = proposalField === 'summary' ? '请填写一句话结论。' : '请填写 1–3 条非空的修改要点。'
+    throw new ProtocolError({ ...INVALID_PARAMS, message }, { code: 'invalid_argument', method })
+  }
   throw new ProtocolError(INVALID_PARAMS, {
     method,
     details: formatAjvErrors(validate.errors),
   })
 }
 
-export function parseMethodResult<TMethod extends ForemanMethod>(
+export function parseMethodResult<TMethod extends WrenyardMethod>(
   method: TMethod,
   result: unknown,
 ): MethodResult<TMethod>
@@ -185,7 +215,7 @@ export function createErrorResponse(
 }
 
 export function isKnownMethodMessage(message: JsonRpcMessage): message is JsonRpcMessage & {
-  method: ForemanMethod
+  method: WrenyardMethod
 } {
-  return isForemanMethod(message.method)
+  return isWrenyardMethod(message.method)
 }

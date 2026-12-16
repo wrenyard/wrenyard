@@ -20,6 +20,7 @@ export interface GatewayModel {
    * capabilities. A session selects its adapter from this list, by precedence
    * Chat → Responses → Messages.
    */
+  nativeEndpoints?: readonly string[];
   protocols: readonly GatewayProtocol[];
   displayName: string;
   contextWindow?: number;

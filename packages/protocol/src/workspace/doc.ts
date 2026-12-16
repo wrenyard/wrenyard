@@ -1,8 +1,11 @@
 /**
  * Typed JSON-RPC params/results for workspace.doc methods.
  *
- * Ordinary documents are addressed by project, kind and name. The fixed
- * project instruction document uses project and id: 'AGENTS.md'.
+ * Ordinary documents are addressed by project, kind and logical name; they live
+ * in the root library `docs/<kind>/<date>/<slug>.md`, whose frontmatter
+ * `projects` names the owning projects, or in the transitional
+ * `projects/<project>/docs/<kind>/<name>.md`. The fixed project instruction
+ * document uses project and id: 'AGENTS.md'.
  */
 
 /** The document kinds shared by every workspace.doc schema. */
@@ -18,7 +21,10 @@ export interface WorkspaceDocListParams {
 export interface WorkspaceDocEntry {
   project: string
   kind: WorkspaceDocKind
+  /** The logical name `YYYY-MM-DD-<slug>`, the same for a root library and a transitional document. */
   name: string
+  /** The workspace-relative path with forward slashes, wherever the document actually lives. */
+  path: string
   title: string
   status?: string
   updated?: string

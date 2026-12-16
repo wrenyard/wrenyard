@@ -2,6 +2,8 @@ import { lstat, readdir, realpath } from 'node:fs/promises'
 import { hostname } from 'node:os'
 import { isAbsolute, join, relative, sep } from 'node:path'
 import { resolveWrenyardConfigRoot, resolveWrenyardStateRoot } from '@wrenyard/paths'
+import { STORAGE_USAGE_CATEGORIES } from '@wrenyard/protocol/storage'
+import { isLegacyStateUsage } from './legacy-state.mts'
 import type {
   StorageCategoryId,
   StorageCategoryUsage,
@@ -24,16 +26,6 @@ import type {
  * large tree never blocks the daemon from serving other requests, and the RPC
  * handler never awaits it.
  */
-
-const CATEGORY_IDS: readonly StorageCategoryId[] = [
-  'sessions',
-  'records',
-  'files',
-  'worktrees',
-  'logs',
-  'clients',
-  'other',
-]
 
 const MAX_UNREADABLE_SAMPLES = 5
 /** Directory entries stat'd in parallel, so a huge directory yields to the loop. */
@@ -196,7 +188,7 @@ export async function performStorageUsageScan(): Promise<StorageUsageSnapshot> {
     await traverse(root)
   }
 
-  const categories: StorageCategoryUsage[] = CATEGORY_IDS.map((id) => ({
+  const categories: StorageCategoryUsage[] = STORAGE_USAGE_CATEGORIES.map((id) => ({
     id,
     bytes: counts[id].bytes,
     fileCount: counts[id].fileCount,
@@ -227,6 +219,7 @@ function createCategoryCounters(): Record<StorageCategoryId, CategoryCounter> {
     worktrees: { bytes: 0, fileCount: 0, unreadable: 0 },
     logs: { bytes: 0, fileCount: 0, unreadable: 0 },
     clients: { bytes: 0, fileCount: 0, unreadable: 0 },
+    legacy: { bytes: 0, fileCount: 0, unreadable: 0 },
     other: { bytes: 0, fileCount: 0, unreadable: 0 },
   }
 }
@@ -238,7 +231,8 @@ function createCategoryCounters(): Record<StorageCategoryId, CategoryCounter> {
 function categoryForPath(path: string, stateRoot: string): StorageCategoryId {
   const rel = relative(stateRoot, path)
   if (rel === '' || rel === '..' || rel.startsWith(`..${sep}`) || isAbsolute(rel)) return 'other'
-  return categorizeSegment(rel.split(sep)[0])
+  const parts = rel.split(sep)
+  return isLegacyStateUsage(parts) ? 'legacy' : categorizeSegment(parts[0])
 }
 
 function categorizeSegment(segment: string): StorageCategoryId {
@@ -253,7 +247,8 @@ function categorizeSegment(segment: string): StorageCategoryId {
       return 'records'
     case 'sessions':
     case 'artifacts':
-      // Session attachments and task artifacts.
+    case 'attachments':
+      // Session attachments, ticket attachments and the artifacts directory.
       return 'files'
     case 'worktrees':
       return 'worktrees'
@@ -261,7 +256,7 @@ function categorizeSegment(segment: string): StorageCategoryId {
       return 'logs'
     case 'clients':
     case 'quota':
-    case 'desktop':
+    case 'desktop': // Classify data left by older installations.
       return 'clients'
     default:
       return 'other'

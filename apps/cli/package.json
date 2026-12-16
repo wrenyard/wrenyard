@@ -4,11 +4,12 @@
   "private": true,
   "type": "module",
   "license": "MIT",
+  "scripts": {
+    "test": "vitest run --root ../.. apps/cli/tests"
+  },
   "dependencies": {
-    "@wrenyard/auto-routing": "workspace:*",
+    "@wrenyard/client-pi": "workspace:*",
     "@wrenyard/control": "workspace:*",
-    "@wrenyard/models": "workspace:*",
-    "@wrenyard/providers": "workspace:*",
     "@wrenyard/daemon": "workspace:*",
     "tsx": "^4.22.4",
     "@wrenyard/paths": "workspace:*",

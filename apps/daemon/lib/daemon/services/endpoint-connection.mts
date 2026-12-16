@@ -1,22 +1,18 @@
 import type { GatewayConnection, GatewayModel } from '@wrenyard/ai-protocol'
-import { parseModelList, type NormalizedModelMetadata } from './endpoint-models.mts'
+import {
+  fetchEndpointModels,
+  type EndpointConfig,
+  type EndpointFetch,
+  type NormalizedModelMetadata,
+} from './endpoint-models.mts'
 
-/** One standard Chat endpoint as the daemon config declares it. */
-export interface EndpointConfig {
-  /** Complete Chat Base URL; the model list is read from `${url}/models`. */
-  url: string
-  /** Bearer token sent to the endpoint. */
-  token: string
-}
-
-/** The fetch seam the endpoint connection reads its model list through. */
-export type EndpointFetch = (url: string, init?: RequestInit) => Promise<Response>
+export type { EndpointConfig, EndpointFetch } from './endpoint-models.mts'
 
 /** Synthetic provider identity for endpoint models without a `/` prefix. */
 const ENDPOINT_PROVIDER = 'wrenyard'
 
 function chatConnectionModel(model: NormalizedModelMetadata): GatewayModel {
-  const separator = model.id.indexOf('/')
+  const separator = model.id.lastIndexOf('/')
   const provider = separator > 0 ? model.id.slice(0, separator) : ENDPOINT_PROVIDER
   const id = separator > 0 ? model.id.slice(separator + 1) : model.id
   return {
@@ -26,11 +22,14 @@ function chatConnectionModel(model: NormalizedModelMetadata): GatewayModel {
     provider,
     protocols: ['openai_chat'],
     displayName: model.displayName,
+    ...(model.nativeEndpoints === undefined ? {} : { nativeEndpoints: model.nativeEndpoints }),
+    contextWindow: model.contextWindow ?? model.maxInputTokens,
     maxInputTokens: model.maxInputTokens,
     ...(model.maxOutputTokens === undefined ? {} : { maxOutputTokens: model.maxOutputTokens }),
     // The connection contract always carries a ladder; an unknown one is empty.
     reasoningEfforts: model.reasoningEfforts ?? [],
     inputModalities: model.inputModalities,
+    capabilities: model.inputModalities.filter((input): input is 'text' | 'image' => input === 'text' || input === 'image'),
   }
 }
 
@@ -46,13 +45,7 @@ export async function endpointConnection(
   fetch: EndpointFetch = globalThis.fetch,
 ): Promise<GatewayConnection> {
   const baseUrl = endpoint.url.replace(/\/+$/, '')
-  const response = await fetch(`${baseUrl}/models`, {
-    headers: { Authorization: `Bearer ${endpoint.token}` },
-  })
-  if (!response.ok) {
-    throw new Error(`endpoint models request failed with status ${response.status}`)
-  }
-  const models = parseModelList(await response.json()).map(chatConnectionModel)
+  const models = (await fetchEndpointModels(endpoint, fetch)).map(chatConnectionModel)
   return {
     openaiChatBaseUrl: baseUrl,
     openaiResponsesBaseUrl: baseUrl,
@@ -60,4 +53,25 @@ export async function endpointConnection(
     token: endpoint.token,
     models,
   }
+}
+
+export type EndpointMetadataLookup = (endpoint: EndpointConfig, id: string) => Promise<GatewayModel | undefined>
+
+/** Share discovery between sessions, worker planning and connection reads. */
+export function createEndpointDirectory() {
+  let cached: { endpoint: EndpointConfig; result: Promise<GatewayConnection> } | undefined
+  function connection(endpoint: EndpointConfig) {
+    if (cached?.endpoint.url === endpoint.url && cached.endpoint.token === endpoint.token) return cached.result
+    const result = endpointConnection(endpoint).catch(error => {
+      if (cached?.result === result) cached = undefined
+      throw error
+    })
+    cached = { endpoint, result }
+    return result
+  }
+  async function metadata(endpoint: EndpointConfig, id: string) {
+    try { return (await connection(endpoint)).models.find(model => model.publicId === id) }
+    catch { return undefined }
+  }
+  return { connection, metadata }
 }

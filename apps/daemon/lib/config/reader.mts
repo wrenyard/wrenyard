@@ -1,52 +1,50 @@
-import type { ForemanConfigData } from './data.mts'
-import { ForemanConfigManager } from './manager.mts'
-import {
-  resolveWrenyardConfigPath as resolveForemanConfigPath,
-  resolveDefaultWrenyardConfigPath as resolveDefaultForemanConfigPath,
-  resolveWrenyardConfigRoot as resolveForemanConfigDir,
+import type { WrenyardConfigData } from './data.mts'
+import { WrenyardConfigManager } from './manager.mts'
+import type { WrenyardServiceConfig } from './types.mts'
+import { normalizeWorktreeRootConfig, type WorktreeRootConfig } from './worktree-roots.mts'
+
+export {
+  resolveWrenyardConfigPath,
+  resolveDefaultWrenyardConfigPath,
+  resolveWrenyardConfigRoot,
 } from '@wrenyard/paths'
-import type { ForemanGatewayConfig, ForemanServiceConfig } from './types.mts'
 
-export { resolveForemanConfigPath, resolveDefaultForemanConfigPath, resolveForemanConfigDir }
-
-export interface LoadForemanServiceConfigOptions {
+export interface LoadWrenyardServiceConfigOptions {
   env?: NodeJS.ProcessEnv
   configPath?: string
+  warn?: (message: string) => void
 }
 
-export function loadForemanServiceConfig(
+export function loadWrenyardServiceConfig(
   configPath?: string,
-  options: LoadForemanServiceConfigOptions = {},
-): ForemanServiceConfig {
-  const manager = new ForemanConfigManager(options.env ? { env: options.env } : undefined)
-  return manager.loadServiceConfig(configPath ?? options.configPath).config
+  options: LoadWrenyardServiceConfigOptions = {},
+): WrenyardServiceConfig {
+  const manager = new WrenyardConfigManager(options.env ? { env: options.env } : undefined)
+  return manager.loadServiceConfig(configPath ?? options.configPath, options.warn).config
 }
 
-/**
- * Read the normalized top-level gateway settings (port mode/choice and the
- * persisted token). `random` is the default, so a config without any gateway
- * fields reads back as random mode; callers that need the effective connection
- * combine this with the running daemon's bind-time state.
- */
-export function loadForemanGatewayConfig(
+export function loadWrenyardConfigData(
   configPath?: string,
-  options: LoadForemanServiceConfigOptions = {},
-): ForemanGatewayConfig {
-  return loadForemanServiceConfig(configPath, options).gateway
-}
-
-export function loadForemanConfigData(
-  configPath?: string,
-  options?: LoadForemanServiceConfigOptions,
-): ForemanConfigData {
-  const manager = new ForemanConfigManager(options?.env ? { env: options.env } : undefined)
+  options?: LoadWrenyardServiceConfigOptions,
+): WrenyardConfigData {
+  const manager = new WrenyardConfigManager(options?.env ? { env: options.env } : undefined)
   return manager.loadData(configPath).data
 }
 
-export function loadForemanUserConfigData(
+export function loadWrenyardUserConfigData(
   configPath?: string,
-  options?: LoadForemanServiceConfigOptions,
-): ForemanConfigData {
-  const manager = new ForemanConfigManager(options?.env ? { env: options.env } : undefined)
+  options?: LoadWrenyardServiceConfigOptions,
+): WrenyardConfigData {
+  const manager = new WrenyardConfigManager(options?.env ? { env: options.env } : undefined)
   return manager.loadUserData(configPath).data
+}
+
+/**
+ * The managed worktree roots of the config file at `configPath`, or at the
+ * current Wrenyard config location. Managed worktree operations read it for
+ * every path they resolve, so an edited config applies without a restart.
+ */
+export function loadWorktreeRootConfig(configPath?: string): WorktreeRootConfig {
+  const { router } = loadWrenyardUserConfigData(configPath)
+  return normalizeWorktreeRootConfig(router)
 }

@@ -6,7 +6,7 @@
  *
  * ```
  * ---
- * name: todo-sweep
+ * name: review-tickets
  * intervalMinutes: 30
  * state: active
  * ---
@@ -20,19 +20,18 @@
  */
 
 import { randomBytes, randomUUID } from 'node:crypto'
-import { lstat, mkdir, readdir, readFile, rename, unlink, writeFile } from 'node:fs/promises'
-import { join } from 'node:path'
+import { lstat, mkdir, readdir, rename, unlink, writeFile } from 'node:fs/promises'
+import { dirname, join } from 'node:path'
 import { parse as parseYaml, stringify as stringifyYaml } from 'yaml'
-import { TODO_STATUSES } from '../workspace-todo-service.mts'
+import { readRegularText } from '../../../core/workspace/file-io.mts'
+import { botDirectoryExists } from './bot-files.mts'
 
 /** One routine as its file defines it. */
 export interface RoutineDefinition {
   /** 8 lowercase hex characters, the file name without `.md`. */
   id: string
   name?: string
-  intervalMinutes?: number
-  on?: string
-  match?: string[]
+  intervalMinutes: number
   state: 'active' | 'paused'
   prompt: string
 }
@@ -45,30 +44,15 @@ const MAX_NAME_LENGTH = 64
 const FRONT_MATTER = /^---\n([\s\S]*?)\n---\n?([\s\S]*)$/
 const KEYS = new Set(['name', 'intervalMinutes', 'on', 'match', 'state'])
 
-function validateMatch(value: string): string {
-  if (value === 'comment') return value
-  if (value.startsWith('status:') && (TODO_STATUSES as readonly string[]).includes(value.slice(7))) return value
-  const tag = /^[+-]([^\s\p{Cc}*]+)(\*)?$/u.exec(value)
-  if (tag !== null && tag[1] !== '') return value
-  throw new Error(`invalid routine match: ${value}`)
-}
-
 /** Validate one definition; throws naming the first problem. */
 export function validateRoutine(definition: RoutineDefinition): RoutineDefinition {
   if (!ROUTINE_ID_PATTERN.test(definition.id)) throw new Error('routine id must be 8 lowercase hex characters')
   const prompt = definition.prompt.trim()
   if (prompt === '') throw new Error('routine prompt must not be empty')
   if (prompt.length > MAX_PROMPT_LENGTH) throw new Error(`routine prompt must be at most ${MAX_PROMPT_LENGTH} characters`)
-  if (definition.on === undefined) {
-    if (definition.match !== undefined || !Number.isInteger(definition.intervalMinutes)
-      || definition.intervalMinutes! < MIN_INTERVAL_MINUTES || definition.intervalMinutes! > MAX_INTERVAL_MINUTES) {
-      throw new Error(`intervalMinutes must be an integer between ${MIN_INTERVAL_MINUTES} and ${MAX_INTERVAL_MINUTES}`)
-    }
-  } else {
-    if (definition.on !== 'todo') throw new Error('only on: todo is supported')
-    if (definition.intervalMinutes !== undefined) throw new Error('on/match and intervalMinutes are mutually exclusive')
-    if (!Array.isArray(definition.match) || definition.match.length === 0) throw new Error('event routines require a non-empty match array')
-    definition.match = definition.match.map(validateMatch)
+  if (!Number.isInteger(definition.intervalMinutes)
+    || definition.intervalMinutes < MIN_INTERVAL_MINUTES || definition.intervalMinutes > MAX_INTERVAL_MINUTES) {
+    throw new Error(`intervalMinutes must be an integer between ${MIN_INTERVAL_MINUTES} and ${MAX_INTERVAL_MINUTES}`)
   }
   if (definition.state !== 'active' && definition.state !== 'paused') throw new Error('state must be active or paused')
   const name = definition.name?.trim()
@@ -78,15 +62,14 @@ export function validateRoutine(definition: RoutineDefinition): RoutineDefinitio
   return {
     id: definition.id,
     ...(name === undefined ? {} : { name }),
-    ...(definition.intervalMinutes === undefined ? {} : { intervalMinutes: definition.intervalMinutes }),
-    ...(definition.on === undefined ? {} : { on: definition.on, match: [...definition.match!] }),
+    intervalMinutes: definition.intervalMinutes,
     state: definition.state,
     prompt,
   }
 }
 
 /** Parse one routine file; `id` comes from its file name. */
-export function parseRoutine(id: string, text: string): RoutineDefinition {
+export function parseRoutine(id: string, text: string): RoutineDefinition | undefined {
   const match = FRONT_MATTER.exec(text.replace(/\r\n/g, '\n'))
   if (match === null) throw new Error('routine file has no YAML front matter')
   const data: unknown = parseYaml(match[1]!)
@@ -95,18 +78,13 @@ export function parseRoutine(id: string, text: string): RoutineDefinition {
   for (const key of Object.keys(record)) {
     if (!KEYS.has(key)) throw new Error(`unknown routine key: ${key}`)
   }
+  if (record.on === 'todo') return undefined
   if (record.name !== undefined && typeof record.name !== 'string') throw new Error('routine name must be a string')
-  if (record.on !== undefined && typeof record.on !== 'string') throw new Error('routine on must be a string')
-  if (record.match !== undefined && (!Array.isArray(record.match) || record.match.some(item => typeof item !== 'string'))) throw new Error('routine match must be an array of strings')
-  if (record.on === undefined && record.match !== undefined) throw new Error('match requires on: todo')
-  if (record.on !== undefined && record.intervalMinutes !== undefined) throw new Error('on/match and intervalMinutes are mutually exclusive')
-  if (record.on !== undefined && record.match === undefined) throw new Error('event routines require a non-empty match array')
-  if (record.on === undefined && record.intervalMinutes === undefined) throw new Error('intervalMinutes is required')
+  if (record.on !== undefined) throw new Error('unknown routine trigger')
   return validateRoutine({
     id,
     ...(typeof record.name === 'string' ? { name: record.name } : {}),
-    ...(record.intervalMinutes === undefined ? {} : { intervalMinutes: record.intervalMinutes as number }),
-    ...(record.on === undefined ? {} : { on: record.on, ...(record.match === undefined ? {} : { match: record.match as string[] }) }),
+    intervalMinutes: record.intervalMinutes as number,
     state: (record.state ?? 'active') as RoutineDefinition['state'],
     prompt: match[2]!,
   })
@@ -116,8 +94,7 @@ export function parseRoutine(id: string, text: string): RoutineDefinition {
 export function formatRoutine(definition: RoutineDefinition): string {
   const data: Record<string, unknown> = {}
   if (definition.name !== undefined) data.name = definition.name
-  if (definition.intervalMinutes !== undefined) data.intervalMinutes = definition.intervalMinutes
-  if (definition.on !== undefined) { data.on = definition.on; data.match = definition.match }
+  data.intervalMinutes = definition.intervalMinutes
   data.state = definition.state
   return `---\n${stringifyYaml(data).trimEnd()}\n---\n\n${definition.prompt.trim()}\n`
 }
@@ -132,11 +109,10 @@ export async function readRoutines(
 ): Promise<{ routines: RoutineDefinition[]; invalidIds: string[]; errors: string[]; signature: string } | undefined> {
   let names: string[]
   try {
-    const info = await lstat(directory)
-    if (!info.isDirectory()) return { routines: [], invalidIds: [], errors: ['routines is not a directory'], signature: 'invalid' }
+    if (!await botDirectoryExists(dirname(directory), 'routines')) return undefined
     names = (await readdir(directory)).filter(name => name.endsWith('.md')).sort()
   } catch {
-    return undefined
+    return { routines: [], invalidIds: [], errors: ['Cannot access routines directory'], signature: 'invalid' }
   }
   const routines: RoutineDefinition[] = []
   const invalidIds: string[] = []
@@ -147,8 +123,10 @@ export async function readRoutines(
     const path = join(directory, name)
     try {
       const info = await lstat(path)
-      if (!info.isFile()) throw new Error('not a regular file')
-      routines.push(parseRoutine(id, await readFile(path, 'utf-8')))
+      const text = await readRegularText(path, { singleLink: true })
+      if (text === null) continue
+      const routine = parseRoutine(id, text)
+      if (routine !== undefined) routines.push(routine)
       stamps.push(`${name}:${info.size}:${info.mtimeMs}`)
     } catch (error) {
       invalidIds.push(id)
@@ -168,11 +146,11 @@ export async function readRoutines(
 /** Atomically write one routine file, creating the directory when needed. */
 export async function writeRoutine(directory: string, definition: RoutineDefinition): Promise<RoutineDefinition> {
   const valid = validateRoutine(definition)
-  await mkdir(directory, { recursive: true })
+  if (!await botDirectoryExists(dirname(directory), 'routines')) await mkdir(directory, { recursive: true })
   const path = join(directory, `${valid.id}.md`)
   const temp = `${path}.${process.pid}.${randomUUID()}.tmp`
   try {
-    await writeFile(temp, formatRoutine(valid), 'utf-8')
+    await writeFile(temp, formatRoutine(valid), { encoding: 'utf-8', flag: 'wx' })
     await rename(temp, path)
   } catch (error) {
     await unlink(temp).catch(() => {})
@@ -184,6 +162,7 @@ export async function writeRoutine(directory: string, definition: RoutineDefinit
 /** Remove one routine file; a missing file is not an error. */
 export async function removeRoutine(directory: string, id: string): Promise<void> {
   if (!ROUTINE_ID_PATTERN.test(id)) throw new Error('routine id must be 8 lowercase hex characters')
+  if (!await botDirectoryExists(dirname(directory), 'routines')) return
   await unlink(join(directory, `${id}.md`)).catch((error: NodeJS.ErrnoException) => {
     if (error.code !== 'ENOENT') throw error
   })

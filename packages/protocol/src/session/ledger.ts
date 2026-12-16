@@ -13,6 +13,7 @@
  *   notices: out-of-band facts the model should know.
  */
 import type { ReasoningEffort } from '@wrenyard/models';
+import type { MessageOrigin } from '../common/message-origin.ts';
 import type { SessionFile } from './attachments.ts';
 import type { AuxiliaryCallRole } from './model.ts';
 import type { ModelErrorKind, ModelMetrics } from '@wrenyard/ai-protocol';
@@ -91,8 +92,7 @@ export interface TurnModel {
   automatic?: boolean;
   /**
    * True when the turn's model was resolved by session Auto selection.
-   * Provenance only — unlike `automatic`, it never permits in-turn route
-   * substitution.
+   * These turns may fall back under the session retry policy.
    */
   autoSelected?: boolean;
 }
@@ -107,7 +107,7 @@ export interface ProjectSnapshot {
   /** Registered project id. */
   id: string;
   displayName?: string;
-  /** Workspace-relative project directory, e.g. `projects/saa/game`. */
+  /** Workspace-relative project directory, e.g. `projects/app/game`. */
   workspaceDir: string;
   checkoutPath?: string;
   gitRemote?: string;
@@ -126,7 +126,7 @@ export interface WorkspaceSnapshot {
   deviceName: string;
   /** Full text of the workspace root `AGENTS.md`. */
   agents: string;
-  /** Full text of `memories/INDEX.md`. */
+  /** Full text of the root `MEMORY.md`, falling back to `memories/INDEX.md`. */
   memoryIndex: string;
   builtinTasks: TaskBrief[];
   projects: ProjectSnapshot[];
@@ -148,6 +148,11 @@ export interface TurnStartedEvent extends LedgerEventBase {
    * sends; existing ledgers therefore keep their exact event shape.
    */
   sender?: { botId: string };
+  /**
+   * Where the person's message entered Wrenyard (the Web App, a CLI device or
+   * an external connector). Absent on a Web App send and on existing ledgers.
+   */
+  origin?: MessageOrigin;
 }
 
 /** Additional user input delivered to a turn that is already running. */
@@ -569,7 +574,7 @@ export interface ReplySentEvent extends LedgerEventBase {
 
 /**
  * Non-tool reply source: the call's own plain text when it sent no reply tool
- * call. Desktop reads committed `reply.sent` records only and does not rebuild
+ * call. The Web App reads committed `reply.sent` records only and does not rebuild
  * reasoning, action output or closing text as substitutes.
  */
 export const REPLY_FALLBACK_SOURCES = ['reply-text'] as const;

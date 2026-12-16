@@ -1,13 +1,18 @@
-import { existsSync, readFileSync, readdirSync } from 'node:fs'
-import { dirname, join, relative, resolve } from 'node:path'
+import { readFileSync, readdirSync, type Dirent } from 'node:fs'
+import { readFile, readdir } from 'node:fs/promises'
+import { dirname, join, relative, resolve, win32 } from 'node:path'
 import { parse as parseYaml } from 'yaml'
+import { fileIdentity, fileIdentityAsync } from '../file-identity.mts'
 import type { FmprojConfig, ProjectNode } from './types.mts'
 
 export type { FmprojConfig, ProjectNode } from './types.mts'
 
 type UnknownRecord = Record<string, unknown>
 
+const WYPROJ_EXT = '.wyproj'
+/** Legacy registration file extension. Still loaded unless a `.wyproj` shares its directory and name. */
 const FMPROJ_EXT = '.fmproj'
+const PROJECT_FILE_EXTS = [WYPROJ_EXT, FMPROJ_EXT] as const
 const FLAT_NAME_RE = /^[A-Za-z0-9._-]+$/u
 const ROOT_SCOPE = '__root__'
 const SKIP_DIRS = new Set(['.git', 'node_modules', 'dist', 'out', 'build', 'coverage'])
@@ -15,9 +20,12 @@ const ORDINAL_RE = /-\d+$/u
 const DISPLAY_NAME_MAX = 80
 const warnedAmbiguousCanonicalHosts = new Set<string>()
 
+export function hostDisplayName(hostname: string): string {
+  return hostname.trim().replace(/(?:\.local)+$/i, '').trimEnd()
+}
+
 export function canonicalize(hostname: string): string {
-  let s = hostname.trim().toLowerCase()
-  if (s.endsWith('.local')) s = s.slice(0, -'.local'.length)
+  let s = hostDisplayName(hostname).toLowerCase()
   if (ORDINAL_RE.test(s)) s = s.slice(0, s.lastIndexOf('-'))
   return s
 }
@@ -40,11 +48,7 @@ export function resolveHostPath(hosts: Record<string, string> | undefined, hostn
   for (const hostKey of Object.keys(hosts)) {
     if (canonicalize(hostKey) !== canonicalHost) continue
 
-    const isOrdinal = (() => {
-      const lowered = hostKey.toLowerCase()
-      const noDomain = lowered.endsWith('.local') ? lowered.slice(0, -'.local'.length) : lowered
-      return ORDINAL_RE.test(noDomain)
-    })()
+    const isOrdinal = ORDINAL_RE.test(hostDisplayName(hostKey))
 
     if (bestKey === null) {
       bestKey = hostKey
@@ -69,7 +73,7 @@ export function resolveHostPath(hosts: Record<string, string> | undefined, hostn
     if (matchingPaths.size > 1 && !warnedAmbiguousCanonicalHosts.has(canonicalHost)) {
       warnedAmbiguousCanonicalHosts.add(canonicalHost)
       console.warn(
-        `[foreman] ambiguous hostname canonical match for '${key}': ` +
+        `[wrenyard] ambiguous hostname canonical match for '${key}': ` +
         `keys [${matchingKeys.join(', ')}] all resolve to '${canonicalHost}'. Using '${bestKey}'.`,
       )
     }
@@ -78,35 +82,93 @@ export function resolveHostPath(hosts: Record<string, string> | undefined, hostn
   return bestKey !== null ? hosts[bestKey] : null
 }
 
-let cachedWorkspaceRoot: string | null = null
-let cachedProjects = new Map<string, ProjectNode>()
-
-export function discoverProjects(workspaceRoot: string): Map<string, ProjectNode> {
-  const root = resolve(workspaceRoot)
-  if (cachedWorkspaceRoot === root) return cachedProjects
-
-  const projects = new Map<string, ProjectNode>()
-  const siblingNames = new Map<string, Set<string>>()
-  const projectsDir = join(root, 'projects')
-
-  if (existsSync(projectsDir)) {
-    scanDirectory(projectsDir, null, root, projects, siblingNames)
+/** Project name stem of a `.wyproj` or legacy `.fmproj` file name; null for any other file. */
+export function projectFileStem(fileName: string): string | null {
+  for (const ext of PROJECT_FILE_EXTS) {
+    if (fileName.endsWith(ext)) return fileName.slice(0, -ext.length)
   }
+  return null
+}
 
-  cachedWorkspaceRoot = root
-  cachedProjects = projects
-  return projects
+/** True for a project definition file: `.wyproj`, or the legacy `.fmproj` still loaded during the transition. */
+export function isProjectDefinitionFile(fileName: string): boolean {
+  return projectFileStem(fileName) !== null
+}
+
+interface Discovery {
+  root: string
+  projects: Map<string, ProjectNode>
+  siblingNames: Map<string, Set<string>>
+  inputs: Map<string, string | undefined>
+}
+
+let cached: Discovery | undefined
+let cacheRevision = 0
+const pendingDiscoveries = new Map<string, Promise<Map<string, ProjectNode>>>()
+
+function newDiscovery(root: string): Discovery {
+  return { root, projects: new Map(), siblingNames: new Map(), inputs: new Map() }
+}
+
+export function discoverProjects(workspaceRoot: string, verify = false): Map<string, ProjectNode> {
+  const root = resolve(workspaceRoot)
+  if (cached?.root === root && (!verify || [...cached.inputs].every(([path, identity]) => fileIdentity(path) === identity))) {
+    return cached.projects
+  }
+  const discovery = newDiscovery(root)
+  scanDirectory(join(root, 'projects'), null, discovery)
+  cacheRevision += 1
+  cached = discovery
+  return discovery.projects
+}
+
+/** Share a single asynchronous scan for concurrent project requests on a cold cache. */
+export function discoverProjectsAsync(workspaceRoot: string): Promise<Map<string, ProjectNode>> {
+  const root = resolve(workspaceRoot)
+  if (cached?.root === root) return Promise.resolve(cached.projects)
+  const existing = pendingDiscoveries.get(root)
+  if (existing) return existing
+
+  const revision = cacheRevision
+  const discovery = newDiscovery(root)
+  const pending = scanDirectoryAsync(join(root, 'projects'), null, discovery).then(() => {
+    if (pendingDiscoveries.get(root) !== pending) return discoverProjectsAsync(root)
+    pendingDiscoveries.delete(root)
+    if (cached?.root === root) return cached.projects
+    // A synchronous refresh may have published a different workspace while this scan was in flight.
+    if (revision === cacheRevision) cached = discovery
+    return discovery.projects
+  }, error => {
+    if (pendingDiscoveries.get(root) === pending) pendingDiscoveries.delete(root)
+    throw error
+  })
+  pendingDiscoveries.set(root, pending)
+  return pending
+}
+
+export async function verifyProjectsAsync(workspaceRoot: string): Promise<Map<string, ProjectNode>> {
+  const root = resolve(workspaceRoot)
+  const snapshot = cached
+  if (snapshot?.root === root) {
+    for (const [path, identity] of snapshot.inputs) {
+      if (await fileIdentityAsync(path) === identity) continue
+      if (cached === snapshot) invalidateProjectCache()
+      break
+    }
+  }
+  return discoverProjectsAsync(root)
 }
 
 export function invalidateProjectCache(): void {
-  cachedWorkspaceRoot = null
-  cachedProjects = new Map()
+  cached = undefined
+  cacheRevision += 1
+  pendingDiscoveries.clear()
 }
 
 export function findProject(projectId: string): ProjectNode | null {
   const key = projectId.trim()
   if (!key) return null
-  return cachedProjects.get(key) ?? null
+  return cached?.projects.get(key) ?? null
 }
 
 export function resolveProjectPath(projectId: string, hostname: string): string | null {
@@ -128,70 +190,91 @@ export function getAncestorChain(project: ProjectNode): ProjectNode[] {
   return chain
 }
 
-function scanDirectory(
-  dir: string,
-  parent: ProjectNode | null,
-  workspaceRoot: string,
-  projects: Map<string, ProjectNode>,
-  siblingNames: Map<string, Set<string>>,
-): void {
-  if (!existsSync(dir)) return
+function scanDirectory(dir: string, parent: ProjectNode | null, discovery: Discovery): void {
+  const identity = fileIdentity(dir)
+  discovery.inputs.set(dir, identity)
+  if (identity === undefined) return
 
-  const entries = readdirSync(dir, { withFileTypes: true })
-  const projectsInCurrentDir: ProjectNode[] = []
-
-  for (const entry of entries) {
-    if (!entry.isFile()) continue
-    if (!entry.name.endsWith(FMPROJ_EXT)) continue
-
-    const filePath = join(dir, entry.name)
-    let project: ProjectNode | null = null
+  let entries: Dirent[]
+  try {
+    entries = readdirSync(dir, { withFileTypes: true })
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return
+    throw error
+  }
+  const nodes: ProjectNode[] = []
+  for (const { file, replacedBy } of projectDefinitions(dir, entries)) {
+    discovery.inputs.set(file, fileIdentity(file))
+    if (ignoredLegacyFile(file, replacedBy, discovery.root)) continue
     try {
-      project = loadProjectFromFile(
-        filePath,
-        parent,
-        workspaceRoot,
-        projects,
-        siblingNames,
-      )
-    } catch (error) {
-      console.error(`Skipping invalid project ${filePath}: ${(error as Error).message}`)
-    }
-    if (project) projectsInCurrentDir.push(project)
+      const node = loadProjectFromFile(file, readFileSync(file, 'utf-8'), parent, discovery)
+      if (node) nodes.push(node)
+    } catch (error) { reportInvalidProject(file, error) }
   }
-
-  const projectsByName = new Map(projectsInCurrentDir.map((project) => [project.flatName, project]))
-  for (const entry of entries) {
-    if (!entry.isDirectory()) continue
-    if (SKIP_DIRS.has(entry.name)) continue
-    const implicitParent = projectsInCurrentDir.length === 1 ? projectsInCurrentDir[0] : parent
-    const childParent = projectsByName.get(entry.name) ?? implicitParent
-    scanDirectory(
-      join(dir, entry.name),
-      childParent,
-      workspaceRoot,
-      projects,
-      siblingNames,
-    )
-  }
+  for (const child of childDirectories(dir, entries, nodes, parent)) scanDirectory(child.path, child.parent, discovery)
 }
 
-function loadProjectFromFile(
-  filePath: string,
-  parent: ProjectNode | null,
-  workspaceRoot: string,
-  projects: Map<string, ProjectNode>,
-  siblingNames: Map<string, Set<string>>,
-): ProjectNode | null {
-  if (!existsSync(filePath)) return null
+async function scanDirectoryAsync(dir: string, parent: ProjectNode | null, discovery: Discovery): Promise<void> {
+  const identity = await fileIdentityAsync(dir)
+  discovery.inputs.set(dir, identity)
+  if (identity === undefined) return
 
+  let entries: Dirent[]
+  try {
+    entries = await readdir(dir, { withFileTypes: true })
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return
+    throw error
+  }
+  const nodes: ProjectNode[] = []
+  for (const { file, replacedBy } of projectDefinitions(dir, entries)) {
+    discovery.inputs.set(file, await fileIdentityAsync(file))
+    if (ignoredLegacyFile(file, replacedBy, discovery.root)) continue
+    try {
+      const node = loadProjectFromFile(file, await readFile(file, 'utf-8'), parent, discovery)
+      if (node) nodes.push(node)
+    } catch (error) { reportInvalidProject(file, error) }
+  }
+  for (const child of childDirectories(dir, entries, nodes, parent)) await scanDirectoryAsync(child.path, child.parent, discovery)
+}
+
+function projectDefinitions(dir: string, entries: Dirent[]) {
+  const definitions = entries.flatMap(entry => {
+    const stem = entry.isFile() ? projectFileStem(entry.name) : null
+    return stem === null ? [] : [{ name: entry.name, stem }]
+  })
+  const primary = new Set(definitions.filter(({ name }) => name.endsWith(WYPROJ_EXT)).map(({ stem }) => stem))
+  return definitions.map(({ name, stem }) => ({
+    file: join(dir, name),
+    replacedBy: name.endsWith(FMPROJ_EXT) && primary.has(stem) ? join(dir, `${stem}${WYPROJ_EXT}`) : undefined,
+  }))
+}
+
+function ignoredLegacyFile(file: string, replacement: string | undefined, root: string): boolean {
+  if (!replacement) return false
+  console.warn(`[wrenyard] ${relative(root, file)} is ignored: ${relative(root, replacement)} replaces the legacy file.`)
+  return true
+}
+
+function childDirectories(dir: string, entries: Dirent[], nodes: ProjectNode[], parent: ProjectNode | null) {
+  const byName = new Map(nodes.map(node => [node.flatName, node]))
+  const implicitParent = nodes.length === 1 ? nodes[0] : parent
+  return entries.filter(entry => entry.isDirectory() && !SKIP_DIRS.has(entry.name))
+    .map(entry => ({ path: join(dir, entry.name), parent: byName.get(entry.name) ?? implicitParent }))
+}
+
+function reportInvalidProject(file: string, error: unknown): void {
+  if ((error as NodeJS.ErrnoException).code === 'ENOENT') return
+  console.error(`Skipping invalid project ${file}: ${(error as Error).message}`)
+}
+
+function loadProjectFromFile(filePath: string, source: string, parent: ProjectNode | null, discovery: Discovery): ProjectNode | null {
+  const { root: workspaceRoot, projects, siblingNames } = discovery
   const fileName = filePath.replace(/^.*[\\/]/u, '')
-  if (!fileName.endsWith(FMPROJ_EXT)) return null
-  const expectedName = fileName.slice(0, -FMPROJ_EXT.length)
-
+  const expectedName = projectFileStem(fileName)
   let raw: unknown
   try {
-    raw = parseYaml(readFileSync(filePath, 'utf-8'))
+    raw = parseYaml(source)
   } catch (error) {
     throw new Error(`Failed to parse ${filePath}: ${(error as Error).message}`)
   }
@@ -220,6 +303,14 @@ function loadProjectFromFile(
     return null
   }
 
+  const git = parseGit(raw.git)
+  const projectDir = dirname(filePath)
+  const projectFile = relative(workspaceRoot, filePath)
+  if (raw.worktree !== undefined && !git) {
+    console.error(`Ignoring worktree config in ${projectFile}: pure group project has no git config`)
+  }
+  const worktree = git ? parseWorktree(raw.worktree, projectFile) : undefined
+  const automation = parseAutomation(raw.automation)
   const parentScope = parent ? parent.id : ROOT_SCOPE
   const siblings = siblingNames.get(parentScope) ?? new Set<string>()
   if (siblings.has(name)) {
@@ -228,12 +319,14 @@ function loadProjectFromFile(
   siblings.add(name)
   siblingNames.set(parentScope, siblings)
 
-  const projectId = buildProjectId(filePath, workspaceRoot)
+  const projectId = buildProjectId(projectDir, name, workspaceRoot)
   const config: FmprojConfig = {
     name,
     description,
     ...(displayName ? { displayName } : {}),
-    git: parseGit(raw.git),
+    ...(worktree ? { worktree } : {}),
+    ...(automation ? { automation } : {}),
+    git,
     hosts: parseHosts(raw.hosts),
   }
   if (!config.hosts) delete config.hosts
@@ -247,7 +340,8 @@ function loadProjectFromFile(
   const project: ProjectNode = {
     id: projectId,
     flatName: name,
-    dirPath: dirname(filePath),
+    dirPath: projectDir,
+    file: filePath,
     config,
     parent,
     children: [],
@@ -258,11 +352,9 @@ function loadProjectFromFile(
   return project
 }
 
-function buildProjectId(filePath: string, workspaceRoot: string): string {
-  const fileName = filePath.replace(/^.*[\\/]/u, '')
-  const projectName = fileName.slice(0, -FMPROJ_EXT.length)
+/** The project id is the directory path under `projects/` when it already ends with the project name. */
+function buildProjectId(projectDir: string, projectName: string, workspaceRoot: string): string {
   const projectsRoot = join(workspaceRoot, 'projects')
-  const projectDir = dirname(filePath)
   const relativePath = relative(projectsRoot, projectDir)
   const normalized = relativePath === '.' ? '' : relativePath.replace(/\\/gu, '/')
   if (!normalized) return projectName
@@ -271,16 +363,80 @@ function buildProjectId(filePath: string, workspaceRoot: string): string {
     : `${normalized}/${projectName}`
 }
 
-function parseGit(raw: unknown): { remote: string; default_branch?: string } | undefined {
+/** A declared `git` block makes the project a Git project even without a remote; only an absent or non-object block is a pure group. */
+function parseGit(raw: unknown): FmprojConfig['git'] {
   if (!isRecord(raw)) return undefined
 
   const remote = typeof raw.remote === 'string' ? raw.remote.trim() : ''
   const defaultBranch = typeof raw.default_branch === 'string' ? raw.default_branch.trim() : ''
-  if (!remote) return undefined
   return {
     remote,
     ...(defaultBranch ? { default_branch: defaultBranch } : {}),
   }
+}
+
+function parseAutomation(raw: unknown): FmprojConfig['automation'] {
+  if (raw === undefined) return undefined
+  if (!isRecord(raw)) throw new Error('automation must be an object')
+  if (!Array.isArray(raw.ci)) throw new Error('automation.ci must be an array')
+  return { ci: raw.ci.map((item: unknown, index) => {
+    const path = `automation.ci[${index}]`
+    if (!isRecord(item)) throw new Error(`${path} must be an object`)
+    const { command, name } = item
+    if (typeof command !== 'string' || !command.trim() || command.includes('\0')) throw new Error(`${path}.command must be a non-empty shell command`)
+    if (name !== undefined && (typeof name !== 'string' || !name.trim())) throw new Error(`${path}.name must be a non-empty string`)
+    return { command, ...(name !== undefined && { name: name.trim() }) }
+  }) }
+}
+
+function normalizeWorktreePath(value: unknown): string {
+  const path = typeof value === 'string' ? value.trim() : ''
+  const parts = path.split(/[\\/]/u).filter(part => part && part !== '.')
+  const normalized = parts.join('/')
+  if (path.includes('\0') || win32.parse(path).root || win32.parse(normalized).root || parts.includes('..')) return ''
+  return normalized
+}
+
+function parseWorktree(raw: unknown, projectFile: string): FmprojConfig['worktree'] {
+  if (raw === undefined) return undefined
+  if (!isRecord(raw)) throw new Error('worktree must be an object')
+  const worktree: NonNullable<FmprojConfig['worktree']> = {}
+  if (raw.pool !== undefined) {
+    if (typeof raw.pool === 'number' && Number.isInteger(raw.pool) && raw.pool >= 1 && raw.pool <= 16) {
+      worktree.pool = raw.pool
+    } else {
+      console.error(`Ignoring worktree.pool in ${projectFile}: must be an integer from 1 to 16`)
+    }
+  }
+  if (raw.prewarm !== undefined) {
+    if (!Array.isArray(raw.prewarm)) throw new Error('worktree.prewarm must be an array of relative paths')
+    const paths = new Set<string>()
+    for (const value of raw.prewarm) {
+      const normalized = normalizeWorktreePath(value)
+      if (!normalized || normalized.toLowerCase().split('/').includes('.git')) {
+        throw new Error('worktree.prewarm requires non-empty relative paths without traversal or .git')
+      }
+      paths.add(normalized)
+    }
+    worktree.prewarm = [...paths]
+  }
+  if (raw.bootstrap === undefined) return worktree
+  if (!isRecord(raw.bootstrap)) throw new Error('worktree.bootstrap must be an object')
+
+  const bootstrap: { copy?: string[]; symlink?: string[] } = {}
+  for (const hook of ['copy', 'symlink'] as const) {
+    const paths = raw.bootstrap[hook]
+    if (paths === undefined) continue
+    if (!Array.isArray(paths)) throw new Error(`worktree.bootstrap.${hook} must be an array`)
+    bootstrap[hook] = paths.map((value: unknown) => {
+      const path = normalizeWorktreePath(value)
+      if (!path) {
+        throw new Error(`worktree.bootstrap.${hook} requires non-empty relative paths without traversal`)
+      }
+      return path
+    })
+  }
+  return { ...worktree, bootstrap }
 }
 
 function parseHosts(raw: unknown): Record<string, string> | undefined {
@@ -301,7 +457,7 @@ function parseHosts(raw: unknown): Record<string, string> | undefined {
 }
 
 /**
- * Parse and validate the optional top-level `.fmproj` `display_name` field.
+ * Parse and validate the optional top-level `.wyproj` (or legacy `.fmproj`) `display_name` field.
  * It is authoritative display metadata only: trimmed, non-empty, single-line,
  * at most 80 UTF-16 code units. Returns `undefined` when the field is absent
  * (backwards compatible) and throws a precise validation error for invalid

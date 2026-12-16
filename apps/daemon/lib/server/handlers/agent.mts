@@ -1,8 +1,6 @@
 import { INVALID_PARAMS, ProtocolError } from '@wrenyard/protocol/common'
 import { BotAgentError, type BotAgentKernel } from '../../daemon/services/bot-agents/kernel.mts'
-import type { SessionEventsResult } from '../../protocol/methods/session.mts'
 import type { RpcRouter } from '../rpc-router.mts'
-import { readEvents } from './session.mts'
 
 export interface AgentRpcHandlerOptions {
   kernel: BotAgentKernel
@@ -20,9 +18,7 @@ function toProtocolError(error: BotAgentError): ProtocolError {
 }
 
 /**
- * Register the `agent.*` IPC surface over the injected bot agent kernel. Bot
- * agents are owned by Desktop: every method is available over the owner IPC
- * transport only.
+ * Register bot agent methods over the owner IPC transport.
  */
 export function registerAgentHandlers(router: RpcRouter, options: AgentRpcHandlerOptions): void {
   const kernel = options.kernel
@@ -49,6 +45,10 @@ export function registerAgentHandlers(router: RpcRouter, options: AgentRpcHandle
 
   router.register('agent.list', (_params, _message, context) =>
     call(context, 'agent.list', () => ({ bots: kernel.list() })))
+  router.register('agent.permissions.list', (_params, _message, context) =>
+    call(context, 'agent.permissions.list', () => ({ bots: kernel.listPermissions() })))
+  router.register('agent.permissions.update', (params, _message, context) =>
+    call(context, 'agent.permissions.update', async () => ({ permissions: await kernel.updatePermission(params) })))
   router.register('agent.get', (params, _message, context) =>
     call(context, 'agent.get', () => kernel.get(params.id)))
   router.register('agent.create', (params, _message, context) =>
@@ -63,7 +63,7 @@ export function registerAgentHandlers(router: RpcRouter, options: AgentRpcHandle
   router.register('agent.memory.list', (params, _message, context) =>
     call(context, 'agent.memory.list', async () => ({ files: await kernel.memory(params.id) })))
   router.register('agent.wake', (params, _message, context) =>
-    call(context, 'agent.wake', () => kernel.wake(params.id, params.text)))
+    call(context, 'agent.wake', () => kernel.wake(params.id, params.text, params.origin)))
   router.register('agent.group.events', (params, _message, context) =>
     call(context, 'agent.group.events', () => kernel.groupEvents({
       ...(params.afterSeq === undefined ? {} : { afterSeq: params.afterSeq }),
@@ -72,18 +72,7 @@ export function registerAgentHandlers(router: RpcRouter, options: AgentRpcHandle
       ...(params.limit === undefined ? {} : { limit: params.limit }),
     })))
   router.register('agent.group.send', (params, _message, context) =>
-    call(context, 'agent.group.send', () => kernel.groupSend(params.text)))
+    call(context, 'agent.group.send', () => kernel.groupSend(params.text, params.origin)))
   router.register('agent.events', (params, _message, context) =>
-    call(context, 'agent.events', () => {
-      const ctx = kernel.context(params.id)
-      if (ctx === undefined) {
-        const empty: SessionEventsResult = { events: [], lastSeq: params.afterSeq }
-        return empty
-      }
-      return readEvents(ctx.session, {
-        sessionId: ctx.sessionId,
-        afterSeq: params.afterSeq,
-        ...(params.limit === undefined ? {} : { limit: params.limit }),
-      })
-    }))
+    call(context, 'agent.events', () => kernel.events(params.id, params.afterSeq, params.limit)))
 }

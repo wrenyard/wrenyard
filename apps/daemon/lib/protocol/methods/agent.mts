@@ -1,3 +1,6 @@
+import { BOT_ID_PATTERN, BOT_PERMISSIONS, CONNECTOR_STATUSES, MANUAL_BOT_ID_PATTERN } from '@wrenyard/protocol/agent'
+import { BOT_ACTIVITY_STATUSES } from '@wrenyard/protocol/common'
+import { messageOriginSchema } from './message-origin.mts'
 import type { JsonSchema } from '../jsonrpc.mts'
 import { sessionEventsResultSchema } from './session.mts'
 
@@ -5,8 +8,12 @@ export type {
   AgentBotLocation,
   AgentMemoryFile,
   AgentBotSummary,
+  AgentConnectorSummary,
   AgentListParams,
   AgentListResult,
+  AgentPermissionsListResult,
+  AgentPermissionUpdateParams,
+  AgentPermissionUpdateResult,
   AgentGetParams,
   AgentGetResult,
   AgentCreateParams,
@@ -24,7 +31,6 @@ export type {
   AgentGroupSendResult,
 } from '@wrenyard/protocol/agent'
 
-const BOT_ID_PATTERN = '^[a-z0-9][a-z0-9-]{0,31}$'
 const botIdSchema = { type: 'string', pattern: BOT_ID_PATTERN } as const
 const locationSchema = { type: 'string', enum: ['workspace', 'device'] } as const
 
@@ -74,13 +80,60 @@ export const agentListResultSchema = {
   properties: { bots: { type: 'array', items: agentBotSummarySchema } },
 } as const satisfies JsonSchema
 
+const permissionSchema = { type: 'string', enum: BOT_PERMISSIONS } as const
+const projectsSchema = { anyOf: [{ type: 'string', enum: ['*'] }, { type: 'array', items: { type: 'string', minLength: 1 } }] } as const
+const permissionsSchema = { type: 'array', items: permissionSchema } as const
+
+const connectorSummarySchema = {
+  type: 'object',
+  required: ['id', 'platform', 'status'],
+  additionalProperties: false,
+  properties: {
+    id: { type: 'string', minLength: 1 },
+    platform: { type: 'string', minLength: 1 },
+    status: { type: 'string', enum: CONNECTOR_STATUSES },
+    reason: { type: 'string', minLength: 1 },
+    account: { type: 'string', minLength: 1 },
+    lastRejectedMemberId: { type: 'string', minLength: 1 },
+  },
+} as const satisfies JsonSchema
+
+export const agentPermissionsListResultSchema = {
+  type: 'object', required: ['bots'], additionalProperties: false,
+  properties: {
+    bots: { type: 'array', items: {
+      type: 'object', required: ['bot', 'projects', 'permissions'], additionalProperties: false,
+      properties: {
+        bot: agentBotSummarySchema,
+        project: { type: 'string', minLength: 1 },
+        projects: { anyOf: [projectsSchema, { type: 'null' }] },
+        permissions: { anyOf: [permissionsSchema, { type: 'null' }] },
+        connectors: { type: 'array', items: connectorSummarySchema },
+      },
+    } },
+  },
+} as const satisfies JsonSchema
+
+export const agentPermissionUpdateParamsSchema = {
+  anyOf: [
+    { type: 'object', required: ['id', 'permission', 'enabled'], additionalProperties: false,
+      properties: { id: botIdSchema, permission: permissionSchema, enabled: { type: 'boolean' } } },
+    { type: 'object', required: ['id', 'projects'], additionalProperties: false,
+      properties: { id: botIdSchema, projects: projectsSchema } },
+  ],
+} as const satisfies JsonSchema
+export const agentPermissionUpdateResultSchema = {
+  type: 'object', required: ['permissions'], additionalProperties: false,
+  properties: { permissions: permissionsSchema },
+} as const satisfies JsonSchema
+
 export const agentGetParamsSchema = {
-  description: 'Read one bot agent with its raw bot.json and identity.md text.',
+  description: 'Read one bot agent with its raw bot.json and IDENTITY.md text.',
   type: 'object', required: ['id'], additionalProperties: false,
   properties: { id: botIdSchema },
 } as const satisfies JsonSchema
 export const agentGetResultSchema = {
-  description: 'The bot summary, its raw bot.json and identity.md, and its memory listing.',
+  description: 'The bot summary, its raw bot.json and IDENTITY.md, and its memory listing.',
   type: 'object', required: ['bot', 'config', 'identity', 'memory'], additionalProperties: false,
   properties: {
     bot: agentBotSummarySchema,
@@ -94,7 +147,7 @@ export const agentCreateParamsSchema = {
   description: 'Create one bot from the built-in onboard template.',
   type: 'object', required: ['id', 'name'], additionalProperties: false,
   properties: {
-    id: botIdSchema,
+    id: { type: 'string', pattern: MANUAL_BOT_ID_PATTERN },
     name: { type: 'string', minLength: 1, maxLength: 200 },
     icon: { type: 'string', minLength: 1, maxLength: 16 },
     location: { ...locationSchema, default: 'workspace' },
@@ -127,7 +180,25 @@ export const agentEventsParamsSchema = {
     limit: { type: 'integer', minimum: 1, maximum: 1000, default: 500 },
   },
 } as const satisfies JsonSchema
-export const agentEventsResultSchema = sessionEventsResultSchema
+const botActivitySchema = {
+  type: 'object', additionalProperties: false,
+  required: ['botId', 'status', 'startedAt', 'updatedAt'],
+  properties: {
+    botId: botIdSchema,
+    status: { enum: BOT_ACTIVITY_STATUSES },
+    error: { type: 'string' },
+    startedAt: { type: 'string' },
+    updatedAt: { type: 'string' },
+  },
+} as const satisfies JsonSchema
+
+export const agentEventsResultSchema = {
+  type: 'object', required: ['events', 'lastSeq'], additionalProperties: false,
+  properties: {
+    ...sessionEventsResultSchema.properties,
+    activeRuns: { type: 'array', items: botActivitySchema },
+  },
+} as const satisfies JsonSchema
 
 export const agentWakeParamsSchema = {
   description: 'Queue one user wake for a bot agent.',
@@ -135,6 +206,7 @@ export const agentWakeParamsSchema = {
   properties: {
     id: botIdSchema,
     text: { type: 'string', minLength: 1, maxLength: 20000 },
+    origin: messageOriginSchema,
   },
 } as const satisfies JsonSchema
 export const agentWakeResultSchema = {
@@ -149,6 +221,7 @@ const groupMessageSchema = {
     seq: { type: 'integer', minimum: 1 },
     at: { type: 'string', minLength: 1 },
     author: { type: 'string', enum: ['user', 'bot'] },
+    origin: messageOriginSchema,
     botId: botIdSchema,
     name: { type: 'string', minLength: 1 },
     text: { type: 'string' },
@@ -186,6 +259,7 @@ export const agentGroupSendParamsSchema = {
   type: 'object', required: ['text'], additionalProperties: false,
   properties: {
     text: { type: 'string', minLength: 1, maxLength: 20000 },
+    origin: messageOriginSchema,
   },
 } as const satisfies JsonSchema
 export const agentGroupSendResultSchema = {

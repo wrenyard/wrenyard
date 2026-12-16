@@ -1,9 +1,12 @@
 import type { RpcMethod } from '../common/methods.ts'
 import type {
+  ProjectCatalogParams,
+  ProjectCatalogResult,
   ProjectCommitLogParams,
   ProjectCommitLogResult,
   ProjectCommitParams,
   ProjectCommitResult,
+  ProjectDeliverySettingsResult,
   ProjectDescribeParams,
   ProjectDescribeResult,
   ProjectDiffParams,
@@ -32,6 +35,8 @@ import type {
 
 export interface ProjectMethods {
   'project.list': RpcMethod<ProjectListParams, ProjectListResult>
+  'project.catalog': RpcMethod<ProjectCatalogParams, ProjectCatalogResult>
+  'project.deliverySettings': RpcMethod<ProjectListParams, ProjectDeliverySettingsResult>
   'project.describe': RpcMethod<ProjectDescribeParams, ProjectDescribeResult>
   'project.status': RpcMethod<ProjectStatusParams, ProjectStatusResult>
   'project.pull': RpcMethod<ProjectPullParams, ProjectPullResult>

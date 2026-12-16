@@ -50,5 +50,4 @@ export class DaemonProcess {
   shutdown(options?: { force?: boolean; timeoutMs?: number }): Promise<boolean>
   kill(): Promise<void>
   waitForExit(timeoutMs: number): Promise<boolean>
-  release(): void
 }

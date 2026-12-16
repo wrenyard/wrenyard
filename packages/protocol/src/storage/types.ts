@@ -4,12 +4,9 @@ import type { JsonSchema } from '../common/jsonrpc.ts'
 export type StorageRootKind = 'state' | 'config'
 
 /**
- * Mutually exclusive usage buckets, keyed by the first path segment relative to
- * the STATE root. `sessions` holds the per-workspace session ledger and index;
- * `records` the SQLite database and its WAL/SHM sidecars; `files` the session
- * attachments and task artifacts; `clients` every other per-client state
- * (clients/quota/desktop); `other` is the catch-all for anything else under the
- * state root and everything under the config root.
+ * Mutually exclusive usage buckets for the daemon's state and config roots.
+ * `records` contains the SQLite ledger, `files` includes session attachments,
+ * and `legacy` accounts for paths managed by the historical state allowlist.
  */
 export type StorageCategoryId =
   | 'sessions'
@@ -18,7 +15,12 @@ export type StorageCategoryId =
   | 'worktrees'
   | 'logs'
   | 'clients'
+  | 'legacy'
   | 'other'
+
+export const STORAGE_USAGE_CATEGORIES = [
+  'sessions', 'records', 'files', 'worktrees', 'logs', 'clients', 'legacy', 'other',
+] as const satisfies readonly StorageCategoryId[]
 
 export type StorageUsageStatus = 'scanning' | 'ready' | 'failed'
 
@@ -31,7 +33,7 @@ export interface StorageUsageParams {
   refresh?: boolean
 }
 
-/** The daemon's own device identity, so a remote daemon reports its host. */
+/** The device identity reported by the daemon. */
 export interface StorageDeviceIdentity {
   hostname: string
   platform: string
@@ -78,7 +80,7 @@ const storageCategoryUsageSchema = {
   type: 'object',
   required: ['id', 'bytes', 'fileCount', 'unreadable'],
   properties: {
-    id: { enum: ['sessions', 'records', 'files', 'worktrees', 'logs', 'clients', 'other'] },
+    id: { enum: STORAGE_USAGE_CATEGORIES },
     bytes: { type: 'number', minimum: 0 },
     fileCount: { type: 'integer', minimum: 0 },
     unreadable: { type: 'integer', minimum: 0 },
@@ -130,10 +132,9 @@ export const storageUsageResultSchema = {
         totalBytes: { type: 'number', minimum: 0 },
         fileCount: { type: 'integer', minimum: 0 },
         categories: {
-          // Always the seven exclusive buckets in a fixed order.
           type: 'array',
-          minItems: 7,
-          maxItems: 7,
+          minItems: STORAGE_USAGE_CATEGORIES.length - 1,
+          maxItems: STORAGE_USAGE_CATEGORIES.length,
           items: storageCategoryUsageSchema,
         },
         unreadable: { type: 'integer', minimum: 0 },
@@ -146,20 +147,17 @@ export const storageUsageResultSchema = {
   additionalProperties: true,
 } as const satisfies JsonSchema
 
-/**
- * Managed-artifact categories the cleanup service may inventory and act on.
- * `artifacts`, `logs` (proven closed directories only), `worktrees`, `clients`
- * (owned run homes only), `debug` (marker-owned `gdbg-*` directories only) and
- * `database` (retention compaction of old event/execution payload rows) may be
- * acted on once their ownership and inactivity are proven; every other entry is
- * reported as protected.
- */
-export type StorageCleanupCategoryId = 'artifacts' | 'logs' | 'clients' | 'worktrees' | 'debug' | 'database'
+/** Managed cleanup categories shared by the CLI and RPC. Long-lived sessions are inventory only. */
+export const STORAGE_CLEANUP_CATEGORIES = [
+  'logs', 'evidence', 'attachments', 'worktrees', 'debug', 'clients', 'database', 'artifacts',
+  'ticket-chats', 'ticket-sessions', 'bot-agents', 'sessions', 'legacy',
+] as const
+export type StorageCleanupCategoryId = typeof STORAGE_CLEANUP_CATEGORIES[number]
 
 /** One category's retention/capacity policy, reported so protection is visible. */
 export interface StorageCleanupCategoryPolicy {
   id: StorageCleanupCategoryId
-  /** Age at or beyond which a proven-safe candidate is removed by retention. */
+  /** Age at or beyond which a proven-safe candidate is removed by retention. A candidate may carry a longer window of its own. */
   retentionDays: number
   /**
    * Hard floor: nothing younger than this is ever removed, even when the
@@ -209,7 +207,7 @@ export interface StorageCleanupCategorySummary {
 export interface CleanupPreviewParams {
   /** Accepted for symmetry with `storage.usage`; the scan is always fresh. */
   refresh?: boolean
-  /** Restrict the scan to these categories; omitted means every category. */
+  /** Restrict the scan to these categories. Select `legacy` explicitly. */
   categories?: StorageCleanupCategoryId[]
   /** Optional override of the database retention window in days (>= 1). */
   retentionDays?: number
@@ -227,7 +225,7 @@ export interface CleanupPreviewResult {
 
 /** `storage.cleanup.run` takes only the optional category filter and window override. */
 export interface CleanupRunParams {
-  /** Restrict the run to these categories; omitted means every category. */
+  /** Restrict the run to these categories. Select `legacy` explicitly. */
   categories?: StorageCleanupCategoryId[]
   /** Optional override of the database retention window in days (>= 1). */
   retentionDays?: number

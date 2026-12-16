@@ -66,7 +66,7 @@ export interface IpcServer {
   dispose(): Promise<void>
 }
 
-export interface ForemanIpcPathOptions {
+export interface WrenyardIpcPathOptions {
   path?: string
 }
 
@@ -78,8 +78,8 @@ export const resolveIpcPath = normalizeWrenyardIpcPath
  * is handed to `resolveWrenyardIpcPath` as an already-loaded config so all
  * parsing and precedence live in one place.
  */
-export function resolveForemanServiceIpcPath(
-  options: ForemanIpcPathOptions,
+export function resolveWrenyardServiceIpcPath(
+  options: WrenyardIpcPathOptions,
   env: NodeJS.ProcessEnv = process.env,
 ): string {
   return resolveWrenyardIpcPath(env, { config: { service: { ipc: { path: options.path } } } })

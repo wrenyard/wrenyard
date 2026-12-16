@@ -1,3 +1,5 @@
+import type { BotActivity } from '../common/bot-activity.ts'
+import { userMessageBody, type MessageOrigin } from '../common/message-origin.ts'
 import type { LedgerEvent, LiveCall } from '../session/ledger.ts'
 import type { JsonSchema } from '../common/jsonrpc.ts'
 
@@ -22,7 +24,7 @@ export interface AgentMemoryFile {
   updatedAt: string
 }
 
-/** One bot agent as presented to Desktop. */
+/** One bot agent as presented to the Web App. */
 export interface AgentBotSummary {
   id: string
   name: string
@@ -42,8 +44,10 @@ export interface AgentBotSummary {
   warning?: string
 }
 
-/** Bot ids are lowercase slugs, 1..32 characters. */
-const BOT_ID_PATTERN = '^[a-z0-9][a-z0-9-]{0,31}$'
+const MANUAL_BOT_ID = '[a-z0-9][a-z0-9-]{0,31}'
+export const MANUAL_BOT_ID_PATTERN = `^${MANUAL_BOT_ID}$`
+/** A project bot's directory name preserves the project segment plus the four-byte suffix. */
+export const BOT_ID_PATTERN = `^(?:${MANUAL_BOT_ID}|[A-Za-z0-9._-]{1,251}-bot)$`
 const botIdSchema = { type: 'string', pattern: BOT_ID_PATTERN } as const
 const locationSchema = { type: 'string', enum: ['workspace', 'device'] } as const
 
@@ -84,12 +88,91 @@ const agentBotSummarySchema = {
 export type AgentListParams = Record<string, never>
 export interface AgentListResult { bots: AgentBotSummary[] }
 
+export type BotProjectScope = '*' | string[]
+export const BOT_PERMISSIONS = ['agent', 'message'] as const
+export type BotPermission = (typeof BOT_PERMISSIONS)[number]
+
+export const CONNECTOR_STATUSES = ['connected', 'connecting', 'disconnected', 'error'] as const
+export type ConnectorStatus = (typeof CONNECTOR_STATUSES)[number]
+
+/** Read-only connection status surfaced to settings; credentials never cross this boundary. */
+export interface AgentConnectorSummary {
+  id: string
+  platform: string
+  status: ConnectorStatus
+  reason?: string
+  /** The account the connector is connected as, e.g. the Telegram bot's `@username`. */
+  account?: string
+  lastRejectedMemberId?: string
+}
+
+/** One allowlisted platform member: the platform user id and the name the Bot sees. */
+export interface ConnectorMember {
+  id: string
+  displayName: string
+}
+
+/** One external connector as the settings page lists and edits it. Credential values never cross this boundary. */
+export interface ConnectorRecord {
+  id: string
+  platform: string
+  /** The Bot that answers this connector's conversations; any runnable Bot, project Bot included. */
+  botId: string
+  /** Empty: every message the connector receives wakes the Bot. */
+  members: ConnectorMember[]
+  /** False when the user switched the connector off or its saved configuration is rejected. */
+  enabled: boolean
+  /** Whether each stored credential field holds a value; the values stay in `connectors.json`. */
+  credentialsConfigured: Record<string, boolean>
+  status: ConnectorStatus
+  /** Why the connector is not connected, or why the saved configuration is rejected. */
+  reason?: string
+  account?: string
+  lastRejectedMemberId?: string
+}
+
+export type ConnectorListParams = Record<string, never>
+export interface ConnectorListResult { connectors: ConnectorRecord[] }
+
+export interface ConnectorSaveParams {
+  /** The connector to update; omit it to create one. */
+  id?: string
+  platform: string
+  botId: string
+  members: ConnectorMember[]
+  /** Omitted: kept on update, enabled on create. */
+  enabled?: boolean
+  /** Credential values to store. An omitted or blank field keeps the stored value. */
+  credentials?: Record<string, string>
+}
+export interface ConnectorSaveResult { connector: ConnectorRecord }
+export interface ConnectorSetEnabledParams { id: string; enabled: boolean }
+export interface ConnectorSetEnabledResult { connector: ConnectorRecord }
+export interface ConnectorDeleteParams { id: string }
+export interface ConnectorDeleteResult { deleted: true }
+
+export interface AgentPermissionBot {
+  bot: AgentBotSummary
+  /** Root project channel name for an anonymous project bot. */
+  project?: string
+  /** Null when bot.json is invalid. */
+  projects: BotProjectScope | null
+  permissions: BotPermission[] | null
+  /** External connectors bound to this bot, or to its project channel, on this device. */
+  connectors?: AgentConnectorSummary[]
+}
+export interface AgentPermissionsListResult { bots: AgentPermissionBot[] }
+export type AgentPermissionUpdateParams =
+  | { id: string; permission: BotPermission; enabled: boolean }
+  | { id: string; projects: BotProjectScope }
+export interface AgentPermissionUpdateResult { permissions: BotPermission[] }
+
 export interface AgentGetParams { id: string }
 export interface AgentGetResult {
   bot: AgentBotSummary
   /** Raw `bot.json` text. */
   config: string
-  /** Raw `identity.md` text. */
+  /** Raw `IDENTITY.md` text. */
   identity: string
   /** Read-only listing of the bot's memory files. */
   memory: AgentMemoryFile[]
@@ -107,17 +190,27 @@ export interface AgentCreateResult { bot: AgentBotSummary }
 export interface AgentMemoryListParams { id: string }
 export interface AgentMemoryListResult { files: AgentMemoryFile[] }
 
+/** Normalize private ledgers from older daemons without changing Bot replies. */
+export function agentLedgerEvents(events: readonly LedgerEvent[]): LedgerEvent[] {
+  return events.map(event => event.type === 'turn.started' && event.text.startsWith('[wake:user]')
+    ? { ...event, text: userMessageBody(event.text) } : event)
+}
+
 export interface AgentEventsParams {
   id: string
   afterSeq: number
   limit?: number
 }
-export type AgentEventsResult = SessionEventsResult
+export interface AgentEventsResult extends SessionEventsResult {
+  activeRuns?: BotActivity[]
+}
 
 export interface AgentWakeParams {
   id: string
   /** 1..20000 characters; queued verbatim as a user wake. */
   text: string
+  /** Where the message was sent from; absent when it was typed in the Web App. */
+  origin?: MessageOrigin
 }
 export interface AgentWakeResult { queued: number }
 
@@ -126,6 +219,7 @@ export interface GroupMessage {
   seq: number
   at: string
   author: 'user' | 'bot'
+  origin?: MessageOrigin
   botId?: string
   name?: string
   text: string
@@ -161,6 +255,7 @@ export interface AgentGroupEventsResult {
 }
 
 export interface AgentGroupSendParams {
+  origin?: MessageOrigin
   /** 1..20000 characters; posted to the group exactly once. */
   text: string
 }

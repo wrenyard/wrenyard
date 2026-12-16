@@ -1,14 +1,18 @@
 /**
  * Public surface of `@wrenyard/paths`: pure filesystem path resolution for the
- * Wrenyard config root, state root, per-client state dirs, diagnostic logs and
+ * Wrenyard config root, state root, diagnostic logs and
  * the `config.json` locators. No IPC and no runtime dependencies.
  */
 export {
+  isPortablePathSegment,
   resolveWrenyardConfigRoot,
   resolveWrenyardStateRoot,
-  resolveWrenyardClientStateDir,
+  resolveWrenyardTodosDir,
+  resolveWrenyardRouterDir,
+  resolveWrenyardEvidenceDir,
+  resolveWrenyardAttachmentsDir,
+  workspaceHash,
   resolveWrenyardLogsDir,
-  resolveWrenyardDesktopDataDir,
 } from './paths.ts'
 
 export {

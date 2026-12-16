@@ -26,7 +26,7 @@ function requireIpc(context: unknown, method: string, code: string): void {
  * background scan; the cleanup preview scans fresh, and the run is awaited so
  * the caller observes the exact removals it caused.
  */
-export function registerStorageHandlers(router: RpcRouter): void {
+export function registerStorageHandlers(router: RpcRouter, workspaceRoot: () => string, configPath?: string): void {
   router.register('storage.usage', (params, _message, context) => {
     requireIpc(context, 'storage.usage', 'storage_usage_forbidden')
     return readStorageUsage(params.refresh === true) satisfies StorageUsageResult
@@ -34,11 +34,12 @@ export function registerStorageHandlers(router: RpcRouter): void {
 
   router.register('storage.cleanup.preview', async (params, _message, context) => {
     requireIpc(context, 'storage.cleanup.preview', 'storage_cleanup_forbidden')
-    return previewManagedCleanup({ categories: params.categories, retentionDays: params.retentionDays })
+    return previewManagedCleanup({ workspaceRoot: workspaceRoot(), configPath, categories: params.categories, retentionDays: params.retentionDays })
   })
 
   router.register('storage.cleanup.run', async (params, _message, context) => {
     requireIpc(context, 'storage.cleanup.run', 'storage_cleanup_forbidden')
-    return runManagedCleanup({ categories: params.categories, retentionDays: params.retentionDays, trigger: 'rpc' })
+    const signal = (context as { signal?: AbortSignal }).signal
+    return runManagedCleanup({ workspaceRoot: workspaceRoot(), configPath, categories: params.categories, retentionDays: params.retentionDays, trigger: 'rpc', signal })
   })
 }

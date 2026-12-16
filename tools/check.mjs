@@ -36,15 +36,15 @@ for (const [name, script] of GATES) {
 }
 
 // Version consistency: the root package.json is the single source of truth and
-// apps/desktop/package.json carries the only other copy.
+// apps/web/package.json carries the only other copy.
 try {
   const rootVersion = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8')).version;
-  const desktopVersion = JSON.parse(readFileSync(join(root, 'apps', 'desktop', 'package.json'), 'utf8')).version;
+  const webVersion = JSON.parse(readFileSync(join(root, 'apps', 'web', 'package.json'), 'utf8')).version;
   if (typeof rootVersion !== 'string' || rootVersion === '') {
     console.error('check: version consistency failed: root package.json has no version');
     failed = true;
-  } else if (rootVersion !== desktopVersion) {
-    console.error(`check: version consistency failed: root ${rootVersion} != apps/desktop ${desktopVersion}`);
+  } else if (rootVersion !== webVersion) {
+    console.error(`check: version consistency failed: root ${rootVersion} != apps/web ${webVersion}`);
     failed = true;
   }
 } catch (error) {

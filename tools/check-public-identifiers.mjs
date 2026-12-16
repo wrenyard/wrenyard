@@ -5,46 +5,53 @@
 // environment or ignored machine state.
 import { execFileSync } from 'node:child_process';
 import { lstatSync, readFileSync, readlinkSync } from 'node:fs';
+import { homedir } from 'node:os';
 import { resolve, dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const suiteRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 
 // Paths never scanned: generated artifacts, lockfiles, binary payloads, the
-// exact provenance snapshot document, and this scanner itself. Tests and
-// fixtures are scanned so leaks cannot hide in them.
+// exact provenance snapshot document.
 const SKIP_PATH = [
   /(^|\/)\.artifacts(\/|$)/,
   /(^|\/)dist(\/|$)/,
   /(^|\/)build(\/|$)/,
   /(^|\/)coverage(\/|$)/,
-  /(lock|lockfile)/i,
+  /(^|\/)(pnpm-lock\.yaml|package-lock\.json|yarn\.lock)$/i,
   /^docs\/migration\/source-snapshots\.md$/,
-  /^tools\/check-public-identifiers\.mjs$/,
   /\.(png|jpe?g|gif|ico|icns|woff2?|ttf|eot|pdf|exe|dmg|app|zip|tar|gz|dylib)$/i,
 ];
 
 const PATTERNS = [
-  { name: 'woa token', re: /\bwoa\b/i },
-  // Upstream ioa-suffixed model IDs are permitted in Runtime code, manifests,
-  // and tests, but must never surface in shipped Desktop product source
-  // (including the in-tree Pet module) or the public Desktop architecture
-  // document.
-  {
-    name: 'ioa-suffixed identifier (product source)',
-    re: /\b[\w.-]*ioa\b/i,
-    paths: /^apps\/desktop\/src\/|^apps\/desktop\/README\.md$/,
-  },
   { name: 'internal endpoint fragment', re: /\.(internal|corp|intranet)\b|\.svc\.cluster\.local\b/i },
-  { name: 'personal username', re: /\bdluck\b/i },
-  { name: 'absolute user home path', re: /\/Users\/[A-Za-z0-9_.-]+/ },
+  { name: 'absolute user home path', re: /\/Users\/[\w.-]+|(?<![\w.-])\/home\/[\w.-]+/ },
   { name: 'absolute Windows user home path', re: /[A-Za-z]:(\\\\?|\/)Users(\\\\?|\/)[A-Za-z0-9_.-]+/i },
 ];
 
+// One case-insensitive literal per line. Keep the list and its contents out of diagnostics.
+const requireDenylist = process.argv.includes('--require-denylist') || process.env.WRENYARD_REQUIRE_DENYLIST === '1';
+const denylist = process.env.WRENYARD_PRIVATE_IDENTIFIERS_FILE || join(homedir(), '.config/wrenyard/public-denylist.txt');
+try {
+  const terms = readFileSync(denylist, 'utf8').split('\n').map(line => line.trim())
+    .filter(line => line && !line.startsWith('#'));
+  if (terms.length) {
+    PATTERNS.push({ name: 'private identifier', re: new RegExp(terms.map(RegExp.escape).join('|'), 'i') });
+  } else if (requireDenylist) {
+    console.error('error: private identifiers denylist is empty');
+    process.exit(1);
+  }
+} catch (error) {
+  if (error.code !== 'ENOENT' || requireDenylist) {
+    console.error('error: cannot load private identifiers');
+    process.exit(1);
+  }
+}
+
 let files;
 try {
-  files = execFileSync('git', ['ls-files', '--cached', '--others', '--exclude-standard'], { cwd: suiteRoot, encoding: 'utf8' })
-    .split('\n')
+  files = execFileSync('git', ['ls-files', '-z', '--cached', '--others', '--exclude-standard'], { cwd: suiteRoot, encoding: 'utf8' })
+    .split('\0')
     .filter(Boolean);
 } catch {
   console.error('error: cannot list candidate files via git ls-files');
@@ -76,10 +83,7 @@ for (const file of files) {
   for (let i = 0; i < lines.length; i += 1) {
     const line = lines[i];
     for (const pattern of PATTERNS) {
-      if (pattern.paths && !pattern.paths.test(file)) continue;
-      if (pattern.re.test(line)) {
-        hits.push(`${file}:${i + 1}: ${lines[i].trim().slice(0, 200)}`);
-      }
+      if (pattern.re.test(line)) hits.push(`${file}:${i + 1}: ${pattern.name}`);
     }
   }
 }

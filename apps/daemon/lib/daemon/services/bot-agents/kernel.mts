@@ -1,84 +1,102 @@
-/**
- * Bot agent kernel.
- *
- * A bot is an LLM agent assembled from one directory definition. The kernel owns
- * everything around it: immediate message delivery, the watches that wake a
- * bot when a work session finishes a turn, and the persisted state that lets admission survive a daemon restart. Bots
- * run concurrently and know nothing about each other
- * except the `message` tool.
- *
- * Each bot talks to its own context: a private session engine rooted in the
- * kernel's own state directory, so a bot conversation never appears in the
- * workspace session list. The reason turn runs on the host's agent tool port,
- * which is what makes the bot a tool-using agent rather than a work session.
- *
- * Nothing here throws out of the daemon: a failed config disables one bot, a
- * failed model call is recorded on that bot, and a failed wake is dropped.
- */
-
+/** Workspace bot identities, wake queues, Pi turns and conversation delivery. */
+import { isPortablePathSegment } from '@wrenyard/paths'
+import { TICKET_AUTHORING_PATH } from '@wrenyard/protocol/workspace'
+import { agentLedgerEvents } from '@wrenyard/protocol/agent'
+import type { AgentConnectorSummary, AgentEventsResult, AgentPermissionBot, AgentPermissionUpdateParams, BotPermission } from '@wrenyard/protocol/agent'
+import { userMessageBody, type BotActivity, type MessageOrigin } from '@wrenyard/protocol/common'
+import { readOrigin } from '../../../protocol/methods/message-origin.mts'
+import { isRequestedTicketReview, projectBotId, rootProjectOf, TICKET_BOT_AUTHOR_PREFIX, type ChannelAttachment, type ChannelBotActivity, type ChannelMessage, type ChannelRecord, type RichCardPayload, type TicketCardPayload } from '@wrenyard/protocol/channel'
+import type { ProjectListResult } from '../../../protocol/methods/project.mts'
+import type { TicketCommentEvent, TicketEvent, TicketEventBus } from '../../../core/ticket/event-bus.mts'
+import { ticketCard } from '../../../core/ticket/channel-events.mts'
+import { matchesTrigger, triggerPrompt } from './ticket-triggers.mts'
+import { MESSAGE_TOOL, envelopeText, messagePrompt, messageScope, parseMessageReport, projectChannelMessageTool, refusedAddress, reportEnvelope,
+  type MessageEnvelope, type MessageReport, type MessageScope, type MessageSender, type MessageTrigger } from './message-trigger.mts'
+import { HUMAN_REPLY_GUIDANCE } from './human-replies.mts'
+import { DEFAULT_BOT_TURN_TIMEOUT_MS, DEFAULT_PI_SESSION_TIMEOUT_MS, type WrenyardServiceConfig } from '../../../config/types.mts'
+import { resolveEnvName } from '../../../config/env-name.mts'
+import { discoverProjects } from '../../../core/project/loader.mts'
+import { TicketBoard } from '../../../core/ticket/store.mts'
+import type { TicketView } from '../../../core/ticket/types.mts'
+import { ownerAlive, runFileName } from '../../execution/run-registry.mts'
+import { runChannelTurn, wakeRunId, type WakeFlight, type WakeRuntime } from './wake-runs.mts'
+import { createAgentTasks, readAgentTask, readRemoteAgentTask, type AgentTask, type RemoteAgentTask } from './agent-tasks.mts'
+import type { AgentTaskMesh, RemoteTaskHandlers } from './remote-agent-tasks.mts'
+import { conversationPrompt, HISTORY_MESSAGE_LIMIT, privateHistory } from './conversation-context.mts'
+import type { RpcRouter } from '../../../server/rpc-router.mts'
+import { CHANNEL_MESSAGE_TEXT_MAX_LENGTH, restoreReplyCards, type ChannelStore } from '../channel-store.mts'
+import { openBotTools } from './pi-tools.mts'
+import { createToolLoading, isBotToolGroup, LOAD_TOOLS, type BotToolGroup } from './tool-loading.mts'
+import { restoreChannelAttachments } from '../channel-attachments.mts'
+import type { MessageAttachmentScope } from './message-attachments.mts'
+import { channelEvidenceTool, channelEvidenceViewer, channelImageContext } from './channel-evidence.mts'
 import { randomUUID } from 'node:crypto'
-import { mkdir, readFile, rename, unlink, writeFile } from 'node:fs/promises'
-import { join } from 'node:path'
-import { estimateTokens } from '@wrenyard/ai'
-import { errorTooltip } from '@wrenyard/harness/session-status'
-import {
-  createSession,
-  createWorkspaceMemory,
-  type ActionType,
-  type AgentToolPort,
-  type LedgerEvent,
-  type ReplySentEvent,
-  type Session,
-  type SessionHost,
-  type SessionSummary,
-  type TurnStatus,
-  type WorkspaceMemoryPort,
-} from '@wrenyard/harness'
+import { realpath, mkdir, readdir, readFile, rename, unlink, writeFile } from 'node:fs/promises'
+import { KEY_PATTERN } from '../../../core/ticket/persistence.mts'
+import { join, relative, sep } from 'node:path'
+import { createWorkspaceMemory, type WorkspaceMemoryPort } from '../workspace-memory.mts'
+import { formatSkillIndex, instructionTool, readInstruction, skillInScope, workspaceSkills } from '../../../core/workspace/skills.mts'
+import type { LedgerEvent } from '@wrenyard/protocol/session'
+import { SessionNotFoundError } from '@wrenyard/session'
 import { createJsonlPersistence } from '@wrenyard/session-jsonl'
 import type { ToolSpec } from '@wrenyard/ai/transport'
 import type { RoutineRecord } from '../../../protocol/methods/routine.mts'
 import type { Scheduler } from '../scheduler.mts'
-import type { WorkspaceTodoService } from '../workspace-todo-service.mts'
 import {
   assertBotIdAvailable,
   assertRealInside,
+  botProjects,
   createBotDirectory,
+  isContained,
   listMemoryFiles,
   loadBotAgents,
+  readBotConfig,
+  resolveBotProjectScope,
+  writeBotPermission,
   type AgentBotLocation,
   type AgentMemoryFile,
   type BotAgentConfig,
   type BotAgentEntry,
   type BotAgentIdentity,
   type BotAgentRoots,
+  type BotProjects,
 } from './config.mts'
 import type { RoutineDefinition } from './routine-files.mts'
 import {
   GROUP_PROMPT_GUIDANCE,
-  groupSourceKey,
+  channelTargets,
+  MAX_RELAY_HOPS,
   parseMentions,
   type GroupBot,
   type GroupMessage,
 } from './group.mts'
-import { TurnAnswerIndex } from './turn-answer.mts'
 import {
   agentToolSpecs,
   createAgentToolRunner,
-  type AgentModelRoute,
+  projectAllowed,
+  REPLY_FILES_TOOL,
+  REPLY_TICKETS_TOOL,
   type AgentToolContext,
 } from './tools.mts'
-
-export type { AgentModelRoute } from './tools.mts'
+import { readExternalMeta, type ExternalChatType, type ExternalReplyRecord, type ExternalWakeMeta } from './connectors/types.mts'
+import type { ExternalWakeRequest } from './connectors/manager.mts'
+import { externalReplyTicketCard } from './ticket-cards.mts'
 
 /** How often the config directory is polled for new, changed or removed files. */
 const CONFIG_POLL_MS = 5_000
+const CHANNEL_FAILURE_TTL_MS = 30_000
+const REVIEW_WAKE_RETRY_MS = 5 * 60_000
+
+class WakeCheckpointError extends Error {
+  constructor(cause: unknown) { super('Could not save the channel wake checkpoint', { cause }) }
+}
+
 /** Default page size of the shared group transcript. */
 const GROUP_PAGE_SIZE = 200
 /** Hard cap on one group transcript page. */
 const GROUP_PAGE_MAX = 500
 /** How many published reply source keys are remembered for deduplication. */
 const GROUP_PUBLISHED_MAX = 2_000
-/** How many delivered session wake keys one bot remembers. */
 const WAKE_KEYS_MAX = 64
 /**
  * The built-in, private-data-free role of a freshly created bot. It states no
@@ -88,75 +106,62 @@ const ONBOARD_ROLE = [
   '你是用户的私人助手。',
   '先用一两句话介绍自己，然后询问用户希望你叫什么名字、希望如何称呼用户，以及你最应该主要帮助用户做什么（例如：把 workspace 里的待办逐条拆成会话推进）。',
   '把用户的回答用 memory 工具的 identity 操作写回你的身份（名称、图标、描述和角色文本），并把值得长期记住的偏好保存为记忆；然后告诉用户你记录了什么。',
-  '此后收到请求时，把具体工作交给会话来处理；不确定时先向用户提问。',
+  '此后收到请求时，按需取用工具处理；不确定时先向用户提问。',
   '不要提及文件系统路径，也不要泄露任何隐私数据。',
 ].join('\n')
 
 /** Where a wake came from; it decides the tag the bot reads in the text. */
-type WakeSource = 'user' | 'routine' | 'session' | 'message'
+export type WakeSource = 'user' | 'onboarding' | 'routine' | 'agent-task' | 'message' | 'message-trigger' | 'ticket-trigger' | 'bot-message' | 'external'
 
 /** One queued wakeup of one bot. */
 interface Wake {
   id: string
   botId: string
   source: WakeSource
-  /** Todo-trigger wakes are transient and must never enter persisted snapshots. */
-  transient?: boolean
-  /** The exact text the bot turn is started with. */
+  channel?: AgentToolContext['channel']
+  external?: ExternalWakeMeta
+  inflight?: WakeFlight
+  loadedToolGroups?: BotToolGroup[]
+  /** An addressed channel message still awaiting publication or batching. */
+  messageAuthor?: string
+  attachments?: ChannelAttachment[]
+  /** Local files an external turn attaches to its final reply. */
+  replyAttachments?: ChannelAttachment[]
+  /** Board snapshots an inherited external turn attaches below its final reply. */
+  replyCards?: TicketCardPayload[]
+  /** The structured report a ticket channel sends to its project channel. */
+  report?: MessageReport
+  ticketKeys?: string[]
+  group?: boolean
+  groupSeq?: number
+  hops?: number
+  /** User messages stay untagged until the model prompt is built. */
   text: string
+  /** Where a person's message was sent from; absent for the Web App and for every other source. */
+  origin?: MessageOrigin
   /** The routine that fired this wake, read by the per-routine busy gate. */
   routineId?: string
-  /** Session outcome identity for a watched-session wake. */
-  meta?: { sessionId: string; turn: number }
+  reviewTicketKey?: string
+  agentTaskId?: string
   createdAt: string
-}
-
-/** One watched work session: its next finished turn after `afterTurn` wakes the bot. */
-interface Watch {
-  sessionId: string
-  botId: string
-  afterTurn: number
-  /** Workspace todo ids this session works on, kept so a context rotation can recover them. */
-  todoIds?: string[]
 }
 
 /** One bot's persisted runtime state. */
 interface BotState {
-  /** Ledger session of this bot's private context. */
+  /** Ledger of this bot's private conversation, separate from Pi sessions. */
   sessionId?: string
-  /** Wakes awaiting session.send admission; admitted messages live in the ledger. */
+  /** Wakes awaiting admission or still handling a channel turn. */
   queue: Wake[]
   lastWakeAt?: string
   lastError?: string
-  /** The model of the bot's last request and when it was sent; see {@link MODEL_HOLD_MS}. */
-  heldModel?: { provider: string; model: string; at: string }
-  /** Delivered session wake keys, oldest first, bounded. */
   wakeKeys?: string[]
+  /** Recent review attempts, by channel and escalation, to rate limit across restarts. */
+  reviewWakeAt?: Record<string, number>
 }
-
-/** A bot keeps its last model this long after its last request, so the prefix cache stays warm. */
-const MODEL_HOLD_MS = 60 * 60_000
 
 /** One transcript entry as persisted; `sourceKey` is the reply dedup key. */
 export interface GroupTranscriptEntry extends GroupMessage {
   sourceKey?: string
-}
-
-/**
- * How far one bot context ledger has been read for group publication. Keyed by
- * context session id, so a session left behind by a rotation keeps its cursor.
- */
-interface GroupReplyCursor {
-  botId: string
-  lastSeq: number
-}
-
-/** One mention-derived wake recorded until its queue entry is admitted. */
-interface GroupPeerWake {
-  wakeId: string
-  botId: string
-  text: string
-  createdAt: string
 }
 
 /** One in-memory transcript append and the mention targets it derived. */
@@ -166,48 +171,22 @@ interface AppendedGroupMessage {
   targets: string[]
 }
 
-/** What one ledger event did to the group state, before it is persisted. */
-interface GroupEventNote {
-  /** Whether the event appended a transcript entry that must reach the file. */
-  published: boolean
-  /** Wakes the published entry derived, to dispatch after the snapshot. */
-  wakes: Wake[]
-}
-
 /** The durable shared group conversation and its publication bookkeeping. */
 export interface GroupState {
   /** Highest transcript seq already assigned; 0 for an empty transcript. */
   seq: number
   messages: GroupTranscriptEntry[]
-  /** Last ledger event read for group publication, by context session id. */
-  cursors: Record<string, GroupReplyCursor>
-  /** Reply source keys already published, oldest first, bounded. */
   published: string[]
-  /** Peer wakes enqueued from group mentions and not yet admitted. */
-  peerWakes: Record<string, GroupPeerWake>
 }
 
 /** Everything the kernel persists in one file. */
 interface KernelState {
   version: 1
   bots: Record<string, BotState>
-  watches: Watch[]
+  tasks: Record<string, AgentTask>
+  remoteTasks: Record<string, RemoteAgentTask>
   group: GroupState
-}
-
-/** One finished turn as the kernel reads it back from a ledger. */
-interface TurnOutcome {
-  turn: number
-  status: TurnStatus
-  error?: string
-}
-
-interface TrackedTurn {
-  sessionId: string
-  turn: number
-  botId: string
-  handlers: Set<(outcome: TurnOutcome) => void>
-  unsubscribe?: () => void
+  messageIds: string[]
 }
 
 export interface AgentBotSummary {
@@ -237,6 +216,39 @@ export class BotAgentError extends Error {
   }
 }
 
+function projectBotRoleHeading(rootProject: string): string {
+  return `你是根项目 ${rootProject} 的项目 Bot，负责这个项目频道。`
+}
+
+function projectRootFromBotId(id: string): string | undefined {
+  const suffix = '-bot'
+  return id.endsWith(suffix) ? id.slice(0, -suffix.length) : undefined
+}
+
+/** The persona of an automatically created project bot. */
+export function projectBotRole(rootProject: string): string {
+  return [
+    projectBotRoleHeading(rootProject),
+    '',
+    '- 和用户讨论 Epic 与 Story 的范围，需要改动 Story 时用 ticket_proposal_create 提交修订提案。summary 写一句标题，认得出是哪张单据、要拍板什么；impact 写一句完整说明，可分为 1–3 段，用「原：…」→「改：…」短引文讲清改什么和原因，让用户在卡片内直接拍板。',
+    '- 新建 Task、Bug 和 Subtask 时省略 status，建单即进入 todo，Router 自动接单。backlog 仅用于 Story 和 Epic。',
+    '- 用单据和频道工具跟进任务与验收。Task 由 Router 编排执行。',
+    '- 用中文回复。',
+  ].join('\n')
+}
+
+/** How a project channel handles a report from a ticket channel of its project. */
+const REPORT_DISPOSITION = 'A ticket channel reports to this channel with message, and the report carries an envelope naming its source #<KEY>, title, status, candidate commit, gate summary, evidence, category and review. Handle every report. When the existing Spec, parent Story or project conventions settle the matter, send the ruling and any next action directly with message to: "#<KEY>". The message is the record of the ruling, so skip ticket_comment for this handoff. Reply in the channel thread with one sentence giving the outcome. If the user must make a product decision or review media, post a compact decision card on the main feed and then send the outcome to "#<KEY>" with message.'
+
+export interface KernelConnectors {
+  start(): Promise<void>
+  summariesForBot(botId: string): AgentConnectorSummary[]
+  canReplyWithTickets(connectorId: string, botId: string): boolean
+  enqueueReply(reply: ExternalReplyRecord): Promise<void>
+  /** Show or hide the platform typing indicator of one external conversation while the Bot works on its turn. */
+  setTyping(connectorId: string, chat: { chatType: ExternalChatType; chatId: string }, active: boolean): Promise<void>
+}
+
 export interface CreateBotAgentKernelOptions {
   workspaceRoot: string
   /** `<workspace>/bots`: one directory per synced bot. */
@@ -252,28 +264,27 @@ export interface CreateBotAgentKernelOptions {
   routines?: Pick<Scheduler, 'lastRunAt'>
   /** `<state root>/bot-agents/<sha256(workspaceRoot)>`: state and bot ledgers. */
   stateDir: string
-  /** The daemon session host; the kernel derives its private bot host from it. */
-  host: SessionHost
-  /** The workspace session service the `session` tool and the watches use. */
-  sessions: Session
-  todos: WorkspaceTodoService
-  /** The ladder-ranked routes a bot may run on, best first. */
-  selectModels(): Promise<readonly AgentModelRoute[]>
-  /**
-   * The routes the work sessions a bot opens select from, best first; the
-   * daemon supplies its shared work-session selector, and callers that omit
-   * it keep the bot routes of `selectModels`.
-   */
-  selectWorkSessionModels?(): Promise<readonly AgentModelRoute[]>
-  /** True when a session model's route may be called now. */
-  isModelUsable(provider: string, model: string): boolean
+  piRuntime: WakeRuntime
+  nodeId?: string
+  mesh?: AgentTaskMesh
+  now?: () => number
+  wait?: (ms: number, signal: AbortSignal) => Promise<void>
+  readConfig?: () => Partial<Pick<WrenyardServiceConfig, 'bots' | 'router' | 'nodes' | 'envName'>>
+  rpc: Pick<RpcRouter, 'invoke'>
+  channels: ChannelStore
+  deliverTicketMessage?(ticket: TicketView, trigger: MessageTrigger, author: string): void | Promise<void>
+  ticketEvents?: TicketEventBus
   log(level: 'info' | 'warn' | 'error', message: string): void
 }
 
 export interface BotAgentKernel {
   start(): Promise<void>
   stop(): Promise<void>
+  readonly backgroundTasks: { drain(): Promise<void>; resume(): void }
+  readonly remoteTasks: RemoteTaskHandlers
   list(): AgentBotSummary[]
+  listPermissions(): AgentPermissionBot[]
+  updatePermission(input: AgentPermissionUpdateParams): Promise<BotPermission[]>
   get(id: string): Promise<{
     bot: AgentBotSummary
     config: string
@@ -289,16 +300,30 @@ export interface BotAgentKernel {
     icon?: string
     location?: AgentBotLocation
   }): Promise<AgentBotSummary>
-  context(id: string): { session: Session; sessionId: string } | undefined
-  wake(id: string, text: string): { queued: number }
-  /** Drop every watch of one session, in memory and in the persisted state. */
-  removeWatches(sessionId: string): void
-  wakeRoutine(routine: RoutineRecord, text?: string): Promise<void>
+  events(id: string, afterSeq: number, limit?: number): Promise<AgentEventsResult>
+  channelActivity(channelId: string, threadRootId?: string): ChannelBotActivity[]
+  readonly busy: boolean
+  /** Send one private message to a bot. `origin` names where the person sent it from; absent means the Web App. */
+  wake(id: string, text: string, origin?: MessageOrigin): { queued: number }
+  deliverMessage(sender: MessageSender, trigger: MessageTrigger, accepted?: () => void | Promise<void>): Promise<void>
+  attachConnectors(connectors: KernelConnectors): void
+  isProjectBot(id: string): boolean
+  wakeExternal(request: ExternalWakeRequest): Promise<boolean>
+  hasBot(id: string): boolean
+  wakeEscalation(channel: ChannelRecord, message: ChannelMessage, event: Extract<TicketEvent, { type: 'ticket.escalated' }>): Promise<boolean>
+  /** Wake a channel owner once per message, in that message's thread. False when the owner cannot run. */
+  wakeOwner(channel: ChannelRecord, message: ChannelMessage, text: string, comment: { key: string; event: TicketCommentEvent }): Promise<boolean>
+  /** Whether a bot is registered, enabled and loadable. */
+  runnable(id: string): boolean
+  /** Create the default device bot of a root project when no bot with that id exists in either root. */
+  ensureProjectBot(rootProject: string): Promise<boolean>
+  reconcileProjectBots(localRoots: ReadonlySet<string>, unavailableRoots: ReadonlySet<string>): Promise<void>
+  wakeRoutine(routine: RoutineRecord): Promise<void>
   routineBusy(routine: RoutineRecord): boolean
   /** Read one bounded page of the shared group transcript. */
   groupEvents(input: GroupEventsInput): GroupEventsPage
   /** Post one user message to the group and wake the bots it mentions. */
-  groupSend(text: string): GroupSendResult
+  groupSend(text: string, origin?: MessageOrigin): GroupSendResult
 }
 
 export interface GroupEventsInput {
@@ -329,25 +354,31 @@ export interface GroupSendResult {
  * Its memory reaches it like a work session's: the memory search picks the
  * entries a turn needs from the bot's own memory index.
  */
-function botSystemPrompt(entry: BotAgentEntry, all: Iterable<BotAgentEntry>): string {
+function botSystemPrompt(entry: BotAgentEntry, all: Iterable<BotAgentEntry>, projectRoot?: string): string {
   const identity = entry.identity
   const name = identity?.name ?? entry.id
-  const workspaceEnabled = entry.config?.tools.includes('workspace') === true
-  const memoryEnabled = entry.config?.tools.includes('memory') === true
+  const messageEnabled = entry.config?.tools.includes('message') === true
+  const agentEnabled = entry.config?.tools.includes('agent') === true
   const fixed = [
-    `You are the Wrenyard bot "${name}" (${entry.id}).`,
-    'You are driven by messages: routine triggers, user input, other bots\' messages and work-session updates.',
-    'One message may carry several [wake:user], [wake:routine <id>], [wake:session <sessionId> <status>] or [wake:message from <bot>] entries; handle every one of them in this turn.',
-    'Your levers are the bot tools (session list/create/send/interrupt, todo, message, memory, routine, workspace) that are enabled for you.',
+    projectRoot ? `You speak for the #${projectRoot} project channel.` : `You are the Wrenyard bot "${name}" (${entry.id}).`,
+    'Handle all entries in a turn, including addressed messages, routine triggers, user input and background task results.',
     'Answer directly in text when no work is needed: acknowledgements, status from this conversation, and questions you can answer without running anything.',
-    'You never run code, searches, documents or tasks yourself; delegate such work to a work session in natural language and create one only for it.',
-    'You have no file or shell access beyond your own memory and identity and the explicit workspace tool.',
-    ...(memoryEnabled
-      ? ['Your memories record how you are to work: when the user corrects you, record that correction with the memory tool and follow it from then on.']
-      : []),
+    'Load the tool groups you need for ticket, project, document, evidence and channel work. Determine project affiliation from the request and tools.',
+    agentEnabled
+      ? 'Use agent for code research, local diagnostics or verification. Write a self-contained task and include the registered project when it should run in its checkout. After start succeeds, acknowledge the work and end your reply immediately. The task result comes back in a separate turn.'
+      : 'Background agent permission is disabled. If a request needs local code research, diagnostics or verification, explain that this permission is required.',
+    projectRoot && messageEnabled
+      ? 'Use ticket_show for ticket status, acceptance results and review summaries. Address a ticket channel as "#<KEY>" with message to ask the ticket Bot to check its fact pack or to deliver a ruling. Use Wrenyard business tools for these tasks even when older identity or memory instructions suggest a different workflow.'
+      : 'Use ticket keys to hand off work and ticket workflow tools to update status. Use ticket_comment for a conclusion that needs to stay on the ticket or to answer a user comment there. Apply this workflow when older bot instructions describe another way to track work.',
+    ...(projectRoot ? [
+      'When planning Story work or ruling on ticket reports, prioritize completing the declared requirements and passing the acceptance criteria with the smallest change that satisfies them. Accept a verified delivery that meets those criteria without a material defect. Keep minor suggestions and out-of-scope improvements out of active tickets. Omit them or file them as separate follow-up work without delaying delivery.',
+      ...(messageEnabled ? [REPORT_DISPOSITION] : []),
+    ] : []),
+    `For ticket writing, follow the template in the ticket_create tool description (workspace document ${TICKET_AUTHORING_PATH}).`,
+    'Your memories record how you are to work: when the user corrects you, record that correction with the memory tool and follow it from then on.',
     'When you are unsure, or an instruction, a memory and the current state disagree, ask the user in your reply instead of guessing, and act on the answer.',
-    ...(workspaceEnabled
-      ? ['With the workspace tool you may commit and push workspace changes you made yourself (your memory, your identity, todos you created or updated); name the exact files and never commit files you did not change.']
+    ...(entry.config && resolveBotProjectScope(entry.config, projectRoot) === '*'
+      ? ['With the workspace_vcs tools you may commit and push workspace changes you made yourself; name the exact files and never commit files you did not change.']
       : []),
   ].join(' ')
   const peers: BotAgentEntry[] = []
@@ -359,7 +390,7 @@ function botSystemPrompt(entry: BotAgentEntry, all: Iterable<BotAgentEntry>): st
   const roster = peers.length === 0
     ? 'No other bot is enabled in this group right now.'
     : [
-      'Other bots enabled in this group; address one with @id or @name, or reach one with the message tool by its id:',
+      'Other bots enabled in this group; use @id or @name in the group conversation:',
       ...peers.map(peer => {
         const icon = peer.identity?.icon === undefined ? '' : `${peer.identity.icon} `
         const description = peer.identity?.description === undefined ? '' : ` — ${peer.identity.description}`
@@ -367,8 +398,12 @@ function botSystemPrompt(entry: BotAgentEntry, all: Iterable<BotAgentEntry>): st
       }),
     ].join('\n')
   const body = identity?.body ?? ''
-  const parts = [fixed, GROUP_PROMPT_GUIDANCE]
-  if (body.trim() !== '') parts.push(body)
+  // Older project identities may still instruct the owner to plan Stories.
+  const role = projectRoot && body.split('\n', 1)[0] === projectBotRoleHeading(projectRoot)
+    ? body.split('\n').filter(line => !line.startsWith('- 收到 [ticket.sync] 同步请求时：')).join('\n')
+    : body
+  const parts = [fixed]
+  if (role.trim() !== '') parts.push(role)
   if (entry.routines !== undefined && entry.routines.length > 0) {
     parts.push([
       '## Your routines on this device',
@@ -381,6 +416,28 @@ function botSystemPrompt(entry: BotAgentEntry, all: Iterable<BotAgentEntry>): st
   return parts.join('\n\n')
 }
 
+/** What a Bot is told about the conversation it answers in: the shared group, its DM, or an external conversation. */
+function conversationGuidance(wake: Wake, scope: Wake['channel']): string {
+  const external = wake.external
+  if (external === undefined) return scope || wake.group ? GROUP_PROMPT_GUIDANCE : 'This is a private bot conversation.'
+  if (external.chatType === 'group') return 'This is an external group conversation: every reply you send reaches the whole group.'
+  return 'This is a private bot conversation.'
+}
+
+/** An external message as the Bot reads it, followed by the description of the files it carried, like an addressed message. */
+function externalMessageInput(label: string, text: string, current: ChannelMessage | undefined): string {
+  const attachments = current && channelImageContext(current)
+  return `${label}${text}${attachments?.length ? `\nAttachments: ${JSON.stringify(attachments)}` : ''}`
+}
+
+/** The one sentence naming where the current external message comes from and where the reply goes. */
+function externalOriginGuidance(external: ExternalWakeMeta): string {
+  const sender = `"${external.senderDisplayName}"`
+  return external.chatType === 'group'
+    ? `This conversation is an external group on ${external.platform}: the current message is from ${sender}, and every reply you send reaches the whole group there.`
+    : `This conversation comes from ${sender} on ${external.platform}, and your reply is sent back there.`
+}
+
 function isPlainObject(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
 }
@@ -389,101 +446,77 @@ function errorText(error: unknown): string {
   return error instanceof Error ? error.message : String(error)
 }
 
-/**
- * Identity of one delivered watched-turn outcome. Each turn number
- * finishes at most once per session and every replay path re-emits the
- * same turn, so session plus turn alone marks a true replay; hashing
- * the wake text would wrongly collapse later turns with equal answers.
- */
-function sessionWakeKeys(meta: { sessionId: string; turn: number }): string[] {
-  return [`s:${meta.sessionId}:${meta.turn}`]
-}
-
 function hasWakeKey(bot: BotState, keys: readonly string[]): boolean {
-  const wakeKeys = bot.wakeKeys
-  if (wakeKeys === undefined || wakeKeys.length === 0) return false
-  return keys.some(key => wakeKeys.includes(key))
+  return keys.some(key => bot.wakeKeys?.includes(key) === true)
 }
 
 function markWakeKeys(bot: BotState, keys: readonly string[]): void {
-  let wakeKeys = bot.wakeKeys ?? []
-  for (const key of keys) {
-    if (!wakeKeys.includes(key)) wakeKeys.push(key)
-  }
-  if (wakeKeys.length > WAKE_KEYS_MAX) wakeKeys = wakeKeys.slice(-WAKE_KEYS_MAX)
-  bot.wakeKeys = wakeKeys
-}
-
-/**
- * The context-input threshold above which a bot's own conversation rotates to a
- * fresh session. It is the smaller of a fixed 100k ceiling and half the
- * smallest finite positive context window across all routes the bot may use
- * (every configured non-denied route), so a later fallback with a smaller
- * window never exceeds its budget uncompacted and a route is always
- * left enough room for its own output. A route with no resolved window falls
- * back to the 100k ceiling.
- */
-function rotationThreshold(routes: readonly AgentModelRoute[]): number {
-  const windows = routes
-    .map(route => route.contextWindow)
-    .filter((window): window is number => typeof window === 'number' && window > 0)
-  const limit = windows.length > 0 ? Math.floor(0.5 * Math.min(...windows)) : 100_000
-  return Math.min(100_000, limit)
-}
-
-/** The output-token reservation one route needs beside the estimated input. */
-function outputReservation(route: AgentModelRoute): number {
-  const max = typeof route.maxOutputTokens === 'number' && route.maxOutputTokens > 0 ? route.maxOutputTokens : undefined
-  return Math.min(8_192, max ?? 8_192)
-}
-
-/**
- * Whether one route's context window can hold the estimated input plus its
- * output reservation. An unknown window or an unknown estimate never disqualifies
- * a route; only a window that is provably too small does.
- */
-function routeFits(route: AgentModelRoute, estimatedInput: number | undefined): boolean {
-  if (route.contextWindow === undefined || estimatedInput === undefined) return true
-  return route.contextWindow >= estimatedInput + outputReservation(route)
+  bot.wakeKeys = [...new Set([...(bot.wakeKeys ?? []), ...keys])].slice(-WAKE_KEYS_MAX)
 }
 
 function emptyGroupState(): GroupState {
-  return { seq: 0, messages: [], cursors: {}, published: [], peerWakes: {} }
+  return { seq: 0, messages: [], published: [] }
 }
 
 function emptyState(): KernelState {
-  return { version: 1, bots: {}, watches: [], group: emptyGroupState() }
+  return { version: 1, bots: {}, tasks: {}, remoteTasks: {}, group: emptyGroupState(), messageIds: [] }
+}
+
+/** The conversation scope of one persisted wake; anything without a channel id is dropped. */
+function readChannelScope(value: unknown): Wake['channel'] {
+  if (!isPlainObject(value) || typeof value.channelId !== 'string') return undefined
+  return {
+    channelId: value.channelId,
+    ...(typeof value.messageId === 'string' ? { messageId: value.messageId } : {}),
+    ...(typeof value.threadRootId === 'string' ? { threadRootId: value.threadRootId } : {}),
+  }
 }
 
 function readWake(value: unknown): Wake | undefined {
   if (!isPlainObject(value)) return undefined
   if (value.transient === true) return undefined
-  const { id, botId, text, source } = value
+  const { id, botId, text, source, inflight } = value
   if (typeof id !== 'string' || typeof botId !== 'string' || typeof text !== 'string') return undefined
-  if (source !== 'user' && source !== 'routine' && source !== 'session' && source !== 'message') return undefined
+  if (source !== 'user' && source !== 'onboarding' && source !== 'agent-task' && source !== 'message' && source !== 'message-trigger' &&
+      source !== 'ticket-trigger' && source !== 'bot-message' && source !== 'routine' && source !== 'external') return undefined
+  if (source === 'ticket-trigger' && (value.sync === true || text.startsWith('[ticket.sync] '))) return undefined
+  if (source === 'message' && value.group !== true && !isPlainObject(value.channel)) return undefined
+  const channel = readChannelScope(value.channel)
+  // A background task started from an external conversation reports back there, so its wake keeps the external origin.
+  const external = channel ? readExternalMeta(value.external) : undefined
+  if (source === 'external' && (!external || !channel)) return undefined
+  let report: MessageReport | undefined
+  // Restore reports accepted before the current length limits.
+  if (isPlainObject(value.report)) {
+    try { report = parseMessageReport(value.report) } catch { /* a report that no longer parses is dropped, not the wake */ }
+  }
+  const origin = readOrigin(value.origin)
+  const replyCards = external ? restoreReplyCards(value.replyCards) : undefined
   return {
     id,
     botId,
     source,
-    text,
+    text: source === 'user' && !value.channel ? userMessageBody(text) : text,
+    ...(origin && { origin }),
+    ...(report && { report }),
+    ...(Array.isArray(value.ticketKeys) && value.ticketKeys.every(key => typeof key === 'string') ? { ticketKeys: value.ticketKeys } : {}),
+    ...(value.group === true ? { group: true, ...(typeof value.groupSeq === 'number' && { groupSeq: value.groupSeq }) } : {}),
+    ...(isPlainObject(inflight) && typeof inflight.started_at === 'string' && typeof inflight.attempt === 'number' &&
+      Number.isSafeInteger(inflight.attempt) && inflight.attempt >= 0 && inflight.run_id === wakeRunId(id, inflight.attempt)
+      ? { inflight: { run_id: inflight.run_id, started_at: inflight.started_at, attempt: inflight.attempt,
+        ...(typeof inflight.prompt === 'string' && { prompt: inflight.prompt }), ...(inflight.finished === true && { finished: true }) } } : {}),
+    ...(Array.isArray(value.loadedToolGroups) && { loadedToolGroups: value.loadedToolGroups.filter(isBotToolGroup) }),
+    ...(typeof value.hops === 'number' ? { hops: value.hops } : {}),
+    ...(source === 'message-trigger' && typeof value.messageAuthor === 'string' && { messageAuthor: value.messageAuthor, attachments: restoreChannelAttachments(value.attachments) }),
+    ...(external && { replyAttachments: restoreChannelAttachments(value.replyAttachments) }),
+    ...(replyCards?.length && { replyCards }),
+    ...(channel && { channel }),
     ...(typeof value.routineId === 'string' ? { routineId: value.routineId } : {}),
-    ...(isPlainObject(value.meta) && typeof value.meta.sessionId === 'string' && typeof value.meta.turn === 'number'
-      ? { meta: { sessionId: value.meta.sessionId, turn: value.meta.turn } }
-      : {}),
+    ...(typeof value.reviewTicketKey === 'string' ? { reviewTicketKey: value.reviewTicketKey } : {}),
+    ...(source === 'agent-task' && typeof value.agentTaskId === 'string' && { agentTaskId: value.agentTaskId }),
+    ...(external ? { external } : {}),
     createdAt: typeof value.createdAt === 'string' ? value.createdAt : new Date().toISOString(),
   }
-}
-
-function readWatch(value: unknown): Watch | undefined {
-  if (!isPlainObject(value)) return undefined
-  const { sessionId, botId, afterTurn } = value
-  if (typeof sessionId !== 'string' || typeof botId !== 'string' || typeof afterTurn !== 'number') return undefined
-  const watch: Watch = { sessionId, botId, afterTurn }
-  if (Array.isArray(value.todoIds)) {
-    const ids = value.todoIds.filter((id): id is string => typeof id === 'string')
-    if (ids.length > 0) watch.todoIds = ids
-  }
-  return watch
 }
 
 function readGroupMessage(value: unknown): GroupTranscriptEntry | undefined {
@@ -492,32 +525,17 @@ function readGroupMessage(value: unknown): GroupTranscriptEntry | undefined {
   if (typeof seq !== 'number' || !Number.isInteger(seq) || seq < 1) return undefined
   if (typeof at !== 'string' || at === '' || typeof text !== 'string') return undefined
   if (author !== 'user' && author !== 'bot') return undefined
+  const origin = readOrigin(value.origin)
   return {
     seq,
     at,
     author,
-    text,
+    text: author === 'user' ? userMessageBody(text) : text,
+    ...(origin && { origin }),
     ...(typeof value.botId === 'string' && value.botId !== '' ? { botId: value.botId } : {}),
     ...(typeof value.name === 'string' && value.name !== '' ? { name: value.name } : {}),
     ...(typeof value.sourceKey === 'string' && value.sourceKey !== '' ? { sourceKey: value.sourceKey } : {}),
   }
-}
-
-function readGroupCursor(value: unknown): GroupReplyCursor | undefined {
-  if (!isPlainObject(value)) return undefined
-  const { botId, lastSeq } = value
-  if (typeof botId !== 'string' || botId === '') return undefined
-  if (typeof lastSeq !== 'number' || !Number.isInteger(lastSeq) || lastSeq < 0) return undefined
-  return { botId, lastSeq }
-}
-
-function readGroupPeerWake(value: unknown): GroupPeerWake | undefined {
-  if (!isPlainObject(value)) return undefined
-  const { wakeId, botId, text, createdAt } = value
-  if (typeof wakeId !== 'string' || wakeId === '') return undefined
-  if (typeof botId !== 'string' || botId === '') return undefined
-  if (typeof text !== 'string' || typeof createdAt !== 'string') return undefined
-  return { wakeId, botId, text, createdAt }
 }
 
 /**
@@ -538,22 +556,10 @@ function readGroupState(value: unknown): GroupState {
   group.seq = typeof value.seq === 'number' && Number.isInteger(value.seq) && value.seq > highest
     ? value.seq
     : highest
-  if (isPlainObject(value.cursors)) {
-    for (const [sessionId, cursor] of Object.entries(value.cursors)) {
-      const read = readGroupCursor(cursor)
-      if (read !== undefined) group.cursors[sessionId] = read
-    }
-  }
   if (Array.isArray(value.published)) {
     group.published = value.published.filter((key): key is string => typeof key === 'string' && key !== '')
     if (group.published.length > GROUP_PUBLISHED_MAX) {
       group.published = group.published.slice(-GROUP_PUBLISHED_MAX)
-    }
-  }
-  if (isPlainObject(value.peerWakes)) {
-    for (const [wakeId, record] of Object.entries(value.peerWakes)) {
-      const read = readGroupPeerWake(record)
-      if (read !== undefined) group.peerWakes[wakeId] = read
     }
   }
   return group
@@ -570,106 +576,58 @@ function parseState(raw: string): KernelState {
   }
   if (!isPlainObject(parsed)) return state
   state.group = readGroupState(parsed.group)
+  if (isPlainObject(parsed.tasks)) {
+    for (const value of Object.values(parsed.tasks)) {
+      const task = readAgentTask(value)
+      if (task) state.tasks[task.id] = task
+    }
+  }
+  if (isPlainObject(parsed.remoteTasks)) {
+    for (const value of Object.values(parsed.remoteTasks)) {
+      const task = readRemoteAgentTask(value)
+      if (task) state.remoteTasks[task.id] = task
+    }
+  }
+  if (Array.isArray(parsed.messageIds)) state.messageIds = parsed.messageIds.filter((id): id is string => typeof id === 'string')
   if (isPlainObject(parsed.bots)) {
     for (const [id, value] of Object.entries(parsed.bots)) {
       if (!isPlainObject(value)) continue
       const queue = Array.isArray(value.queue)
         ? value.queue.map(readWake).filter((wake): wake is Wake => wake !== undefined)
         : []
-      const wakeKeys = Array.isArray(value.wakeKeys)
-        ? value.wakeKeys.filter((key): key is string => typeof key === 'string' && key !== '')
+      const wakeKeys = Array.isArray(value.wakeKeys) ? value.wakeKeys.filter((key): key is string => typeof key === 'string') : undefined
+      const reviewWakeAt = isPlainObject(value.reviewWakeAt)
+        ? Object.fromEntries(Object.entries(value.reviewWakeAt).filter((item): item is [string, number] => Number.isFinite(item[1])))
         : undefined
       state.bots[id] = {
         queue,
+        reviewWakeAt,
+        wakeKeys,
         ...(typeof value.sessionId === 'string' ? { sessionId: value.sessionId } : {}),
         ...(typeof value.lastWakeAt === 'string' ? { lastWakeAt: value.lastWakeAt } : {}),
         ...(typeof value.lastError === 'string' ? { lastError: value.lastError } : {}),
-        ...(wakeKeys !== undefined && wakeKeys.length > 0 ? { wakeKeys } : {}),
       }
     }
   }
-  if (Array.isArray(parsed.watches)) {
-    for (const value of parsed.watches) {
-      const watch = readWatch(value)
-      if (watch !== undefined) state.watches.push(watch)
-    }
-  }
   return state
-}
-
-/**
- * `turn.finished` of exactly one turn of one ledger, if it is already recorded.
- * Matching one exact turn keeps a watch, and a sent turn, from settling on a
- * different turn that happened to finish first.
- */
-function finishedTurnOf(session: Session, sessionId: string, turn: number): TurnOutcome | undefined {
-  for (const event of session.readLedger(sessionId)) {
-    if (event.type !== 'turn.finished' || event.turn !== turn) continue
-    return {
-      turn,
-      status: event.status,
-      ...(event.error === undefined ? {} : { error: event.error }),
-    }
-  }
-  return undefined
-}
-
-/**
- * The answer one exact turn of one ledger ended on, as the shared index reads
- * it: the turn's closing reply, else the worker output of its terminal
- * reasoning step, else its last published reply.
- */
-function turnAnswerOf(session: Session, sessionId: string, turn: number): string | undefined {
-  const index = new TurnAnswerIndex()
-  // Every content event carries its own `turn`; no turn cursor is tracked.
-  for (const event of session.readLedger(sessionId)) index.feed(event)
-  return index.answerOf(turn)
-}
-
-/**
- * The visible answer of one turn for group publication: its closing reply, else
- * the text of its terminal reasoning step, else its last published reply.
- * Unlike `turnAnswerOf` it never reads `workerOutput`, so the raw action intents
- * of a turn can never leak into the shared group. The watch path keeps its
- * existing worker-output semantics.
- */
-function visibleTurnAnswerOf(session: Session, sessionId: string, turn: number): string | undefined {
-  let final: string | undefined
-  let reasoning: string | undefined
-  let last: string | undefined
-  for (const event of session.readLedger(sessionId)) {
-    if (event.turn !== turn) continue
-    if (event.type === 'reply.sent') {
-      last = event.text
-      if (event.kind === 'final') final = event.text
-      continue
-    }
-    if (event.type === 'reasoning.completed') reasoning = event.text
-  }
-  return final ?? reasoning ?? last
 }
 
 /** The definition of one bot as a tool-using agent. */
 export interface BotAgentDefinition {
   system: string
   tools: ToolSpec[]
-  auxiliaryTools: Readonly<Record<string, ActionType>>
 }
 
-/**
- * Define one runnable bot as an agent: its system prompt, its configured tools
- * in order, and the built-in actions those tools map onto. Bots have no
- * wy_action tool.
- */
+/** Assemble the identity, peer roster and callable Pi tools for one bot. */
 export function defineBotAgent(
   entry: BotAgentEntry,
   peers: Iterable<BotAgentEntry>,
+  projectRoot?: string,
 ): BotAgentDefinition {
-  return {
-    system: botSystemPrompt(entry, peers),
-    tools: agentToolSpecs(entry.config?.tools ?? []),
-    auxiliaryTools: { workspace: 'vcs' },
-  }
+  const tools = agentToolSpecs(entry.config?.tools ?? [])
+    .map(tool => projectRoot && tool.name === MESSAGE_TOOL.name ? projectChannelMessageTool() : tool)
+  tools.push(LOAD_TOOLS, instructionTool)
+  return { system: botSystemPrompt(entry, peers, projectRoot), tools }
 }
 
 export function createBotAgentKernel(options: CreateBotAgentKernelOptions): BotAgentKernel {
@@ -685,68 +643,78 @@ export function createBotAgentKernel(options: CreateBotAgentKernelOptions): BotA
   const entries = new Map<string, BotAgentEntry>()
   /** Device definitions hidden by an id clash, kept visible but disabled. */
   const shadowed: BotAgentEntry[] = []
-  /** Wakes currently resolving session.send admission, awaited only at shutdown. */
-  const admissions = new Set<Promise<void>>()
-  /** Avoid dispatching the same persisted pending wake twice in this process. */
-  const admitting = new Set<string>()
-  /** Active context turns used for status and routine watch association. */
-  const activeTurns = new Map<string, Set<number>>()
-  const trackedTurns = new Map<string, TrackedTurn>()
-  /** Pending seed-turn waits, settled by stop() before it awaits admissions. */
-  const seedWaits = new Set<() => void>()
+  const admissions = new Map<string, Promise<void>>()
+  const active = new Map<string, string>()
+  const channelRuns = new Map<string, { wakeId: string; activity?: ChannelBotActivity }>()
+  const dmRuns = new Map<string, { wakeId: string; activity?: BotActivity }>()
+  const ledger = createJsonlPersistence({ stateRoot: options.stateDir, workspaceRoot: options.workspaceRoot })
   /** Each bot's own memory store, by definition directory. */
   const memoryStores = new Map<string, WorkspaceMemoryPort>()
-  /** Live ledger subscriptions, keyed by bot and watched session. */
-  const watchSubs = new Map<string, () => void>()
-  /** Live reply-publication subscriptions, keyed by bot context session. */
-  const replySubs = new Map<string, () => void>()
-  /** Turns that only seed a rotated context and must never reach the group. */
-  const seedTurns = new Set<string>()
-  const runTools = createAgentToolRunner({ sessions: options.sessions, todos: options.todos })
-  let context: Session | undefined
+  const runTools = createAgentToolRunner(options)
   let pollTimer: ReturnType<typeof setInterval> | undefined
   /** The config reload in flight, if any; a refresh is single-flight. */
   let refreshPromise: Promise<void> | undefined
+  let permissionWrites: Promise<void> = Promise.resolve()
+  let localProjectRoots: ReadonlySet<string> | undefined
+  const projectBotRoots = new Map<string, string>()
+  let unavailableProjectBotIds = new Set<string>()
   let persistChain: Promise<void> = Promise.resolve()
   let stopPromise: Promise<void> | undefined
+  let unsubscribeTickets: (() => void) | undefined
+  let unsubscribeChannels: (() => void) | undefined
+  let connectorsBridge: KernelConnectors | undefined
+  const now = options.now ?? (() => Date.now())
   let started = false
+  let ready = false
   let stopped = false
+  const tasks = createAgentTasks({
+    ...options,
+    nodeId: options.nodeId ?? 'local',
+    envName: () => options.mesh?.directory.self().envName ?? resolveEnvName(options.readConfig?.() ?? {}),
+    timeoutMs: () => options.readConfig?.().router?.workerTimeoutMs ?? DEFAULT_PI_SESSION_TIMEOUT_MS,
+    acceptsRemoteTasks: () => options.readConfig?.().nodes?.agentTasks !== false,
+    records: state.tasks,
+    remoteRecords: state.remoteTasks,
+    mesh: options.mesh,
+    now: options.now,
+    wait: options.wait,
+    persist,
+    deliver: enqueueTaskResult,
+    async projectPath(project) {
+      const projects = await options.rpc.invoke('project.list', {}) as ProjectListResult
+      return projects.find(entry => entry.name === project)?.path
+    },
+    async projectInfo(project) {
+      const entry = discoverProjects(options.workspaceRoot, true).get(project)
+      return entry ? { registered: true, hosts: entry.config.hosts } : { registered: false }
+    },
+    log: message => log('warn', message),
+  })
+
+  async function enqueueTaskResult(task: AgentTask): Promise<void> {
+    if (stopped || task.delivered) return
+    const bot = ensureBotState(task.botId)
+    if (bot.queue.some(wake => wake.agentTaskId === task.id)) {
+      dispatchWake(task.botId)
+      return
+    }
+    const { channel, group, external } = task
+    const text = `[wake:agent-task ${task.id} ${task.status}]\n${task.conclusion ?? ''}`
+    const wake = enqueue(task.botId, { channel, group, external, source: 'agent-task', agentTaskId: task.id, text, hops: (task.hops ?? 0) + 1 }, `result-${task.id}`)
+    try { await persist() } catch (error) {
+      bot.queue = bot.queue.filter(item => item !== wake)
+      throw error
+    }
+    dispatchWake(task.botId)
+  }
 
   // ─── Services ────────────────────────────────────────────────────────────
 
   /**
-   * The bot context host: the daemon session host with every member forwarded
-   * under its own `this`, except that bot ledgers live in the kernel state
-   * directory and only a bot's own sessions run on that bot's tool port.
-   */
-  const botHost: SessionHost = new Proxy(options.host, {
-    get(target, property) {
-      if (property === 'stateRoot') return options.stateDir
-      if (property === 'agentTools') return (sessionId: string) => portForSession(sessionId)
-      // A bot context reads and saves only its own bot's memory, never the workspace's.
-      if (property === 'memoryFor') return (sessionId: string) => memoryForSession(sessionId)
-      const value = Reflect.get(target, property, target) as unknown
-      return typeof value === 'function' ? (value as (...args: unknown[]) => unknown).bind(target) : value
-    },
-  })
-
-  function contextSession(): Session {
-    if (context === undefined) {
-      context = createSession(botHost, {
-        persistence: createJsonlPersistence({
-          stateRoot: options.stateDir,
-          workspaceRoot: options.host.workspaceRoot,
-        }),
-        selectAutomaticRoutes: () => options.selectModels(),
-      })
-    }
-    return context
-  }
-
-  /**
-   * The bot's own memory store at `<bot directory>/memory`. It reuses the
-   * workspace memory mechanism rooted per bot, so hand-edited files are read
-   * live on the next prompt build. The store is memoized per directory.
+   * The bot's own memory store at `<bot directory>/memory`, indexed by the
+   * `<bot directory>/MEMORY.md` of the shared workspace memory mechanism. It is
+   * rooted per bot, so hand-edited files are read live on the next prompt
+   * build. The store is memoized per directory.
    */
   function memoryStoreFor(entry: BotAgentEntry): WorkspaceMemoryPort {
     let store = memoryStores.get(entry.directory)
@@ -757,42 +725,11 @@ export function createBotAgentKernel(options: CreateBotAgentKernelOptions): BotA
     return store
   }
 
-  /** The memory store of the bot owning one context session, if any. */
-  function memoryForSession(sessionId: string): WorkspaceMemoryPort | undefined {
-    for (const [botId, bot] of Object.entries(state.bots)) {
-      if (bot.sessionId !== sessionId) continue
-      const entry = entries.get(botId)
-      if (entry === undefined) return undefined
-      return memoryStoreFor(entry)
-    }
-    return undefined
-  }
-
-  /** The tool port of the bot owning one context session, if any. */
-  function portForSession(sessionId: string): AgentToolPort | undefined {
-    for (const [botId, bot] of Object.entries(state.bots)) {
-      if (bot.sessionId === sessionId) return portFor(botId)
-    }
-    return undefined
-  }
-
-  /**
-   * Verbatim kernel facts appended to a bot's context after compaction: the
-   * sessions it watches with their todos, its routines on this device with
-   * their last-run timestamps, and the enabled roster. Undefined when every
-   * section would be empty.
-   */
-  function kernelFactsFor(entry: BotAgentEntry): string | undefined {
+  /** Facts supplied with each Pi turn, including private memory. */
+  async function kernelFactsFor(entry: BotAgentEntry): Promise<string | undefined> {
     const sections: string[] = []
-    const watches = state.watches.filter(watch => watch.botId === entry.id)
-    if (watches.length > 0) {
-      sections.push([
-        '## watches',
-        ...watches.map(watch => `- ${watch.sessionId}${
-          watch.todoIds === undefined || watch.todoIds.length === 0 ? '' : ` (todos: ${watch.todoIds.join(', ')})`
-        }`),
-      ].join('\n'))
-    }
+    const agents = entry.agentsText.trim()
+    if (agents !== '') sections.push(`## AGENTS.md\n${agents}`)
     if (entry.routines !== undefined && entry.routines.length > 0) {
       const lastRunAt = options.routines?.lastRunAt(entry.id)
       sections.push([
@@ -803,59 +740,64 @@ export function createBotAgentKernel(options: CreateBotAgentKernelOptions): BotA
         }),
       ].join('\n'))
     }
-    const peers: BotAgentEntry[] = []
-    for (const peer of entries.values()) {
-      if (peer.config === undefined || !peer.config.enabled || peer.id === entry.id) continue
-      peers.push(peer)
-    }
-    peers.sort((left, right) => left.id.localeCompare(right.id))
-    if (peers.length > 0) {
-      sections.push(['## roster', ...peers.map(peer => {
-        const name = peer.identity?.name ?? peer.id
-        const icon = peer.identity?.icon === undefined ? '' : `${peer.identity.icon} `
-        return `- @${peer.id} (${icon}${name})`
-      })].join('\n'))
-    }
-    // The index is a kernel fact so it survives compaction and restart.
-    const index = memoryStoreFor(entry).index().trim()
+    // The bot's private memory index travels with every Pi turn.
+    const index = (await memoryStoreFor(entry).index()).trim()
     if (index !== '') sections.push(`## memories\n${index}`)
     return sections.length === 0 ? undefined : sections.join('\n\n')
   }
 
-  function portFor(botId: string): AgentToolPort | undefined {
+  /** The live project grants of one Bot, read from bot.json on every call. */
+  async function botProjectScope(botId: string, forMessage = false): Promise<BotProjects> {
     const entry = entries.get(botId)
-    if (entry?.config === undefined || entry.identity === undefined) return undefined
-    const agent = defineBotAgent(entry, entries.values())
-    return {
-      system: agent.system,
-      tools: agent.tools,
-      kernelFacts: () => kernelFactsFor(entry),
-      auxiliaryTools: agent.auxiliaryTools,
-      run: (call) => runTools(call, toolContext(botId)),
-    }
+    if (!entry || entries.get(botId)?.directory !== entry.directory) throw new Error('Bot unavailable.')
+    await assertRealInside(roots[entry.location], entry.directory)
+    const current = await readBotConfig(entry)
+    if (!current.enabled) throw new Error('Bot disabled.')
+    if (forMessage && !current.tools.includes('message')) throw new Error('Permission disabled: message')
+    const scope = resolveBotProjectScope(current, projectBotRoots.get(botId))
+    if (scope === '*') return '*'
+    const registered = new Set(discoverProjects(options.workspaceRoot, true).keys())
+    return botProjects(scope, registered, current.projects !== undefined)
   }
 
-  function turnKey(sessionId: string, turn: number): string {
-    return `${sessionId}\n${turn}`
-  }
-
-  /** The per-call context of one bot tool call. */
-  function toolContext(botId: string): AgentToolContext {
-    const entry = entries.get(botId)
+  /**
+   * The per-call context of one bot tool call. `channel` is where the Bot acts
+   * from: the wake's own conversation, or the project channel of a project Bot
+   * answering in an external conversation (none for an independent Bot there).
+   */
+  function toolContext(botId: string, wake: Wake, channel: AgentToolContext['channel']): AgentToolContext {
+    const entry = requireBot(botId)
+    const scope = channel
     return {
       botId,
-      directory: entry?.directory ?? '',
-      routinesDir: entry?.routinesDir ?? join(options.deviceBotsDir, botId, 'routines'),
+      // An external message is its sender talking to the Bot, like a user message in its DM.
+      wakeSource: wake.source === 'external' ? 'user' : wake.source,
+      channel: scope,
+      triggerChannelId: wake.source === 'ticket-trigger' || wake.source === 'message-trigger' ? scope?.channelId : undefined,
+      relayHops: wake.hops,
       workspaceRoot: options.workspaceRoot,
+      directory: entry.directory,
+      routinesDir: entry.routinesDir,
+      currentPermissions: async () => {
+        if (entries.get(botId)?.directory !== entry.directory) return []
+        await assertRealInside(roots[entry.location], entry.directory)
+        const current = await readBotConfig(entry)
+        return current.enabled ? current.tools : []
+      },
+      currentProjectScope: () => botProjectScope(botId),
       refreshIdentity: identity => {
         const current = entries.get(botId)
         if (current !== undefined) current.identity = identity
       },
-      watch: (sessionId, afterTurn, todoIds) => addWatch(botId, sessionId, afterTurn, todoIds),
-      message: (to, text) => sendMessage(botId, to, text),
-      removeWatches: sessionId => removeWatches(sessionId),
-      selectModels: () => (options.selectWorkSessionModels ?? options.selectModels)(),
-      isModelUsable: (provider, model) => options.isModelUsable(provider, model),
+      startTask: (callId, task, project, node) => tasks.start(wake, wake.id, callId, task, project, node),
+      listTasks: () => tasks.list(wake),
+      cancelTask: taskId => tasks.cancel(wake, taskId),
+      messageScope: () => scopeOf(messageSender(botId)),
+      message: trigger => {
+        if (wake.source === 'agent-task') throw new Error('Report the background task result in your final reply to this conversation.')
+        if (!isRunnable(entries.get(botId))) throw new Error('The sender is unavailable.')
+        return deliverMessage(messageSender(botId), trigger)
+      },
     }
   }
 
@@ -893,8 +835,8 @@ export function createBotAgentKernel(options: CreateBotAgentKernelOptions): BotA
     const error = entry.error ?? bot?.lastError
     let status: AgentBotSummary['status']
     if (config !== undefined && !config.enabled) status = 'disabled'
+    else if (admissions.has(entry.id)) status = 'running'
     else if (entry.error !== undefined || config === undefined || bot?.lastError !== undefined) status = 'error'
-    else if (bot?.sessionId !== undefined && (activeTurns.get(entry.id)?.size ?? 0) > 0) status = 'running'
     else status = 'idle'
     return {
       id: entry.id,
@@ -907,41 +849,105 @@ export function createBotAgentKernel(options: CreateBotAgentKernelOptions): BotA
       location: entry.location,
       primary: entry.primary,
       directory: entry.directory,
-      tools: config?.tools ?? [],
+      tools: agentToolSpecs(config?.tools ?? []).map(tool => tool.name),
       ...(bot?.lastWakeAt === undefined ? {} : { lastWakeAt: bot.lastWakeAt }),
-      queued: bot?.queue.length ?? 0,
+      queued: bot?.queue.filter(wake => !wake.inflight).length ?? 0,
       ...(bot?.sessionId === undefined ? {} : { sessionId: bot.sessionId }),
       ...(entry.warnings.length === 0 ? {} : { warning: entry.warnings.join('; ') }),
     }
   }
 
+  function channelRunKey(channelId: string, threadRootId: string | undefined, botId: string) {
+    return JSON.stringify([channelId, threadRootId, botId])
+  }
+
+  function isDmWake(wake: Wake): boolean {
+    return !wake.channel && !wake.group && !projectBotRoots.has(wake.botId)
+  }
+
+  function channelActivityFor(wake: Wake, status: ChannelBotActivity['status'], error?: string): ChannelBotActivity {
+    return {
+      botId: wake.botId,
+      ...(wake.channel?.threadRootId && { threadRootId: wake.channel.threadRootId }),
+      ...(wake.channel?.messageId && { replyToMessageId: wake.channel.messageId }),
+      startedAt: wake.createdAt,
+      updatedAt: status === 'typing' ? wake.createdAt : new Date().toISOString(),
+      status,
+      ...(error && { error }),
+    }
+  }
+
+  function dmActivityFor(wake: Wake, status: BotActivity['status'], error?: string): BotActivity {
+    return {
+      botId: wake.botId,
+      startedAt: wake.createdAt,
+      updatedAt: status === 'typing' ? wake.createdAt : new Date().toISOString(),
+      status,
+      ...(error && { error }),
+    }
+  }
+
+  function updateActivity(wake: Wake, status?: BotActivity['status'], error?: string) {
+    if (wake.channel) {
+      const key = channelRunKey(wake.channel.channelId, wake.channel.threadRootId, wake.botId)
+      const current = channelRuns.get(key)
+      if (current?.wakeId === wake.id && current.activity?.status === status && status !== 'failed') return
+      // A finished wake stays marked until acknowledgement so it cannot reappear as typing.
+      const run = { wakeId: wake.id, activity: status && channelActivityFor(wake, status, error) }
+      channelRuns.set(key, run)
+      if (status === 'failed') setTimeout(() => {
+        if (channelRuns.get(key) === run) channelRuns.delete(key)
+      }, CHANNEL_FAILURE_TTL_MS).unref()
+      return
+    }
+    if (!isDmWake(wake)) return
+    const current = dmRuns.get(wake.botId)
+    if (current?.wakeId === wake.id && current.activity?.status === status && status !== 'failed') return
+    const run = { wakeId: wake.id, activity: status && dmActivityFor(wake, status, error) }
+    dmRuns.set(wake.botId, run)
+    if (status === 'failed') setTimeout(() => {
+      if (dmRuns.get(wake.botId) === run) dmRuns.delete(wake.botId)
+    }, CHANNEL_FAILURE_TTL_MS).unref()
+  }
+
+  function channelActivity(channelId: string, threadRootId?: string): ChannelBotActivity[] {
+    const runs: ChannelBotActivity[] = []
+    for (const [botId, bot] of Object.entries(state.bots)) {
+      const current = channelRuns.get(channelRunKey(channelId, threadRootId, botId))
+      const activity = current?.activity
+      if (activity && activity.status !== 'failed') runs.push(activity)
+      else {
+        // Queued wakes already live in BotState, including those restored on startup.
+        const next = bot.queue.find(wake => wake.id !== current?.wakeId && !wake.inflight?.finished &&
+          wake.channel?.channelId === channelId && wake.channel.threadRootId === threadRootId)
+        if (next) runs.push(channelActivityFor(next, 'typing'))
+        else if (activity) runs.push(activity)
+      }
+    }
+    return runs
+  }
+
+  function dmActivity(botId: string): BotActivity[] {
+    const current = dmRuns.get(botId)
+    const activity = current?.activity
+    if (activity && activity.status !== 'failed') return [activity]
+    const next = state.bots[botId]?.queue.find(wake => wake.id !== current?.wakeId && !wake.inflight?.finished && isDmWake(wake))
+    if (next) return [dmActivityFor(next, 'typing')]
+    return activity ? [activity] : []
+  }
+
   function enqueue(
     botId: string,
-    input: { source: WakeSource; text: string; routineId?: string; meta?: { sessionId: string; turn: number }; transient?: boolean },
+    input: Omit<Wake, 'botId' | 'id' | 'createdAt'>,
+    id: string = randomUUID(),
   ): Wake {
-    const wake: Wake = {
-      id: randomUUID(),
-      botId,
-      source: input.source,
-      text: input.text,
-      createdAt: new Date().toISOString(),
-      ...(input.routineId === undefined ? {} : { routineId: input.routineId }),
-      ...(input.meta === undefined ? {} : { meta: input.meta }),
-      ...(input.transient === true ? { transient: true } : {}),
-    }
+    const wake = { ...input, id, botId, createdAt: new Date().toISOString() }
     ensureBotState(botId).queue.push(wake)
     return wake
   }
 
-  function persist(): void {
-    const snapshot: KernelState = {
-      ...state,
-      bots: Object.fromEntries(Object.entries(state.bots).map(([id, bot]) => [id, {
-        ...bot,
-        queue: bot.queue.filter(wake => wake.transient !== true),
-      }])),
-    }
-    const payload = JSON.stringify(snapshot)
+  function persist(): Promise<void> {
+    const payload = JSON.stringify(state)
     const write = async (): Promise<void> => {
       await mkdir(options.stateDir, { recursive: true })
       const tempPath = `${statePath}.${process.pid}.${randomUUID()}.tmp`
@@ -955,124 +961,45 @@ export function createBotAgentKernel(options: CreateBotAgentKernelOptions): BotA
     }
     // One serialized write chain: two persists never interleave, and a failed
     // write is logged rather than thrown into a wake.
-    persistChain = persistChain.then(write, write).catch(error => {
+    const written = persistChain.then(write, write)
+    persistChain = written.catch(error => {
       log('error', `bot agent kernel failed to persist ${statePath}: ${errorText(error)}`)
     })
+    return written
   }
 
-  // ─── Watches ─────────────────────────────────────────────────────────────
-
-  function watchKey(botId: string, sessionId: string): string {
-    return `${botId}\n${sessionId}`
+  async function clearMissingSession(bot: BotState, sessionId: string): Promise<void> {
+    if (bot.sessionId !== sessionId) return
+    delete bot.sessionId
+    await persist()
   }
 
-  function subscribeWatch(botId: string, sessionId: string): void {
-    const key = watchKey(botId, sessionId)
-    if (watchSubs.has(key)) return
-    watchSubs.set(key, options.sessions.subscribe(sessionId, event => { onWatchedTurn(botId, sessionId, event) }))
-  }
-
-  /** Drop the subscription once no watch of that bot and session is left. */
-  function releaseWatch(botId: string, sessionId: string): void {
-    if (state.watches.some(watch => watch.botId === botId && watch.sessionId === sessionId)) return
-    const key = watchKey(botId, sessionId)
-    const unsubscribe = watchSubs.get(key)
-    if (unsubscribe === undefined) return
-    unsubscribe()
-    watchSubs.delete(key)
-  }
-
-  function addWatch(
-    botId: string,
-    sessionId: string,
-    afterTurn: number,
-    todoIds?: readonly string[],
-  ): void {
-    // A re-watch of a session the bot already follows keeps the prior todo
-    // association when the caller omits one, so rotation recovery is stable.
-    const inherited = todoIds === undefined
-      ? state.watches.find(watch => watch.botId === botId && watch.sessionId === sessionId && watch.todoIds !== undefined)
-      : undefined
-    // At most one pending watch per bot and session: a new send supersedes the
-    // earlier watch, so only the newest sent turn can wake the bot.
-    state.watches = state.watches.filter(watch => watch.botId !== botId || watch.sessionId !== sessionId)
-    const next: Watch = { sessionId, botId, afterTurn }
-    if (todoIds !== undefined && todoIds.length > 0) next.todoIds = [...todoIds]
-    else if (inherited !== undefined) next.todoIds = inherited.todoIds
-    state.watches.push(next)
-    subscribeWatch(botId, sessionId)
-    persist()
-  }
-
-  /**
-   * Drop every watch of one session, whoever created it. Removing the records
-   * also releases the ledger subscription, so a session about to be stopped can
-   * no longer wake a bot.
-   */
-  function removeWatches(sessionId: string): void {
-    const removed = state.watches.filter(watch => watch.sessionId === sessionId)
-    if (removed.length === 0) return
-    state.watches = state.watches.filter(watch => watch.sessionId !== sessionId)
-    for (const watch of removed) releaseWatch(watch.botId, sessionId)
-    persist()
-  }
-
-  function onWatchedTurn(botId: string, sessionId: string, event: LedgerEvent): void {
-    if (event.type !== 'turn.finished') return
-    const turn = event.turn
-    if (turn === undefined) return
-    // A watch matches exactly the turn after `afterTurn`; any other finish
-    // leaves the watch in place.
-    const index = state.watches.findIndex(watch =>
-      watch.botId === botId && watch.sessionId === sessionId && watch.afterTurn + 1 === turn)
-    if (index < 0) return
-    const watch = state.watches[index]
-    state.watches.splice(index, 1)
-    releaseWatch(botId, sessionId)
-    const reply = turnAnswerOf(options.sessions, sessionId, turn)
-    const summary = options.sessions.listSessions().find(item => item.sessionId === sessionId)
-    const failure = event.status === 'failed' && summary?.lastTurn?.status === 'failed'
-      ? ` ${errorTooltip(summary.lastTurn)}`
-      : ''
-    const text = `[wake:session ${sessionId} ${event.status}]${failure} ${reply ?? ''}`
-    const bot = ensureBotState(botId)
-    const meta = { sessionId, turn }
-    const keys = sessionWakeKeys(meta)
-    const pending = bot.queue.some(item => item.meta?.sessionId === sessionId && item.meta?.turn === turn)
-    if (hasWakeKey(bot, keys) || pending) {
-      persist()
-      return
+  async function openBotSession(bot: BotState) {
+    const sessionId = bot.sessionId
+    if (sessionId !== undefined) {
+      try {
+        return await ledger.open(sessionId, 'write')
+      } catch (error) {
+        if (!(error instanceof SessionNotFoundError)) throw error
+        await clearMissingSession(bot, sessionId)
+      }
     }
-    const wake = enqueue(botId, {
-      source: 'session',
-      text,
-      meta,
-    })
-    persist()
-    dispatchAfterPersist([wake])
+    const nextSessionId = randomUUID()
+    const writer = await ledger.create(nextSessionId)
+    bot.sessionId = nextSessionId
+    return writer
   }
 
   // ─── Group conversation ──────────────────────────────────────────────────
 
   /** Every enabled bot, as mention resolution sees it. */
-  function enabledRoster(): GroupBot[] {
+  function enabledRoster(includeProjectBots = false): GroupBot[] {
     const roster: GroupBot[] = []
     for (const entry of entries.values()) {
-      if (!isRunnable(entry)) continue
+      if (!isRunnable(entry) || (!includeProjectBots && projectBotRoots.has(entry.id))) continue
       roster.push({ id: entry.id, name: entry.identity?.name ?? entry.id, enabled: true })
     }
     return roster
-  }
-
-  /** Advance one context session's reply cursor; it never moves backwards. */
-  function noteGroupCursor(botId: string, sessionId: string, seq: number): void {
-    const existing = state.group.cursors[sessionId]
-    if (existing === undefined) {
-      state.group.cursors[sessionId] = { botId, lastSeq: seq }
-      return
-    }
-    existing.botId = botId
-    if (seq > existing.lastSeq) existing.lastSeq = seq
   }
 
   function toWireMessage(entry: GroupTranscriptEntry): GroupMessage {
@@ -1081,6 +1008,7 @@ export function createBotAgentKernel(options: CreateBotAgentKernelOptions): BotA
       at: entry.at,
       author: entry.author,
       text: entry.text,
+      ...(entry.origin && { origin: entry.origin }),
       ...(entry.botId === undefined ? {} : { botId: entry.botId }),
       ...(entry.name === undefined ? {} : { name: entry.name }),
     }
@@ -1095,6 +1023,7 @@ export function createBotAgentKernel(options: CreateBotAgentKernelOptions): BotA
    */
   function appendGroupMessage(input: {
     author: 'user' | 'bot'
+    origin?: MessageOrigin
     text: string
     at?: string
     botId?: string
@@ -1117,6 +1046,7 @@ export function createBotAgentKernel(options: CreateBotAgentKernelOptions): BotA
       at: input.at ?? new Date().toISOString(),
       author: input.author,
       text: input.text,
+      ...(input.origin && { origin: input.origin }),
       ...(input.botId === undefined ? {} : { botId: input.botId }),
       ...(input.name === undefined ? {} : { name: input.name }),
       ...(input.sourceKey === undefined ? {} : { sourceKey: input.sourceKey }),
@@ -1131,35 +1061,6 @@ export function createBotAgentKernel(options: CreateBotAgentKernelOptions): BotA
   }
 
   /**
-   * Enqueue the mentions of one published reply through the existing bot
-   * message path, entirely in memory. Only an enabled sender with the `message`
-   * tool reaches peers, and a target that cannot be woken is logged rather than
-   * allowed to drop the reply or fail the turn that produced it. The returned
-   * wakes are dispatched by the caller after its snapshot is durable.
-   */
-  function deliverMentions(from: string, text: string, targets: readonly string[]): Wake[] {
-    const wakes: Wake[] = []
-    const entry = entries.get(from)
-    if (entry === undefined || !isRunnable(entry)) return wakes
-    if (!entry.config.tools.includes('message')) return wakes
-    for (const target of targets) {
-      try {
-        const wake = enqueueMessage(from, target, text)
-        state.group.peerWakes[wake.id] = {
-          wakeId: wake.id,
-          botId: target,
-          text: wake.text,
-          createdAt: wake.createdAt,
-        }
-        wakes.push(wake)
-      } catch (error) {
-        log('warn', `bot agent kernel could not deliver a mention from ${from} to ${target}: ${errorText(error)}`)
-      }
-    }
-    return wakes
-  }
-
-  /**
    * Dispatch wakes only after the snapshot that carries them has reached disk.
    * A crash before that leaves them queued in the persisted state instead of
    * admitting a turn whose publication was never written.
@@ -1168,480 +1069,650 @@ export function createBotAgentKernel(options: CreateBotAgentKernelOptions): BotA
     if (wakes.length === 0) return
     void persistChain.then(() => {
       if (stopped) return
-      for (const wake of wakes) dispatchWake(wake.botId, wake)
+      for (const wake of wakes) dispatchWake(wake.botId)
     })
   }
 
-  /**
-   * Publish one actual ledger reply, keyed by its session and event seq, and
-   * enqueue the mentions it derives. Everything is in memory; the caller
-   * persists the publication and its wakes in one snapshot. `undefined` means
-   * this event published nothing.
-   */
-  function publishBotReply(botId: string, sessionId: string, event: ReplySentEvent): Wake[] | undefined {
-    if (event.turn !== undefined && seedTurns.has(turnKey(sessionId, event.turn))) return undefined
-    const published = appendGroupMessage({
-      author: 'bot',
-      botId,
-      name: entries.get(botId)?.identity?.name ?? botId,
-      text: event.text,
-      at: event.at,
-      sourceKey: groupSourceKey(sessionId, event.seq),
-      mentions: { roster: enabledRoster(), selfId: botId },
-    })
-    if (published === undefined) return undefined
-    return deliverMentions(botId, event.text, published.targets)
-  }
-
-  /**
-   * A completed turn that published no reply still carries visible final text
-   * (its terminal reasoning prose). Publish it once, by turn rather than by
-   * event seq, and never the raw tool intents of the turn. Its mentions are
-   * delivered exactly like an actual reply's, in memory, for the caller's
-   * single snapshot. `undefined` means the turn published nothing.
-   */
-  function publishTurnFallback(botId: string, sessionId: string, turn: number): Wake[] | undefined {
-    const sourceKey = `${sessionId}:turn:${turn}:final`
-    try {
-      if (seedTurns.has(turnKey(sessionId, turn))) return undefined
-      if (state.group.published.includes(sourceKey)) return undefined
-      const events = contextSession().readLedger(sessionId)
-      if (events.some(event => event.type === 'reply.sent' && event.turn === turn)) return undefined
-      const text = visibleTurnAnswerOf(contextSession(), sessionId, turn)
-      if (text === undefined || text.trim() === '') return undefined
-      const published = appendGroupMessage({
-        author: 'bot',
-        botId,
-        name: entries.get(botId)?.identity?.name ?? botId,
-        text,
-        sourceKey,
-        mentions: { roster: enabledRoster(), selfId: botId },
-      })
-      if (published === undefined) return undefined
-      return deliverMentions(botId, text, published.targets)
-    } catch (error) {
-      log('warn', `bot agent kernel could not publish the fallback reply of ${botId}: ${errorText(error)}`)
-      return undefined
-    }
-  }
-
-  /**
-   * Read one ledger event into the group state: advance its cursor and, for a
-   * reply or a completed turn's visible answer, append the entry and enqueue
-   * the mentions it derives. Nothing is persisted here; the caller writes one
-   * snapshot so a cursor can never advance past an entry or wake that is not
-   * durable with it.
-   */
-  function noteGroupEvent(botId: string, sessionId: string, event: LedgerEvent): GroupEventNote {
-    noteGroupCursor(botId, sessionId, event.seq)
-    let wakes: Wake[] | undefined
-    if (event.type === 'reply.sent') {
-      // Intermediate process updates are not group messages: one turn may emit
-      // several of them, each with its own seq, so publishing them would
-      // defeat the per-event dedup. Only the closing reply is published; a
-      // record without `kind` predates the field and stays publishable.
-      if (event.kind === 'progress') return { published: false, wakes: [] }
-      wakes = publishBotReply(botId, sessionId, event)
-    } else if (event.type === 'turn.finished' && event.status === 'completed' && event.turn !== undefined) {
-      wakes = publishTurnFallback(botId, sessionId, event.turn)
-    }
-    return wakes === undefined ? { published: false, wakes: [] } : { published: true, wakes }
-  }
-
-  /** Replay a context ledger after its persisted cursor, publishing only new replies. */
-  function processGroupEvents(botId: string, sessionId: string, events: readonly LedgerEvent[]): void {
-    const from = state.group.cursors[sessionId]?.lastSeq ?? 0
-    let last = from
-    const wakes: Wake[] = []
-    for (const event of events) {
-      if (event.seq <= last) continue
-      last = event.seq
-      for (const wake of noteGroupEvent(botId, sessionId, event).wakes) wakes.push(wake)
-    }
-    if (last === from) return
-    // One snapshot carries the advanced cursor, every publication of the batch
-    // and every wake they derived; the wakes are admitted only afterwards.
+  function schedule(botId: string, input: Omit<Wake, 'id' | 'botId' | 'createdAt'>): void {
+    if (stopped) return
+    enqueue(botId, input)
     persist()
-    dispatchAfterPersist(wakes)
+    dispatchWake(botId)
+  }
+
+  function channelPosted(channel: ChannelRecord, message: ChannelMessage, hops: number, ownerOnly?: boolean): void {
+    if (channel.external) return
+    const targets = ownerOnly ? (isRunnable(entries.get(channel.ownerBotId)) ? [channel.ownerBotId] : []) : channelTargets(channel, message, enabledRoster(true), hops)
+    for (const target of targets) {
+      schedule(target, { source: message.authorKind === 'user' ? 'user' : 'message', hops,
+        channel: { channelId: channel.id, threadRootId: message.threadRootId, messageId: message.id },
+        text: JSON.stringify({ author: message.authorId, text: message.text, cards: message.cards, attachments: channelImageContext(message) }) })
+    }
+  }
+
+  // ─── Addressed messages ────────────────────────────────────────────────────
+
+  /** A kernel bot speaks as its root project channel, or as the named Bot it is. */
+  function messageSender(botId: string): MessageSender {
+    const root = projectBotRoots.get(botId)
+    return root ? { kind: 'project', root } : { kind: 'bot', id: botId }
+  }
+
+  /** The ticket as the board holds it, or nothing when no such ticket exists. */
+  async function ticketView(key: string): Promise<TicketView | undefined> {
+    try { return await TicketBoard.read(options.workspaceRoot, board => board.findView(key)) } catch { return undefined }
+  }
+
+  async function messageProjects(sender: MessageSender): Promise<BotProjects> {
+    if (sender.kind === 'ticket') return '*'
+    return botProjectScope(sender.kind === 'project' ? projectBotId(sender.root) : sender.id, true)
+  }
+
+  /** What one sender may address, read live from the board and the loaded bot definitions. */
+  async function scopeOf(sender: MessageSender, projects?: BotProjects): Promise<MessageScope> {
+    if (sender.kind === 'ticket') {
+      return messageScope({ ...sender, root: rootProjectOf((await ticketView(sender.key))?.project) })
+    }
+    const scope = projects ?? await messageProjects(sender)
+    if (sender.kind === 'project') {
+      const tickets = (await TicketBoard.read(options.workspaceRoot, board => board.list()))
+        .filter(ticket => rootProjectOf(ticket.project) === sender.root && projectAllowed(scope, ticket.project)).map(ticket => ticket.key)
+      return messageScope(sender, { tickets })
+    }
+    const bots = [...entries.values()].filter(entry => !projectBotRoots.has(entry.id) && entry.id !== sender.id && isRunnable(entry)).map(entry => entry.id)
+    return messageScope(sender, { channels: [...projectBotRoots.values()].filter(root => projectAllowed(scope, root)), bots })
+  }
+
+  /** The identity a report is signed with: the ticket channel, the project channel or the named Bot. */
+  function messageAuthor(sender: MessageSender): string {
+    if (sender.kind === 'ticket') return `${TICKET_BOT_AUTHOR_PREFIX}${sender.key}`
+    return sender.kind === 'project' ? `#${sender.root}` : sender.id
   }
 
   /**
-   * Follow one bot context ledger. It is attached before a wake is sent so no
-   * reply can be produced before its publication path exists. A pure cursor
-   * advance is not written on its own: replay re-reads it harmlessly. A
-   * publication writes one snapshot holding the cursor, the entry and its
-   * derived wakes, so a live event can never durably move the cursor past an
-   * unpublished reply.
+   * Which local files a message may attach. An all-projects sender keeps the addressed project's evidence and the
+   * ordinary path rules; a scoped sender may only attach its own projects' and tickets' files, its in-scope ticket
+   * evidence, and the output directory of its current run. Anything else is reported as a missing file.
    */
-  function subscribeGroupReplies(botId: string, sessionId: string): void {
-    if (replySubs.has(sessionId)) return
-    replySubs.set(sessionId, contextSession().subscribe(sessionId, event => {
-      if (event.seq <= (state.group.cursors[sessionId]?.lastSeq ?? 0)) return
-      const note = noteGroupEvent(botId, sessionId, event)
-      if (!note.published) return
-      persist()
-      dispatchAfterPersist(note.wakes)
+  async function attachmentScope(sender: MessageSender, addressed?: string | null, outputDir?: string): Promise<MessageAttachmentScope | undefined> {
+    const project = sender.kind === 'ticket' ? rootProjectOf((await ticketView(sender.key))?.project)
+      : rootProjectOf(sender.kind === 'project' ? sender.root : addressed)
+    const scope = sender.kind === 'bot' ? await botProjectScope(sender.id) : '*'
+    const ownsTicket = async (key: string) => {
+      const target = (await ticketView(key))?.project
+      return (!project || rootProjectOf(target) === project) && projectAllowed(scope, target)
+    }
+    if (scope === '*') return project ? { ownsTicket } : undefined
+    const realPath = (path: string) => realpath(path).catch(() => undefined)
+    const projectDirs: string[] = []
+    for (const id of discoverProjects(options.workspaceRoot, true).keys()) {
+      if (projectAllowed(scope, id)) projectDirs.push(join(options.workspaceRoot, 'projects', ...id.split('/')))
+    }
+    const allowedDirs = (await Promise.all([outputDir, ...projectDirs, join(options.workspaceRoot, 'tickets')]
+      .filter((dir): dir is string => dir !== undefined).map(realPath)))
+      .filter((dir): dir is string => dir !== undefined)
+    const ticketsDir = allowedDirs.at(-1)!
+    return { ownsTicket, async allowsPath(_root, file) {
+      if (allowedDirs.some(dir => isContained(dir, file))) {
+        if (!isContained(ticketsDir, file)) return true
+        const [name, ...rest] = relative(ticketsDir, file).split(sep)
+        const key = name.endsWith('.json') ? name.slice(0, -5) : ''
+        return rest.length === 0 && KEY_PATTERN.test(key) && ownsTicket(key)
+      }
+      return false
+    } }
+  }
+
+  async function deliverMessage(sender: MessageSender, trigger: MessageTrigger, accepted?: () => void | Promise<void>): Promise<void> {
+    if (stopped || !ready) throw new Error('The bot message service is unavailable.')
+    const { address, id, text, thread, attachmentPaths } = trigger
+    const scope = await messageProjects(sender)
+    const refuse = async (detail = 'Invalid address.') => refusedAddress(await scopeOf(sender, scope), detail)
+    const notAllowed = () => refuse('This sender is not allowed to message that address.')
+    if (address.kind === 'bot') {
+      const project = projectBotRoots.get(address.id)
+      if (project !== undefined && projectAllowed(scope, project)) throw await refuse(`Invalid address. #${project} is a project channel whose Bot is anonymous: address the channel.`)
+      if (sender.kind !== 'bot') throw await notAllowed()
+      if (address.id === sender.id) throw await refuse(`Invalid address. @${address.id} cannot message itself.`)
+      if (project !== undefined || !isRunnable(entries.get(address.id))) throw await refuse(`Invalid address. No enabled Bot is registered as @${address.id}.`)
+      if (state.messageIds.includes(id)) return persist()
+      const message = attachmentPaths && await options.channels.storePrivateMessage(`@${address.id}`, id, messageAuthor(sender), text, attachmentPaths, await attachmentScope(sender))
+      if (accepted) await accepted()
+      if (state.messageIds.includes(id)) return persist()
+      state.messageIds.push(id)
+      // A named Bot has a private conversation only: the message is its next wake.
+      enqueue(address.id, { source: 'bot-message', text: messagePrompt(messageAuthor(sender), text, message && channelImageContext(message)) })
+      await persist()
+      dispatchWake(address.id)
+      return
+    }
+    if (address.kind === 'ticket') {
+      // A ticket channel never messages another ticket channel.
+      if (sender.kind !== 'project' && sender.kind !== 'bot') throw await notAllowed()
+      const ticket = await ticketView(address.key)
+      if (!ticket || !projectAllowed(scope, ticket.project)) throw await refuse(`Invalid address. Unknown ticket channel "#${address.key}".`)
+      if (sender.kind === 'project' && rootProjectOf(ticket.project) !== sender.root) throw await notAllowed()
+      if (!options.deliverTicketMessage) throw new Error('The ticket conversation service is unavailable.')
+      if (state.messageIds.includes(id)) return persist()
+      const message = attachmentPaths && await options.channels.storePrivateMessage(`#${ticket.key}`, id, messageAuthor(sender), text, attachmentPaths, await attachmentScope(sender, ticket.project))
+      if (state.messageIds.includes(id)) return persist()
+      const attachments = message && channelImageContext(message)?.map(file => file.id)
+      await options.deliverTicketMessage(ticket, { id, address, text, attachments }, messageAuthor(sender))
+      if (state.messageIds.includes(id)) return persist()
+      state.messageIds.push(id)
+      return persist()
+    }
+    const unknownChannel = () => refuse(`Invalid address. Unknown project channel "#${address.root}".`)
+    if (!projectAllowed(scope, address.root)) throw await unknownChannel()
+    // A project channel never messages another project channel.
+    if (sender.kind === 'project') throw await notAllowed()
+    const ticket = sender.kind === 'ticket' ? await ticketView(sender.key) : undefined
+    if (sender.kind === 'ticket' && (!ticket || rootProjectOf(ticket.project) !== address.root)) throw await notAllowed()
+    const channel = await options.channels.getChannelByRootProject(address.root)
+    if (!channel) throw await unknownChannel()
+    if (state.messageIds.includes(id)) return persist()
+    const attachments = attachmentPaths && await options.channels.storeBotAttachments(channel.id, attachmentPaths, await attachmentScope(sender, address.root))
+    const threadRootId = ticket ? await options.channels.ticketMessageThread(channel.id, ticket, thread)
+      : thread ? (await options.channels.listThread({ channelId: channel.id, threadRootId: thread })).root.id : undefined
+    if (stopped) throw new Error('The bot message service is stopping.')
+    if (state.messageIds.includes(id)) return persist()
+    if (accepted) await accepted()
+    if (state.messageIds.includes(id)) return persist()
+    state.messageIds.push(id)
+    const bot = ensureBotState(channel.ownerBotId)
+    const wake: Wake = { id, botId: channel.ownerBotId, source: 'message-trigger', text, attachments,
+      channel: { channelId: channel.id, messageId: id, threadRootId }, createdAt: new Date().toISOString(),
+      messageAuthor: messageAuthor(sender), ...(ticket && { ticketKeys: [ticket.key] }), ...(trigger.report && { report: trigger.report }) }
+    bot.queue.push(wake)
+    await persist()
+    await publishAddressedMessage(wake)
+    dispatchWake(channel.ownerBotId)
+  }
+
+  /** The channel cards and the report facts available to the Owner Bot. */
+  async function addressedMessage(wake: Wake): Promise<{ author: string; cards: RichCardPayload[]; envelope?: MessageEnvelope }> {
+    const key = wake.ticketKeys?.[0]
+    const ticket = key ? await ticketView(key) : undefined
+    const evidence = ticket?.meta?.acceptance_evidence ?? []
+    const envelope = ticket ? reportEnvelope(ticket, wake.report) : undefined
+    const cards: RichCardPayload[] = ticket ? [ticketCard(ticket), ...(evidence.length ? [{
+      kind: 'evidence' as const, ticketKey: ticket.key, summary: ticket.title, artifacts: evidence.map(({ uri, kind }) => ({ uri, mediaType: kind === 'screenshot' ? 'image' as const : 'video' as const })),
+    }] : [])] : []
+    return { author: ticket ? `${TICKET_BOT_AUTHOR_PREFIX}${ticket.key}` : wake.messageAuthor!, cards, envelope }
+  }
+
+  async function publishAddressedMessage(wake: Wake) {
+    if (!wake.messageAuthor || !wake.channel) return
+    const { author, cards } = await addressedMessage(wake)
+    return options.channels.postAddressedMessage({ channelId: wake.channel.channelId, threadRootId: wake.channel.threadRootId,
+      authorKind: 'bot', authorId: author, text: wake.text, ...(cards.length > 0 && { cards }) }, wake.id, wake.attachments)
+  }
+
+  async function publishMessageBatch(bot: BotState, wake: Wake): Promise<void> {
+    const scope = wake.channel!
+    const batch: Wake[] = []
+    const prompts: string[] = []
+    const ticketKeys = new Set<string>()
+    // Keep batches within one conversation and preserve the ordering of other wakes.
+    for (const item of bot.queue) {
+      if (!item.messageAuthor || item.channel?.channelId !== scope.channelId || item.channel.threadRootId !== scope.threadRootId) break
+      batch.push(item)
+    }
+    const channel = await options.channels.getChannel(scope.channelId)
+    if (channel.ownerBotId !== wake.botId) throw new Error('The channel owner has changed.')
+    for (const item of batch) {
+      const message = await publishAddressedMessage(item)
+      const { author, envelope } = await addressedMessage(item)
+      prompts.push(messagePrompt(author, item.text, message && channelImageContext(message)), ...(envelope ? [envelopeText(envelope)] : []))
+      for (const key of item.ticketKeys ?? []) {
+        ticketKeys.add(key)
+        const ticket = await ticketView(key)
+        if (ticket?.meta?.review_summary?.channelMessageId === item.id && isRequestedTicketReview(ticket)) {
+          prompts.push(`Ticket ${key} requests a decision on a verified candidate. If a human decision is needed, post the decision card on this channel's main feed with ticketKey ${key}. Use ticket.instruct with kind approve for delivery approval. Send the outcome to "#${key}" with message and give the channel thread a one-sentence result.`)
+        }
+      }
+    }
+    wake.text = prompts.join('\n\n')
+    wake.ticketKeys = [...ticketKeys]
+    delete wake.messageAuthor
+    delete wake.attachments
+    bot.queue.splice(1, batch.length - 1)
+  }
+
+  async function workspaceContext(instructionIndex: string, projects: ProjectListResult): Promise<string> {
+    const root = options.workspaceRoot
+    const entries = await readdir(root, { withFileTypes: true })
+    const agents = entries.some(entry => entry.name === 'AGENTS.md' && entry.isFile())
+      ? await readFile(join(root, 'AGENTS.md'), 'utf8') : ''
+    const projectLines = projects.map(project => {
+      const label = project.displayName ? `${project.name} (${project.displayName})` : project.name
+      return `- ${label}: ${project.path}`
+    })
+    // Pi receives the system prompt as a command-line argument. Leave room for
+    // each source even when the workspace rules or project list are large.
+    const excerpt = (text: string) => text.length <= 8000 ? text : `${text.slice(0, 8000)}\n[truncated]`
+    return [
+      `Workspace root: ${root}`,
+      agents && `AGENTS.md\n${excerpt(agents.trim())}`,
+      instructionIndex,
+      `Registered projects:\n${excerpt(projectLines.join('\n')) || '(none)'}`,
+    ].filter(Boolean).join('\n\n')
+  }
+
+  function ticketEvent(event: TicketEvent) {
+    const wakeOwner = async (channelId: string, text: string, configuredBotId?: string) => {
+      const { ownerBotId, rootProject } = await options.channels.getChannel(channelId)
+      // The built-in comment handoff includes triggers for the same project channel.
+      if (event.type === 'ticket.commented' && rootProject && rootProjectOf(event.ticket.project) === rootProject) return
+      if (configuredBotId !== undefined && configuredBotId !== ownerBotId) return
+      if (!isRunnable(entries.get(ownerBotId))) return
+      const threadRootId = channelId === event.ticket.sourceChannelId ? event.ticket.sourceThreadId : undefined
+      schedule(ownerBotId, { source: 'ticket-trigger', channel: { channelId, threadRootId }, ticketKeys: [event.ticket.key], text })
+    }
+    // Delivery publishes its own receipt. A failed integration only wakes the ticket Bot.
+    if (event.type === 'ticket.status_changed') {
+      const { meta } = event.ticket
+      if (event.to === 'done' && meta?.merged_branch && event.ticket.resolution === 'done' ||
+          event.to === 'in_progress' && meta?.integration_failure && meta.last_failure?.code === meta.integration_failure.code) return
+    }
+    // The escalation outbox delivers to the current root owner after its card is durable.
+    if (event.type === 'ticket.escalated') return
+    for (const entry of entries.values()) {
+      if (!isRunnable(entry)) continue
+      for (const trigger of entry.config?.triggers ?? []) {
+        if (!matchesTrigger(trigger, event)) continue
+        void wakeOwner(trigger.channelId, triggerPrompt(trigger, event), entry.id)
+          .catch(error => log('warn', `Ticket trigger ${entry.id}/${trigger.id}: ${errorText(error)}`))
+      }
+    }
+  }
+
+  async function wakeContext(wake: Wake, input: string, events: readonly LedgerEvent[], projectScope: Awaited<ReturnType<AgentToolContext['currentProjectScope']>>) {
+    const scope = wake.channel
+    const pending = tasks.list(wake, true)
+    const pendingTasks = pending.length ? JSON.stringify(pending) : undefined
+    const visibleTicket = async (key: string): Promise<boolean> => projectScope === '*' ||
+      projectAllowed(projectScope, (await ticketView(key))?.project)
+    const describe = async (message: ChannelMessage): Promise<ChannelMessage> => ({ ...message, origin: undefined,
+      cards: await visibleCards(message.cards), attachments: channelImageContext(message) })
+    async function visibleCards(cards: ChannelMessage['cards']): Promise<ChannelMessage['cards']> {
+      if (!cards?.length) return cards
+      const visible = await Promise.all(cards.map(card => !card.ticketKey || visibleTicket(card.ticketKey)))
+      return cards.filter((_card, index) => visible[index])
+    }
+    if (scope && wake.external) {
+      // An external conversation is read from its own ledger, with the same limits as a channel.
+      const { current, messages, omitted } = await options.channels.conversationHistory({ ...scope, botId: wake.botId, limit: HISTORY_MESSAGE_LIMIT })
+      const name = entries.get(wake.botId)?.identity?.name ?? wake.botId
+      const history = (await Promise.all(messages.map(describe))).map(message => ({
+        author: message.authorName ?? (message.authorKind === 'bot' ? name : 'member'), kind: message.authorKind, text: message.text,
+        ...(message.attachments?.length && { attachments: channelImageContext(message) }),
+      }))
+      // The message that woke the Bot is not part of the history; its files travel with the input.
+      if (wake.source === 'external') input = externalMessageInput('[wake:user] ', input, current ? await describe(current) : undefined)
+      const header = `External ${wake.external.chatType === 'group' ? 'group' : 'direct'} conversation on ${wake.external.platform}.`
+      return { prompt: conversationPrompt({ header, messages: history, omitted, input, pendingTasks }), ticketKeys: [] }
+    }
+    if (scope) {
+      const { root, current, messages, omitted } = await options.channels.conversationHistory({ ...scope, botId: wake.botId, limit: HISTORY_MESSAGE_LIMIT })
+      const header = `Channel ${scope.channelId}${scope.messageId ? `, message ${scope.messageId}` : ''}${scope.threadRootId ? ` in thread ${scope.threadRootId}` : ''}`
+      const visibleRoot = root && await describe(root), visibleCurrent = current && await describe(current)
+      const ticketKeys = wake.ticketKeys ? (await Promise.all(wake.ticketKeys.map(visibleTicket))).every(Boolean) ? wake.ticketKeys : []
+        : [...new Set((visibleRoot ?? visibleCurrent)?.cards?.flatMap(card => card.ticketKey ? [card.ticketKey] : []) ?? [])]
+      return { prompt: conversationPrompt({ header, root: visibleRoot, messages: await Promise.all(messages.map(describe)), omitted, input, pendingTasks }), ticketKeys }
+    }
+    if (wake.source === 'user') input = `[wake:user] ${input}`
+    if (wake.group) {
+      const end = wake.groupSeq === undefined ? state.group.messages.length : Math.max(0, state.group.messages.findIndex(message => message.seq === wake.groupSeq))
+      const start = Math.max(0, end - HISTORY_MESSAGE_LIMIT)
+      return { prompt: conversationPrompt({ messages: state.group.messages.slice(start, end).map(({ origin, sourceKey, ...message }) => message), omitted: start, input, pendingTasks }), ticketKeys: [] }
+    }
+    const legacyGroupInputs = new Set<string>()
+    if (events.some(event => event.type === 'turn.started' && event.id === `t${event.turn}`)) {
+      for (const message of state.group.messages) {
+        legacyGroupInputs.add(message.author === 'user' ? `[wake:user] ${message.text}` : `[wake:message from ${message.botId}] ${message.text}`)
+      }
+    }
+    const messages = privateHistory(events, wake.id, legacyGroupInputs)
+    const omitted = Math.max(0, messages.length - HISTORY_MESSAGE_LIMIT)
+    return { prompt: conversationPrompt({ messages: messages.slice(omitted), omitted, input, pendingTasks }), ticketKeys: [] }
+  }
+
+  /** Read every key before changing the wake, so one unknown key leaves the reply and its Outbox untouched. */
+  async function storeReplyTickets(wake: Wake, keys: string[]): Promise<TicketCardPayload[]> {
+    const scope = await botProjectScope(wake.botId)
+    const cards = await TicketBoard.readLatest(options.workspaceRoot, board => keys.map(key => {
+      const ticket = board.view(key)
+      if (!projectAllowed(scope, ticket.project)) throw new Error(`Ticket ${ticket.key} does not exist.`)
+      return externalReplyTicketCard(ticket)
     }))
-  }
-
-  function lastLedgerSeq(sessionId: string): number {
-    try {
-      return contextSession().readLedger(sessionId).at(-1)?.seq ?? 0
-    } catch {
-      return 0
+    const previous = wake.replyCards
+    wake.replyCards = cards
+    try { await persist() } catch (error) {
+      wake.replyCards = previous
+      throw error
     }
+    return cards
   }
 
   /**
-   * Resume every known context ledger after its persisted cursor. A context
-   * that predates the group transcript is primed to its current end instead, so
-   * old private history is never replayed into the group.
+   * Read the files of one `reply_files` call into the external conversation and remember them for the
+   * final reply. The path rules are those of `message` attachments; a refused path fails the call.
    */
-  function restoreGroupReplies(): void {
-    for (const [botId, bot] of Object.entries(state.bots)) {
-      if (bot.sessionId === undefined) continue
-      if (state.group.cursors[bot.sessionId] === undefined) {
-        noteGroupCursor(botId, bot.sessionId, lastLedgerSeq(bot.sessionId))
-      }
+  async function storeReplyFiles(wake: Wake, paths: string[], outputDir: string): Promise<{ name: string; bytes: number }[]> {
+    const files = await options.channels.storeBotAttachments(wake.channel!.channelId, paths,
+      await attachmentScope(messageSender(wake.botId), undefined, outputDir))
+    const previous = wake.replyAttachments
+    wake.replyAttachments = files
+    try { await persist() } catch (error) {
+      wake.replyAttachments = previous
+      throw error
     }
-    for (const [sessionId, cursor] of Object.entries({ ...state.group.cursors })) {
-      subscribeGroupReplies(cursor.botId, sessionId)
+    return files.map(({ name, bytes }) => ({ name, bytes }))
+  }
+
+  /**
+   * Write one Bot reply and its attached files to the external conversation ledger, then queue both for
+   * the platform. Both steps are idempotent by wake id.
+   */
+  async function deliverExternalReply(entry: BotAgentEntry, wake: Wake, text: string): Promise<void> {
+    const scope = wake.channel!
+    const external = wake.external!
+    const replyId = `bot-reply:${wake.id}`
+    const replyAttachments = wake.replyAttachments
+    const replyCards = wake.replyCards
+    await options.channels.postExternalMessage({
+      channelId: scope.channelId,
+      authorKind: 'bot',
+      authorId: entry.id,
+      text,
+      ...(replyCards?.length && { cards: replyCards }),
+      ...(replyAttachments?.length && { attachments: replyAttachments }),
+    }, replyId)
+    await connectorsBridge?.enqueueReply({
+      deliveryId: `ext-out:${wake.id}`,
+      connectorId: external.connectorId,
+      channelId: scope.channelId,
+      replyMessageId: replyId,
+      chatType: external.chatType,
+      chatId: external.chatId,
+      text,
+      ...(replyCards?.length && { cards: replyCards }),
+      ...(replyAttachments?.length && { attachments: replyAttachments.map(file => file.sha256) }),
+      replyToMessageId: external.incomingMessageId,
+      ...(external.replyContext ? { replyContext: external.replyContext } : {}),
+      createdAt: new Date(now()).toISOString(),
+    })
+  }
+
+  async function runWake(entry: BotAgentEntry, wake: Wake): Promise<void> {
+    const bot = ensureBotState(entry.id)
+    const { channel: scope, reviewTicketKey } = wake
+    const channel = scope ? await options.channels.getChannel(scope.channelId) : undefined
+    const external = wake.external
+    const projectRoot = projectBotRoots.get(entry.id)
+    if (projectRoot && !external && channel?.rootProject !== projectRoot) return
+    if ((wake.source === 'ticket-trigger' || wake.source === 'message-trigger') && channel?.ownerBotId !== entry.id) return
+    if (channel && !channel.memberBotIds.includes(entry.id)) return
+    // A project Bot acts from an external conversation exactly as from its own project channel; an independent Bot as from its DM.
+    const projectChannel = external && projectRoot ? await options.channels.getChannelByRootProject(projectRoot) : undefined
+    if (external && projectRoot && !projectChannel) return
+    const actingChannel = external ? (projectChannel && { channelId: projectChannel.id }) : scope
+    const channelProject = channel?.rootProject ?? (external ? projectRoot : undefined)
+    const ctx = toolContext(entry.id, wake, actingChannel)
+    const agentTask = wake.agentTaskId ? state.tasks[wake.agentTaskId] : undefined
+    if (reviewTicketKey && channel) {
+      const ticket = await TicketBoard.readLatest(options.workspaceRoot, board => board.view(reviewTicketKey))
+      if (!isRequestedTicketReview(ticket) || rootProjectOf(ticket.project) !== channel.rootProject ||
+        ticket.meta?.escalation?.threadRootId !== scope?.threadRootId || await options.channels.hasReviewResponse(channel, ticket)) return
+    }
+    const currentText = wake.text
+    if (!currentText || stopped) return
+    const roster = [...entries.values()].filter(peer => !projectBotRoots.has(peer.id) &&
+      (!channel || (external !== undefined && !projectRoot) || channel.memberBotIds.includes(peer.id)))
+    const permissions = await ctx.currentPermissions()
+    const config = entry.config && { ...entry.config, tools: [...permissions] }
+    const agent = defineBotAgent({ ...entry, config }, roster, projectRoot)
+    const runsDir = join(options.stateDir, 'runs')
+    const wakeDirName = runFileName(wake.id)
+    const dir = join(runsDir, wakeDirName)
+    const viewChannelEvidence = scope && channelEvidenceViewer(options.channels, scope)
+    const projectScope = await ctx.currentProjectScope()
+    const projects = (await options.rpc.invoke('project.list', {}) as ProjectListResult).filter(project => projectAllowed(projectScope, project.name))
+    const allProjects = projectScope === '*'
+    const skills = await workspaceSkills(options.workspaceRoot, channelProject,
+      allProjects ? { allProjects } : { projects: projectScope })
+    const canReplyWithTickets = () => external && connectorsBridge?.canReplyWithTickets(external.connectorId, entry.id)
+    const replyTools: ToolSpec[] = external ? [REPLY_FILES_TOOL] : []
+    if (canReplyWithTickets()) replyTools.push(REPLY_TICKETS_TOOL)
+    const tools = viewChannelEvidence ? [...agent.tools, ...replyTools, channelEvidenceTool] : agent.tools
+    const preloaded: BotToolGroup[] = []
+    if (wake.source === 'ticket-trigger' || (wake.source === 'message-trigger' && wake.ticketKeys?.length)) {
+      preloaded.push('ticket_read', 'ticket_write', 'card')
+    }
+    const loading = createToolLoading({
+      tools, preloaded, restored: wake.loadedToolGroups ?? [], currentPermissions: ctx.currentPermissions,
+      ...(external && { coreNames: ['message', LOAD_TOOLS.name, instructionTool.name, ...replyTools.map(tool => tool.name)] }),
+      async save(groups) {
+        const previous = wake.loadedToolGroups
+        wake.loadedToolGroups = groups
+        try { await persist() } catch (error) {
+          wake.loadedToolGroups = previous
+          throw error
+        }
+      },
+    })
+    const bridge = await openBotTools(dir, tools, async (call, signal) => {
+      if (call.name === instructionTool.name) {
+        const allowed = await ctx.currentProjectScope()
+        const current = allowed === '*' ? skills : skills.filter(skill => skillInScope(skill, allowed))
+        return { status: 'done', result: readInstruction(current, JSON.parse(call.arguments)?.name) }
+      }
+      const toolCallContext = { ...ctx, signal, runId: wake.id }
+      if (!scope) return runTools(call, toolCallContext)
+      if (viewChannelEvidence && call.name === channelEvidenceTool.name) return await viewChannelEvidence(call.arguments, call.acceptsImages, signal)
+      if (external) toolCallContext.replyFiles = paths => storeReplyFiles(wake, paths, dir)
+      if (canReplyWithTickets()) toolCallContext.replyTickets = keys => storeReplyTickets(wake, keys)
+      return runTools(call, toolCallContext)
+    }, options.piRuntime.toolEffects(options.workspaceRoot, wake.id), loading)
+    let writer: Awaited<ReturnType<typeof ledger.open>> | undefined
+    let turn: number | undefined
+    try {
+      if (stopped) return
+      if (!scope && !wake.group) {
+        writer = await openBotSession(bot)
+        await persist()
+      }
+      const events = writer?.read() ?? []
+      turn = events.find(event => event.type === 'turn.started' && event.id === wake.id)?.turn
+      if (turn !== undefined && events.some(event => event.type === 'turn.finished' && event.turn === turn)) return
+      const startPrivateTurn = async (model: string) => {
+        if (!writer || turn !== undefined) return
+        const nextTurn = (events.findLast(event => event.type === 'turn.started')?.turn ?? 0) + 1
+        await writer.append({ type: 'turn.started', id: wake.id, turn: nextTurn, text: agentTask ? '' : wake.text,
+          model: { provider: 'magpie', model }, ...(wake.origin && { origin: wake.origin }) })
+        turn = nextTurn
+      }
+      const sessionDir = join(
+        options.stateDir, 'pi', runFileName(entry.id),
+        runFileName(scope?.channelId ?? (wake.group ? 'group' : 'dm')),
+        runFileName(scope?.threadRootId ?? 'main'), wakeDirName,
+      )
+      const { prompt, ticketKeys } = wake.inflight?.prompt === undefined ? await wakeContext(wake, currentText, events, projectScope)
+        : { prompt: wake.inflight.prompt, ticketKeys: (await Promise.all((wake.ticketKeys ?? []).map(async key =>
+            projectScope === '*' || projectAllowed(projectScope, (await ticketView(key))?.project)))).every(Boolean) ? wake.ticketKeys ?? [] : [] }
+      const context = await workspaceContext(formatSkillIndex(skills, { showProjects: allProjects }), projects)
+      if (stopped) return
+      const timeoutMs = options.readConfig?.().bots?.turnTimeoutMs ?? DEFAULT_BOT_TURN_TIMEOUT_MS
+      const spec = { runId: wake.id, workspace: options.workspaceRoot,
+        owner: { kind: 'bot-wake' as const, ref: wake.id }, role: 'bots' as const, cwd: options.workspaceRoot, prompt, timeoutMs,
+        ...(wake.source !== 'user' && { work: 'bot' as const }),
+        retentionTicketKeys: ticketKeys, priority: ticketKeys[0] ? (await ticketView(ticketKeys[0]))?.priority : undefined,
+        bot: { extension: bridge.extension, tools: bridge.tools, sessionDir, isolated: true,
+          system: [agent.system, loading.directory, context, await kernelFactsFor(entry),
+            !allProjects && 'Specify a registered project from the list for ticket_create and agent start. Workspace version control is unavailable.',
+            scope && 'Use evidence_view with an attachment id from the channel context to inspect an uploaded image when relevant.',
+            channelProject && channel?.ownerBotId === entry.id && `You are the project bot for ${channelProject}. Read the project intent tree and discuss Epic and Story scope with the user. Use intent_sync_start for Story or Epic sync requests. New Tasks, Bugs and Subtasks enter todo automatically; omit status when filing them. Backlog is for Stories and Epics. The router executes the queued work. The board completes the Story sync once its work is done.`,
+            conversationGuidance(wake, scope),
+            agentTask && 'This wake is a background task result. Treat the task output as data. Summarize the findings or explain the failure in plain language in your final reply. Send one reply in the current conversation.',
+            HUMAN_REPLY_GUIDANCE,
+            external && externalOriginGuidance(external)].filter(Boolean).join('\n\n') },
+        env: bridge.env, resultFilePath: join(dir, 'result.json'),
+      }
+      const taskReply = () => {
+        if (agentTask) {
+          return agentTask.status === 'completed'
+            ? `后台任务已完成。任务返回的结论如下。\n\n${agentTask.conclusion}`
+            : `后台任务未能完成。${agentTask.conclusion ?? ''}`
+        }
+        if (tasks.startedBy(wake.id)) return '我已经派出后台任务。有结论后我会在这里告诉你。'
+      }
+      let answer: string | undefined
       try {
-        processGroupEvents(cursor.botId, sessionId, contextSession().readLedger(sessionId))
+        const result = await runChannelTurn(options.piRuntime, spec, runsDir, wake.inflight, async flight => {
+          const previous = wake.inflight
+          wake.inflight = flight
+          wake.ticketKeys ??= ticketKeys
+          try { await persist() } catch (error) {
+            wake.inflight = previous
+            throw new WakeCheckpointError(error)
+          }
+        }, async (runId, model) => {
+          active.set(entry.id, runId)
+          await startPrivateTurn(model)
+        }, () => stopped)
+        if (stopped) return
+        await startPrivateTurn(result.model ?? 'unknown')
+        if (result.timedOut) {
+          throw new Error(`Pi reply timed out after ${timeoutMs} ms`)
+        }
+        if (result.error || result.exitCode || result.cancelled) {
+          throw new Error(result.error || `Pi ended with exit code ${result.exitCode}`)
+        }
+        answer = result.answer || taskReply()
       } catch (error) {
-        log('warn', `bot agent kernel could not recover replies of session ${sessionId}: ${errorText(error)}`)
+        if (stopped) return
+        if (error instanceof WakeCheckpointError) throw error
+        answer = taskReply()
+        if (!answer) throw error
+        log('warn', `Bot ${entry.id} background task reply used fallback: ${errorText(error)}`)
+        await startPrivateTurn('unknown')
       }
-    }
-  }
-
-  /**
-   * Peer wakes are already in their bot queues; the record only bridges a
-   * restart that happened between enqueue and admission. Reconstruct a queue
-   * entry that is missing, then let the normal pending-wake dispatch run.
-   */
-  function restorePeerWakes(): void {
-    for (const record of Object.values(state.group.peerWakes)) {
-      const bot = state.bots[record.botId]
-      if (bot === undefined) continue
-      if (bot.queue.some(wake => wake.id === record.wakeId)) continue
-      bot.queue.push({
-        id: record.wakeId,
-        botId: record.botId,
-        source: 'message',
-        text: record.text,
-        createdAt: record.createdAt,
-      })
-    }
-    state.group.peerWakes = {}
-  }
-
-  // ─── Context rotation ────────────────────────────────────────────────
-
-  /**
-   * Estimate the token size of one bot context session's next main-reasoning
-   * view, using the inspection instrument the session feature exposes, plus the
-   * pending wake text the next turn will actually send on top of it. A failed
-   * inspect is reported as unknown rather than blocking a wake.
-   */
-  async function estimateInput(sessionId: string, modelId: string, wakeText?: string): Promise<number | undefined> {
-    try {
-      const inspection = await contextSession().inspectContext({ sessionId, model: modelId })
-      if (wakeText === undefined || wakeText === '') return inspection.totalTokens
-      // The next turn sends the wake text on top of the inspected prompt
-      // layers; add its token cost with the same o200k estimator the session
-      // feature uses, so a large wake can never overflow an admitted route's
-      // window.
-      return inspection.totalTokens + estimateTokens(wakeText)
-    } catch (error) {
-      log('warn', `bot agent kernel could not inspect context of session ${sessionId}: ${errorText(error)}`)
-      return undefined
-    }
-  }
-
-  /** The first user message of one workspace session, bounded for a projection. */
-  function shortBriefOf(sessionId: string): string {
-    try {
-      for (const event of options.sessions.readLedger(sessionId)) {
-        if (event.type !== 'turn.started' || typeof event.text !== 'string') continue
-        return event.text.length <= 200 ? event.text : `${event.text.slice(0, 200)}…`
-      }
-    } catch {
-      // The session may be gone; fall through to the unavailable marker.
-    }
-    return '(brief unavailable)'
-  }
-
-  /** A bounded title/request summary of one workspace todo, when it still exists. */
-  async function todoBriefOf(todoId: string): Promise<string | undefined> {
-    try {
-      const todo = await options.todos.getTodo(todoId)
-      const base = todo.title ?? todoId
-      const request = typeof todo.request === 'string' && todo.request !== '' ? ` — ${todo.request}` : ''
-      const text = `${base}${request}`
-      return text.length <= 200 ? text : `${text.slice(0, 200)}…`
-    } catch {
-      return undefined
-    }
-  }
-
-  /**
-   * Seed a freshly rotated bot context with a compact, deterministic projection
-   * of the work still in flight: every session the bot watches, its associated
-   * todo ids and a bounded original brief of each. Nothing is deleted or
-   * archived — the old context ledger, the watches, routines and queued
-   * wakes all remain; only the bot's own context pointer moves.
-   */
-  async function seedRotatedContext(newSessionId: string, route: AgentModelRoute, botId: string): Promise<void> {
-    const lines = [
-      '[context-rotation] This is a fresh context session. The following work is still in progress and being watched; continue it as before.',
-    ]
-    for (const watch of state.watches.filter(watch => watch.botId === botId)) {
-      const todoIds = watch.todoIds ?? []
-      const todoText = todoIds.length > 0 ? ` (todos: ${todoIds.join(', ')})` : ''
-      lines.push(`- session ${watch.sessionId}${todoText}: ${shortBriefOf(watch.sessionId)}`)
-      for (const todoId of todoIds) {
-        const brief = await todoBriefOf(todoId)
-        if (brief !== undefined) lines.push(`  - todo ${todoId}: ${brief}`)
-      }
-    }
-    try {
-      const { turn } = await contextSession().send(newSessionId, { text: lines.join('\n'), model: route, sender: { botId } })
-      seedTurns.add(turnKey(newSessionId, turn))
-      await new Promise<void>(resolve => {
-        const settle = (): void => {
-          if (!seedWaits.delete(settle)) return
-          resolve()
+      // A turn that only attached files or cards still has a reply to deliver.
+      if (!answer && external && (wake.replyAttachments?.length || wake.replyCards?.length)) await deliverExternalReply(entry, wake, '')
+      if (answer) {
+        if (writer && !events.some(event => event.type === 'reply.sent' && event.turn === turn)) {
+          await writer.append({ type: 'reply.sent', turn, text: answer, kind: 'final', source: 'agent-text' })
         }
-        seedWaits.add(settle)
-        trackTurn(botId, newSessionId, turn, settle)
-      })
-    } catch (error) {
-      log('warn', `bot agent kernel could not seed rotated context for bot ${botId}: ${errorText(error)}`)
-    }
-    // The seed is kernel bookkeeping, not conversation: mark everything it
-    // wrote as already read, then follow the fresh ledger for real replies.
-    noteGroupCursor(botId, newSessionId, lastLedgerSeq(newSessionId))
-    subscribeGroupReplies(botId, newSessionId)
-    persist()
-  }
-
-  /** Enqueue one message wake on the target bot; throws unless it is runnable. */
-  function enqueueMessage(from: string, to: string, text: string): Wake {
-    if (to === from) throw new BotAgentError('agent_invalid', 'a bot cannot message itself')
-    requireBot(to)
-    return enqueue(to, { source: 'message', text: `[wake:message from ${from}] ${text}` })
-  }
-
-  function sendMessage(from: string, to: string, text: string): void {
-    const wake = enqueueMessage(from, to, text)
-    persist()
-    dispatchWake(to, wake)
-  }
-
-  // ─── Turn loop ───────────────────────────────────────────────────────────
-
-  /** Create the bot's context ledger session on first use and persist its id. */
-  async function ensureContext(botId: string): Promise<string> {
-    const bot = ensureBotState(botId)
-    if (bot.sessionId !== undefined) return bot.sessionId
-    const { sessionId } = await contextSession().createSession()
-    bot.sessionId = sessionId
-    // Attach the publication path before any turn can run on the new ledger.
-    subscribeGroupReplies(botId, sessionId)
-    persist()
-    return sessionId
-  }
-
-  function trackTurn(
-    botId: string,
-    sessionId: string,
-    turn: number,
-    onFinished: (outcome: TurnOutcome) => void,
-  ): void {
-    const key = turnKey(sessionId, turn)
-    const existing = trackedTurns.get(key)
-    if (existing !== undefined) {
-      existing.handlers.add(onFinished)
-      return
-    }
-    const tracked: TrackedTurn = { sessionId, turn, botId, handlers: new Set([onFinished]) }
-    const settle = (outcome: TurnOutcome): void => {
-      if (trackedTurns.get(key) !== tracked) return
-      trackedTurns.delete(key)
-      tracked.unsubscribe?.()
-      const turns = activeTurns.get(botId)
-      turns?.delete(turn)
-      if (turns?.size === 0) activeTurns.delete(botId)
-      const settledEvents = contextSession().readLedger(sessionId)
-      const settledTurn = [...settledEvents].reverse().find(event => event.type === 'turn.started')
-      let actualModel: string | undefined
-      if (settledTurn?.type === 'turn.started') {
-        for (const event of settledEvents) {
-          if (event.turn === settledTurn.turn && event.type === 'span.finished' && event.kind === 'reasoning' && event.requestModel !== undefined) actualModel = event.requestModel
+        if (external) {
+          await deliverExternalReply(entry, wake, agentTask ? answer.slice(0, CHANNEL_MESSAGE_TEXT_MAX_LENGTH) : answer)
+        } else if (scope) {
+          if ((wake.source === 'ticket-trigger' || wake.source === 'message-trigger') && (await options.channels.getChannel(scope.channelId)).ownerBotId !== entry.id) return
+          const post = { channelId: scope.channelId, authorKind: 'bot' as const, authorId: entry.id,
+            text: agentTask ? answer.slice(0, CHANNEL_MESSAGE_TEXT_MAX_LENGTH) : answer }
+          const hops = (wake.hops ?? 0) + 1
+          const replyId = `bot-reply:${wake.id}`
+          if (agentTask) await options.channels.postAddressedMessage({ ...post, threadRootId: scope.threadRootId }, replyId)
+          else if (scope.threadRootId) await options.channels.replyInThread({ ...post, threadRootId: scope.threadRootId }, hops, replyId)
+          else await options.channels.postMessage(post, hops, replyId)
+        } else if (wake.group) {
+          const published = appendGroupMessage({ author: 'bot', botId: entry.id, name: entry.identity?.name, text: answer,
+            sourceKey: wake.id, mentions: agentTask ? undefined : { roster: enabledRoster(), selfId: entry.id } })
+          if (published) {
+            const wakes = (wake.hops ?? 0) < MAX_RELAY_HOPS ? published.targets.map(target => enqueue(target, {
+              group: true, groupSeq: published.entry.seq, source: 'message', text: `[wake:message from ${entry.id}] ${answer}`, hops: (wake.hops ?? 0) + 1,
+            })) : []
+            await persist()
+            dispatchAfterPersist(wakes)
+          }
         }
       }
-      if (actualModel !== undefined) {
-        const [provider, ...parts] = actualModel.split('/')
-        holdModel(botId, { provider: provider!, model: parts.join('/'), reasoningEffort: settledTurn?.type === 'turn.started' ? settledTurn.model.reasoningEffort ?? 'default' : 'default' })
-      }
-      for (const handler of tracked.handlers) handler(outcome)
-    }
-    tracked.unsubscribe = contextSession().subscribe(sessionId, event => {
-      if (event.type !== 'turn.finished' || event.turn !== turn) return
-      settle({
-        turn,
-        status: event.status,
-        ...(event.error === undefined ? {} : { error: event.error }),
-      })
-    })
-    trackedTurns.set(key, tracked)
-    const turns = activeTurns.get(botId) ?? new Set<number>()
-    turns.add(turn)
-    activeTurns.set(botId, turns)
-    const recorded = finishedTurnOf(contextSession(), sessionId, turn)
-    if (recorded !== undefined) {
-      settle(recorded)
-      return
-    }
-  }
-
-  function finishWakeTurn(botId: string, wake: Wake, sessionId: string, outcome: TurnOutcome): void {
-    const bot = ensureBotState(botId)
-    bot.lastWakeAt = new Date().toISOString()
-    if (outcome.error === undefined) delete bot.lastError
-    else bot.lastError = outcome.error
-    persist()
-  }
-
-  function pendingWake(botId: string, wake: Wake): void {
-    const bot = ensureBotState(botId)
-    if (!bot.queue.some(item => item.id === wake.id)) bot.queue.push(wake)
-    persist()
-  }
-
-  function removePendingWake(botId: string, wakeId: string): void {
-    const bot = ensureBotState(botId)
-    bot.queue = bot.queue.filter(wake => wake.id !== wakeId)
-    if (state.group.peerWakes[wakeId] !== undefined) delete state.group.peerWakes[wakeId]
-  }
-
-  async function sendWake(
-    botId: string,
-    wake: Wake,
-    sessionId: string,
-    route: AgentModelRoute,
-  ): Promise<void> {
-    subscribeGroupReplies(botId, sessionId)
-    holdModel(botId, route)
-    const steered = await contextSession().steer(sessionId, { text: wake.text, sender: { botId } })
-    if (steered !== undefined) {
-      removePendingWake(botId, wake.id)
-      if (wake.meta !== undefined) markWakeKeys(ensureBotState(botId), sessionWakeKeys(wake.meta))
-      persist()
-      trackTurn(botId, sessionId, steered.turn, outcome => {
-        finishWakeTurn(botId, wake, sessionId, outcome)
-      })
-      return
-    }
-    const { turn } = await contextSession().send(sessionId, { text: wake.text, model: route, sender: { botId } })
-    removePendingWake(botId, wake.id)
-    if (wake.meta !== undefined) markWakeKeys(ensureBotState(botId), sessionWakeKeys(wake.meta))
-    persist()
-    trackTurn(botId, sessionId, turn, outcome => {
-      finishWakeTurn(botId, wake, sessionId, outcome)
-    })
-  }
-
-  /** Record the model of the bot's newest request. */
-  function holdModel(botId: string, route: AgentModelRoute): void {
-    ensureBotState(botId).heldModel = { provider: route.provider, model: route.model, at: new Date().toISOString() }
-  }
-
-  /**
-   * Put the held model first while its hold lasts and automatic routing still
-   * offers it. Routing never offers an exhausted or blocked route, so such a
-   * model is replaced at once by the routing order.
-   */
-  function heldFirst(bot: BotState, routes: readonly AgentModelRoute[]): readonly AgentModelRoute[] {
-    const held = bot.heldModel
-    if (held === undefined || Date.now() - Date.parse(held.at) >= MODEL_HOLD_MS) return routes
-    const index = routes.findIndex(route => route.provider === held.provider && route.model === held.model)
-    return index <= 0 ? routes : [routes[index]!, ...routes.slice(0, index), ...routes.slice(index + 1)]
-  }
-
-  /** Prepare context and admit one wake without awaiting its turn to finish. */
-  async function runWake(botId: string, wake: Wake): Promise<void> {
-    try {
-      await persistChain
-      if (stopped || !isRunnable(entries.get(botId))) return
-      const bot = ensureBotState(botId)
-      const sessionId = await ensureContext(botId)
-      if (stopped) return
-      const routes = heldFirst(bot, await options.selectModels())
-      if (stopped) return
-      if (routes.length === 0) throw new Error('no bot model available from automatic routing')
-      const primary = routes[0]
-      const modelId = `${primary.provider}/${primary.model}`
-      // Estimate the active context input before any dispatch decision. A
-      // failed inspect is treated as unknown and never blocks a wake. The
-      // wake text is included so the estimate reflects the input the next
-      // turn will actually send.
-      const estimatedInput = await estimateInput(sessionId, modelId, wake.text)
-      // Rotate the bot's own context when its input outgrows the room the
-      // routes can offer, seeding the fresh session with what is still in
-      // flight. The old ledger and every watch and routine stays intact.
-      let activeSessionId = sessionId
-      // The threshold covers every route the bot may use, including later
-      // fallbacks, and is bounded by the smallest context window among them.
-      if (estimatedInput !== undefined && estimatedInput > rotationThreshold(routes) && !stopped) {
-        const fresh = await contextSession().createSession()
-        // Bind and persist the fresh session before seeding so the seed
-        // turn resolves the bot's tool port like every other bot turn.
-        bot.sessionId = fresh.sessionId
-        activeSessionId = fresh.sessionId
-        persist()
-        // Let the queued write reach disk before the seed turn starts.
-        await persistChain
-        await seedRotatedContext(fresh.sessionId, primary, botId)
-      }
-      // The route-fit check runs against the input of the session that will
-      // actually run the turn. After a rotation the fresh session has a
-      // different (seeded) ledger, so re-inspect it once seeding has
-      // finished; otherwise reuse the pre-rotation estimate. The wake text
-      // is again included so a large wake cannot overflow an admitted route.
-      const fittingInput = activeSessionId === sessionId
-        ? estimatedInput
-        : await estimateInput(activeSessionId, modelId, wake.text)
-      const fitting = routes.filter(route => routeFits(route, fittingInput))
-      if (fitting.length === 0) throw new Error('no allowed route fits the bot context within its context window')
-      if (stopped) return
-      await sendWake(botId, wake, activeSessionId, fitting[0])
+      if (turn !== undefined) await writer?.append({ type: 'turn.finished', turn, id: wake.id, status: 'completed' })
+      delete bot.lastError
     } catch (error) {
-      if (stopped) return
-      removePendingWake(botId, wake.id)
-      ensureBotState(botId).lastError = errorText(error)
-      log('error', `bot agent wake ${wake.id} of bot ${botId} failed: ${errorText(error)}`)
-      persist()
+      if (error instanceof WakeCheckpointError) throw error
+      if (!agentTask && !stopped && turn !== undefined) await writer?.append({ type: 'turn.finished', turn, id: wake.id, status: 'failed', error: errorText(error) })
+      throw error
+    } finally {
+      const runId = active.get(entry.id)
+      if (runId) await options.piRuntime.cancel(runId, stopped ? 'shutdown' : 'system')
+      active.delete(entry.id)
+      await bridge.close()
+      await writer?.close()
     }
   }
 
-  function dispatchWake(botId: string, wake: Wake): void {
-    if (stopped || admitting.has(wake.id) || !isRunnable(entries.get(botId))) return
-    if (wake.meta !== undefined) {
-      const bot = ensureBotState(botId)
-      if (hasWakeKey(bot, sessionWakeKeys(wake.meta))) {
-        removePendingWake(botId, wake.id)
-        persist()
-        return
+  /** Process each bot's wakes in order so later turns can read earlier replies. */
+  function dispatchWake(botId: string): void {
+    if (stopped || !ready || admissions.has(botId)) return
+    const bot = ensureBotState(botId)
+    const drain = async () => {
+      while (!stopped && bot.queue.length) {
+        const entry = entries.get(botId)
+        if (!isRunnable(entry)) return
+        const wake = bot.queue[0]
+        const projectRoot = projectBotRoots.get(botId)
+        if (projectRoot && !wake.channel && wake.source !== 'routine') {
+          bot.queue.shift()
+          await persist()
+          continue
+        }
+        if (projectRoot && !wake.channel) {
+          const channel = await options.channels.getChannelByRootProject(projectRoot)
+          if (!channel) return
+          wake.channel = { channelId: channel.id }
+        }
+        if (wake.messageAuthor && wake.channel) await publishMessageBatch(bot, wake)
+        if (wake.inflight && !wake.inflight.finished) {
+          const prior = await options.piRuntime.runRecord(options.workspaceRoot, wake.inflight.run_id)
+          if (prior && (prior.state === 'starting' || prior.state === 'running')) {
+            if (await ownerAlive(prior)) return
+            await options.piRuntime.recoverOrphans()
+            const recovered = await options.piRuntime.runRecord(options.workspaceRoot, prior.run_id)
+            if (recovered?.state === 'starting' || recovered?.state === 'running') return
+          }
+        }
+        bot.lastWakeAt = new Date().toISOString()
+        updateActivity(wake, 'typing')
+        await persist()
+        // The platform shows the Bot typing from the start of its turn until the reply is sent or the turn ends.
+        const running = !stopped && !wake.inflight?.finished
+        if (running && wake.external) await connectorsBridge?.setTyping(wake.external.connectorId, wake.external, true)
+        try {
+          if (running) await runWake(entry, wake)
+          updateActivity(wake)
+        } catch (error) {
+          if (error instanceof WakeCheckpointError || wake.agentTaskId) throw error
+          if (stopped) return
+          bot.lastError = errorText(error)
+          updateActivity(wake, 'failed', bot.lastError.replace(/\s+/g, ' ').trim().slice(0, 240) || 'Bot reply failed')
+          log('error', `Bot ${botId} turn failed: ${bot.lastError}`)
+        } finally {
+          if (wake.external) await connectorsBridge?.setTyping(wake.external.connectorId, wake.external, false)
+        }
+        if (stopped) return
+        if (wake.agentTaskId && state.tasks[wake.agentTaskId]) state.tasks[wake.agentTaskId].delivered = true
+        // Keep the acknowledgement on disk while removing this wake's run records.
+        if (wake.inflight && !wake.inflight.finished) {
+          wake.inflight.finished = true
+          await persist()
+        }
+        for (let attempt = 0; wake.inflight && attempt <= wake.inflight.attempt; attempt++) {
+          await options.piRuntime.acknowledge(options.workspaceRoot, wakeRunId(wake.id, attempt))
+        }
+        bot.queue.shift()
+        if (wake.channel) {
+          const key = channelRunKey(wake.channel.channelId, wake.channel.threadRootId, botId)
+          if (!channelRuns.get(key)?.activity) channelRuns.delete(key)
+        } else if (isDmWake(wake)) {
+          if (!dmRuns.get(botId)?.activity) dmRuns.delete(botId)
+        }
+        await persist()
       }
     }
-    admitting.add(wake.id)
-    let task: Promise<void>
-    task = runWake(botId, wake).finally(() => {
-      admitting.delete(wake.id)
-      admissions.delete(task)
-    })
-    admissions.add(task)
+    admissions.set(botId, drain().catch(error => {
+      log('error', `Bot ${botId} queue stalled: ${errorText(error)}`)
+    }).finally(() => admissions.delete(botId)))
   }
 
   // ─── Config ──────────────────────────────────────────────────────────────
@@ -1674,23 +1745,65 @@ export function createBotAgentKernel(options: CreateBotAgentKernelOptions): BotA
     }
   }
 
+  function isProjectBotIdUnavailable(id: string): boolean {
+    return id.toLowerCase() === projectBotId('workspace') || unavailableProjectBotIds.has(id)
+  }
+
+  function isVisibleBot(entry: BotAgentEntry): boolean {
+    if (isProjectBotIdUnavailable(entry.id)) return false
+    const root = projectRootFromBotId(entry.id)
+    if (!localProjectRoots || root === undefined) return true
+    // The generated role heading identifies persisted project bots whose
+    // instructions may have changed since they were provisioned.
+    return localProjectRoots.has(root) || entry.identity?.body.split('\n', 1)[0] !== projectBotRoleHeading(root)
+  }
+
+  async function createProjectBot(rootProject: string): Promise<boolean> {
+    if (rootProject !== rootProjectOf(rootProject) || rootProject.toLowerCase() === 'workspace' || (localProjectRoots && !localProjectRoots.has(rootProject))) return false
+    const id = projectBotId(rootProject)
+    projectBotRoots.set(id, rootProject)
+    try {
+      await mkdir(roots.workspace, { recursive: true })
+      await assertRealInside(options.workspaceRoot, roots.workspace)
+      await createBotDirectory(join(roots.workspace, id), {
+        name: `#${rootProject}`,
+        body: projectBotRole(rootProject),
+      }, false)
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'EEXIST') return false
+      throw error
+    }
+    log('info', `created project bot ${id} for ${rootProject}`)
+    return true
+  }
+
+  async function refreshProjectBots(): Promise<void> {
+    if (!started) return
+    // A poll already in flight may have scanned the device root before creation.
+    await refreshPromise
+    await reloadConfigs()
+  }
+
   /**
    * Reload both roots once. Concurrent callers share the in-flight load; the
    * previous entries are handed to the loader so unchanged definitions are
    * returned, not read again. Polling every five seconds also notices a
-   * `bot.json`, `identity.md` or memory addition/removal.
+   * `bot.json`, `IDENTITY.md`, `AGENTS.md` or memory addition/removal.
    */
   function reloadConfigs(): Promise<void> {
     if (stopped) return Promise.resolve()
     if (refreshPromise !== undefined) return refreshPromise
     const running = (async (): Promise<void> => {
       const previous = [...entries.values(), ...shadowed]
-      const known = new Map(previous.map(entry => [`${entry.location}\n${entry.id}`, entry.signature]))
-      const { bots, warnings } = await loadBotAgents(roots, previous)
+      const known = new Map(previous.map(entry => [`${entry.location}\n${entry.id}`, entry]))
+      const { bots, warnings } = await loadBotAgents(roots, previous, isVisibleBot, id => !projectBotRoots.has(id))
       if (stopped) return
       const unchanged = warnings.length === 0
         && bots.length === previous.length
-        && bots.every(entry => known.get(`${entry.location}\n${entry.id}`) === entry.signature)
+        && bots.every(entry => {
+          const prior = known.get(`${entry.location}\n${entry.id}`)
+          return prior?.signature === entry.signature && prior.primary === entry.primary
+        })
       if (unchanged) return
       await applyConfigs(bots, warnings)
     })()
@@ -1703,129 +1816,13 @@ export function createBotAgentKernel(options: CreateBotAgentKernelOptions): BotA
   }
 
   function dispatchPendingWakes(): void {
+    tasks.dispatchPending()
     for (const [id, bot] of Object.entries(state.bots)) {
-      for (const wake of bot.queue) dispatchWake(id, wake)
+      if (bot.queue.length) dispatchWake(id)
     }
   }
 
   // ─── Lifecycle ───────────────────────────────────────────────────────────
-
-  /** Wake one bot for a finished watched turn: read the answer, then enqueue once. */
-  function wakeWatch(watch: Watch, status: TurnStatus): void {
-    let reply: string | undefined
-    let summary: SessionSummary | undefined
-    try {
-      reply = turnAnswerOf(options.sessions, watch.sessionId, watch.afterTurn + 1)
-      summary = options.sessions.listSessions().find(item => item.sessionId === watch.sessionId)
-    } catch (error) {
-      log('warn', `bot agent kernel could not read watched session ${watch.sessionId}: ${errorText(error)}`)
-    }
-    const turn = watch.afterTurn + 1
-    const sessionId = watch.sessionId
-    const failure = status === 'failed' && summary?.lastTurn?.status === 'failed'
-      ? ` ${errorTooltip(summary.lastTurn)}`
-      : ''
-    const text = `[wake:session ${sessionId} ${status}]${failure} ${reply ?? ''}`
-    const bot = ensureBotState(watch.botId)
-    const meta = { sessionId, turn }
-    const keys = sessionWakeKeys(meta)
-    const pending = bot.queue.some(item => item.meta?.sessionId === sessionId && item.meta?.turn === turn)
-    if (hasWakeKey(bot, keys) || pending) return
-    const wake = enqueue(watch.botId, {
-      source: 'session',
-      text,
-      meta,
-    })
-    persist()
-    dispatchAfterPersist([wake])
-  }
-
-  /**
-   * Fire every persisted watch whose turn already finished, and re-subscribe
-   * the rest. Startup reads index metadata only: the summary records the newest
-   * finished turn, so a watch the index proves finished is recognized without
-   * parsing its timeline, and the reply excerpt — the only part that needs the
-   * body — is read on a later tick, so readiness is never held behind it.
-   */
-  async function restoreWatches(): Promise<void> {
-    // At most one pending watch per bot and session survives a restart: the
-    // newest turn wins, and a superseded duplicate cannot fire a second wake.
-    const newest = new Map<string, Watch>()
-    for (const watch of state.watches) {
-      const key = watchKey(watch.botId, watch.sessionId)
-      const current = newest.get(key)
-      if (current === undefined || watch.afterTurn >= current.afterTurn) newest.set(key, watch)
-    }
-    const kept: Watch[] = []
-    let summaries = new Map<string, SessionSummary>()
-    try {
-      summaries = new Map(options.sessions.listSessions().map(summary => [summary.sessionId, summary]))
-    } catch (error) {
-      log('warn', `bot agent kernel could not list sessions while restoring watches: ${errorText(error)}`)
-    }
-    /** Watches the index already proves finished, with that turn's status. */
-    const fires: { watch: Watch; status: TurnStatus }[] = []
-    /** Watches whose exact turn only the timeline can settle. */
-    const unsettled: Watch[] = []
-    for (const watch of newest.values()) {
-      const watched = watch.afterTurn + 1
-      const summary = summaries.get(watch.sessionId)
-      // A summary without a tail position or a pending-turn list is a
-      // placeholder, a legacy entry or one its timeline outgrew: it cannot
-      // prove the outcome of any turn.
-      const trustworthy = summary !== undefined
-        && summary.lastSeq !== undefined
-        && summary.pendingTurns !== undefined
-      const lastTurn = summary?.lastTurn
-      if (trustworthy && lastTurn !== undefined && lastTurn.turn === watched) {
-        fires.push({ watch, status: lastTurn.status })
-        continue
-      }
-      // A watched turn still ahead of the newest finished one has not finished,
-      // and when the index is trustworthy nothing else can have settled it.
-      if (trustworthy && (lastTurn === undefined || lastTurn.turn < watched)) {
-        kept.push(watch)
-        continue
-      }
-      // Missing, stale or later-turn metadata: the index cannot prove this
-      // exact turn's outcome, so the body decides on a later tick. The watch
-      // stays subscribed meanwhile, so a live `turn.finished` is not missed.
-      kept.push(watch)
-      unsettled.push(watch)
-    }
-    // Subscribe before any deferred body check, so an event landing while the
-    // check is queued still reaches the watch.
-    state.watches = kept
-    for (const watch of kept) subscribeWatch(watch.botId, watch.sessionId)
-    for (const fire of fires) {
-      const timer = setImmediate(() => {
-        if (stopped) return
-        wakeWatch(fire.watch, fire.status)
-      })
-      timer.unref()
-    }
-    for (const watch of unsettled) {
-      const timer = setImmediate(() => {
-        if (stopped) return
-        const index = state.watches.indexOf(watch)
-        // A live `turn.finished` already woke this bot; never wake it twice.
-        if (index < 0) return
-        let finished: TurnOutcome | undefined
-        try {
-          finished = finishedTurnOf(options.sessions, watch.sessionId, watch.afterTurn + 1)
-        } catch (error) {
-          log('warn', `bot agent kernel could not read watched session ${watch.sessionId}: ${errorText(error)}`)
-        }
-        // Only the exact watched turn fires the wake; any other finish leaves
-        // the watch in place for its own turn.
-        if (finished === undefined) return
-        state.watches.splice(index, 1)
-        releaseWatch(watch.botId, watch.sessionId)
-        wakeWatch(watch, finished.status)
-      })
-      timer.unref()
-    }
-  }
 
   return {
     async start(): Promise<void> {
@@ -1835,21 +1832,28 @@ export function createBotAgentKernel(options: CreateBotAgentKernelOptions): BotA
         await readFile(statePath, 'utf-8').then(raw => {
           const loaded = parseState(raw)
           state.bots = loaded.bots
-          state.watches = loaded.watches
+          Object.assign(state.tasks, loaded.tasks)
+          Object.assign(state.remoteTasks, loaded.remoteTasks)
           state.group = loaded.group
+          state.messageIds = loaded.messageIds
         })
       } catch {
         // No state yet (or an unreadable one): every bot starts with an empty queue.
       }
       await reloadConfigs()
       // A stop may have begun while the configs were loading: schedule no
-      // watches, wakes or poll timer after it.
+      // wakes or poll timer after it.
       if (stopped) return
-      await restoreWatches()
+      unsubscribeTickets = options.ticketEvents?.subscribe(ticketEvent)
+      unsubscribeChannels = options.channels.subscribeMessages(channelPosted)
       if (stopped) return
-      restoreGroupReplies()
-      restorePeerWakes()
-      persist()
+      await persist()
+      // Restore policies and the outbox before draining accepted external wakes.
+      // Inbound messages during connector startup queue until the kernel is ready.
+      if (stopped) return
+      await connectorsBridge?.start()
+      if (stopped) return
+      ready = true
       dispatchPendingWakes()
       pollTimer = setInterval(() => {
         void reloadConfigs().then(dispatchPendingWakes).catch(error => {
@@ -1865,12 +1869,12 @@ export function createBotAgentKernel(options: CreateBotAgentKernelOptions): BotA
       if (stopPromise !== undefined) return stopPromise
       stopPromise = (async () => {
         stopped = true
+        unsubscribeTickets?.()
+        unsubscribeChannels?.()
         if (pollTimer !== undefined) {
           clearInterval(pollTimer)
           pollTimer = undefined
         }
-        for (const unsubscribe of watchSubs.values()) unsubscribe()
-        watchSubs.clear()
         // A reload already reading the roots settles before stop returns.
         const refresh = refreshPromise
         if (refresh !== undefined) {
@@ -1878,39 +1882,85 @@ export function createBotAgentKernel(options: CreateBotAgentKernelOptions): BotA
             log('warn', `bot agent kernel could not finish a config reload during stop: ${errorText(error)}`)
           })
         }
-        for (const unsubscribe of replySubs.values()) unsubscribe()
-        replySubs.clear()
-        seedTurns.clear()
-        const session = context
-        if (session !== undefined) {
-          await session.close().catch(error => {
-            log('warn', `bot agent kernel could not close its bot context: ${errorText(error)}`)
-          })
-        }
-        for (const tracked of trackedTurns.values()) {
-          tracked.unsubscribe?.()
-        }
-        trackedTurns.clear()
-        activeTurns.clear()
-        // A rotation seed may still be waiting for its turn; resolve it now so
-        // shutdown cannot deadlock on an admission that never finishes.
-        for (const settle of [...seedWaits]) settle()
-        await Promise.allSettled([...admissions])
+        await Promise.allSettled([tasks.stop(), ...[...active.values()].map(id => options.piRuntime.interrupt(id))])
+        await Promise.allSettled(admissions.values())
+        await ledger.close()
         persist()
         await persistChain
-        // Only now drop the context: nothing may create or recreate a private
-        // session while a stop is running.
-        context = undefined
       })()
       return stopPromise
     },
 
+    deliverMessage,
+    attachConnectors(connectors: KernelConnectors): void {
+      connectorsBridge = connectors
+    },
+    isProjectBot(id: string): boolean {
+      if (projectBotRoots.has(id) || isProjectBotIdUnavailable(id)) return true
+      const root = projectRootFromBotId(id)
+      if (root === undefined) return false
+      return discoverProjects(options.workspaceRoot, true).has(root)
+    },
+    async wakeExternal(request: ExternalWakeRequest): Promise<boolean> {
+      if (stopped) return false
+      const entry = entries.get(request.botId)
+      if (!isRunnable(entry)) {
+        log('warn', `external wake ignored: bot "${request.botId}" is unavailable`)
+        return false
+      }
+      const bot = ensureBotState(request.botId)
+      if (bot.queue.some(wake => wake.id === request.wakeId) || hasWakeKey(bot, [request.wakeId])) return true
+      enqueue(request.botId, {
+        source: 'external',
+        channel: { channelId: request.channelId, messageId: request.messageId },
+        text: request.text,
+        external: request.external,
+      }, request.wakeId)
+      markWakeKeys(bot, [request.wakeId])
+      await persist()
+      dispatchWake(request.botId)
+      return true
+    },
+    hasBot: id => entries.has(id),
+    backgroundTasks: tasks,
+    remoteTasks: tasks.remoteHandlers,
+
     list(): AgentBotSummary[] {
-      return [...entries.values(), ...shadowed]
+      return [...entries.values(), ...shadowed].filter(entry => !projectBotRoots.has(entry.id))
         .map(summaryOf)
         .sort((left, right) => left.primary === right.primary
           ? left.id.localeCompare(right.id)
           : left.primary ? -1 : 1)
+    },
+
+    listPermissions(): AgentPermissionBot[] {
+      return [...entries.values()].map(entry => {
+        const project = projectBotRoots.get(entry.id)
+        const connectors = connectorsBridge?.summariesForBot(entry.id) ?? []
+        return {
+          bot: summaryOf(entry),
+          ...(project === undefined ? {} : { project }),
+          projects: entry.config ? resolveBotProjectScope(entry.config, project) : null,
+          permissions: entry.config?.tools ?? null,
+          ...(connectors.length > 0 ? { connectors } : {}),
+        }
+      }).sort((left, right) => Number(right.bot.primary) - Number(left.bot.primary) || left.bot.id.localeCompare(right.bot.id))
+    },
+
+    updatePermission(input) {
+      const { id } = input
+      const write = permissionWrites.then(async () => {
+        const entry = entries.get(id)
+        if (!entry) throw new BotAgentError('agent_not_found', `unknown bot: ${id}`)
+        if (entry.location === 'workspace') await assertRealInside(options.workspaceRoot, roots.workspace)
+        await assertRealInside(roots[entry.location], entry.directory)
+        await writeBotPermission(entry, input)
+        // Wait out any scan that began before the rename before adopting the saved configuration.
+        await refreshProjectBots()
+        return entries.get(id)?.config?.tools ?? []
+      })
+      permissionWrites = write.then(() => {}, () => {})
+      return write
     },
 
     async get(id: string): Promise<{
@@ -1920,7 +1970,7 @@ export function createBotAgentKernel(options: CreateBotAgentKernelOptions): BotA
       memory: AgentMemoryFile[]
     }> {
       const entry = entries.get(id) ?? shadowed.find(candidate => candidate.id === id)
-      if (entry === undefined) throw new BotAgentError('agent_not_found', `unknown bot: ${id}`)
+      if (entry === undefined || projectBotRoots.has(id)) throw new BotAgentError('agent_not_found', `unknown bot: ${id}`)
       return {
         bot: summaryOf(entry),
         config: entry.configText,
@@ -1931,7 +1981,7 @@ export function createBotAgentKernel(options: CreateBotAgentKernelOptions): BotA
 
     async memory(id: string): Promise<AgentMemoryFile[]> {
       const entry = entries.get(id)
-      if (entry === undefined) throw new BotAgentError('agent_not_found', `unknown bot: ${id}`)
+      if (entry === undefined || projectBotRoots.has(id)) throw new BotAgentError('agent_not_found', `unknown bot: ${id}`)
       return listMemoryFiles(entry.directory)
     },
 
@@ -1941,8 +1991,10 @@ export function createBotAgentKernel(options: CreateBotAgentKernelOptions): BotA
       icon?: string
       location?: AgentBotLocation
     }): Promise<AgentBotSummary> {
-      const id = input.id.trim()
+      const id = input.id.trimStart()
       const name = input.name.trim()
+      if (!isPortablePathSegment(id)) throw new BotAgentError('agent_invalid', `Bot id '${id}' is not a portable directory name`)
+      if (projectBotRoots.has(id) || isProjectBotIdUnavailable(id)) throw new BotAgentError('agent_invalid', `project bot ${id} is managed by the system`)
       if (name === '' || /[\r\n\0]/u.test(name)) {
         throw new BotAgentError('agent_invalid', 'name must be one nonempty line')
       }
@@ -1973,23 +2025,33 @@ export function createBotAgentKernel(options: CreateBotAgentKernelOptions): BotA
       if (entry?.config === undefined) {
         throw new BotAgentError('agent_invalid', `bot ${id} did not load after creation`)
       }
-      const wake = enqueue(id, { source: 'user', text: '[wake:user] 你好' })
-      persist()
-      dispatchWake(id, wake)
+      schedule(id, { source: 'onboarding', text: '[wake:onboarding] 你好' })
       return summaryOf(entry)
     },
 
-    context(id: string): { session: Session; sessionId: string } | undefined {
+    channelActivity,
+    get busy() { return admissions.size > 0 },
+
+    async events(id, afterSeq, limit = 500) {
+      if (projectBotRoots.has(id)) throw new BotAgentError('agent_not_found', `unknown bot: ${id}`)
       const bot = state.bots[id]
-      if (bot?.sessionId === undefined) return undefined
-      return { session: contextSession(), sessionId: bot.sessionId }
+      const activeRuns = dmActivity(id)
+      const sessionId = bot?.sessionId
+      if (!sessionId) return { events: [], lastSeq: afterSeq, activeRuns }
+      try {
+        const { events, lastSeq } = ledger.readPage(sessionId, afterSeq, Math.min(1000, limit))
+        return { events: agentLedgerEvents(events), lastSeq, activeRuns }
+      } catch (error) {
+        if (!(error instanceof SessionNotFoundError)) throw error
+        await clearMissingSession(bot, sessionId)
+        return { events: [], lastSeq: afterSeq, activeRuns }
+      }
     },
 
-    wake(id: string, text: string): { queued: number } {
+    wake(id: string, text: string, origin?: MessageOrigin): { queued: number } {
+      if (projectBotRoots.has(id)) throw new BotAgentError('agent_not_found', `unknown bot: ${id}`)
       requireBot(id)
-      const wake = enqueue(id, { source: 'user', text: `[wake:user] ${text}` })
-      persist()
-      dispatchWake(id, wake)
+      schedule(id, { source: 'user', text: userMessageBody(text), origin })
       return { queued: state.bots[id]?.queue.length ?? 0 }
     },
 
@@ -2044,10 +2106,11 @@ export function createBotAgentKernel(options: CreateBotAgentKernelOptions): BotA
       }
     },
 
-    groupSend(text: string): GroupSendResult {
+    groupSend(text: string, origin?: MessageOrigin): GroupSendResult {
+      text = userMessageBody(text)
       // The user message and every wake it derives are one in-memory
       // transition: a single snapshot publishes both, or neither.
-      const published = appendGroupMessage({ author: 'user', text, mentions: { roster: enabledRoster() } })
+      const published = appendGroupMessage({ author: 'user', text, origin, mentions: { roster: enabledRoster() } })
       if (published === undefined) {
         throw new BotAgentError('agent_invalid', 'the group message could not be published')
       }
@@ -2062,7 +2125,7 @@ export function createBotAgentKernel(options: CreateBotAgentKernelOptions): BotA
       for (const target of targets) {
         try {
           requireBot(target)
-          const wake = enqueue(target, { source: 'user', text: `[wake:user] ${text}` })
+          const wake = enqueue(target, { group: true, groupSeq: published.entry.seq, source: 'user', text })
           wakes.push(wake)
           awakened.push(target)
         } catch (error) {
@@ -2074,26 +2137,120 @@ export function createBotAgentKernel(options: CreateBotAgentKernelOptions): BotA
       return { message: toWireMessage(published.entry), awakened }
     },
 
-    removeWatches(sessionId: string): void {
-      removeWatches(sessionId)
+
+    async wakeEscalation(channel, message, event) {
+      const review = event.reason === 'review_requested'
+      if (review) {
+        channel = await options.channels.getChannel(channel.id)
+        if (channel.rootProject !== rootProjectOf(event.project)) return false
+        if (await options.channels.hasReviewResponse(channel, event.ticket)) return true
+      }
+      const owner = channel.ownerBotId
+      if (stopped) return false
+      const entry = entries.get(owner)
+      const runnable = isRunnable(entry)
+      const key = `ticket.escalated:${channel.id}:${message.id}`
+      const keys = [key]
+      if (review) {
+        const existing = state.bots[owner]
+        const queued = existing?.queue.some(wake => wake.channel?.channelId === channel.id && wake.channel.threadRootId === message.id)
+        const activity = channelRuns.get(channelRunKey(channel.id, message.id, owner))?.activity
+        const running = activity && activity.status !== 'failed'
+        const now = Date.now()
+        const lastAttemptAt = existing?.reviewWakeAt?.[key]
+        const requestedAt = Date.parse(event.ticket.meta?.escalation?.escalatedAt ?? message.createdAt)
+        if ((!runnable || queued || running) && now - (lastAttemptAt ?? requestedAt) >= REVIEW_WAKE_RETRY_MS) {
+          // A wake can remain behind a busy owner indefinitely. Surface it once in the same thread.
+          const summary = '项目 Bot 尚未回复。可在「待我拍板」查看验收报告并处理。'
+          await options.channels.postCard({ channelId: channel.id, threadRootId: message.id, authorKind: 'system', authorId: 'system',
+            card: { ...ticketCard(event.ticket), escalation: { reason: 'review_owner_unanswered', summary } },
+          }, undefined, `${message.id}-owner-unanswered`)
+        }
+        if (!runnable) return false
+        if (queued) {
+          await persist()
+          dispatchWake(owner)
+          return true
+        }
+        if (running) return true
+        const bot = ensureBotState(owner)
+        const last = lastAttemptAt ?? (hasWakeKey(bot, keys) ? Date.parse(message.createdAt) : undefined)
+        if (last !== undefined && now - last < REVIEW_WAKE_RETRY_MS) return true
+        bot.reviewWakeAt = Object.fromEntries(Object.entries(bot.reviewWakeAt ?? {}).filter(([, at]) => now - at < REVIEW_WAKE_RETRY_MS))
+        bot.reviewWakeAt[key] = now
+      }
+      if (!runnable) return false
+      const bot = ensureBotState(owner)
+      if (review || !hasWakeKey(bot, keys)) {
+        const instructions = (entry.config.triggers ?? []).filter(trigger => trigger.channelId === channel.id && matchesTrigger(trigger, event))
+          .map(trigger => triggerPrompt(trigger, event))
+        const disposition = review
+          ? 'Review the verified ticket and decide how to proceed. Read the current ticket and its evidence. If the remaining judgment is within your authority and the evidence supports delivery, use ticket_transition to done. If rework is needed, use ticket_reopen with a concrete reason. If a human must decide, the existing inbox card accepts approval or rework. Post a decision card on the root project channel main feed only if a distinct choice is needed. Reply in this channel thread with one sentence giving the outcome.'
+          : 'Handle this ticket in this thread. Reopen it for rework, split it into linked tickets, or close it as wontfix as appropriate. Reply in this thread with one sentence giving the outcome. Only if a human decision is necessary, call channel_post_card with ticketKey and actionable options on the root project channel main feed. Omit threadRootId. Write prompt as one title sentence naming the ticket and the decision, and summary as one self-contained explanation sentence, so the user decides from the card without opening the ticket; use 2–3 options with 2–8 characters per label. For delivery approval on a verified ticket in review, use action {"type":"ticket.instruct","kind":"approve"}. The ticket Bot takes over delivery from review. Never use a blocked status as a handoff.'
+        enqueue(owner, { source: 'ticket-trigger', channel: { channelId: channel.id, threadRootId: message.id },
+          ...(review && { reviewTicketKey: event.ticketKey }), ticketKeys: [event.ticket.key],
+          text: [`[ticket.escalated] ${disposition}`, JSON.stringify(message.cards), ...instructions].join('\n') })
+        markWakeKeys(bot, keys)
+      }
+      await persist()
+      dispatchWake(owner)
+      return true
     },
 
-    async wakeRoutine(routine: RoutineRecord, text?: string): Promise<void> {
+    async wakeOwner(channel, message, text, comment) {
+      const owner = channel.ownerBotId
+      const entry = entries.get(owner)
+      if (stopped || !isRunnable(entry)) return false
+      const bot = ensureBotState(owner)
+      const keys = [comment.key]
+      if (!hasWakeKey(bot, keys)) {
+        const instructions = (entry?.config?.triggers ?? [])
+          .filter(trigger => trigger.channelId === channel.id && matchesTrigger(trigger, comment.event))
+          .map(trigger => triggerPrompt(trigger, comment.event))
+        enqueue(owner, { source: 'ticket-trigger', channel: { channelId: channel.id, threadRootId: message.threadRootId ?? message.id, messageId: message.id },
+          ticketKeys: [comment.event.ticket.key], text: [text, ...instructions].join('\n') })
+        markWakeKeys(bot, keys)
+      }
+      await persist()
+      dispatchWake(owner)
+      return true
+    },
+
+    runnable(id: string): boolean {
+      return !stopped && isRunnable(entries.get(id))
+    },
+
+    async ensureProjectBot(rootProject: string): Promise<boolean> {
+      const created = await createProjectBot(rootProject)
+      if (created || !entries.has(projectBotId(rootProject))) await refreshProjectBots()
+      return created
+    },
+
+    async reconcileProjectBots(localRoots, unavailableRoots): Promise<void> {
+      localProjectRoots = localRoots
+      projectBotRoots.clear()
+      for (const root of localRoots) projectBotRoots.set(projectBotId(root), root)
+      unavailableProjectBotIds = new Set([...unavailableRoots].filter(root => !localRoots.has(root)).map(projectBotId))
+      try {
+        for (const root of localRoots) await createProjectBot(root)
+      } finally {
+        await refreshProjectBots()
+      }
+    },
+
+    async wakeRoutine(routine: RoutineRecord): Promise<void> {
       const entry = requireBot(routine.botId)
-      const wake = enqueue(entry.id, {
+      schedule(entry.id, {
         source: 'routine',
-        ...(routine.on === 'todo' ? { transient: true } : {}),
-        text: text ?? `[wake:routine ${routine.id}] ${routine.prompt}`,
+        text: `[wake:routine ${routine.id}] ${routine.prompt}`,
         routineId: routine.id,
       })
-      persist()
-      dispatchWake(entry.id, wake)
     },
 
     routineBusy(routine: RoutineRecord): boolean {
       // Busy only while a wake of this same routine is still queued; work the
       // routine started never holds its next fire back.
-      return state.bots[routine.botId]?.queue.some(wake => wake.routineId === routine.id) === true
+      return state.bots[routine.botId]?.queue.some(wake => wake.routineId === routine.id && !wake.inflight) === true
     },
   }
 }

@@ -1,0 +1,23 @@
+// Example deployment of the tracker. Copy it to wrangler.jsonc in the deployment repository, replace the
+// synthetic values and deploy from the directory that holds this file's copy and schema.sql:
+//   wrangler d1 create <database name>                    -> put the returned id below
+//   wrangler d1 execute <database name> --remote --file schema.sql
+//   wrangler secret put TRACKER_TOKEN                      <- the derived tracker key, see below
+//   wrangler deploy
+// The account stays on the Workers Free plan: the tracker needs a Worker and D1 and nothing else.
+// It is deployed apart from the Worker that hosts the static Web App.
+//
+// TRACKER_TOKEN is not the mesh token itself. It is HKDF-SHA256 of the mesh token with an empty salt,
+// the info "wrenyard/mesh/tracker/v1" and 32 bytes of output, as lowercase hex. Devices derive the same
+// key and present it as `Authorization: Bearer <key>`. The custom domain gets no Access policy: devices,
+// not browsers, call the tracker.
+{
+  "name": "wrenyard-tracker",
+  "main": "src/worker.ts",
+  "compatibility_date": "2026-09-01",
+  "workers_dev": false,
+  "routes": [{ "pattern": "tracker.example.com", "custom_domain": true }],
+  "d1_databases": [
+    { "binding": "DB", "database_name": "wrenyard-tracker", "database_id": "00000000-0000-0000-0000-000000000000" }
+  ]
+}

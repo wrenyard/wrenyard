@@ -1,52 +1,204 @@
 import { isAbsolute, resolve } from 'node:path'
-import { REASONING_EFFORTS, type ReasoningEffort } from '@wrenyard/models'
-import type { ConfigRecord, ForemanAuxiliaryModelConfig, ForemanBotsModelConfig, ForemanEndpointConfig, ForemanGatewayConfig, ForemanModelsConfig, ForemanOrchestratorModelConfig, ForemanServiceConfig, ForemanWorkerModelConfig, GatewayPortMode } from './types.mts'
+import { DEFAULT_REASONING_EFFORT, isReasoningEffort } from '@wrenyard/models'
+import { MODEL_CONFIG_SLOTS, type LegacyBotSlot } from '@wrenyard/protocol'
+import { RELAY_MIN_TOKEN_LENGTH } from '@wrenyard/protocol/relay'
+import { MESH_DEFAULT_LAN_PORT, MESH_MIN_TOKEN_LENGTH, isExactHttpsOrigin } from '@wrenyard/protocol/mesh'
+import { normalizeWorktreeRootConfig } from './worktree-roots.mts'
+import { MIN_WORKSPACE_SYNC_INTERVAL_MS, type ConfigRecord, type MeshConfig, type ModelChoice, type ModelSlotConfig, type NodePeerConfig, type NodeRegistryConfig, type WrenyardEndpointConfig, type WrenyardModelsConfig, type WrenyardServiceConfig } from './types.mts'
 
-function isReasoningEffort(value: unknown): value is ReasoningEffort {
-  return typeof value === 'string' && (REASONING_EFFORTS as readonly string[]).includes(value)
-}
-
-export interface NormalizeForemanConfigOptions {
+export interface NormalizeWrenyardConfigOptions {
   configDir: string
   env?: NodeJS.ProcessEnv
+  warn?: (message: string) => void
 }
 
-export function normalizeForemanServiceConfig(
+export function normalizeWrenyardServiceConfig(
   config: ConfigRecord,
-  options: NormalizeForemanConfigOptions,
-): ForemanServiceConfig {
+  options: NormalizeWrenyardConfigOptions,
+): WrenyardServiceConfig {
   const env = options.env ?? process.env
   const service = record(config.service)
   const serviceIpc = normalizeServiceIpcConfig(record(service.ipc))
-  if (config.daily_session !== undefined) {
-    throw new Error('daily_session has been removed; configure workspace.root')
-  }
   const workspace = record(config.workspace)
   const workspaceRoot = resolveWorkspaceRoot(workspace.root, options.configDir, env)
-  const gateway = normalizeForemanGatewayConfig(config.gateway)
-  const endpoint = normalizeForemanEndpointConfig(config.endpoint)
-  const models = normalizeForemanModelsConfig(config.models)
+  const endpoint = normalizeWrenyardEndpointConfig(config.endpoint)
+  const router = record(config.router)
+  const bounded = (value: unknown, max: number) => typeof value === 'number' && Number.isInteger(value) && value >= 1 && value <= max ? value : undefined
+  const intervalMs = bounded(router.intervalMs, 2147483647)
+  const workspaceSync = record(config.workspaceSync)
+  const syncIntervalMs = bounded(workspaceSync.intervalMs, 2147483647)
+  if (Object.hasOwn(router, 'concurrency')) options.warn?.('router.concurrency is ignored; admission is dynamic')
+  // `sessionTimeoutMs` is an alias of `workerTimeoutMs`: one limit for every external Pi session.
+  const workerTimeoutMs = bounded(router.workerTimeoutMs ?? router.sessionTimeoutMs, 2147483647)
+  // A ticket channel Bot turn keeps its own limit. An invalid value reads back as absent, so the default applies.
+  const botTimeoutMs = bounded(router.botTimeoutMs, 2147483647)
+  if (Object.hasOwn(router, 'botTimeoutMs') && botTimeoutMs === undefined) options.warn?.('router.botTimeoutMs is invalid; the default ticket Bot turn timeout applies')
+  const maxWorkerRounds = router.maxWorkerRounds === 0 ? 0 : bounded(router.maxWorkerRounds, Number.MAX_SAFE_INTEGER)
+  const reviewerMaxToolCalls = bounded(router.reviewerMaxToolCalls, Number.MAX_SAFE_INTEGER - 5)
+  const pauseGraceMs = bounded(router.pauseGraceMs, 2147483647)
+  const turnTimeoutMs = bounded(record(config.bots).turnTimeoutMs, 2147483647)
+  const drainMode = router.drainMode === 'turn' || router.drainMode === 'instant' ? router.drainMode : undefined
+  const worktreeRoots = normalizeWorktreeRootConfig(router, options.warn)
+  const web = record(config.web)
+  const allowedOrigins = web.allowedOrigins
+  if (allowedOrigins !== undefined && !(Array.isArray(allowedOrigins) && allowedOrigins.every(isExactHttpsOrigin))) {
+    throw new Error('web.allowedOrigins requires exact HTTPS origins')
+  }
+  const loopbackToken = web.loopbackToken
+  if (loopbackToken !== undefined && (typeof loopbackToken !== 'string' || !/^[\x21-\x7e]{32,}$/.test(loopbackToken))) {
+    throw new Error('web.loopbackToken requires at least 32 visible ASCII characters')
+  }
+  const access = record(web.cfAccess)
+  let cfAccess
+  if (web.cfAccess !== undefined) {
+    const domain = String(access.teamDomain).replace(/^https:\/\//, '').replace(/\/$/, '')
+    if (!/^[a-z0-9-]+\.cloudflareaccess\.com$/i.test(domain) || typeof access.aud !== 'string' || !access.aud.trim()) {
+      throw new Error('Invalid web.cfAccess teamDomain or aud')
+    }
+    cfAccess = { teamDomain: domain, aud: access.aud }
+  }
+  const models = normalizeWrenyardModelsConfig(config.models, options.warn)
+  const update = record(config.update)
+  const manifestUrl = stringValue(update.manifestUrl, '')
+  const updateIntervalMs = bounded(update.intervalMs, 2147483647)
+  const envName = stringValue(config.envName, '')
+  if (config.envName !== undefined && !envName) options.warn?.('envName is invalid; the host name applies')
+  const nodes = normalizeNodeRegistryConfig(config.nodes)
+  // Requests the relay forwards arrive under the relay's name, not as loopback requests: the web service must
+  // verify Access tokens itself and accept the relay's origin, or it refuses every forwarded request.
+  if (nodes?.relay.enabled) {
+    if (!cfAccess) throw new Error('web.cfAccess is required when nodes.relay.enabled is true')
+    if (!allowedOrigins?.includes(nodes.relay.url)) throw new Error('web.allowedOrigins must include nodes.relay.url when nodes.relay.enabled is true')
+  }
+  // The mesh public address identifies this server. It grants no browser access to loopback.
+  if (nodes?.mesh?.publicUrl !== undefined && !cfAccess) throw new Error('web.cfAccess is required when nodes.publicUrl is set')
 
-  // Legacy delivery/principal/grants/message fields are ignored on purpose so an
-  // existing config keeps loading after the message subsystem was removed.
+  // Project runtime settings from the raw document. Unknown keys are carried
+  // through by config writes and never enter the runtime configuration.
   return {
     service: {
       enabled: booleanValue(service.enabled, true),
       ...(serviceIpc ? { ipc: serviceIpc } : {}),
     },
-    gateway,
+    ...(config.web === undefined ? {} : { web: { allowedOrigins, loopbackToken, cfAccess } }),
+    ...(nodes === undefined ? {} : { nodes }),
+    ...(manifestUrl ? { update: { manifestUrl, intervalMs: updateIntervalMs } } : {}),
     ...(endpoint === undefined ? {} : { endpoint }),
+    ...(envName ? { envName } : {}),
+    ...(config.workspaceSync === undefined ? {} : { workspaceSync: {
+      enabled: workspaceSync.enabled === true,
+      ...(syncIntervalMs === undefined ? {} : { intervalMs: Math.max(MIN_WORKSPACE_SYNC_INTERVAL_MS, syncIntervalMs) }),
+    } }),
     ...(models === undefined ? {} : { models }),
+    ...(turnTimeoutMs === undefined ? {} : { bots: { turnTimeoutMs } }),
+    ...(intervalMs || workerTimeoutMs || botTimeoutMs || maxWorkerRounds !== undefined || reviewerMaxToolCalls || pauseGraceMs || drainMode || worktreeRoots.worktreeRoot || worktreeRoots.worktreeRoots ? {
+      router: { intervalMs, workerTimeoutMs, ...(botTimeoutMs && { botTimeoutMs }), ...(maxWorkerRounds !== undefined && { maxWorkerRounds }),
+        ...(reviewerMaxToolCalls && { reviewerMaxToolCalls }), ...(pauseGraceMs && { pauseGraceMs }), ...(drainMode && { drainMode }), ...worktreeRoots },
+    } : {}),
     workspaceRoot,
   }
 }
 
 /**
+ * Normalize the optional node block: the legacy peer list, the relay switch and the mesh self-description.
+ * Every peer needs a name; a tunnel, the relay URL and the mesh addresses must be exact HTTPS origins, and
+ * an enabled relay needs its URL and a shared credential of at least 32 characters. An invalid block is a
+ * startup error, like an invalid `web` block.
+ */
+export function normalizeNodeRegistryConfig(value: unknown): NodeRegistryConfig | undefined {
+  if (value === undefined) return undefined
+  // record() hands back a fresh object for anything but a plain object.
+  const raw = record(value)
+  if (raw !== value) throw new Error('nodes must be an object')
+  const entries = raw.peers === undefined ? [] : raw.peers
+  const peers: NodePeerConfig[] = []
+  if (!Array.isArray(entries)) throw new Error('nodes.peers must be an array of peers')
+  for (const entry of entries) {
+    const peer = record(entry)
+    const name = stringValue(peer.name, '')
+    const tunnel = peer.tunnel
+    if (!name || (tunnel !== undefined && !isExactHttpsOrigin(tunnel))) {
+      throw new Error('nodes.peers requires a name and an exact HTTPS tunnel origin for every peer')
+    }
+    peers.push({ name, ...(tunnel !== undefined && { tunnel }) })
+  }
+  const relay = record(raw.relay)
+  const url = relay.url
+  if (raw.relay !== undefined && (relay !== raw.relay || (relay.enabled !== undefined && typeof relay.enabled !== 'boolean')
+    || (relay.token !== undefined && typeof relay.token !== 'string'))) {
+    throw new Error('Invalid nodes.relay')
+  }
+  if (url !== undefined && !isExactHttpsOrigin(url)) throw new Error('nodes.relay.url requires an exact HTTPS origin')
+  if (raw.agentTasks !== undefined && typeof raw.agentTasks !== 'boolean') {
+    throw new Error('Invalid nodes.agentTasks')
+  }
+  const agentTasks = raw.agentTasks
+  const mesh = normalizeMeshConfig(raw, peers)
+  const extra = { ...(mesh && { mesh }), ...(agentTasks !== undefined && { agentTasks }) }
+  if (relay.enabled !== true) return { peers, relay: { enabled: false }, ...extra }
+  if (url === undefined) throw new Error('nodes.relay.url is required when nodes.relay.enabled is true')
+  const token = stringValue(relay.token, '')
+  if (!token) throw new Error('nodes.relay.token is required when nodes.relay.enabled is true')
+  if (token.length < RELAY_MIN_TOKEN_LENGTH) {
+    throw new Error(`nodes.relay.token requires at least ${RELAY_MIN_TOKEN_LENGTH} characters when nodes.relay.enabled is true`)
+  }
+  return { peers, relay: { enabled: true, url, token }, ...extra }
+}
+
+/**
+ * The mesh self-description, or undefined while `nodes.meshToken` is not configured: the credential is the
+ * switch of the mesh, so without it none of the other keys is read. A public address needs the credential and
+ * Access verification, a directory service address needs the credential, and the tunnels of the legacy peer
+ * list become seeds.
+ */
+function normalizeMeshConfig(raw: ConfigRecord, peers: NodePeerConfig[]): MeshConfig | undefined {
+  const token = raw.meshToken
+  if (token === undefined || (typeof token === 'string' && !token.trim())) {
+    // Without the credential the mesh stays off, but an address only the mesh uses is still a configuration error.
+    if (raw.publicUrl !== undefined) throw new Error('nodes.meshToken is required when nodes.publicUrl is set')
+    if (raw.trackerUrl !== undefined) throw new Error('nodes.meshToken is required when nodes.trackerUrl is set')
+    return undefined
+  }
+  if (typeof token !== 'string') throw new Error('Invalid nodes.meshToken')
+  const meshToken = token.trim()
+  if (meshToken.length < MESH_MIN_TOKEN_LENGTH) throw new Error(`nodes.meshToken requires at least ${MESH_MIN_TOKEN_LENGTH} characters`)
+  const publicUrl = exactOrigin(raw.publicUrl, 'nodes.publicUrl')
+  const trackerUrl = exactOrigin(raw.trackerUrl, 'nodes.trackerUrl')
+  const seeds = raw.seeds === undefined ? [] : raw.seeds
+  if (!Array.isArray(seeds)) throw new Error('nodes.seeds must be an array of exact HTTPS origins')
+  const origins: string[] = []
+  for (const seed of seeds) {
+    if (!isExactHttpsOrigin(seed)) throw new Error('nodes.seeds requires an exact HTTPS origin for every entry')
+    if (!origins.includes(seed)) origins.push(seed)
+  }
+  for (const peer of peers) if (peer.tunnel && !origins.includes(peer.tunnel)) origins.push(peer.tunnel)
+  const lan = record(raw.lan)
+  const port = lan.port === undefined || (typeof lan.port === 'number' && Number.isInteger(lan.port) && lan.port >= 1 && lan.port <= 65535)
+  if (raw.lan !== undefined && (lan !== raw.lan || (lan.enabled !== undefined && typeof lan.enabled !== 'boolean') || !port)) {
+    throw new Error('Invalid nodes.lan')
+  }
+  return {
+    meshToken,
+    ...(publicUrl !== undefined && { publicUrl }),
+    ...(trackerUrl !== undefined && { trackerUrl }),
+    seeds: origins,
+    lan: { enabled: lan.enabled !== false, port: typeof lan.port === 'number' ? lan.port : MESH_DEFAULT_LAN_PORT },
+  }
+}
+
+/** The exact HTTPS origin in `value`, absent when it is not configured. */
+function exactOrigin(value: unknown, key: string): string | undefined {
+  if (value === undefined) return undefined
+  if (!isExactHttpsOrigin(value)) throw new Error(`${key} requires an exact HTTPS origin`)
+  return value
+}
+
+/**
  * Normalize the optional standard endpoint. Both fields are required for a
  * usable connection; an incomplete or malformed entry reads back as absent so
- * startup keeps the built-in gateway connection.
+ * the default endpoint applies.
  */
-export function normalizeForemanEndpointConfig(value: unknown): ForemanEndpointConfig | undefined {
+export function normalizeWrenyardEndpointConfig(value: unknown): WrenyardEndpointConfig | undefined {
   const raw = record(value)
   const url = stringValue(raw.url, '')
   const token = stringValue(raw.token, '')
@@ -55,59 +207,51 @@ export function normalizeForemanEndpointConfig(value: unknown): ForemanEndpointC
 }
 
 /**
- * Normalize the optional auxiliary, worker, bot and orchestrator models beside
- * the endpoint. A missing model id or an unknown reasoning level reads back as
+ * Normalize the optional static model slots beside the endpoint.
+ * A missing model id or an unknown reasoning level reads back as
  * absent, so an incomplete entry never becomes a callable route.
+ * A `fallback` left in a slot by an older version is ignored.
  */
-export function normalizeForemanModelsConfig(value: unknown): ForemanModelsConfig | undefined {
+export function normalizeWrenyardModelsConfig(value: unknown, warn?: (message: string) => void): WrenyardModelsConfig | undefined {
   const raw = record(value)
-  const auxiliary = normalizeDeterminedModelConfig(raw.auxiliary)
-  const worker = normalizeDeterminedModelConfig(raw.worker)
-  const bots = normalizeDeterminedModelConfig(raw.bots)
-  const orchestrator = normalizeDeterminedModelConfig(raw.orchestrator)
-  if (auxiliary === undefined && worker === undefined && bots === undefined && orchestrator === undefined) {
-    return undefined
+  const models: WrenyardModelsConfig = {}
+  for (const role of MODEL_CONFIG_SLOTS) {
+    const slot = normalizeDeterminedModelConfig(raw[role])
+    if (slot) models[role] = slot
   }
-  return {
-    ...(auxiliary === undefined ? {} : { auxiliary }),
-    ...(worker === undefined ? {} : { worker }),
-    ...(bots === undefined ? {} : { bots }),
-    ...(orchestrator === undefined ? {} : { orchestrator }),
+  // Merged on read: the file keeps its retired keys until the model settings are saved.
+  if (!models.bots) {
+    const legacy = legacyBotSlot(raw, warn)
+    if (legacy) models.bots = legacy.slot
   }
-}
-
-function normalizeDeterminedModelConfig(value: unknown): ForemanAuxiliaryModelConfig | ForemanWorkerModelConfig | ForemanBotsModelConfig | ForemanOrchestratorModelConfig | undefined {
-  const raw = record(value)
-  const model = stringValue(raw.model, '')
-  const reasoningEffort = raw.reasoningEffort
-  if (!model || !isReasoningEffort(reasoningEffort)) return undefined
-  return { model, reasoningEffort }
+  return Object.keys(models).length ? models : undefined
 }
 
 /**
- * Normalize the persisted top-level gateway settings. Absent settings default to
- * `random` mode; a valid fixed port and token are preserved. An explicitly
- * saved `fixed` mode stays fixed even if its port is unusable; startup rejects
- * that configuration rather than silently choosing a random port.
+ * The Bot slot merged from the retired per-surface keys: `channelBot` first because that Bot also served
+ * as the project Bot. Only the first usable key applies. Two keys with different models are reported once,
+ * without naming the models.
  */
-export function normalizeForemanGatewayConfig(value: unknown): ForemanGatewayConfig {
-  const raw = record(value)
-  const port = normalizeGatewayPort(raw.port)
-  const token = stringValue(raw.token, '')
-  const portMode: GatewayPortMode = raw.portMode === 'fixed' ? 'fixed' : 'random'
-  return {
-    portMode,
-    ...(port !== undefined ? { port } : {}),
-    ...(token ? { token } : {}),
+export function legacyBotSlot(raw: ConfigRecord, warn?: (message: string) => void): { role: LegacyBotSlot; slot: ModelSlotConfig } | undefined {
+  const channel = normalizeDeterminedModelConfig(raw.channelBot)
+  const ticket = normalizeDeterminedModelConfig(raw.ticketBot)
+  if (channel?.model && ticket?.model && channel.model !== ticket.model) {
+    warn?.('models.channelBot and models.ticketBot select different models; models.channelBot applies to every Bot until the model settings are saved')
   }
+  if (channel) return { role: 'channelBot', slot: channel }
+  if (ticket) return { role: 'ticketBot', slot: ticket }
+  return undefined
 }
 
-function normalizeGatewayPort(value: unknown): number | undefined {
-  if (typeof value !== 'number' || !Number.isInteger(value) || value < 1 || value > 65535) return undefined
-  return value
+function normalizeDeterminedModelConfig(value: unknown): ModelChoice | undefined {
+  const raw = record(value)
+  const model = stringValue(raw.model, '')
+  const reasoningEffort = raw.reasoningEffort === undefined ? DEFAULT_REASONING_EFFORT : raw.reasoningEffort
+  if (!model || !isReasoningEffort(reasoningEffort)) return undefined
+  return { model, reasoningEffort, ...(typeof raw.vision === 'boolean' ? { vision: raw.vision } : {}) }
 }
 
-function normalizeServiceIpcConfig(raw: ConfigRecord): ForemanServiceConfig['service']['ipc'] | undefined {
+function normalizeServiceIpcConfig(raw: ConfigRecord): WrenyardServiceConfig['service']['ipc'] | undefined {
   const path = stringValue(raw.path, '')
   return path ? { path } : undefined
 }

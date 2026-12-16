@@ -20,6 +20,7 @@ export interface GatewayEffectiveConnection {
  * or token change has not yet taken effect.
  */
 export interface GatewaySettings {
+  defaultWorkerModel?: string;
   savedPortMode: GatewayPortMode;
   savedPort?: number;
   tokenSaved: boolean;

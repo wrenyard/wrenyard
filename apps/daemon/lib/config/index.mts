@@ -1,64 +1,61 @@
 export type {
   ConfigRecord,
-  ForemanAuxiliaryModelConfig,
-  ForemanBotsModelConfig,
-  ForemanEndpointConfig,
-  ForemanGatewayConfig,
-  ForemanModelsConfig,
-  ForemanOrchestratorModelConfig,
-  ForemanServiceConfig,
-  ForemanWorkerModelConfig,
-  GatewayPortMode,
+  ModelChoice,
+  ModelSlotConfig,
+  WrenyardEndpointConfig,
+  WrenyardModelsConfig,
+  WrenyardServiceConfig,
 } from './types.mts'
 
 export {
-  normalizeForemanServiceConfig,
-  normalizeForemanEndpointConfig,
-  normalizeForemanModelsConfig,
-  normalizeForemanGatewayConfig,
-  type NormalizeForemanConfigOptions,
+  normalizeWrenyardServiceConfig,
+  normalizeWrenyardEndpointConfig,
+  normalizeWrenyardModelsConfig,
+  type NormalizeWrenyardConfigOptions,
 } from './normalize.mts'
 
+export { resolveEnvName } from './env-name.mts'
+
 export {
-  createDefaultForemanConfigData,
-  mergeForemanConfigData,
-  type AuxiliaryModelConfigData,
-  type BotsModelConfigData,
+  createDefaultWrenyardConfigData,
+  mergeWrenyardConfigData,
   type EndpointConfigData,
-  type ForemanConfigData,
-  type GatewayConfigData,
+  type WrenyardConfigData,
   type ModelsConfigData,
-  type OrchestratorModelConfigData,
   type ServiceConfigData,
-  type WorkerModelConfigData,
   type WorkspaceConfigData,
-  type TasksConfigData,
 } from './data.mts'
 
 export {
-  WRENYARD_CONFIG_FILE_NAME as FOREMAN_CONFIG_FILE_NAME,
-  resolveWrenyardConfigRoot as resolveForemanConfigDir,
-  resolveDefaultWrenyardConfigPath as resolveDefaultForemanConfigPath,
-  resolveWrenyardConfigPath as resolveForemanConfigPath,
+  WRENYARD_CONFIG_FILE_NAME,
+  resolveWrenyardConfigRoot,
+  resolveDefaultWrenyardConfigPath,
+  resolveWrenyardConfigPath,
 } from '@wrenyard/paths'
 
 export {
-  ForemanConfigManager,
-  JsonForemanConfigStore,
-  type ForemanConfigStore,
+  WrenyardConfigManager,
+  JsonWrenyardConfigStore,
+  type WrenyardConfigStore,
 } from './manager.mts'
 
 export {
-  loadForemanServiceConfig,
-  loadForemanConfigData,
-  loadForemanUserConfigData,
-  loadForemanGatewayConfig,
-  type LoadForemanServiceConfigOptions,
+  loadWrenyardServiceConfig,
+  loadWrenyardConfigData,
+  loadWrenyardUserConfigData,
+  type LoadWrenyardServiceConfigOptions,
 } from './reader.mts'
 
 export {
-  updateForemanConfigData,
-  updateForemanGatewayConfig,
-  type ForemanConfigDataUpdater,
-  type ForemanGatewayConfigUpdater,
+  updateWrenyardConfigData,
+  type WrenyardConfigDataUpdater,
 } from './writer.mts'
+
+export {
+  effectiveEndpoint,
+  MODEL_ROLE_SLOTS,
+  resolveRoleLaunchModel,
+  resolveRoleModel,
+  type ModelRoleSlot,
+  type RoleLaunchOverrides,
+} from './endpoint.mts'

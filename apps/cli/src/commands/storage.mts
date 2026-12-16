@@ -1,9 +1,10 @@
 import { parseArgs } from 'node:util'
-import { connectIpcForemanClient } from '@wrenyard/daemon/control/ipc-client'
+import { connectIpcWrenyardClient } from '@wrenyard/daemon/control/ipc-client'
 import { resolveWrenyardIpcPath } from '@wrenyard/control'
+import { STORAGE_CLEANUP_CATEGORIES as RECOGNIZED_CATEGORIES } from '@wrenyard/protocol/storage'
 import type { CleanupPreviewResult, CleanupRunResult, StorageCleanupCategoryId } from '@wrenyard/daemon/protocol/registry'
 import {
-  type IpcForemanClient,
+  type IpcWrenyardClient,
   errorMessage,
   isHelpRequest,
   loadServiceConfigForCli,
@@ -11,13 +12,10 @@ import {
 
 const STORAGE_USAGE = 'Usage: wrenyard storage [preview] [--category <id>]... [--retention-days <n>] [--json] / wrenyard storage run --apply [--category <id>]... [--retention-days <n>] [--json]'
 
-/** Recognized managed-cleanup categories, kept in sync with the daemon schema. */
-const RECOGNIZED_CATEGORIES: readonly StorageCleanupCategoryId[] = ['artifacts', 'logs', 'clients', 'worktrees', 'debug', 'database']
-
 /**
  * Split repeated and/or comma-separated `--category` values and reject any
  * value that is not a recognized managed-cleanup category. Returns `undefined`
- * when no filter was requested, which means "every category".
+ * when no filter was requested; the daemon then uses routine cleanup categories.
  */
 function parseCategories(inputs: readonly string[] | undefined): StorageCleanupCategoryId[] | undefined {
   if (inputs === undefined || inputs.length === 0) return undefined
@@ -40,7 +38,7 @@ function parseCategories(inputs: readonly string[] | undefined): StorageCleanupC
  */
 export async function handleStorage(args: string[]): Promise<number> {
   if (isHelpRequest(args)) {
-    console.log(STORAGE_USAGE)
+    console.log(`${STORAGE_USAGE}\nCategories: ${RECOGNIZED_CATEGORIES.join(', ')}\nLegacy cleanup previews allowlisted state and config fields. Apply deletes the listed legacy state and backs up config before removing those fields.`)
     return 0
   }
 
@@ -94,9 +92,9 @@ export async function handleStorage(args: string[]): Promise<number> {
   const { config } = loadServiceConfigForCli(values.config)
   const ipcPath = resolveWrenyardIpcPath(process.env, { config })
 
-  let client: IpcForemanClient | undefined
+  let client: IpcWrenyardClient | undefined
   try {
-    client = await connectIpcForemanClient({ path: ipcPath, timeoutMs: 1_000 })
+    client = await connectIpcWrenyardClient({ path: ipcPath, timeoutMs: 1_000 })
     if (subcommand === 'preview') {
       const result = await client.storage.cleanup.preview(params)
       if (values.json) console.log(JSON.stringify(result, null, 2))

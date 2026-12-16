@@ -12,9 +12,8 @@
  * whose meaning is unclear (overload, another server error, a connection
  * failure or a rate limit without a stated reset) with a jittered 2/4/8/16 s
  * backoff, up to four times, and never replays output that already started. An
- * automatic turn may also move to the next automatic candidate after two
- * consecutive failures on the same model or immediately on a capacity failure.
- * An auxiliary call uses the route the selector ranked first.
+ * automatic turn can switch routes on a pre-output outage. Auxiliary calls can
+ * try one distinct fallback route before any output starts.
  */
 import type { GatewayModel } from '@wrenyard/ai-protocol';
 import { PROVIDER_DEFAULT_REASONING, type ReasoningEffort } from '@wrenyard/models';
@@ -85,8 +84,10 @@ export interface ReasonSelection {
   reasoningEffort: ReasoningEffort;
   /** Explicit Fast preference: true on, false off, absent no preference. */
   fast?: boolean;
-  /** True when automatic routing selected this model; recorded, not used for failover. */
+  /** True when the turn may switch to another automatically selected route. */
   automatic?: boolean;
+  /** Session Auto selection uses the session retry policy. */
+  autoSelected?: boolean;
 }
 
 /** Structured failure fact recorded on a failed span and handed to reply. */
@@ -205,7 +206,14 @@ export interface ModelCallOutput {
 }
 
 /** One ranked auxiliary route and the level it is called at. */
-export interface AuxiliaryRoute { model: string; reasoningEffort: ReasoningEffort; }
+type ModelRoute = { model: string; reasoningEffort: ReasoningEffort };
+export interface AuxiliaryRoute extends ModelRoute { fallback?: ModelRoute; }
+
+export function auxiliaryRouteCandidates({ model, reasoningEffort, fallback }: AuxiliaryRoute): [ModelRoute] | [ModelRoute, ModelRoute] {
+  const primary = { model, reasoningEffort };
+  return fallback && (model !== fallback.model || reasoningEffort !== fallback.reasoningEffort)
+    ? [primary, fallback] : [primary];
+}
 
 /**
  * Session model admission: the endpoint's model list decides which model a
@@ -216,7 +224,7 @@ export function admitSessionModel(
   provider: string,
   model: string,
 ): GatewayModel {
-  const publicId = `${provider}/${model}`;
+  const publicId = routeKeyOf(provider, model, models);
   const definition = models.find((entry) => entry.publicId === publicId);
   if (definition === undefined) {
     throw new Error(
@@ -232,7 +240,7 @@ export function admitSessionModel(
  * public id is never accepted as a model, because a registered id never
  * contains `/` and a provider name is not part of the model identity.
  */
-function routeKeyOf(provider: string, model: string): string {
+function routeKeyOf(provider: string, model: string, models: readonly GatewayModel[]): string {
   const providerID = provider.trim();
   const modelID = model.trim();
   if (providerID === '') throw new Error('A model selection requires a resolved provider');
@@ -240,7 +248,12 @@ function routeKeyOf(provider: string, model: string): string {
   if (modelID.includes('/')) {
     throw new Error(`Model selection must use the registered model id, not a provider-qualified id: ${modelID}`);
   }
-  return `${providerID}/${modelID}`;
+  const qualified = `${providerID}/${modelID}`;
+  if (providerID === 'wrenyard' && !models.some(row => row.publicId === qualified)) {
+    const bare = models.find(row => row.publicId === modelID);
+    if (bare) return bare.publicId;
+  }
+  return qualified;
 }
 
 export interface CallRunnerOptions<
@@ -251,12 +264,7 @@ export interface CallRunnerOptions<
   models: () => Promise<readonly GatewayModel[]>;
   /** The one unified transport every role calls. */
   transport: ModelTransport;
-  /**
-   * The one model an auxiliary invocation uses. The request's `tool_choice` is
-   * forwarded so a forced choice never selects a provider that cannot honour
-   * it. An endpoint-configured daemon names that model directly; otherwise the
-   * gateway's route ranking picks its first route.
-   */
+  /** The auxiliary route and optional default to use when its first attempt fails. */
   resolveAuxiliaryModel: (
     role: TAuxRole,
     input?: { toolChoice?: ToolChoice },
@@ -460,7 +468,6 @@ export function createCallRunner<
       let requestedReasoningEffort: string | undefined;
       let auxiliaryRole: TAuxRole | undefined;
       let auxiliaryRoute: AuxiliaryRoute | undefined;
-      let selectedRank: number | undefined;
       let partialUsage: Usage | undefined;
       let emitted = false;
 
@@ -584,115 +591,57 @@ export function createCallRunner<
       // attempts so the ledger records exactly what was tried.
       const routeAttempts: ModelAttempt[] = [];
       /** Merge one route's own attempt records in order. */
-      const collectAttempts = (metrics: ModelMetrics | undefined): number => {
-        let added = 0;
-        for (const attempt of metrics?.attempts ?? []) {
-          routeAttempts.push(attempt);
-          added += 1;
-        }
-        return added;
+      const collectAttempts = (metrics: ModelMetrics | undefined): void => {
+        for (const attempt of metrics?.attempts ?? []) routeAttempts.push(attempt);
       };
-      /**
-       * The failure detail of one auxiliary exhaustion: every attempt tried so
-       * far, the upstream retry instant, and the kind of the last real failure.
-       * A user cancellation is neutral — it is `aborted` and carries no retry
-       * time.
-       */
-      const auxiliaryFailure = (
-        message: string,
-        retryAt: string | undefined,
-        kind: ModelErrorKind,
-      ): { status: 'failed' | 'aborted'; error: CallErrorFact; metrics?: ModelMetrics } => {
-        const cancelled = abortKind === 'signal';
-        return {
-          status: cancelled ? 'aborted' : 'failed',
-          error: {
-            kind: cancelled ? 'aborted' : kind,
-            ...(cancelled || retryAt === undefined ? {} : { retryAt }),
-            message,
-          },
-          ...(routeAttempts.length === 0 ? {} : { metrics: { attempts: routeAttempts } }),
-        };
+      const canSwitchRoute = (error: unknown): boolean => {
+        const { kind } = errorFactOf(error);
+        return !controller.signal.aborted && !outputStarted && !(isModelError(error) && error.outputStarted)
+          && kind !== 'invalid_request' && kind !== 'aborted';
       };
 
-      /**
-       * One auxiliary invocation on the one model the selector resolved.
-       * Supported reasoning effort is decided before selection; this path keeps
-       * context-budget safety, classified failures, and per-attempt ledger
-       * accounting.
-       */
       const runAuxiliary = async (): Promise<ModelResult> => {
-        const route = auxiliaryRoute!;
-        const firstResponseTimeoutSec = auxFirstResponseTimeoutSec;
-        const budget = checkContextBudget(route.model, messages, models, maxTokens);
-        estimatedInputTokens = budget.estimatedInputTokens;
-        model = route.model;
-        selectedRank = 1;
-        if (!budget.ok) {
-          const message = `context_overflow: ${budget.reason}`;
-          return await fail(message, auxiliaryFailure(message, undefined, 'context_overflow'));
+        const candidates = auxiliaryRouteCandidates(auxiliaryRoute!);
+        for (const [index, candidate] of candidates.entries()) {
+          model = candidate.model;
+          const budget = checkContextBudget(model, messages, models, maxTokens);
+          estimatedInputTokens = budget.estimatedInputTokens;
+          actualReasoningEffort = hasSelectableReasoningEfforts(budget.metadata) ? candidate.reasoningEffort : PROVIDER_DEFAULT_REASONING;
+          if (index === 0) {
+            await options.append({
+              type: 'span.started', id: input.spanId, parent: input.parent, kind: spanKind,
+              ...(input.turn === undefined ? {} : { turn: input.turn }),
+              ...(input.step === undefined ? {} : { step: input.step }),
+              request: {
+                role: auxiliaryRole, model, effort: { sent: actualReasoningEffort },
+                inputEstimate: estimatedInputTokens, layers: input.layers, route: { candidates, rank: 1 },
+              },
+            });
+          }
+          if (controller.signal.aborted) throw abortError();
+          try {
+            const completed = await callModelAttempt({
+              transport: options.transport, model, reasoningEffort: candidate.reasoningEffort,
+              messages, budget, firstResponseTimeoutSec: auxFirstResponseTimeoutSec,
+              signal: controller.signal, onEvent, cacheKey: options.cacheKey, maxOutputTokens: maxTokens,
+              ...(input.tools === undefined ? {} : { tools: input.tools }),
+              ...(input.toolChoice === undefined ? {} : { toolChoice: input.toolChoice }),
+            });
+            collectAttempts(completed.result.metrics);
+            return completed.result;
+          } catch (error) {
+            collectAttempts(metricsOf(error));
+            if (index + 1 === candidates.length || !canSwitchRoute(error)) throw error;
+            partialUsage = undefined;
+          }
         }
-        const selectableEffort = hasSelectableReasoningEfforts(budget.metadata);
-        actualReasoningEffort = selectableEffort ? route.reasoningEffort : PROVIDER_DEFAULT_REASONING;
-        await options.append({
-          type: 'span.started',
-          id: input.spanId,
-          parent: input.parent,
-          kind: spanKind,
-          ...(input.turn === undefined ? {} : { turn: input.turn }),
-          ...(input.step === undefined ? {} : { step: input.step }),
-          request: {
-            ...(auxiliaryRole === undefined ? {} : { role: auxiliaryRole }),
-            model,
-            effort: {
-              ...(requestedReasoningEffort === undefined ? {} : { requested: requestedReasoningEffort }),
-              ...(actualReasoningEffort === undefined ? {} : { sent: actualReasoningEffort }),
-            },
-            inputEstimate: estimatedInputTokens,
-            layers: input.layers,
-            route: { candidates: [route], rank: selectedRank },
-          },
-        });
-
-        if (controller.signal.aborted) {
-          const message = abortMessage(abortKind);
-          return await fail(message, { status: 'aborted' });
-        }
-
-        const requestMaxOutputTokens = budget.requestMaxOutputTokens ?? maxTokens;
-        try {
-          const completed = await callModelAttempt({
-            transport: options.transport,
-            model: route.model,
-            reasoningEffort: route.reasoningEffort,
-            messages,
-            budget,
-            firstResponseTimeoutSec,
-            signal: controller.signal,
-            onEvent,
-            cacheKey: options.cacheKey,
-            maxOutputTokens: requestMaxOutputTokens,
-            ...(input.tools === undefined ? {} : { tools: input.tools }),
-            ...(input.toolChoice === undefined ? {} : { toolChoice: input.toolChoice }),
-          });
-          collectAttempts(completed.result.metrics);
-          return completed.result;
-        } catch (error) {
-          if (error instanceof ModelCallError) throw error;
-          const fact = errorFactOf(error);
-          const cancelled = abortKind === 'signal';
-          collectAttempts(metricsOf(error));
-          if (cancelled || outputStarted) throw error;
-          if (fact.kind === 'invalid_request' || fact.kind === 'context_overflow' || fact.kind === 'protocol' || fact.kind === 'aborted') throw error;
-          const message = withOverflowPrefix(error);
-          return await fail(message, auxiliaryFailure(message, fact.retryAt, fact.kind));
-        }
+        throw new Error('Missing auxiliary route');
       };
 
       /** One main reasoning turn on the route chosen for this step. */
       const runReasoning = async (): Promise<ModelResult> => {
         const first = input.reason!;
-        const automatic = first.automatic === true;
+        const automatic = first.automatic === true || first.autoSelected === true;
         // The automatic ladder is read only when a switch really happens, so an
         // ordinary step never pays for a routing query.
         const candidates: ReasonSelection[] = [first];
@@ -710,22 +659,19 @@ export function createCallRunner<
             return;
           }
           for (const candidate of ladder) {
-            const key = routeKeyOf(candidate.provider, candidate.model);
-            if (candidates.some((known) => routeKeyOf(known.provider, known.model) === key)) continue;
+            const key = routeKeyOf(candidate.provider, candidate.model, models);
+            if (candidates.some(known => routeKeyOf(known.provider, known.model, models) === key && known.reasoningEffort === candidate.reasoningEffort)) continue;
             candidates.push(candidate);
           }
         };
 
         let started = false;
-        const excludedModels = new Set<string>();
-        const consecutiveFailures = new Map<string, number>();
         let retriesUsed = 0;
-        const retriesEnabled = reasoningRetriesEnabled(automatic, options.retryPolicy);
+        const retriesEnabled = reasoningRetriesEnabled(first.automatic === true, options.retryPolicy);
         let lastError: unknown;
         for (let index = 0; index < candidates.length; index += 1) {
           const candidate = candidates[index]!;
-          const candidateModel = routeKeyOf(candidate.provider, candidate.model);
-          if (excludedModels.has(candidateModel)) continue;
+          const candidateModel = routeKeyOf(candidate.provider, candidate.model, models);
           const budget = checkContextBudget(candidateModel, messages, models, maxTokens);
           // A route with no selectable level accepts any requested effort and is
           // sent at its own default. A route that declares real levels keeps the
@@ -735,10 +681,6 @@ export function createCallRunner<
             if (candidate === first) {
               return await fail(`Model ${candidateModel} does not support reasoning effort "${candidate.reasoningEffort ?? ''}"`);
             }
-            continue;
-          }
-          if (!budget.ok) {
-            if (candidate === first) return await fail(`context_overflow: ${budget.reason}`);
             continue;
           }
           model = candidateModel;
@@ -768,6 +710,7 @@ export function createCallRunner<
               },
             });
           }
+          let failures = 0;
           for (;;) {
             try {
               const completed = await callModelAttempt({
@@ -792,23 +735,18 @@ export function createCallRunner<
             } catch (error) {
               lastError = error;
               collectAttempts(metricsOf(error));
-              const capacityFailure = isModelError(error) && (error.kind === 'quota_exhausted'
-                || (error.kind === 'rate_limited' && (error.retryAt !== undefined || error.retryAfterMs !== undefined)));
-              if (!retriesEnabled || controller.signal.aborted || outputStarted
-                || (isModelError(error) && error.outputStarted)
-                || retriesUsed >= REASONING_MAX_RETRIES
-                || (!isReasoningCallerRetryable(error, outputStarted) && !(automatic && capacityFailure))) {
-                throw error;
-              }
-              const failures = (consecutiveFailures.get(candidateModel) ?? 0) + 1;
-              consecutiveFailures.set(candidateModel, failures);
-              const switchRoute = automatic && (capacityFailure || failures >= 2);
-              if (switchRoute) {
-                excludedModels.add(candidateModel);
+              if (!retriesEnabled || retriesUsed >= REASONING_MAX_RETRIES || !canSwitchRoute(error)) throw error;
+              if (automatic) {
                 await addLadder();
+                if (index + 1 < candidates.length) {
+                  retriesUsed += 1;
+                  partialUsage = undefined;
+                  break;
+                }
               }
+              failures += 1;
+              if ((automatic && failures >= 2) || !isReasoningCallerRetryable(error, outputStarted)) throw error;
               retriesUsed += 1;
-              if (capacityFailure) break;
               const delayMs = reasoningRetryDelayMs(retriesUsed);
               // The waiting line carries the real time the next attempt starts.
               reportWait({ reason: 'recovery', retryAt: new Date(Date.now() + delayMs).toISOString() });
@@ -817,7 +755,6 @@ export function createCallRunner<
               } finally {
                 reportWait(null);
               }
-              if (switchRoute) break;
             }
           }
         }
@@ -829,7 +766,7 @@ export function createCallRunner<
         if (isPrimary) {
           const selection = input.reason;
           if (!selection) return await fail(`The ${primaryRole} role requires a model selection`);
-          model = routeKeyOf(selection.provider, selection.model);
+          model = routeKeyOf(selection.provider, selection.model, models);
           requestedReasoningEffort = selection.reasoningEffort;
         } else {
           auxiliaryRole = input.role as TAuxRole;

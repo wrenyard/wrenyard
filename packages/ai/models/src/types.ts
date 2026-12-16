@@ -18,6 +18,18 @@ export function isReasoningEffort(value: unknown): value is ReasoningEffort {
 
 export const INTELLIGENCE_TIERS = ['low', 'mid', 'high', 'premium'] as const;
 
+export const INTELLIGENCE_ORDER = Object.fromEntries(
+  INTELLIGENCE_TIERS.map((tier, rank) => [tier, rank]),
+) as Readonly<Record<IntelligenceTier, number>>;
+
+export function normalizeIntelligenceTier(value: string | undefined): IntelligenceTier | undefined {
+  return INTELLIGENCE_TIERS.find((tier) => tier === value);
+}
+
+export function normalizeReasoningEffort(value: string | undefined): ReasoningEffort | undefined {
+  return isReasoningEffort(value) ? value : undefined;
+}
+
 /** The provider-default sentinel level: upstream-native behaviour with no explicit effort. */
 export const PROVIDER_DEFAULT_REASONING: ReasoningEffort = 'default';
 

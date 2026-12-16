@@ -1,6 +1,6 @@
 /**
  * Reusable NDJSON/JSON-RPC transport primitives shared by every Wrenyard IPC
- * client surface: the daemon's typed control client, the CLI and Desktop.
+ * client surface: the daemon's typed control client and the CLI.
  *
  * This module owns framing, the socket transport and error codes only. The
  * typed daemon method client lives with the daemon because its method registry

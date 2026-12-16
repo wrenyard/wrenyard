@@ -12,14 +12,27 @@ import type {
   AgentGroupSendResult,
   AgentListParams,
   AgentListResult,
+  AgentPermissionsListResult,
+  AgentPermissionUpdateParams,
+  AgentPermissionUpdateResult,
   AgentMemoryListParams,
   AgentMemoryListResult,
   AgentWakeParams,
   AgentWakeResult,
+  ConnectorDeleteParams,
+  ConnectorDeleteResult,
+  ConnectorListParams,
+  ConnectorListResult,
+  ConnectorSaveParams,
+  ConnectorSaveResult,
+  ConnectorSetEnabledParams,
+  ConnectorSetEnabledResult,
 } from './types.ts'
 
 export interface AgentMethods {
   'agent.list': RpcMethod<AgentListParams, AgentListResult>
+  'agent.permissions.list': RpcMethod<AgentListParams, AgentPermissionsListResult>
+  'agent.permissions.update': RpcMethod<AgentPermissionUpdateParams, AgentPermissionUpdateResult>
   'agent.get': RpcMethod<AgentGetParams, AgentGetResult>
   'agent.create': RpcMethod<AgentCreateParams, AgentCreateResult>
   'agent.memory.list': RpcMethod<AgentMemoryListParams, AgentMemoryListResult>
@@ -27,4 +40,9 @@ export interface AgentMethods {
   'agent.wake': RpcMethod<AgentWakeParams, AgentWakeResult>
   'agent.group.events': RpcMethod<AgentGroupEventsParams, AgentGroupEventsResult>
   'agent.group.send': RpcMethod<AgentGroupSendParams, AgentGroupSendResult>
+  // The connector settings of this device: plain IPC methods for the settings page, never Bot tools.
+  'connector.list': RpcMethod<ConnectorListParams, ConnectorListResult>
+  'connector.save': RpcMethod<ConnectorSaveParams, ConnectorSaveResult>
+  'connector.setEnabled': RpcMethod<ConnectorSetEnabledParams, ConnectorSetEnabledResult>
+  'connector.delete': RpcMethod<ConnectorDeleteParams, ConnectorDeleteResult>
 }
