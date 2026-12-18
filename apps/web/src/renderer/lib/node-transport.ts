@@ -57,7 +57,10 @@ interface Hit { candidate: Candidate; ok: true; name: string; nodeId?: string; v
 type Probe = { candidate: Candidate; ok: false; identityMismatch?: boolean } | Hit;
 /** What this browser remembers of a device between page loads, by `nodeId`: its name, how it was last reached and when it was last seen. */
 interface CachedNode { name: string; route?: Route; base?: string; version?: string; publicUrl?: string; seenAt: number }
-interface TicketRef { type: string; project?: string | null; env?: string | null; status?: string; owner?: string; read?: number }
+interface TicketRef {
+  type: string; project?: string | null; env?: string | null; status?: string; owner?: string; read?: number;
+  planners?: { sessionId: string; env: string; active: boolean }[];
+}
 
 type TicketRow = WorkspaceResult<'ticket.list'>[number];
 type TicketDetail = WorkspaceResult<'ticket.get'>;
@@ -101,8 +104,8 @@ const PLANNING_TYPES = new Set(['epic', 'story']);
 /** Reads and writes of one node's live state: an execution ticket's owner, or the node that listed a channel. */
 const OWNER_METHODS = new Set([
   'ticket.runtime.get', 'ticket.ci.log', 'ticket.file.read', 'ticket.changes', 'ticket.diff', 'ticket.session.start', 'ticket.session.send', 'ticket.session.list', 'ticket.session.events',
-  'ticket.session.interrupt', 'ticket.chat.list', 'ticket.chat.send', 'ticket.instruct', 'ticket.botReply', 'ticket.deliver', 'ticket.reopen', 'ticket.transition',
-  'ticket.update', 'ticket.comment', 'ticket.lock', 'ticket.proposal.resolve',
+  'ticket.session.interrupt', 'ticket.chat.list', 'ticket.chat.send', 'ticket.instruct', 'ticket.botReply', 'ticket.deliver', 'ticket.retryDelivery', 'ticket.reopen', 'ticket.transition',
+  'ticket.update', 'ticket.comment', 'ticket.proposal.resolve',
 ]);
 const CHANNEL_METHOD = /^channel\.(get$|update$|message\.|thread\.|card\.|read\.|attachment\.)/;
 const evidencePath = /^\/api\/evidence\/([A-Z][A-Z0-9]+-\d+)\//;
@@ -564,6 +567,12 @@ export function createNodeTransport() {
     signal?.throwIfAborted();
     const headers = new Headers({ 'Content-Type': 'application/json' });
     if (target.token) headers.set('Authorization', `Bearer ${target.token}`);
+    if (method.startsWith('config.models.endpoint.') || method === 'agent.alerts.set' || method === 'agent.alerts.testBark') {
+      const node = new URL(target.base);
+      if (node.protocol !== 'https:' && !(node.protocol === 'http:' && isLoopback(node.hostname))) {
+        throw new Error('配置模型端点或推送密钥需要通过 HTTPS 或本机回环地址连接节点。');
+      }
+    }
     const payload = JSON.stringify({ method, params });
     const read = ++order;
     let response: Response | undefined;
@@ -612,7 +621,7 @@ export function createNodeTransport() {
     ]).then(([status, vcs]) => {
       // The protocol supplies a remote-tracking ref such as origin/main. Its remote alias is local to the device.
       const trackingBranch = vcs?.upstream?.replace(/^refs\/remotes\//, '').split('/').slice(1).join('/') || undefined;
-      return status || trackingBranch ? { path: status?.workspaceRoot, trackingBranch } : undefined;
+      return status || trackingBranch ? { path: status?.workspaceConfigured === false ? '' : status?.workspaceRoot, trackingBranch } : undefined;
     }).finally(() => { check.pending = false; });
     const check = { target: source.target, result, pending: true };
     identityChecks.set(source.key, check);
@@ -758,12 +767,19 @@ export function createNodeTransport() {
   const owns = (node: NodeState, ticket: TicketRef) => executionTicket(ticket) && keyOf(node.name) === keyOf(ticket.env!);
 
   /** Remember a ticket's type, status and owning device; a row from the owning node also indexes its runtime todo id. */
-  function rememberTicket(ticket: TicketRef & { key: string; meta?: { todo_id?: string | null } | null }, owner: string | undefined, read: number) {
+  function rememberTicket(ticket: TicketRef & Pick<TicketView, 'sessions'> & { key: string; meta?: { todo_id?: string | null } | null }, owner: string | undefined, read: number) {
     const before = tickets.get(ticket.key);
-    if ((before?.read ?? 0) > read) return;
+    // A shared Story or Epic can have planner transcripts on different devices. Summary rows omit sessions.
+    const planners = PLANNING_TYPES.has(ticket.type) ? ticket.sessions?.flatMap(ref => ref.kind === 'planner' && ref.planner?.env
+      ? [{ sessionId: ref.sessionId, env: ref.planner.env, active: ref.status === 'running' || ref.status === 'queued' }] : []) : undefined;
+    if (before?.read !== undefined && before.read > read) {
+      before.planners ??= planners;
+      return;
+    }
     owner ??= before?.env === ticket.env ? before?.owner : undefined;
     const project = ticket.project === undefined ? before?.project : ticket.project;
-    tickets.set(ticket.key, { type: ticket.type, project, env: ticket.env, status: ticket.status ?? before?.status, owner, read });
+    tickets.set(ticket.key, { type: ticket.type, project, env: ticket.env, status: ticket.status ?? before?.status, owner, read,
+      planners: planners ?? before?.planners });
     if (owner && typeof ticket.meta?.todo_id === 'string' && ticket.meta.todo_id) todoNodes.set(ticket.meta.todo_id, owner);
   }
   /** The key → env index comes from the latest list and detail reads; a missing key is read through the primary node first. */
@@ -788,6 +804,10 @@ export function createNodeTransport() {
     if (!executionTicket(info)) return undefined;
     const node = (info.owner && nodeByKey(info.owner)) || (!isNodeId(info.owner) ? ownerByName(nodes, info.env!) : undefined);
     return node?.online ? node : undefined;
+  }
+  // Board sync stores the display name without the hostname's .local suffix.
+  function plannerNode(env: string) {
+    return ownerByName(nodes, env) ?? ownerByName(nodes, `${env}.local`);
   }
   function ownerTarget(info: TicketRef): Target | undefined {
     const node = ownerNode(info);
@@ -898,7 +918,9 @@ export function createNodeTransport() {
   async function readOwnedTicket<T extends TicketRef>(method: string, params: ReturnType<typeof ticketReadParams>, signal?: AbortSignal, followOwner = true) {
     const scope = generation;
     const known = tickets.get(params.key);
-    const hint = known && ownerNode(known);
+    const planner = method === 'ticket.get' ? known?.planners?.find(ref => ref.active) : undefined;
+    const host = planner && plannerNode(planner.env);
+    const hint = host?.online ? host : known && ownerNode(known);
     let source = sourceFor(hint);
     let view: T | undefined;
     let error: unknown;
@@ -1072,10 +1094,10 @@ export function createNodeTransport() {
       const ticket = ticketSummary(receipt.ticket);
       const search = filter.search?.toLowerCase();
       if (matchesTicket(ticket, filter) && (!search || [key, ticket.title, receipt.ticket.description].some(field => field.toLowerCase().includes(search)))) {
-        // Write receipts carry sessions, but only the owner's snapshot knows about live CI and Bot turns.
-        const activeKind = row?.status === ticket.status && (row.activeKind === 'bot' || row.activeKind === 'ci' && !row.automation)
-          ? row.activeKind : undefined;
-        merged.set(key, { row: ticketQueueRow({ ...ticket, activeKind }), source: receipt.source, owner: tickets.get(key)?.owner, read: receipt.at });
+        // Write receipts carry sessions, but only the owner's snapshot knows the current system stage.
+        const activity = row?.status === ticket.status && row.activeKind !== 'agent'
+          ? { activeKind: row.activeKind, activeStage: row.activeStage } : undefined;
+        merged.set(key, { row: ticketQueueRow({ ...ticket, ...activity }), source: receipt.source, owner: tickets.get(key)?.owner, read: receipt.at });
       } else merged.delete(key);
     }
     const terms = filter.quickSearch?.trim().toLowerCase().split(/\s+/);
@@ -1084,7 +1106,7 @@ export function createNodeTransport() {
       rememberTicket(row, owner, read);
       const node = executionTicket(row) && ownerByName(nodes, row.env!);
       if (node && (!node.online || snapshots.sources.get(nodeKey(node))?.failed)) {
-        row = { ...row, activeSessions: 0, activeKind: undefined, automation: undefined, reviewNeeded: undefined, decision: undefined, inboxVisible: false };
+        row = { ...row, activeSessions: 0, activeKind: undefined, activeStage: undefined, automation: undefined, reviewNeeded: undefined, decision: undefined, inboxVisible: false };
       }
       const patch = pendingPatch(row.key);
       if (patch) row = { ...row, title: patch.title ?? row.title, priority: patch.priority ?? row.priority,
@@ -1157,7 +1179,7 @@ export function createNodeTransport() {
     const items = new Map<string, ActivityItem>();
     for (const { node, result } of answers) {
       for (const item of result.items) {
-        if (!items.has(item.id) || owns(node, tickets.get(item.ticketKey) ?? { type: item.ticketType })) items.set(item.id, item);
+        if (item.kind === 'bot.alert' || !items.has(item.id) || owns(node, tickets.get(item.ticketKey) ?? { type: item.ticketType })) items.set(item.id, item);
       }
     }
     const limit = Math.min(typeof params.limit === 'number' ? params.limit : 50, 200);
@@ -1372,7 +1394,14 @@ export function createNodeTransport() {
       if (nodeKey && !targets.has(nodeKey)) throw new NodeOfflineError(offlineName(nodeKey));
       target = nodeKey ? targets.get(nodeKey) : undefined;
     } else if (typeof params.key === 'string') {
-      target = ownerTarget(await ticketInfo(params.key));
+      const info = await ticketInfo(params.key);
+      const planner = method === 'ticket.session.events' ? info.planners?.find(ref => ref.sessionId === params.sessionId)
+        : method === 'ticket.session.list' ? info.planners?.find(ref => ref.active) : undefined;
+      if (planner && nodes.length) {
+        const node = plannerNode(planner.env);
+        if (!node?.online) throw new NodeOfflineError(planner.env);
+        target = targetOf(node);
+      } else target = ownerTarget(info);
     }
     if (scope !== generation) throw new Error('工作区已切换');
     target ??= shared();
@@ -1391,17 +1420,27 @@ export function createNodeTransport() {
   }
 
   /**
-   * Route one RPC by method (spec 4.3): workspace-scope reads and settings to the primary node, an execution
+   * Route one RPC by method (spec 4.3): workspace-scope reads and untargeted settings to the primary node, an execution
    * ticket's live state and writes to its owning device, channel operations to the node that listed the channel.
    */
   async function invoke<T>(method: string, input?: object, signal?: AbortSignal): Promise<T> {
     const params = (input ?? {}) as Params;
     const scope = generation;
-    if (workspace && /^(ticket|channel|project)\./.test(method)) {
+    if (workspace && /^(ticket|channel|project|workspace\.doc)\./.test(method)) {
       await workspaceStatus();
       if (scope !== generation) throw new Error('工作区已切换');
     }
     switch (true) {
+      case method.startsWith('config.models.'): {
+        const { nodeKey: key, ...payload } = params;
+        if (key === undefined) return rpc<T>(shared(), method, payload, signal);
+        const node = typeof key === 'string' ? nodeByKey(key) : undefined;
+        // A read can retry a failed route. Never redirect a targeted write to the primary.
+        if (!node?.online || (node.rpcUnreachable && !method.endsWith('.get'))) {
+          throw new NodeOfflineError(node?.name ?? String(key));
+        }
+        return rpc<T>(targetOf(node), method, payload, signal);
+      }
       case method === 'ticket.list': return ticketList(params, signal) as Promise<T>;
       case method === 'ticket.get': return ticketGet(params, signal) as Promise<T>;
       case method === 'ticket.summaries': return ticketSummaries(params, signal) as Promise<T>;
@@ -1410,17 +1449,24 @@ export function createNodeTransport() {
       case method === 'ticket.activity.markRead': return markActivityRead(params) as Promise<T>;
       case method === 'channel.list': return channelList(params, signal) as Promise<T>;
       case method === 'ticket.create': return ticketCreate(params) as Promise<T>;
+      case method === 'workspace.doc.list':
       case method === 'ticket.startSync': {
         if (!settled) await probing;
         let host: NodeState | undefined;
         if (onlineNodes().length > 1) {
           const known = tickets.get(String(params.key).toUpperCase());
-          const { project } = known?.project !== undefined ? known : await ticketGet(params, signal);
+          const project = method === 'workspace.doc.list' ? String(params.project)
+            : known?.project !== undefined ? known.project : (await ticketGet(params, signal)).project;
           if (project) host = await hostNodeFor(project, scope);
         }
         const target = host ? targetOf(host) : shared();
         await verifyTarget(target, scope);
-        return rpc<T>(target, method, params, signal);
+        if (method === 'ticket.startSync') {
+          const result = await withUploads<WorkspaceResult<'ticket.startSync'>>(target, method, params, signal);
+          if (scope === generation && result.ticket) rememberTicket(result.ticket, undefined, ++order);
+          return result as T;
+        }
+        return withUploads<T>(target, method, params, signal);
       }
       case method === 'ticket.attachment.upload': return stageUpload(params as { name: string; data: string }) as Promise<T>;
       case method === 'ticket.tree': {

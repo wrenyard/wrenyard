@@ -89,6 +89,8 @@ const ticketBotTools: ToolSpec[] = [
     parameters: { type: 'object', properties: { path: { type: 'string' }, section: { type: 'string' }, offset: { type: 'integer', minimum: 0 } }, required: ['path'], additionalProperties: false } },
   { ...evidenceViewTool, description: `${evidenceViewTool.description} For an image or video uploaded to this ticket, use its attachment id.` },
   ticketReworkTool, deliverTool,
+  ...['ticket_retry_delivery', 'ticket_reverify'].map(name => ({ name, parameters: deliverTool.parameters,
+    description: 'Recheck outstanding gates and retry delivery on this ticket’s existing candidate without a Worker round.' })),
   { name: 'ticket_e2e_mark', description: 'Judge one declared E2E item after inspecting its bound evidence. Passing requires evidence.', parameters: {
     type: 'object', properties: { id: { type: 'string' }, status: { type: 'string', enum: ['passed', 'failed'] }, note: { type: 'string' } },
     required: ['id', 'status', 'note'], additionalProperties: false } },
@@ -190,7 +192,7 @@ export class TicketChatService {
 
   /** The ticket thread: speech, cards and one capsule per system fact, in time order, with the Bot's work as its last row. */
   async list(inputKey: string): Promise<TicketChatListResult> {
-    const ticket = await this.ticket(inputKey)
+    const ticket = await TicketBoard.read(this.tickets.workspace, board => board.view(inputKey, board.visibleProjects()))
     assertSessionTarget(ticket)
     const { key } = ticket
     const decisions = this.tickets.channelBridge ? await this.tickets.channelBridge.ticketDecisions(ticket) : []
@@ -212,6 +214,8 @@ export class TicketChatService {
   }
 
   isTyping(key: string) { return this.activities.get(key)?.status === 'typing' }
+
+  typingSince(key: string) { return this.isTyping(key) ? this.activities.get(key)?.startedAt : undefined }
 
   /** Record whether the ticket Bot is typing or failed. */
   private setActivity(key: string, status: BotActivity['status'], error?: string) {
@@ -793,8 +797,8 @@ export class TicketChatService {
         'Executable spec tests and project CI run automatically after approval, before merge. Pending commands are expected during review. Do not claim they passed or ask the Worker to run them.',
         'Assess reviewer reports against the ticket and linked specs. Minor findings, style preferences, and out-of-scope suggestions never block delivery or justify another Worker round.',
         localReworkPolicy(ticket),
-        'When rerunning a failed spec gate (failed_spec_tests) or integration CI gate (integration_ci_failed) on the existing candidate (or cleanly rebased onto the latest target branch) without code changes—including when this ticket’s project channel directs a rerun—use pi_session with op resume, verificationOnly spec_tests and no sessionId. The Router runs the formal gates without using a Worker round, even when the Worker budget is exhausted.',
-        'For gate.failed or a defect that blocks acceptance, continue this ticket’s main Worker with pi_session op resume, including to fix commit messages when required. List only the minimum fixes and checks needed to pass acceptance.',
+        'After a spec command is corrected or a transient failure clears, use ticket_retry_delivery (alias ticket_reverify) to recheck and deliver the same candidate without code changes or a Worker round, even if the Worker budget is exhausted.',
+        'For a gate failure that requires code changes or another defect that blocks acceptance, continue this ticket’s main Worker with pi_session op resume, including to fix commit messages when required. List only the minimum fixes and checks needed to pass acceptance.',
         `If a coding round is needed and the Worker round budget is exhausted, ${root ? `report the blocker to "#${root}"` : 'state the blocker in this discussion'}. Summarize what was tried in at most one sentence.`,
         'Use pi_session for the external Pi sessions of this ticket: list them, start an independent read-only reviewer and return while it runs, resume the main Worker, or interrupt a session.',
         channelEscalationPolicy, escalation,
@@ -836,6 +840,12 @@ export class TicketChatService {
             if (unmet.length) throw new Error(`e2e_unmet: E2E items are not passed: ${unmet.map(item => item.id).join(', ')}`)
             await this.recordDecision(key, turn.candidate, summary, `${turn.id}-decision`)
             return done('Approval recorded. The router will deliver the verified candidate.')
+          }
+          case 'ticket_retry_delivery':
+          case 'ticket_reverify': {
+            if (handingOff || existsSync(handoffFile)) throw new Error('A channel handoff was already requested in this turn.')
+            const retried = await this.tickets.engine.retryDelivery(key, 'ticket-bot', input?.id)
+            return done({ status: retried.status, commit: retried.meta?.commit, failure: retried.meta?.last_failure })
           }
           case 'ticket_deliver': {
             if (input?.kind !== 'approve' || current.meta?.pending_instruction?.id !== input.id) throw new Error('Delivery requires current human approval.')

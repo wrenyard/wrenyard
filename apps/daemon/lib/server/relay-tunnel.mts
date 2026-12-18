@@ -1,5 +1,6 @@
 import { Agent, request as httpRequest, type ClientRequest, type IncomingMessage } from 'node:http'
 import { WebSocket } from 'ws'
+import { rememberRetiredStream } from '@wrenyard/mesh'
 import type { MeshDirectoryEntry } from '@wrenyard/protocol/mesh'
 import {
   MESH_CONNECT_PATH, MESH_MAX_DIRECTORY_ENTRIES, MESH_PROTOCOL_VERSION,
@@ -80,7 +81,7 @@ interface Exchange {
   local?: ClientRequest
   /** The local answer; it is paused while more than one window of it is uncredited. */
   answer?: IncomingMessage
-  /** The relay ended the request body, or the request has none. */
+  /** The request body is absent, complete or aborted. */
   requestEnded: boolean
   /** The answer is over and `end` or `abort` was sent. */
   responseEnded: boolean
@@ -107,6 +108,7 @@ class RelayTunnelClient implements RelayTunnel {
   private readonly agent = new Agent({ keepAlive: true })
   private socket?: WebSocket
   private readonly exchanges = new Map<number, Exchange>()
+  private readonly retired = new Set<number>()
   private reconnect?: NodeJS.Timeout
   private heartbeat?: NodeJS.Timeout
   /** Retries since the last connection that stayed up. */
@@ -299,6 +301,7 @@ class RelayTunnelClient implements RelayTunnel {
   private startExchange(frame: RelayRequestFrame): void {
     if (this.exchanges.has(frame.id)) { this.protocolError(frame.id); return }
     const exchange: Exchange = { id: frame.id, requestEnded: !frame.body, responseEnded: false, consumed: 0, uncredited: 0 }
+    this.retired.delete(frame.id)
     this.exchanges.set(frame.id, exchange)
     // The relay is not trusted to choose the path: nothing outside the device API reaches the web service.
     if (!frame.path.startsWith('/api/')) { this.send({ type: 'res', id: exchange.id, status: 404, headers: [] }); this.finishExchange(exchange); return }
@@ -343,8 +346,10 @@ class RelayTunnelClient implements RelayTunnel {
   }
 
   private onRequestData(frame: { id: number; chunk: Uint8Array } | undefined): void {
-    const exchange = frame && this.exchanges.get(frame.id)
-    if (!frame || !exchange || exchange.requestEnded) { this.protocolError(frame?.id); return }
+    if (!frame) { this.protocolError(); return }
+    const exchange = this.exchanges.get(frame.id)
+    if (!exchange && this.retired.has(frame.id)) return
+    if (!exchange || exchange.requestEnded) { this.protocolError(frame.id); return }
     // Once the answer is over the request body has nowhere to go. It is still counted, so the relay lets the
     // browser finish sending it and the stream completes on both sides.
     if (exchange.responseEnded) { this.credit(exchange, frame.chunk.byteLength); return }
@@ -361,6 +366,7 @@ class RelayTunnelClient implements RelayTunnel {
 
   private onRequestEnd(id: number): void {
     const exchange = this.exchanges.get(id)
+    if (!exchange && this.retired.has(id)) return
     if (!exchange) { this.protocolError(id); return }
     exchange.requestEnded = true
     exchange.local?.end()
@@ -371,17 +377,19 @@ class RelayTunnelClient implements RelayTunnel {
   private onAbort(id: number): void {
     const exchange = this.exchanges.get(id)
     if (!exchange) return
-    this.exchanges.delete(id)
+    exchange.requestEnded = true
     // The relay forgot this stream with its abort, so nothing more may be sent for it: not even the failure
     // that ending the local request would otherwise report.
     exchange.responseEnded = true
     this.release(exchange)
+    this.retire(exchange)
   }
 
   /** The answer is over: tell the relay with `end`, or with `abort` and its `reason` when it failed. */
   private finishExchange(exchange: Exchange, reason?: RelayAbortReason): void {
     if (exchange.responseEnded) return
     exchange.responseEnded = true
+    if (reason !== undefined) exchange.requestEnded = true
     this.send(reason === undefined ? { type: 'end', id: exchange.id } : { type: 'abort', id: exchange.id, reason })
     this.release(exchange)
     this.retire(exchange)
@@ -397,12 +405,19 @@ class RelayTunnelClient implements RelayTunnel {
 
   /** A stream is over only once its request ended and its answer ended. */
   private retire(exchange: Exchange): void {
-    if (exchange.requestEnded && exchange.responseEnded) this.exchanges.delete(exchange.id)
+    if (!exchange.requestEnded || !exchange.responseEnded) return
+    this.exchanges.delete(exchange.id)
+    rememberRetiredStream(this.retired, exchange.id)
   }
 
   private forgetExchanges(): void {
-    for (const exchange of this.exchanges.values()) this.release(exchange)
+    for (const exchange of this.exchanges.values()) {
+      // A late local error must not retire this ID on the next connection.
+      exchange.responseEnded = true
+      this.release(exchange)
+    }
     this.exchanges.clear()
+    this.retired.clear()
   }
 
   /** A frame that is not part of the protocol is ignored; the stream it named is aborted and ten of them end the connection. */

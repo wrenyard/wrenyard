@@ -98,6 +98,7 @@ function commentEntry(key: string, comment: TicketComment): TicketThreadMessage 
   const artifacts = comment.evidence ?? []
   const report = comment.body.startsWith('**验收报告**')
   return { id: `comment:${comment.id}`, createdAt: comment.created_at, authorId, authorName, authorKind: authorId === 'user' ? 'user' : 'bot', text: comment.body,
+    ...(comment.created_tasks && { created_tasks: comment.created_tasks, covered_tasks: comment.covered_tasks }),
     ...(artifacts.length && { cards: [evidenceCard(key, report ? '验收证据' : '交付证据', artifacts)] }),
     ...(authorId === 'user' && comment.attachments?.length && { attachments: comment.attachments.filter(ref => !artifacts.some(item => item.uri === ref)) }) }
 }
@@ -111,10 +112,10 @@ function historyEvent(ticket: TicketView, entry: TicketHistoryEntry): TicketThre
   if (entry.action !== 'updated') return undefined
   if (entry.field === 'proposals') {
     const submitted = /^Submitted (\S+)$/.exec(entry.summary)
-    const resolved = /^(\S+): (accept|accept_and_lock|reject|stale)$/.exec(entry.summary)
+    const resolved = /^(\S+): (accept|reject|stale)$/.exec(entry.summary)
     const proposal = ticket.proposals?.find(item => item.id === (submitted?.[1] ?? resolved?.[1]))
     if (!proposal) return undefined
-    return { kind: 'proposal', decision: submitted ? 'submitted' : resolved![2] as 'accept' | 'accept_and_lock' | 'reject' | 'stale', summary: proposalSummary(proposal, ticket.title) }
+    return { kind: 'proposal', decision: submitted ? 'submitted' : resolved![2] as 'accept' | 'reject' | 'stale', summary: proposalSummary(proposal, ticket.title) }
   }
   if (entry.field === 'e2e') {
     const mark = /^E2E (\S+): (passed|failed)$/.exec(entry.summary)

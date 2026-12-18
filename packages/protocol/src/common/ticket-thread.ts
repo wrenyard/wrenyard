@@ -22,7 +22,7 @@ export type TicketThreadEvent =
   | { kind: 'merged'; target: string; pushed?: string }
   | { kind: 'commit'; sha: string; subject: string }
   | { kind: 'worktree'; action: 'created' | 'removed'; branch: string; kept?: boolean }
-  | { kind: 'proposal'; decision: 'submitted' | 'accept' | 'accept_and_lock' | 'reject' | 'stale'; summary: string }
+  | { kind: 'proposal'; decision: 'submitted' | 'accept' | 'reject' | 'stale'; summary: string }
   | { kind: 'e2e'; title: string; status: 'passed' | 'failed' }
   /** A retired repair round. The original text stays on the message for the record view. */
   | { kind: 'archived'; summary: string }
@@ -45,7 +45,7 @@ export function ticketElapsedLabel(milliseconds: number): string {
 }
 
 const proposalDecisions: Record<Extract<TicketThreadEvent, { kind: 'proposal' }>['decision'], string> = {
-  submitted: '提案已提交', accept: '提案已同意', accept_and_lock: '提案已同意并锁定', reject: '提案已驳回', stale: '提案已过期',
+  submitted: '提案已提交', accept: '提案已同意', reject: '提案已驳回', stale: '提案已过期',
 }
 
 function ciLabel(phase: 'handoff' | 'integration') {

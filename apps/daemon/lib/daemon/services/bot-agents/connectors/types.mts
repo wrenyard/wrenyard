@@ -122,6 +122,8 @@ export interface ExternalConnector {
    * `onProgress` receives the unsent text and counts sent during this call, so redelivery repeats none of them.
    */
   send(message: ExternalOutgoingMessage, onProgress?: (remaining: string, sentAttachments: number, sentCards?: number) => Promise<void>): Promise<void>
+  /** Send plain text to a listed member without an inbound reply token. */
+  sendProactive(chatId: string, text: string): Promise<void>
   /** Show the platform's typing indicator in one conversation. Optional: platforms without one leave it out. */
   typing?(chatType: ExternalChatType, chatId: string): Promise<void>
   /** Send a text with one button per row into a private chat and return the platform's `<chat id>:<message id>` of it. */
@@ -239,6 +241,17 @@ export interface DecisionPushRecord {
   /** Pending until sent, delivered until collapsed; failed when the platform refused it for good. */
   status: 'pending' | 'delivered' | 'collapsed' | 'failed'
   createdAt: string
+  sentAt?: string
+}
+
+export interface AlertPushRecord {
+  ref: string
+  connectorId: string
+  botId: string
+  chatId: string
+  text: string
+  createdAt: string
+  status: 'pending' | 'collapsed' | 'failed'
   sentAt?: string
 }
 

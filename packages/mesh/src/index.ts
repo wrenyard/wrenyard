@@ -1,1 +1,1 @@
-export { MeshHub, presentsBearer, refuseUpgrade, type MeshHubEvent, type MeshHubOptions, type MeshHubIdentity, type MeshPeer, type MeshHubRequest, type MeshHubReply } from './hub.ts'
+export { MeshHub, presentsBearer, refuseUpgrade, rememberRetiredStream, type MeshHubEvent, type MeshHubOptions, type MeshHubIdentity, type MeshPeer, type MeshHubRequest, type MeshHubReply } from './hub.ts'

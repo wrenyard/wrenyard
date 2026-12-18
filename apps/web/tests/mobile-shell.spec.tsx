@@ -94,8 +94,8 @@ describe('MOB_1b compact layout and navigation', () => {
     expect(layoutOverrideFromSearch('?layout=compact')).toBe('compact');
     expect(layoutOverrideFromSearch('?layout=small')).toBeNull();
   });
-  it('renders three ordered touch targets, one current page and a capped review badge', () => {
-    const html = compact(<MobileTabBar page="work" reviewCount={3} unreadChannels={2} />);
+  it('renders three ordered touch targets, one current page and a capped unfinished count badge', () => {
+    const html = compact(<MobileTabBar page="work" unfinishedWorkCount={5} reviewCount={3} unreadChannels={2} />);
     expect(html).toContain('<nav aria-label="主导航"');
     const buttons = html.match(/<button\b[^]*?<\/button>/g)!;
     expect(buttons).toHaveLength(3);
@@ -103,10 +103,13 @@ describe('MOB_1b compact layout and navigation', () => {
       expect(buttons[i]).toContain(label); expect(buttons[i]).toContain('min-h-11');
       expect(buttons[i].includes('aria-current="page"')).toBe(i === 0);
     });
-    expect(buttons[0]).toContain('>3<');
+    expect(buttons[0]).toContain('>5<');
+    expect(buttons[0]).toContain('bg-warning');
+    expect(buttons[0]).toContain('aria-description="5 项未完成，含 3 项需关注"');
     expect(buttons[2]).toContain('aria-description="2 个未读频道"');
     expect(buttons[2]).toContain('data-entry-dot="channel"');
-    expect(compact(<MobileTabBar page="projects" reviewCount={120} />)).toContain('>99+<');
+    expect(compact(<MobileTabBar page="projects" unfinishedWorkCount={120} />)).toContain('>99+<');
+    expect(compact(<MobileTabBar page="projects" unfinishedWorkCount={0} />)).not.toContain('data-entry-badge');
 
   });
   it('only shows bottom navigation on a compact root with the keyboard closed', () => {
@@ -195,8 +198,8 @@ describe('MNR_1 returning from a Story or Epic detail', () => {
     const tree = source('pages/board/IntentTree.tsx');
     expect(tree).not.toMatch(/\bmax-h-/);
     expect(tree).not.toMatch(/\boverflow-(?:[xy]-)?(?:auto|scroll)\b/);
-    // WAS_1e keeps the tree on the page surface, with long titles wrapping within each row.
-    expect(tree).toMatch(/<span className="[^"]*\bbreak-words\b[^"]*">\{node\.title\}<\/span>/);
+    // WAS_1e keeps the tree on the page surface. Only compact titles always truncate.
+    expect(tree).toMatch(/<span className=\{cn\([^}]*\bcompact\s*\?\s*'truncate'\s*:\s*'break-words'\)\}>\{node\.title\}<\/span>/);
     expect(source('app/mobile/MobileStackView.tsx')).not.toContain('history.back'); expect(source('app/mobile/MobileShell.tsx')).not.toContain('onTouch');
   });
 

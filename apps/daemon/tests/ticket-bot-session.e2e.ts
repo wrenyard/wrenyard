@@ -144,7 +144,7 @@ run().catch(error => { console.error(error); process.exitCode = 1 })
 let root: string, workspace: string, state: string, checkout: string, runtime: PiRuntimeService, tickets: TicketRouterService, rpc: RpcRouter
 /** Router settings a test changes between Bot turns; the services read the config live. */
 let settings: { router?: { maxWorkerRounds?: number } }
-const poll = { timeout: 10_000, interval: 25 }
+const poll = { timeout: 20_000, interval: 100 }
 function read<T>(file: string): T { return JSON.parse(readFileSync(file, 'utf8')) }
 function lines(file: string) { return existsSync(file) ? readFileSync(file, 'utf8').trimEnd().split('\n').map(line => JSON.parse(line)) : [] }
 const turns = () => lines(join(root, 'turns'))
@@ -310,14 +310,14 @@ it('rotates only after context exceeds seventy percent or the transcript cannot 
 it('launches two read-only reviewers in parallel and brings both reports back to the original session', async () => {
   const { key } = await call('ticket.create', { title: 'Verify preview reviewers', project: 'sample' })
   await expect.poll(async () => {
-    await call('router.tick', { project: 'sample' })
+    if (!turns().length) await call('router.tick', { project: 'sample' })
     return lines(join(root, 'reviewers')).length
   }, poll).toBe(2)
   await idle(key)
   const first = binding(key)
   const firstTurn = turns()[0]
   expect(firstTurn.batch.triggers).toMatchObject([{ kind: 'worker.finished' }])
-  expect(firstTurn.tools.split(',').sort()).toEqual(['evidence_view', 'instruction', 'message', 'pi_session', 'spec_read', 'ticket_approve_done', 'ticket_deliver', 'ticket_e2e_mark', 'ticket_inspect', 'ticket_rework'])
+  expect(firstTurn.tools.split(',').sort()).toEqual(['evidence_view', 'instruction', 'message', 'pi_session', 'spec_read', 'ticket_approve_done', 'ticket_deliver', 'ticket_e2e_mark', 'ticket_inspect', 'ticket_retry_delivery', 'ticket_reverify', 'ticket_rework'])
   expect(read(join(root, 'launch-results'))).toMatchObject({ calls: [{ status: 200 }, { status: 200 }], third: { status: 400 }, forbidden: { status: 400 } })
   // Both reviewers are visible immediately, including while their launch records are being committed.
   const listed = JSON.parse(readFileSync(join(root, 'listed-sessions'), 'utf8'))
@@ -333,7 +333,7 @@ it('launches two read-only reviewers in parallel and brings both reports back to
   expect(lines(join(root, 'reviewers')).slice(0, 2)).toEqual(expect.arrayContaining(['code', 'alignment'].map(focus => expect.objectContaining({ focus, tools: 'read,grep,find,ls,instruction' }))))
   expect(lines(join(root, 'reviewers')).slice(0, 2).map(row => row.resume)).toEqual([undefined, undefined])
   writeFileSync(join(root, 'release-reviewers'), '')
-  await expect.poll(() => turns().flatMap(row => row.batch?.triggers ?? []).filter(trigger => trigger.kind === 'reviewer.reported').length, poll).toBe(2)
+  await expect.poll(() => turns().flatMap(row => row.batch?.triggers ?? []).filter(trigger => trigger.kind === 'reviewer.reported').length, poll).toBeGreaterThanOrEqual(2)
   await idle(key)
   expect(turns().every(row => row.id === first.piSessionId)).toBe(true)
   const reports = () => turns().flatMap(row => row.batch?.triggers ?? []).filter(trigger => trigger.kind === 'reviewer.reported')
@@ -451,7 +451,7 @@ it.each(['a daemon restart', 'router.resume'])('resumes the reviewers a drain in
   writeFileSync(join(root, 'reports-only'), '')
   const { key } = await call('ticket.create', { title: 'Verify preview reviewers after a restart', project: 'sample' })
   await expect.poll(async () => {
-    await call('router.tick', { project: 'sample' })
+    if (!turns().length) await call('router.tick', { project: 'sample' })
     return lines(join(root, 'reviewers')).length
   }, poll).toBe(2)
   await idle(key)

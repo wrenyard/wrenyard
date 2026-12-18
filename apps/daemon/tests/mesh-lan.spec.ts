@@ -21,7 +21,6 @@ import { startWebServer } from '../lib/server/web-server.mts'
 const token = 'synthetic-shared-mesh-token-for-lan-tests'
 const psk = deriveMeshKey(token, 'lanPsk')
 const appOrigin = 'https://app.example.org'
-const loopbackToken = 'synthetic-loopback-token-for-lan-tests'
 const publicUrl = 'https://node-a.example.com'
 const teamDomain = 'example.cloudflareaccess.com'
 const aud = 'web-app'
@@ -56,7 +55,7 @@ async function startNode(name: keyof typeof ids, options: {
   const envName = `node-${name}`
   const stateRoot = join(root, envName)
   const { nodes, web } = normalizeWrenyardServiceConfig({
-    web: { allowedOrigins: [appOrigin], loopbackToken, ...(options.publicUrl && { cfAccess: { teamDomain, aud } }) },
+    web: { allowedOrigins: [appOrigin], ...(options.publicUrl && { cfAccess: { teamDomain, aud } }) },
     nodes: { meshToken: token, lan: { enabled: options.enabled ?? true, port: options.port ?? 47822 }, publicUrl: options.publicUrl },
   }, { configDir: root })
   // Bind ephemeral ports for the in-process nodes. The occupied-port case uses a real configured port.
@@ -252,16 +251,14 @@ describe('ST-2 loopback proxy', () => {
     a.mesh.directory.merge([entry(b)])
     await settle(() => reaches(a, b))
     const path = `/n/${b.nodeId}/api/health`
-    const origin = { Origin: appOrigin, 'Sec-Fetch-Site': 'cross-site' }
-    expect((await exchange(`${a.base}${path}`, { headers: origin })).status).toBe(401)
-    const headers = { ...origin, Authorization: `Bearer ${loopbackToken}` }
+    const headers = { Origin: appOrigin, 'Sec-Fetch-Site': 'cross-site' }
     const result = await exchange(`${a.base}${path}`, { headers })
     expect(result.status).toBe(200)
     expect(JSON.parse(result.text)).toMatchObject({ nodeId: b.nodeId })
     expect(result.rawHeaders.filter((name, index) => index % 2 === 0 && name.toLowerCase() === 'access-control-allow-origin')).toHaveLength(1)
     expect(result.headers).toMatchObject({ 'access-control-allow-origin': appOrigin, 'cross-origin-resource-policy': 'cross-origin' })
     expect((await exchange(`${a.base}${path}`, { method: 'OPTIONS', headers: {
-      ...origin, 'Access-Control-Request-Method': 'POST', 'Access-Control-Request-Private-Network': 'true',
+      ...headers, 'Access-Control-Request-Method': 'POST', 'Access-Control-Request-Private-Network': 'true',
     } }))).toMatchObject({ status: 204, headers: { 'access-control-allow-origin': appOrigin, 'access-control-allow-private-network': 'true' } })
     for (const method of ['GET', 'OPTIONS']) {
       expect((await exchange(`${a.base}${path}`, { method, headers: { Origin: 'https://unlisted.example.org' } })).status).toBe(403)
@@ -312,7 +309,7 @@ describe('ST-2 loopback proxy', () => {
     a.mesh.directory.merge([entry(b)])
     await settle(() => reaches(a, b))
     const target = `${a.base}/n/${b.nodeId}/api`
-    const upload = openUpload(`${target}/upload`, { Origin: appOrigin, Cookie: 'secret=1', Authorization: `Bearer ${loopbackToken}`,
+    const upload = openUpload(`${target}/upload`, { Origin: appOrigin, Cookie: 'secret=1', Authorization: 'Bearer synthetic',
       'Sec-Fetch-Site': 'cross-site', Connection: 'close, x-hop', 'X-Hop': '1', 'Content-Type': 'application/octet-stream' })
     upload.write(block)
     await settle(() => received === block.length)
@@ -343,7 +340,7 @@ describe('ST-2 loopback proxy', () => {
     expect(await download.ended).toBe('complete')
     expect(total).toBe(size)
 
-    const stream = openStream(`${target}/events`, { headers: { Origin: appOrigin, Authorization: `Bearer ${loopbackToken}` } })
+    const stream = openStream(`${target}/events`, { headers: { Origin: appOrigin } })
     const response = await stream.response
     expect(response.headers).toMatchObject({ 'access-control-allow-origin': appOrigin, 'cross-origin-resource-policy': 'cross-origin', vary: 'Origin, Accept' })
     expect(response.headers).not.toHaveProperty('cross-origin-opener-policy')

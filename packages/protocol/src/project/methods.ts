@@ -17,6 +17,8 @@ import type {
   ProjectPullResult,
   ProjectPushParams,
   ProjectPushResult,
+  ProjectProbeParams,
+  ProjectProbeResult,
   ProjectRegisterParams,
   ProjectRegisterResult,
   ProjectStatusParams,
@@ -49,5 +51,7 @@ export interface ProjectMethods {
   'project.worktree.merge': RpcMethod<ProjectWorktreeMergeParams, ProjectWorktreeMergeResult>
   'project.worktree.rebase': RpcMethod<ProjectWorktreeRebaseParams, ProjectWorktreeRebaseResult>
   'project.commitLog': RpcMethod<ProjectCommitLogParams, ProjectCommitLogResult>
+  'project.probe': RpcMethod<ProjectProbeParams, ProjectProbeResult>
+  'project.add': RpcMethod<ProjectProbeResult, ProjectRegisterResult>
   'project.register': RpcMethod<ProjectRegisterParams, ProjectRegisterResult>
 }

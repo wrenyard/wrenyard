@@ -942,7 +942,7 @@ export class PiRuntimeService {
       const budget = this.options.budget
       // All roles share admission. Only reviewers have an additional tool-call budget.
       if (reviewer && !budget) throw new PiRuntimeError('pi_invalid_launch', 'reviewers require a resource budget')
-      const env = { ...this.env }
+      const env: NodeJS.ProcessEnv = { ...this.env, WRENYARD_SCOPE: spec.env?.WRENYARD_SCOPE ?? 'agent' }
       if (spec.instructions) {
         // A coding session can inherit variables from an older Worker.
         delete env.WRENYARD_INSTRUCTION_DIRS

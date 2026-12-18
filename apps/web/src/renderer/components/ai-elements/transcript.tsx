@@ -1,12 +1,16 @@
-import { Brain, Check, ChevronRight, CircleAlert, Copy, FilePen, FileText, Search, SquareTerminal, Wrench } from 'lucide-react';
+import { Brain, Check, ChevronRight, CircleAlert, Copy, FilePen, FileText, Image, Search, SquareTerminal, Wrench } from 'lucide-react';
 import { createContext, memo, useContext, useMemo, useState, type ReactNode } from 'react';
-import { useQuery } from '@tanstack/react-query';
+import { useQueries, useQuery } from '@tanstack/react-query';
 import { cn } from 'cn';
+import { ticketPreviewUrl } from '../../../ticket-evidence';
 import { copyText } from '../../lib/desktop';
+import { ticketDetailQuery } from '../../lib/ticket-queries';
+import { useTicketArtifacts } from '../../pages/tickets/EvidenceGallery';
+import { InlineTicketMedia } from '../../pages/tickets/TicketAttachmentMedia';
 import { fileChangePreview, fileDetail } from '../../pages/tickets/transcript-diff';
-import { toolActions, unitTitle, workLabel, type ToolRun, type TranscriptBlock, type WorkUnit } from '../../pages/tickets/transcript-blocks';
+import { liveStatusTitle, toolTitle, unitTitle, workLabel, type ToolRun, type TranscriptBlock, type WorkUnit } from '../../pages/tickets/transcript-blocks';
 import type { TranscriptTarget } from '../../pages/tickets/use-transcript-stream';
-import { originalThought, type TraceStep } from '../../pages/tickets/transcript-model';
+import { originalThought, originalToolImages, type TraceStep } from '../../pages/tickets/transcript-model';
 import { AppMarkdown } from '../app-markdown';
 import { DiffLines } from '../diff-lines';
 import { StatusDot } from '../status-label';
@@ -52,7 +56,7 @@ type ThoughtProps = { thought: NonNullable<WorkUnit['thought']>; live: boolean; 
 
 function ThoughtLine(props: ThoughtProps) {
   const source = useContext(TranscriptSource);
-  if (source && /…\[已截断 \d+ KiB\]$/.test(props.thought.text)) return <ClippedThought {...props} source={source} />;
+  if (source && props.thought.clipped) return <ClippedThought {...props} source={source} />;
   return <ThoughtDisclosure {...props} />;
 }
 
@@ -60,27 +64,36 @@ function ClippedThought({ source, ...props }: ThoughtProps & { source: Transcrip
   const { api, generation, ticketKey, sessionId } = source;
   const { thought } = props;
   const [open, setOpen] = useState(false);
-  const full = useQuery({
-    queryKey: ['workspace', generation, 'ticket', ticketKey, 'thought', sessionId, thought.offset, thought.index],
+  const clipped = thought.clipped!;
+  const offsets = [...new Set(clipped.map(part => part.offset))];
+  const originals = useQueries({ queries: offsets.map(offset => ({
+    queryKey: ['workspace', generation, 'ticket', ticketKey, 'thought', sessionId, offset],
     enabled: open && !thought.thinking,
     staleTime: Infinity, retry: false,
     queryFn: async () => {
-      const page = await api.ticket.session.events({ key: ticketKey, sessionId, cursor: thought.offset, direction: 'forward', view: 'raw', limit: 1 });
-      return page.offsets[0] === thought.offset ? originalThought(page.events[0], thought.index) : '';
+      const page = await api.ticket.session.events({ key: ticketKey, sessionId, cursor: offset, direction: 'forward', view: 'raw', limit: 1 });
+      return page.offsets[0] === offset ? page.events[0] : null;
     },
-  });
-  return <ThoughtDisclosure {...props} thought={{ ...thought, text: full.data || thought.text }} onOpenChange={setOpen} />;
+  })) });
+  // Replace from the end so earlier ranges still refer to the projected text.
+  let text = thought.text;
+  for (const part of clipped.toReversed()) {
+    const event = originals[offsets.indexOf(part.offset)].data;
+    const full = event && originalThought(event, part.index);
+    if (full) text = text.slice(0, part.start) + full + text.slice(part.end);
+  }
+  return <ThoughtDisclosure {...props} thought={{ ...thought, text }} onOpenChange={setOpen} />;
 }
 
 function ThoughtDisclosure({ thought, live, compact, onOpenChange }: ThoughtProps & { onOpenChange?: (open: boolean) => void }) {
   const thinking = thought.thinking && live;
-  const measure = `约 ${Array.from(thought.text).length.toLocaleString('zh-CN')} 字`;
   return <Collapsible onOpenChange={onOpenChange}>
     <CollapsibleTrigger className={cn(disclosure, rowLayout(compact))}>
       <span className={iconSlot}>
         {thinking ? <StatusDot tone="running" /> : <Brain aria-hidden="true" className="size-full" />}
       </span>
-      <span className="truncate">{thinking ? '正在思考…' : <>思考 · <span className="font-mono tabular-nums">{measure}</span></>}</span><Chevron />
+      <span className="truncate tabular-nums">{thinking ? '正在思考…' : `思考了 ${Array.from(thought.text).length.toLocaleString('zh-CN')} 字`}</span>
+      <Chevron />
     </CollapsibleTrigger>
     <CollapsibleContent>
       <div className={cn(branchIndent, 'mt-1 max-h-80 overflow-y-auto')}>
@@ -89,11 +102,6 @@ function ThoughtDisclosure({ thought, live, compact, onOpenChange }: ThoughtProp
     </CollapsibleContent>
   </Collapsible>;
 }
-
-const toolIcons = new Map([
-  ['bash', SquareTerminal], ['read', FileText], ['edit', FilePen], ['write', FilePen],
-  ['grep', Search], ['find', Search], ['ls', Search],
-]);
 
 const previewLineLimit = 200;
 
@@ -142,7 +150,52 @@ function ToolFileChange({ step }: { step: TraceStep }) {
   </ToolDetail>;
 }
 
+function ToolEvidence({ source, uri, hasPreview }: { source: TranscriptTarget; uri: string; hasPreview: boolean }) {
+  const { api, generation, ticketKey } = source;
+  const key = /^state:\/\/evidence\/([^/]+)\//.exec(uri)?.[1] ?? ticketKey;
+  const ticket = useQuery(ticketDetailQuery(api.ticket, generation, key));
+  const file = ticket.data?.files?.find(item => item.uri === uri || item.id === uri);
+  const { artifacts, loading } = useTicketArtifacts(id => api.ticket.runtime.get({ id }), generation, ticket.data, !file);
+  const artifact = artifacts.find(item => item.uri === uri) ?? ticket.data?.comments?.flatMap(comment => comment.evidence ?? []).find(item => item.uri === uri);
+  const sha256 = file?.sha256 ?? artifact?.sha256;
+  const video = file ? file.mime.startsWith('video/') : artifact?.kind === 'video';
+  // A video result can also include a frame or contact sheet. Keep both, but show a still only once.
+  if (hasPreview && !video) return null;
+  if (ticket.isLoading || loading) return <span role="status">正在读取证据…</span>;
+  if (!sha256 || file?.expired || (file && !video && !file.mime.startsWith('image/'))) return <span role="status">证据无法读取</span>;
+  return <InlineTicketMedia source={ticketPreviewUrl(key, { sha256 })} label={file?.name ?? uri.split('/').at(-1)!} video={video} />;
+}
+
+function ToolMedia({ step, source }: { step: TraceStep; source: TranscriptTarget }) {
+  const { api, generation, ticketKey, sessionId } = source;
+  const { resultOffset } = step;
+  const images = useQuery({
+    queryKey: ['workspace', generation, 'ticket', ticketKey, 'tool-images', sessionId, resultOffset, step.id],
+    enabled: !!step.hasImage && resultOffset !== undefined,
+    staleTime: Infinity, retry: false,
+    queryFn: async () => {
+      const page = await api.ticket.session.events({ key: ticketKey, sessionId, cursor: resultOffset, direction: 'forward', view: 'raw', limit: 1 });
+      return page.offsets[0] === resultOffset ? originalToolImages(page.events[0], step.id) : [];
+    },
+  });
+  const previews = images.data ?? [];
+  const refs = step.mediaRefs ?? [];
+  const hasPreview = images.isLoading || previews.length > 0;
+  return <div data-lightbox-root="" className="flex flex-wrap items-start gap-2 text-xs text-muted-foreground">
+    {images.isLoading && <span role="status">正在读取图片…</span>}
+    {step.hasImage && !hasPreview && !refs.length && <span role="status">图片无法读取</span>}
+    {previews.map((src, index) => <InlineTicketMedia key={index} source={src} label={step.summary || `图片 ${index + 1}`} />)}
+    {refs.map((uri, index) => <ToolEvidence key={uri} uri={uri} source={source} hasPreview={hasPreview && step.name === 'evidence_view' && index === 0} />)}
+  </div>;
+}
+
+const toolIcons = new Map([
+  ['bash', SquareTerminal], ['read', FileText], ['edit', FilePen], ['write', FilePen],
+  ['grep', Search], ['find', Search], ['ls', Search], ['evidence_view', Image],
+]);
+
 const ToolRow = memo(function ToolRow({ step, compact, live }: { step: TraceStep; compact: boolean; live: boolean }) {
+  const source = useContext(TranscriptSource);
   const Icon = toolIcons.get(step.name) ?? Wrench;
   const failed = step.status === 'error';
   const path = step.fileArgs?.path ?? step.fileArgs?.file_path;
@@ -150,9 +203,10 @@ const ToolRow = memo(function ToolRow({ step, compact, live }: { step: TraceStep
   return <Collapsible>
     <CollapsibleTrigger className={cn(disclosure, rowLayout(compact), 'w-full')}>
       <Icon aria-hidden="true" className="size-3.5 shrink-0" />
-      <span className="max-w-[35%] truncate font-medium">{toolActions.get(step.name) ?? step.name}</span>
-      <span className="min-w-0 truncate font-mono" title={typeof path === 'string' ? path : undefined}>{step.summary}</span>
-      {detail && <span className="shrink-0 font-mono tabular-nums">{detail}</span>}
+      <span className="min-w-0 truncate" title={typeof path === 'string' ? path : undefined}>{toolTitle(step)}</span>
+      {detail && <span className="shrink-0 font-mono tabular-nums">{typeof detail === 'string' ? detail : <>
+        <span className="text-success">+{detail.added}</span>{' '}<span className="text-destructive">-{detail.removed}</span>
+      </>}</span>}
       {failed && <span className="shrink-0 text-destructive">失败</span>}
       {failed ? <StatusDot tone="danger" /> : live && step.status === 'running' && <StatusDot aria-label="执行中" tone="running" />}
       <Chevron />
@@ -160,6 +214,7 @@ const ToolRow = memo(function ToolRow({ step, compact, live }: { step: TraceStep
     <CollapsibleContent>
       <div className="space-y-2 pb-2 pl-[22px]">
         {step.name === 'edit' || step.name === 'write' ? <ToolFileChange step={step} /> : step.input && <ToolCode value={step.input} />}
+        {(step.hasImage || step.mediaRefs) && source && <ToolMedia step={step} source={source} />}
         {step.output && <ToolCode value={step.output} output failed={failed} />}
       </div>
     </CollapsibleContent>
@@ -167,16 +222,21 @@ const ToolRow = memo(function ToolRow({ step, compact, live }: { step: TraceStep
 }, (a, b) => a.compact === b.compact && a.live === b.live && (a.step === b.step || JSON.stringify(a.step) === JSON.stringify(b.step)));
 
 function ToolGroup({ run, compact, live }: { run: ToolRun; compact: boolean; live: boolean }) {
-  const [choice, setChoice] = useState<boolean>();
+  const [open, setOpen] = useState(false);
+  const showStatus = live && !open;
   const failed = run.units.reduce((sum, unit) => sum + unit.steps.filter(step => step.status === 'error').length, 0);
-  return <Collapsible open={choice ?? (live || !run.answered)} onOpenChange={setChoice}>
+  return <Collapsible open={open} onOpenChange={setOpen}>
     <CollapsibleTrigger className={cn(disclosure, rowLayout(compact))}>
       <Chevron />
-      <span className="truncate">{workLabel(run, live)}</span>
-      {failed > 0 && <span className="text-destructive">{failed} 失败</span>}
+      <span className={cn('truncate', showStatus && 'transcript-live-title')}>
+        {showStatus ? liveStatusTitle(run) : workLabel(run, live)}
+      </span>
+      {failed > 0 && <span className="shrink-0 text-destructive">{failed} 失败</span>}
     </CollapsibleTrigger>
-    <CollapsibleContent><div className={branchIndent}>{run.units.map(unit => (
-      <Collapsible key={unit.key} defaultOpen>
+    <CollapsibleContent><div className={branchIndent}>{run.units.map(unit => unit.thought && !unit.steps.length ? (
+      <ThoughtLine key={unit.key} thought={unit.thought} live={live} compact={compact} />
+    ) : (
+      <Collapsible key={unit.key}>
         <CollapsibleTrigger className={cn(disclosure, rowLayout(compact))}>
           <Chevron /><span className="truncate">{unitTitle(unit.steps)}</span>
         </CollapsibleTrigger>

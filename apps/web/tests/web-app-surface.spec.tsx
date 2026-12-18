@@ -37,7 +37,7 @@ import { ChannelConversation } from '../src/renderer/pages/channels/ChannelConve
 import { ChannelDrawer } from '../src/renderer/pages/channels/ChannelDrawer';
 
 const workList = 'ul[aria-label="排队中"]';
-const intentTree = 'ul[aria-label="意图树"]';
+const intentTree = 'ul[aria-label="项目页面"]';
 const scroller = '[data-page-scroller]';
 const generation = 1;
 const outline = /^(?:border|ring(?:-1)?|shadow(?:-.+)?)$/;
@@ -208,7 +208,7 @@ defineSpecSuite({ name: 'Web App single surface', requireItemIds: true, features
     example('WAS_1a', 'The desktop work queue uses one page scroller'),
     example('WAS_1b', 'A work row keeps its title, status and environment readable'),
     example('WAS_1c', 'Queue controls sit above the scrolling rows'),
-    example('WAS_1d', 'A search with no matches shows an unframed empty state'),
+    example('WAS_1d', 'An empty compact work queue shows an unframed empty state'),
     example('WAS_1e', 'The intent tree and sync notice use the page surface'),
     example('WAS_1f', 'Compact work and intent lists use the page surface without tables'),
   ]),
@@ -237,20 +237,15 @@ defineSpecSuite({ name: 'Web App single surface', requireItemIds: true, features
   async verify_WAS_1c() {
     const page = await mount('work');
     const header = page.querySelector('header')!;
-    expect(header.querySelector('[aria-label="筛选单据"]')).not.toBeNull();
+    expect(header.querySelector('[aria-label="筛选单据"]')).toBeNull();
+    expect(header.querySelector('[aria-label="新建单据"]')).not.toBeNull();
     expect(header.nextElementSibling).toBe(page.querySelector(scroller));
   },
   async verify_WAS_1d() {
-    const page = await mount('work');
-    await act(() => page.querySelector<HTMLButtonElement>('button[aria-label="筛选单据"]')!.click());
-    const input = document.querySelector<HTMLInputElement>('[role="dialog"] input[type="search"]')!;
-    await act(() => {
-      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(input, 'no matching report');
-      input.dispatchEvent(new Event('input', { bubbles: true }));
-    });
+    const page = await render(<WorkQueue work={groupWork([])} tickets={[]} generation={generation} api={api} />, 'compact');
     expect(page.querySelector(workList)).toBeNull();
     const empty = page.querySelector(scroller)!.firstElementChild!;
-    expect(empty.textContent).toBe('没有匹配的单据');
+    expect(empty.textContent).toBe('现在没有需要处理的任务');
     expect(classes(empty).some(token => outline.test(token) || token.startsWith('border-') || token.startsWith('rounded-'))).toBe(false);
   },
   async verify_WAS_1e() {
@@ -258,6 +253,8 @@ defineSpecSuite({ name: 'Web App single surface', requireItemIds: true, features
     assertSingleSurface(page, page.querySelector(intentTree)!);
     await act(() => document.querySelector<HTMLButtonElement>('header button[aria-label="全部展开"]')!.click());
     await act(() => page.querySelector<HTMLButtonElement>(`button[aria-label="同步 ${storyKey}"]`)!.click());
+    expect(page.querySelector('[role="status"]')).toBeNull();
+    await act(() => document.querySelector<HTMLButtonElement>('[role="dialog"] button[type="submit"]')!.click());
     await waitFor(() => expect(page.querySelector('[role="status"]')?.textContent).toContain(`规划员已开始同步 ${storyKey}`));
     const notice = page.querySelector('[role="status"]')!;
     expect(handoffs).toHaveLength(0);
@@ -308,22 +305,27 @@ defineSpecSuite({ name: 'Web App single surface', requireItemIds: true, features
       board.move(key, 'blocked', 'local', reason);
     });
     const page = await render(renderPanelContent({ view: 'ticket', generation, ticketKey: key }, api, null));
-    await waitFor(() => expect(page.querySelector('[aria-label="Thread"] button[aria-label="Worker · 运行中"]')).toBeTruthy());
+    await waitFor(() => expect(page.querySelector('[aria-label="Thread"] button[aria-label="编码实施 · 运行中"]')).toBeTruthy());
     const inspector = page.querySelector('article')!;
     const notice = inspector.querySelector(`[title="${reason}"]`)!;
     expect(notice.classList).toContain('text-destructive');
     expect(notice.textContent).toContain(reason);
     expect(notice.closest('[data-property="blocked"]')).toBeTruthy();
     const properties = inspector.querySelector('[aria-label="单据摘要"]')!;
-    expect(properties.textContent).toContain('wrenyard/sample-tree');
+    const badges = properties.querySelectorAll('[data-slot="badge"]');
+    expect(badges).toHaveLength(4);
+    for (const badge of badges) expect(badge.classList).toContain('border');
+    expect(properties.querySelector('[data-property="status"]')?.classList).toContain('bg-destructive/10');
+    expect(properties.querySelector('time')?.closest('[data-slot="badge"]')).toBeNull();
+    expect(properties.textContent).not.toContain('wrenyard/sample-tree');
+    expect(properties.querySelector('[data-property="delivery"]')?.getAttribute('title')).toContain('工作分支 report → main');
     expect(properties.textContent).not.toContain(sha);
     expect(inspector.textContent).not.toContain('技术细节');
     expect(inspector.querySelector('[aria-label="交付记录"]')).toBeNull();
-    expect(inspector.querySelector('[aria-label="Thread"] button[aria-label="Worker · 运行中"]')?.getAttribute('title')).toContain('Worker · 运行中 · reviewer');
+    expect(inspector.querySelector('[aria-label="Thread"] button[aria-label="编码实施 · 运行中"]')?.getAttribute('title')).toContain('Worker · 运行中 · reviewer');
     // Source: three-column workbench spec §7.2.
     await act(() => inspector.querySelector<HTMLButtonElement>('[role="tab"][id$="-verification"]')!.click());
-    const checks = inspector.querySelector<HTMLDetailsElement>('[aria-label="自动化测试"]')!;
-    expect(checks.open).toBe(true);
+    expect(inspector.querySelector('section[aria-label="自动化测试"] h3')).toBeTruthy();
     const acceptance = inspector.querySelector('[aria-label="CI 命令"]')!;
     const tests = acceptance.querySelectorAll('details');
     expect(tests).toHaveLength(2);
@@ -332,8 +334,8 @@ defineSpecSuite({ name: 'Web App single surface', requireItemIds: true, features
     await act(() => { tests[0].open = true; tests[0].dispatchEvent(new Event('toggle')); });
     expect(tests[0].textContent).not.toContain('Preserve columns');
     expect(tests[0].textContent).toContain('pnpm test -- format');
-    // Only the channel timeline and its composer controls have their own surfaces.
-    assertNoFramedDescendants(inspector, inspector.querySelector('form[data-composer]'), '[aria-label="Thread"] *, form[data-composer] *');
+    assertNoFramedDescendants(inspector, inspector.querySelector('form[data-composer]'),
+      '[aria-label="单据摘要"] [data-slot="badge"], [aria-label="Thread"] *, form[data-composer] *');
   },
   async verify_WAS_2c() {
     const { key } = await api.ticket.create({ title: 'Approve the export', status: 'todo' });

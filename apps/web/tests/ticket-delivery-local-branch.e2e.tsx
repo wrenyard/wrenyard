@@ -72,7 +72,7 @@ async function setup(onTestFinished: (cleanup: () => Promise<void>) => void, aut
   await act(() => root.render(<QueryClientProvider client={cache}><LayoutProvider value="regular">
     {renderPanelContent({ view: 'ticket', generation, ticketKey: key }, api, null)}
   </LayoutProvider></QueryClientProvider>));
-  const property = container.querySelector('[data-property="delivery"]')!;
+  const property = container.querySelector<HTMLButtonElement>('button[data-property="delivery"]')!;
   return { api, key, property, invoke };
 }
 
@@ -80,16 +80,12 @@ it.for([false, true])('copies read-only local branches with a bound worktree=%s'
   const { api, key, property, invoke } = await setup(onTestFinished, true, bound);
   const ticket = await api.ticket.get({ key });
   expect(ticket).toMatchObject({ deliver_to: branch, delivery_target: localTarget });
-  const names = bound ? [`wrenyard/${ticket.meta!.worktree_id}`, branch] : [branch];
-  expect(property.textContent).toBe(names.join('→'));
+  expect(property.textContent).toBe(`交付到：${branch}`);
+  if (bound) expect(property.title).toContain(`工作分支 wrenyard/${ticket.meta!.worktree_id} → ${branch}`);
   expect(property.querySelector('select, [aria-label="推送目标"]')).toBeNull();
-  const buttons = Array.from(property.querySelectorAll<HTMLButtonElement>('button.font-mono'));
-  expect(buttons.map(button => button.textContent)).toEqual(names);
   const copy = vi.spyOn(navigator.clipboard, 'writeText');
   onTestFinished(() => { copy.mockRestore(); });
-  for (const button of buttons) {
-    await act(() => button.click());
-    await vi.waitFor(() => expect(copy).toHaveBeenLastCalledWith(button.textContent));
-  }
+  await act(() => property.click());
+  await vi.waitFor(() => expect(copy).toHaveBeenCalledExactlyOnceWith(branch));
   expect(invoke).not.toHaveBeenCalledWith('ticket.update', expect.anything());
 });

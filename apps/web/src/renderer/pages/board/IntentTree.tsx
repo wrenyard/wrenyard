@@ -1,5 +1,5 @@
 import { useEffect, useLayoutEffect, useRef, useState, type MouseEvent, type ReactNode } from 'react';
-import { useMutation, useQueryClient, type UseQueryResult } from '@tanstack/react-query';
+import type { UseQueryResult } from '@tanstack/react-query';
 import { ChevronDown, ChevronRight, RefreshCw } from 'lucide-react';
 import { cn } from 'cn';
 import { rootProjectOf } from '@wrenyard/protocol/channel';
@@ -7,27 +7,19 @@ import type { WorkspaceBridge, WorkspaceResult } from '../../../workspace-bridge
 import { TicketTypeIcon } from '../../components/TicketTypeIcon';
 import { useShellLayout } from '../../lib/layout';
 import { openSidePanel, useSidePanelState } from '../../lib/side-panel';
-import { IntentIconButton, IntentLock } from '../tickets/IntentLock';
+import { IntentIconButton } from '../tickets/IntentControls';
+import { useSyncDialog } from '../tickets/SyncDialog';
 import { IntentProgressBar } from '../tickets/IntentProgressBar';
 import { WorkingAgents } from './WorkingAgents';
 import type { useIntentTreeCollapse } from './intent-tree-collapse';
 import { isArchived, pauseDetail, pauseLabel, storySyncLabels, type ProjectJump, type TicketLiveness } from './model';
 
-const rowClass = 'relative flex min-w-0 items-start gap-2 rounded-lg transition-colors hover:bg-surface-container/60 data-[selected=true]:bg-secondary-container/80';
+const rowClass = 'relative flex min-w-0 rounded-lg transition-colors hover:bg-surface-container/60 data-[selected=true]:bg-secondary-container/80';
 const toggleClass = 'inline-flex shrink-0 items-center justify-center rounded-sm text-muted-foreground hover:bg-surface-container hover:text-foreground';
 const projectOrder = new Intl.Collator('en', { numeric: true });
 const messageClass = 'wrap-anywhere px-4 py-3 text-sm';
 type Node = WorkspaceResult<'ticket.tree'>['roots'][number];
 const isIntent = (node: Node) => node.type === 'epic' || node.type === 'story';
-
-function syncErrorSummary(error: Error): string {
-  const line = error.message.trim().split(/[\r\n\u2028\u2029]/, 1)[0].trim();
-  if (!line || error instanceof SyntaxError || /<[!?]|<\/?[a-z][\w:-]*[\s/>]/i.test(line)
-    || /^(?:at\s|Traceback\b|Daemon HTTP \d{3}$)/.test(line)) {
-    return '请稍后重试。';
-  }
-  return line.replace(/^(.{95}).{2,}$/u, '$1…');
-}
 
 function useIntentAnchor(open: boolean, ready: boolean) {
   const tree = useRef<HTMLUListElement>(null);
@@ -73,24 +65,23 @@ function useIntentAnchor(open: boolean, ready: boolean) {
  * Primary intent view: Epic roots with their Stories nested underneath. Tasks and subtasks
  * contribute to progress and are reached from the detail page.
  */
-export function IntentTree({ api, generation, tree, visibleKeys, filtering, includeArchived, projectsByKey, livenessByKey, collapse, actions, projectJump }: {
-  api: WorkspaceBridge['ticket']; generation: number; tree: UseQueryResult<WorkspaceResult<'ticket.tree'>>;
-  visibleKeys: Set<string>; filtering: boolean; includeArchived: boolean;
+export function IntentTree({ api, generation, tree, includeArchived, projectsByKey, livenessByKey, collapse, actions, projectJump, registered, onboarding }: {
+  registered: readonly string[]; onboarding?: ReactNode;
+  api: WorkspaceBridge; generation: number; tree: UseQueryResult<WorkspaceResult<'ticket.tree'>>;
+  includeArchived: boolean;
   projectsByKey: ReadonlyMap<string, string | null>;
   /** What runs for a ticket, or its offline device; the tree rolls both up into the Epic and Story above it. */
   livenessByKey: ReadonlyMap<string, TicketLiveness>;
-  collapse: ReturnType<typeof useIntentTreeCollapse>; actions: (count: number) => ReactNode;
+  collapse: ReturnType<typeof useIntentTreeCollapse>; actions: (count: number, expanded: boolean) => ReactNode;
   projectJump?: ProjectJump;
 }) {
-  const cache = useQueryClient();
+  const sync = useSyncDialog(api, generation);
   const compact = useShellLayout() === 'compact';
-  // Every row ends with three fixed columns, so progress, Sync and lock line up down the tree; a row without a
-  // control keeps its column empty. The columns are 96, 28 and 28px with 4px between them. Where a finger does the
-  // pointing, which is the compact layout or a touch screen, the buttons grow to 44px without gaps and the progress
-  // column gives up the difference.
-  const columnClass = compact
-    ? { progress: 'w-20 pr-1', button: 'size-11', gap: 'gap-0' }
-    : { progress: 'w-24 pr-2 [@media(hover:none)]:w-20 [@media(hover:none)]:pr-1', button: 'size-7 [@media(hover:none)]:size-11', gap: 'gap-1 [@media(hover:none)]:gap-0' };
+  const columnClass = {
+    progress: 'w-24 pr-2 [@media(hover:none)]:w-20 [@media(hover:none)]:pr-1',
+    button: 'size-7 [@media(hover:none)]:size-11',
+    gap: 'gap-1 [@media(hover:none)]:gap-0',
+  };
   const panel = useSidePanelState();
   const root = panel.stack[0]?.target;
   const selectedKey = root?.view === 'ticket' && root.generation === generation ? root.ticketKey : undefined;
@@ -106,26 +97,16 @@ export function IntentTree({ api, generation, tree, visibleKeys, filtering, incl
     const timer = setTimeout(() => setHighlight(undefined), 1800);
     return () => clearTimeout(timer);
   }, [highlight]);
-  const [notice, setNotice] = useState('');
-  // Show a short confirmation until the tree reflects the new round.
-  const [sent, setSent] = useState<string>();
-  const mutation = useMutation({
-    mutationFn: (node: Node) => api.startSync({ key: node.key }),
-    onSuccess: async (result, node) => {
-      setSent(node.key);
-      setNotice(`规划员已开始同步 ${node.key}（会话 ${result.sessionId}）`);
-      await Promise.all([tree.refetch(), cache.invalidateQueries({ queryKey: ['workspace', generation, 'tickets'] })]);
-    },
-  });
-  const running = mutation.error?.message.includes('规划员正在同步') || mutation.error?.message.includes('sync_running');
-  // Keep matching intentions and their ancestor paths, including archived containers.
+  const { notice } = sync;
+  // Keep archived containers when they lead to a visible intent.
   const visibleIntents = new Set<string>();
   const subtreeLiveness = new Map<string, TicketLiveness>();
   const collapsedPath: string[] = [];
-  function visit(node: Node): { match: boolean; containsTarget: boolean } & TicketLiveness {
+  let showNotice = sync.pending;
+  function visit(node: Node): { containsTarget: boolean; hasVisibleChild: boolean } & TicketLiveness {
+    if (node.key === sync.key && node.syncing) showNotice = true;
     let containsTarget = node.key === storyTarget;
-    const archived = !includeArchived && isIntent(node) && isArchived(node);
-    let match = !archived && (!filtering || visibleKeys.has(node.key));
+    let hasVisibleChild = false;
     const own = livenessByKey.get(node.key);
     const agents = [...(own?.agents ?? [])];
     let offline = own?.offline;
@@ -136,22 +117,25 @@ export function IntentTree({ api, generation, tree, visibleKeys, filtering, incl
         containsTarget = true;
         if (collapse.overrides[node.key] ?? collapse.collapsedByDefault) collapsedPath.push(node.key);
       }
-      if (subtree.match && (!archived || isIntent(child))) match = true;
+      if (visibleIntents.has(child.key)) hasVisibleChild = true;
       for (const agent of subtree.agents) agents.push(agent);
       offline ??= subtree.offline;
       pause ??= subtree.pause;
     }
-    if (match && isIntent(node)) {
+    if (isIntent(node) && (includeArchived || !isArchived(node) || hasVisibleChild)) {
       visibleIntents.add(node.key);
       subtreeLiveness.set(node.key, { agents, offline, pause });
     }
-    return { match, containsTarget, agents, offline, pause };
+    return { containsTarget, hasVisibleChild, agents, offline, pause };
   }
   const groups = new Map<string, { roots: Node[]; count: number }>();
+  let anyExpanded = false;
   for (const node of tree.data?.roots ?? []) {
     const previousCount = visibleIntents.size;
-    const { containsTarget } = visit(node);
+    const { containsTarget, hasVisibleChild } = visit(node);
     if (!visibleIntents.has(node.key)) continue;
+    // Project headings stay open on both actions. An expanded branch must have an expanded root.
+    if (hasVisibleChild && !(collapse.overrides[node.key] ?? collapse.collapsedByDefault)) anyExpanded = true;
     const project = rootProjectOf(projectsByKey.get(node.key)) ?? '';
     if (containsTarget && collapse.overrides[`project:${project}`]) collapsedPath.push(`project:${project}`);
     let group = groups.get(project);
@@ -161,6 +145,10 @@ export function IntentTree({ api, generation, tree, visibleKeys, filtering, incl
     }
     group.roots.push(node);
     group.count += visibleIntents.size - previousCount;
+  }
+  for (const name of registered) {
+    const root = rootProjectOf(name);
+    if (root && !groups.has(root)) groups.set(root, { roots: [], count: 0 });
   }
   if (groupTarget !== undefined) {
     if (!groups.has(groupTarget)) groups.set(groupTarget, { roots: [], count: 0 });
@@ -185,18 +173,17 @@ export function IntentTree({ api, generation, tree, visibleKeys, filtering, incl
   });
 
   function renderRow(node: Node, depth: number, leading?: ReactNode) {
-    // What the Sync button shows, most urgent first: its own dispatch in flight, a problem (a dispatch that was
-    // refused, or a failed or overdue round), an open round, the last sync, a dispatch that just left, or nothing yet.
-    const dispatching = mutation.isPending && mutation.variables?.key === node.key;
-    const refused = !running && mutation.isError && mutation.variables?.key === node.key ? mutation.error : null;
-    const problem = refused ?? node.syncIssue;
+    // The mutation stays pending while the tree refreshes after dispatch.
+    const pending = sync.pending && sync.key === node.key;
+    const dispatching = pending && !notice;
+    const refused = sync.key === node.key && sync.refused;
+    const problem = refused || node.syncIssue;
     const issue = node.syncIssue ?? 'failed';
     const syncState = dispatching ? 'dispatching' : problem ? issue : node.syncing ? 'syncing'
-      : node.syncState === 'synced' ? 'synced' : sent === node.key ? 'sent' : 'idle';
+      : pending ? 'sent' : 'idle';
     const syncTip = dispatching ? '正在启动规划员…'
-      : problem ? `${storySyncLabels[issue]}，点击重新同步${refused ? `：${syncErrorSummary(refused)}` : ''}`
+      : problem ? `${storySyncLabels[issue]}，点击重新同步${refused ? `：${refused}` : ''}`
       : node.syncing ? '同步进行中'
-      : syncState === 'synced' ? '已与实现同步，点击重新核查'
       : syncState === 'sent' ? '规划员已开始同步'
       : '交给规划员核查实现与描述的差距并安排任务';
     const selected = node.key === selectedKey ? true : undefined;
@@ -206,31 +193,30 @@ export function IntentTree({ api, generation, tree, visibleKeys, filtering, incl
       anchor.remember(event.currentTarget);
       openSidePanel({ view: 'ticket', ticketKey: node.key, generation });
     }
-    // Below the wide breakpoint the key starts the second line under the title text.
-    const keyLink = <button type="button" aria-label={`打开 ${node.key}`} title="在右侧打开单据详情"
-      className={cn('inline-flex shrink-0 items-center rounded-md font-mono text-[11px] tabular-nums text-primary/75 underline-offset-4 hover:text-primary hover:underline focus-visible:text-primary focus-visible:underline',
-        compact ? 'min-h-11 min-w-11 justify-start' : 'h-7')}
-      onClick={openTicket}>{node.key}</button>;
+    const title = <button type="button" aria-current={selected} title={node.title} onClick={openTicket}
+      className={cn('flex min-w-0 text-left', node.type === 'epic' ? 'font-semibold' : 'font-normal', compact
+        ? 'h-full flex-1 items-center gap-1.5 text-muted-foreground after:absolute after:inset-0'
+        : 'w-full items-start gap-2 [&>svg]:mt-0.5 @2xl/main:w-auto @2xl/main:items-center @2xl/main:[&>svg]:mt-0 @2xl/main:[&>span]:truncate')}>
+      <TicketTypeIcon type={node.type} />
+      <span className={cn('min-w-0 text-sm text-foreground', compact ? 'truncate' : 'break-words')}>{node.title}</span>
+    </button>;
     return <div ref={node.key === storyTarget ? jumpRow : undefined} data-intent-row="" data-selected={selected}
       data-highlighted={node.key === highlight?.storyKey || undefined} className={cn(
       rowClass, 'data-[highlighted=true]:bg-primary/10 data-[highlighted=true]:ring-1 data-[highlighted=true]:ring-primary/50',
       compact
-        ? [depth === 0 ? 'mx-2 px-2' : 'ml-0 mr-2 pl-1 pr-2', 'pt-2 pb-0 active:bg-surface-container-low']
-        : 'mx-2 px-2 py-1.5 @2xl/main:min-h-9 @2xl/main:items-center @2xl/main:py-1',
+        ? [depth === 0 ? 'pl-4' : 'pl-1', 'h-11 flex-nowrap items-center gap-2.5 pr-3 active:bg-surface-container-low']
+        : 'mx-2 items-start gap-2 px-2 py-1.5 @2xl/main:min-h-9 @2xl/main:items-center @2xl/main:py-1',
     )}>
       {leading}
-      <div className={cn('flex min-w-0 flex-1 flex-wrap items-center gap-x-2 text-xs text-muted-foreground', !compact && '@2xl/main:flex-nowrap')}>
-        <button type="button" aria-current={selected} title={node.title} onClick={openTicket}
-          className={cn('flex w-full min-w-0 items-start gap-2 text-left [&>svg]:mt-0.5', node.type === 'epic' ? 'font-semibold' : 'font-normal',
-            !compact && '@2xl/main:w-auto @2xl/main:items-center @2xl/main:[&>svg]:mt-0 @2xl/main:[&>span]:truncate')}>
-          <TicketTypeIcon type={node.type} />
-          <span className="min-w-0 break-words text-sm text-foreground">{node.title}</span>
-        </button>
-        <div className={cn('flex w-full min-w-0 flex-nowrap items-center gap-2 pl-5.5', !compact && '@2xl/main:contents @2xl/main:pl-0')}>
-          {keyLink}
+      {compact ? title : <div className="flex min-w-0 flex-1 flex-wrap items-center gap-x-2 text-xs text-muted-foreground @2xl/main:flex-nowrap">
+        {title}
+        <div className="flex w-full min-w-0 flex-nowrap items-center gap-2 pl-5.5 @2xl/main:contents @2xl/main:pl-0">
+          <button type="button" aria-label={`打开 ${node.key}`} title="在右侧打开单据详情"
+            className="inline-flex h-7 shrink-0 items-center rounded-md font-mono text-[11px] tabular-nums text-primary/75 underline-offset-4 hover:text-primary hover:underline focus-visible:text-primary focus-visible:underline"
+            onClick={openTicket}>{node.key}</button>
           {liveness?.pause && <span className="truncate" title={pauseDetail(liveness.pause)}>{pauseLabel}</span>}
-          {hasLiveness && liveness && <div className={cn('flex min-w-0 shrink overflow-hidden', !compact && liveness.agents.length > 0 && '@2xl/main:shrink-0')}>
-            <WorkingAgents {...liveness} compact={compact} />
+          {hasLiveness && liveness && <div className={cn('flex min-w-0 shrink overflow-hidden', liveness.agents.length > 0 && '@2xl/main:shrink-0')}>
+            <WorkingAgents {...liveness} />
           </div>}
           {node.status === 'cancelled' && node.cancelled_reason && <span className="min-w-0 max-w-64 truncate" title={node.cancelled_reason}>
             {node.cancelled_reason}
@@ -242,31 +228,27 @@ export function IntentTree({ api, generation, tree, visibleKeys, filtering, incl
             {node.status === 'cancelled'
               ? <span aria-hidden="true" className={columnClass.button} />
               : <IntentIconButton label={problem ? `${storySyncLabels[issue]}，重新同步 ${node.key}` : `同步 ${node.key}`} description={syncTip}
-                data-sync-state={syncState} disabled={mutation.isPending} onClick={() => { setNotice(''); setSent(undefined); mutation.mutate(node); }}
+                data-sync-state={syncState} disabled={sync.pending} onClick={() => sync.open({ key: node.key, title: node.title, project: projectsByKey.get(node.key) ?? null })}
                 className={syncState === 'failed' || syncState === 'timed_out' ? 'text-destructive' : undefined}>
                 <RefreshCw aria-hidden="true"
                   className={dispatching || (node.syncing && !problem) ? 'animate-spin' : undefined} />
-                {syncState === 'synced' && <span aria-hidden="true" className="absolute top-1 right-1 size-1.5 rounded-full bg-success" />}
               </IntentIconButton>}
-            {node.type === 'story'
-              ? <IntentLock api={api} generation={generation} node={node} variant="tree" />
-              : <span aria-hidden="true" className={columnClass.button} />}
           </div>
         </div>
-      </div>
+      </div>}
     </div>;
   }
 
   function renderNode(node: Node, depth: number): ReactNode {
     const shown = node.children.filter(child => visibleIntents.has(child.key));
     const expanded = shown.length > 0 && !(collapse.overrides[node.key] ?? collapse.collapsedByDefault);
-    // Limit cumulative indentation so compact rows have space for their controls.
+    // Cap compact indentation to preserve title width.
     const indent = !compact || depth < 3;
     const Chevron = expanded ? ChevronDown : ChevronRight;
     return <li key={node.key} className="min-w-0">
       {renderRow(node, depth, shown.length > 0
         ? <button type="button" aria-label={`${expanded ? '折叠' : '展开'} ${node.key}`} aria-expanded={expanded} onClick={() => collapse.toggleNode(node.key)}
-          className={cn(toggleClass, compact ? '-mx-2.5 -my-2 size-11 pb-2' : '-mt-1 size-7 @2xl/main:mt-0')}><Chevron size={16} aria-hidden="true" /></button>
+          className={cn(toggleClass, compact ? 'relative z-1 -mx-2.5 size-11' : '-mt-1 size-7 @2xl/main:mt-0')}><Chevron size={16} aria-hidden="true" /></button>
         : <span aria-hidden="true" className={compact ? 'w-6 shrink-0' : 'min-w-7'} />)}
       {/* Guides run under the parent chevron (28px at root and +16px per compact level; 30px in regular). */}
       {expanded && <ul className={cn('min-w-0', indent && ['border-l border-border/60', compact ? [depth === 0 ? 'ml-[27px]' : 'ml-[15px]', 'pl-0'] : 'ml-[29px] @max-md/main:ml-3'])}>
@@ -293,15 +275,15 @@ export function IntentTree({ api, generation, tree, visibleKeys, filtering, incl
     </li>;
   }
 
-  const toolbar = actions(visibleIntents.size);
-  if (!tree.data) return <>{toolbar}<p role="status" className={messageClass}>{tree.error?.message ?? '正在加载意图树…'}</p></>;
+  const toolbar = actions(visibleIntents.size, anyExpanded);
+  if (!tree.data) return <>{toolbar}<p role="status" className={messageClass}>{tree.error?.message ?? '正在加载项目页面…'}</p></>;
   const orderedGroups = [...groups].sort(([a], [b]) => a && b ? projectOrder.compare(a, b) : Number(!a) - Number(!b));
   return <>{toolbar}
-    {notice && <p role="status" className={messageClass}>{notice}</p>}
-    {running ? <p role="status" className={messageClass}>规划员正在同步</p> : mutation.error ? <p role="alert" className="mx-4 my-2 h-8 w-fit max-w-[min(32rem,calc(100%-2rem))] truncate rounded-md border border-border bg-surface-container-low px-2.5 text-xs leading-7 text-foreground">
-      同步失败：{syncErrorSummary(mutation.error)}
-    </p> : tree.error && <p role="alert" className={cn(messageClass, 'text-destructive')}>{tree.error.message}</p>}
-    <ul ref={anchor.tree} aria-label="意图树" className="py-2">{orderedGroups.map(renderGroup)}</ul>
-    {!orderedGroups.length && <p className={cn(messageClass, 'text-muted-foreground')}>没有匹配的意图</p>}
+    {showNotice && notice && <p role="status" className={messageClass}>{notice}</p>}
+    {sync.dialog}
+    {sync.feedback || (tree.error && <p role="alert" className={cn(messageClass, 'text-destructive')}>{tree.error.message}</p>)}
+    {!visibleIntents.size && onboarding}
+    <ul ref={anchor.tree} aria-label="项目页面" className={compact ? 'pt-2 pb-20' : 'py-2'}>{orderedGroups.map(renderGroup)}</ul>
+    {!orderedGroups.length && !onboarding && <p className={cn(messageClass, 'text-muted-foreground')}>没有匹配的意图</p>}
   </>;
 }

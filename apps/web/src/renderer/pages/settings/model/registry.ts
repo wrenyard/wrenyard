@@ -13,6 +13,7 @@ import type { SettingsCategoryId } from './categories.js';
 export type CustomControlKey =
   | 'aboutDiagnostics'
   | 'aboutWrenyardVersion'
+  | 'botAlerts'
   | 'connectionNodes'
   | 'connectionCustom'
   | 'daemon'
@@ -111,6 +112,15 @@ const NOTIFICATIONS_CATEGORY: SettingDefinition[] = [
     control: { kind: 'notifications' },
     default: false,
     source: { kind: 'preference', preference: 'notifications.enabled' },
+  },
+  {
+    id: 'notifications.botAlerts',
+    category: 'notifications',
+    title: 'Bot 主动提醒与巡检告警',
+    description: '仅在 Bot 主动发起告警或巡检发现异常时推送，正常巡检保持静默。',
+    keywords: ['应用推送', 'Web', 'iOS', '企微', '企业微信', 'WeCom', 'Telegram', 'Bark', '外部连接器'],
+    control: custom('botAlerts'),
+    source: { kind: 'custom' },
   },
 ];
 

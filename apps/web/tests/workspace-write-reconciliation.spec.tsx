@@ -85,7 +85,7 @@ it('shows pending edits and receipts, then keeps a successful status when anothe
   const originalRows = await rpc.invoke('ticket.summaries', { scope: 'workspace' });
   const originalDetail = await rpc.invoke('ticket.get', { key: story.key, scope: 'workspace' });
   function View() {
-    const { tickets } = useWorkspace(true, 'projects');
+    const { tickets } = useWorkspace(true);
     return <><CreateTicketButton api={shell} generation={generation} defaultType="story" projects={[]} />
       <ul aria-label="Rows">{tickets.data?.map(row => <li key={row.key}>{row.title} {row.status}</li>)}</ul>
       <TicketWorkbench api={shell} generation={generation} ticketKey={story.key} /></>;
@@ -104,7 +104,7 @@ it('shows pending edits and receipts, then keeps a successful status when anothe
   writeHooks.set('ticket.create', finishCreate.promise);
   await click(button('新建单据')!);
   const form = document.querySelector<HTMLFormElement>('[role="dialog"] form')!;
-  await type(form.querySelector('input[name="title"]')!, 'Created during refresh');
+  await type(form.querySelector('textarea[name="human_input"]')!, 'Created during refresh');
   await submit(form);
   await wait(() => expect(button('创建中…', form)?.disabled).toBe(true));
   expect(rows().textContent).not.toContain('Created during refresh');
@@ -146,7 +146,7 @@ it('shows pending edits and receipts, then keeps a successful status when anothe
   writeHooks.set('ticket.create', createRejected.promise);
   await click(button('新建单据')!);
   const retryForm = document.querySelector<HTMLFormElement>('[role="dialog"] form')!;
-  const draft = retryForm.querySelector<HTMLInputElement>('input[name="title"]')!;
+  const draft = retryForm.querySelector<HTMLTextAreaElement>('textarea[name="human_input"]')!;
   await type(draft, 'Retry this ticket');
   await submit(retryForm);
   await wait(() => expect(button('创建中…', retryForm)?.disabled).toBe(true));

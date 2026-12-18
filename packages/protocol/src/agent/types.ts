@@ -131,6 +131,20 @@ export interface ConnectorRecord {
   lastRejectedMemberId?: string
 }
 
+/** The Bark device key stays in the local configuration. */
+export interface BotAlertSettings {
+  app: boolean
+  connectors: Record<string, boolean>
+  barkConfigured: boolean
+  barkEnabled: boolean
+}
+
+export type BotAlertUpdate =
+  | { app: boolean }
+  | { connectorId: string; enabled: boolean }
+  | { barkEnabled: boolean }
+  | { barkUrl: string }
+
 export type ConnectorListParams = Record<string, never>
 export interface ConnectorListResult { connectors: ConnectorRecord[] }
 

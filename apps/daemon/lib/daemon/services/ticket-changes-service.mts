@@ -1,5 +1,5 @@
 import { constants } from 'node:fs'
-import { lstat, open, realpath } from 'node:fs/promises'
+import { lstat, open, opendir, realpath } from 'node:fs/promises'
 import { homedir, hostname } from 'node:os'
 import { join, resolve } from 'node:path'
 import type { TicketChangesParams, TicketChangesResult, TicketDiffParams, TicketDiffResult } from '@wrenyard/protocol/workspace'
@@ -7,6 +7,8 @@ import { resolveHostPath } from '../../core/project/loader.mts'
 import type { ProjectManager } from '../../core/project/manager.mts'
 import { TicketBoard } from '../../core/ticket/store.mts'
 import { TicketError, type TicketView } from '../../core/ticket/types.mts'
+import { worktreeRevision } from '../../core/router/state-store.mts'
+import { SingleFlight } from '../../core/vcs/single-flight.mts'
 import { runGit } from '../../core/vcs/git.mts'
 import { CHANGE_LIMITS, assembleDiff, batchPaths, batchSections, binaryContent, comparison, diffOptions, emptyChanges, fingerprint, fitPatch, logFormat,
   parseFileTable, parseLog, parseStatus, planPatchBatches, repositoryPath, resolveDiffScope, scopeFileIndexes,
@@ -17,23 +19,30 @@ const failed = () => new TicketError('vcs_error', 'The changes could not be read
 const empty = (source: Parameters<typeof emptyChanges>[0], notice?: TicketChangesResult['notice']): ChangeRead =>
   ({ ...emptyChanges(source, notice), untrackedPatches: new Map() })
 
-/** Reuse only immutable comparisons. Include the key, commit messages and paths in the byte limit. */
+const WORKTREE_SUMMARY_TTL_MS = 5_000
+type CachedRead = ChangeRead | TicketDiffResult | TicketChangesResult
+
+/** Immutable comparisons and short-lived worktree summaries share one byte limit. */
 class ReadCache {
-  private readonly entries = new Map<string, { value: ChangeRead | TicketDiffResult; bytes: number }>()
+  private readonly entries = new Map<string, { value: CachedRead; bytes: number; expires: number }>()
   private bytes = 0
 
-  async read<T extends ChangeRead | TicketDiffResult>(key: string | undefined, load: () => Promise<T>): Promise<T> {
+  async read<T extends CachedRead>(key: string | undefined, load: () => Promise<T>, ttlMs = Infinity): Promise<T> {
     if (!key) return load()
     const hit = this.entries.get(key)
     if (hit) {
       this.entries.delete(key)
-      this.entries.set(key, hit)
-      return hit.value as T
+      if (hit.expires > Date.now()) {
+        this.entries.set(key, hit)
+        return hit.value as T
+      }
+      this.bytes -= hit.bytes
     }
     const value = await load()
+    if ('totals' in value && value.source !== 'worktree') return value
     const bytes = Buffer.byteLength(key) + Buffer.byteLength(JSON.stringify(value))
     if (bytes > 16 * 1024 * 1024 || this.entries.has(key)) return value
-    this.entries.set(key, { value, bytes })
+    this.entries.set(key, { value, bytes, expires: Date.now() + ttlMs })
     this.bytes += bytes
     while (this.entries.size > 32 || this.bytes > 16 * 1024 * 1024) {
       const oldest = this.entries.keys().next().value!
@@ -44,7 +53,6 @@ class ReadCache {
   }
 }
 
-interface Flight<T> { run: Promise<T>; controller: AbortController; callers: number }
 const active = new Map<string, Set<Promise<void>>>()
 
 /** Each reader executes one Git or filesystem operation at a time. Worktrees share their repository's two slots. */
@@ -65,12 +73,13 @@ async function limited<T>(repo: string, signal: AbortSignal, task: () => Promise
   }
 }
 
-async function git(cwd: string, args: string[], signal: AbortSignal, probe = false): Promise<string> {
+async function git(cwd: string, args: string[], signal: AbortSignal, probe = false, input?: string): Promise<string> {
   signal.throwIfAborted()
-  const result = await runGit(cwd, args, { work: 'git', signal, timeout: CHANGE_LIMITS.gitTimeoutMs,
+  const result = await runGit(cwd, args, { work: 'git', signal, input, timeout: CHANGE_LIMITS.gitTimeoutMs,
     maxBuffer: CHANGE_LIMITS.gitBufferBytes, env: { ...process.env, GIT_OPTIONAL_LOCKS: '0', GIT_NO_LAZY_FETCH: '1' } })
   signal.throwIfAborted()
   if (result.failure === 'timeout') throw new TicketError('vcs_error', 'Reading the changes timed out. Try again.')
+  if (args[0] === 'check-ignore' && result.code === 1 && !result.failure && !result.stderr) return ''
   if (result.failure || !probe && result.code !== 0) throw failed()
   return result.code === 0 ? result.stdout : ''
 }
@@ -90,12 +99,12 @@ function keepPatch(table: PatchTable, index: number, patches: Map<number, string
 
 export class TicketChangesService {
   private readonly cache = new ReadCache()
-  private readonly inflight = new Map<string, Flight<unknown>>()
+  private readonly inflight = new SingleFlight()
 
   constructor(private readonly workspace: string, private readonly projects: ProjectManager, private readonly localEnv: () => string) {}
 
   changes({ key }: TicketChangesParams, signal?: AbortSignal): Promise<TicketChangesResult> {
-    return this.single([key], signal, run => this.read(key, run, async (read, cwd, roots) => {
+    return this.single([key.trim().toUpperCase()], signal, run => this.read('changes', key, run, async (read, cwd, roots) => {
       if (!read.worktree) return summarizeChanges(read)
       await readUntracked(cwd, read, scopeFileIndexes(read, undefined), roots, run)
       if (read.base === read.head) return summarizeChanges(read, read.files)
@@ -106,7 +115,7 @@ export class TicketChangesService {
 
   diff(params: TicketDiffParams, signal?: AbortSignal): Promise<TicketDiffResult> {
     const { key, scope = 'all', commit, paths } = params
-    return this.single([key, scope, commit, paths], signal, run => this.read(key, run, async (read, cwd, roots, repo) => {
+    return this.single([key, scope, commit, paths], signal, run => this.read('diff', key, run, async (read, cwd, roots, repo) => {
       const selection = resolveDiffScope(params, read)
       const ref = comparison(read, selection.scope, selection.commit)
       const cacheKey = selection.commit || read.source !== 'worktree' && read.head
@@ -142,22 +151,8 @@ export class TicketChangesService {
   /** The last caller to cancel stops Git. A single caller can leave without cancelling its peers. */
   private async single<T>(id: unknown[], signal: AbortSignal | undefined, start: (signal: AbortSignal) => Promise<T>): Promise<T> {
     signal?.throwIfAborted()
-    const key = JSON.stringify(id)
-    let flight = this.inflight.get(key) as Flight<T> | undefined
-    if (!flight) {
-      const controller = new AbortController()
-      flight = { controller, callers: 0, run: start(controller.signal) }
-      this.inflight.set(key, flight)
-    }
-    flight.callers++
-    let cancel!: () => void
     try {
-      if (!signal) return await flight.run
-      const stopped = new Promise<never>((_, reject) => {
-        cancel = () => reject(signal.reason)
-        signal.addEventListener('abort', cancel, { once: true })
-      })
-      return await Promise.race([flight.run, stopped])
+      return await this.inflight.run(JSON.stringify(id), signal, start)
     } catch (error) {
       if (signal?.aborted) throw new TicketError('vcs_error', 'The read was cancelled.')
       if (error instanceof TicketError) {
@@ -165,16 +160,11 @@ export class TicketChangesService {
         if (['invalid_argument', 'ticket_not_found', 'vcs_error'].includes(error.code)) throw error
       }
       throw failed()
-    } finally {
-      signal?.removeEventListener('abort', cancel)
-      if (--flight.callers === 0) {
-        this.inflight.delete(key)
-        flight.controller.abort(signal?.reason)
-      }
     }
   }
 
-  private async read<T>(key: string, signal: AbortSignal, consume: (read: ChangeRead, cwd: string, roots: string[], repo: string) => Promise<T>) {
+  private async read<T extends TicketChangesResult | TicketDiffResult>(kind: 'changes' | 'diff', key: string, signal: AbortSignal,
+    consume: (read: ChangeRead, cwd: string, roots: string[], repo: string) => Promise<T>) {
     const local = this.localEnv()
     const { ticket, definition, owner } = await TicketBoard.read(this.workspace, board => {
       const ticket = board.view(key)
@@ -188,7 +178,11 @@ export class TicketChangesService {
       if ('probe' in choice || choice.source === 'worktree' || choice.source === 'branch' || choice.source === 'delivered') throw failed()
       return consume(empty(choice.source, 'notice' in choice ? choice.notice : undefined), '', [], '')
     }
-    return limited(checkout, signal, async () => {
+    // Recheck ticket ownership and binding before reusing a poll. Branch and delivery
+    // reads still probe their refs so a removed branch or object is visible immediately.
+    const summaryKey = kind === 'changes' && facts.worktreeId
+      ? JSON.stringify(['changes', ticket.key, ticket.project, checkout, facts, ticket.delivery_target, local, worktreeRevision(this.workspace, ticket.project!)]) : undefined
+    return this.cache.read(summaryKey, () => limited(checkout, signal, async () => {
       const root = await repository(checkout, signal)
       if (!root || root.top !== checkout) return consume(empty('unavailable', 'not_owner'), '', [], '')
       facts.checkout = root.top
@@ -197,7 +191,7 @@ export class TicketChangesService {
       const roots = [cwd, checkout, this.workspace, homedir(), hostname(), local, process.env.USER ?? process.env.USERNAME ?? '']
       const commits = read.commits.map(item => ({ ...item, subject: redact(item.subject, roots) }))
       return consume({ ...read, commits, files: [...read.files] }, cwd, roots, root.common)
-    })
+    }), WORKTREE_SUMMARY_TTL_MS)
   }
 
   private async locate(ticket: TicketView, facts: ChangeSourceFacts, repo: string, signal: AbortSignal): Promise<ChangeRead> {
@@ -246,7 +240,7 @@ export class TicketChangesService {
       const log = await git(cwd, ['log', '-z', `--max-count=${base ? CHANGE_LIMITS.commits + 1 : 1}`, logFormat,
         '--raw', '--abbrev=7', '--numstat', ...diffOptions, '--diff-merges=first-parent', range, '--'], signal)
       const commits = parseLog(log)
-      const status = source === 'worktree' ? await git(cwd, ['status', '--porcelain=v2', '-z', '-uall', '--ignore-submodules=none'], signal) : ''
+      const status = source === 'worktree' ? await git(cwd, ['--no-optional-locks', 'status', '--porcelain=v2', '-z', '-unormal', '--ignore-submodules=none'], signal) : ''
       const read: ChangeRead = { source, head, base, target, branch: delivery ? undefined : branch,
         notice: 'notice' in choice ? choice.notice : undefined, fingerprint: fingerprint(base, head, status),
         commits: commits.slice(0, CHANGE_LIMITS.commits), files: [], untrackedPatches: new Map() }
@@ -256,12 +250,64 @@ export class TicketChangesService {
       read.files = await readFiles(cwd, comparison(read, 'all'), signal)
       if (source === 'worktree') {
         const state = parseStatus(status)
-        read.worktree = { state: state.state, uncommitted: state.uncommitted, untracked: state.untracked.length }
-        for (const path of state.untracked) if (repositoryPath(path)) read.files.push({ path, status: 'untracked' })
+        const { files, omitted } = await expandUntracked(cwd, state.untracked, Math.max(0, CHANGE_LIMITS.files - read.files.length), signal)
+        read.worktree = { state: state.state, uncommitted: state.uncommitted, untracked: files.length + omitted }
+        read.untrackedTruncated = omitted
+        if (files.length) read.fingerprint = fingerprint(read.fingerprint, files.join('\0'))
+        for (const path of files) read.files.push({ path, status: 'untracked' })
       }
       return read
     })
   }
+}
+
+/** Stream collapsed directories one level at a time. Batch Git's ignore rules before descending. */
+async function expandUntracked(cwd: string, paths: string[], limit: number, signal: AbortSignal) {
+  const files = paths.filter(repositoryPath)
+  let directories = paths.filter(path => path.endsWith('/') && repositoryPath(path.slice(0, -1)))
+  if (files.length >= limit) return { files: files.slice(0, limit), omitted: files.length - limit + directories.length }
+  if (!directories.length) return { files, omitted: 0 }
+
+  // Charge ignored entries too, so a directory full of build output cannot exhaust the scan.
+  let remaining = limit - files.length
+  let omitted = Math.max(0, directories.length - CHANGE_LIMITS.files)
+  directories = directories.slice(0, CHANGE_LIMITS.files)
+  let directoryBudget = CHANGE_LIMITS.files - directories.length
+  while (directories.length) {
+    if (!remaining) { omitted += directories.length; break }
+    const candidates: string[] = []
+    scan: for (const directory of directories) {
+      signal.throwIfAborted()
+      if (!remaining) { omitted++; break }
+      const root = join(cwd, directory.slice(0, -1))
+      if (await realpath(root) !== root) continue
+      // A nested repository owns its own ignore rules and files.
+      if (await lstat(join(root, '.git')).catch(error => {
+        if (error.code !== 'ENOENT') throw error
+      })) continue
+      for await (const entry of await opendir(root)) {
+        signal.throwIfAborted()
+        if (!remaining || entry.isDirectory() && !directoryBudget) { omitted++; break scan }
+        const path = directory + entry.name
+        if (entry.isDirectory()) directoryBudget--
+        else remaining--
+        if (!repositoryPath(path)) continue
+        if (entry.isDirectory()) candidates.push(`${path}/`)
+        else if (entry.isFile() || entry.isSymbolicLink()) candidates.push(path)
+      }
+    }
+    if (!candidates.length) break
+    // Prefix literal names so a leading colon cannot introduce Git pathspec magic.
+    const input = candidates.map(path => `./${path}\0`).join('')
+    const ignored = new Set((await git(cwd, ['check-ignore', '--no-index', '-z', '--stdin'], signal, false, input)).split('\0'))
+    directories = []
+    for (const path of candidates) {
+      if (ignored.has(`./${path}`)) continue
+      if (path.endsWith('/')) directories.push(path)
+      else files.push(path)
+    }
+  }
+  return { files: files.sort(), omitted }
 }
 
 async function repository(cwd: string, signal: AbortSignal) {

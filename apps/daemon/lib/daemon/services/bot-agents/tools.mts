@@ -8,6 +8,7 @@
  */
 
 import type { WakeSource } from './kernel.mts'
+import { NOTIFY_USER_TOOL, readAlert, type UserAlert } from './alerts.mts'
 import { toolPermission } from './tool-loading.mts'
 import { MESSAGE_TOOL, messageTrigger, parseAttachmentPaths, type MessageScope, type MessageTrigger } from './message-trigger.mts'
 import { TICKET_AUTHORING_TEMPLATE } from '@wrenyard/protocol/workspace'
@@ -17,6 +18,7 @@ import { methodRegistry, type WrenyardMethod } from '../../../protocol/registry.
 import { TicketBoard } from '../../../core/ticket/store.mts'
 import { discoverProjects } from '../../../core/project/loader.mts'
 import type { TicketView } from '../../../core/ticket/types.mts'
+import type { EnrichmentRequest } from '../../../core/ticket/enrichment.mts'
 import type { BotPermission } from '@wrenyard/protocol/agent'
 import type { RpcRouter } from '../../../server/rpc-router.mts'
 import type { ProjectListResult } from '../../../protocol/methods/project.mts'
@@ -43,6 +45,7 @@ export interface AgentToolContext {
   runId?: string
   signal?: AbortSignal
   wakeSource?: WakeSource
+  enrichment?: EnrichmentRequest
   channel?: { channelId: string; threadRootId?: string; messageId?: string }
   triggerChannelId?: string
   relayHops?: number
@@ -61,6 +64,7 @@ export interface AgentToolContext {
   cancelTask(taskId: string): Promise<{ cancelled: boolean }>
   /** Who this turn sends as and what it may address; a refused address reports these targets. */
   messageScope(): MessageScope | Promise<MessageScope>
+  notifyUser?(alert: UserAlert): Promise<void>
   /** Deliver an addressed message with this turn's sender authority. */
   message(trigger: MessageTrigger): void | Promise<void>
   /** Read local files into the conversation for this turn's final reply; only an external conversation offers this. */
@@ -143,7 +147,7 @@ const MEMORY_TOOL: ToolSpec = {
 const ROUTINE_TOOL: ToolSpec = {
   name: 'routine',
   description: [
-    'Manage your own routines on this device: each fires on its interval as a [wake:routine <id>] message.',
+    'Manage your own routines on this device: each fires silently as a [wake:routine <id>] message. Only notify_user delivers a final report.',
     '`list` shows them, `create` adds one, `update` changes the given fields of one, `remove` deletes one.',
     'Keep the text a short trigger and put procedure details in a memory that the text names.',
   ].join(' '),
@@ -161,7 +165,7 @@ const ROUTINE_TOOL: ToolSpec = {
   },
 }
 
-const TOOL_SPECS: readonly ToolSpec[] = [MESSAGE_TOOL, AGENT_TOOL, MEMORY_TOOL, ROUTINE_TOOL]
+const TOOL_SPECS: readonly ToolSpec[] = [MESSAGE_TOOL, AGENT_TOOL, MEMORY_TOOL, ROUTINE_TOOL, NOTIFY_USER_TOOL]
 
 /** Offered only in an external conversation: the files go out with the Bot's final reply there. */
 export const REPLY_FILES_TOOL = {
@@ -187,6 +191,7 @@ const RPC_TOOLS = {
   ticket_proposal_create: 'ticket.proposal.create',
   ticket_tree: 'ticket.tree', intent_sync_start: 'ticket.startSync',
   ticket_create: 'ticket.create', ticket_update: 'ticket.update', ticket_list: 'ticket.list',
+  ticket_retry_delivery: 'ticket.retryDelivery', ticket_reverify: 'ticket.retryDelivery',
   ticket_show: 'ticket.get', ticket_deliver: 'ticket.deliver', ticket_transition: 'ticket.transition', ticket_reopen: 'ticket.reopen',
   ticket_comment: 'ticket.comment', ticket_close: 'ticket.close', ticket_link: 'ticket.link', ticket_unlink: 'ticket.unlink', ticket_spec: 'ticket.spec',
   project_list: 'project.list', project_describe: 'project.describe', project_worktree_list: 'project.worktree.list',
@@ -201,12 +206,17 @@ const rpcSpecs = Object.entries(RPC_TOOLS).map(([name, method]) => rpcToolSpec(n
 export function rpcToolSpec(name: string, method: WrenyardMethod): ToolSpec {
   const schema = methodRegistry[method]
   const params = schema.params as { properties: Record<string, unknown>; required?: string[] }
-  const bound = new Set(['author', 'authorKind', 'authorId', 'actor', 'intentAuthority', 'reporter', 'workspace', 'rootProject', 'external_source', 'entry'])
+  const bound = new Set(['author', 'authorKind', 'authorId', 'actor', 'reporter', 'workspace', 'rootProject', 'external_source', 'entry'])
   if (method === 'ticket.syncPlanned') bound.add('questions')
+  // A person's own words are not a Bot's to write, and a Bot never asks for or closes an enrichment round itself.
+  if (method === 'ticket.create' || method === 'ticket.update') bound.add('human_input')
+  if (method === 'ticket.create') bound.add('enrich')
+  if (method === 'ticket.update') bound.add('enrichment_done')
   const description = name === 'ticket_create'
     ? `Create a ticket. Omit status to start a Task, Bug or Subtask in todo for automatic router pickup, or to start a Story or Epic in backlog. Use blocked to pause execution work. Omit project for an unbound ticket. Supply a registered project name only when it applies.\n\n${TICKET_AUTHORING_TEMPLATE}`
-    : name === 'ticket_proposal_create' ? 'Propose a change to an unlocked Story for the product owner to approve. The decision card shows only a title and one explanation, so the owner must be able to decide from the card without opening the ticket. Write summary as ONE plain Chinese title sentence (6–40 chars) that names the ticket and states what the owner is deciding. Write one complete Chinese explanation in impact, using 1–3 entries (4–60 chars each) that read as one sentence when joined. Include what changes and why, with a short quote in the form 「原：…」→「改：…」. Never paste diffs, Markdown headings, code, file paths or spec test IDs into summary or impact. Put the full rationale in reason.'
-    : name === 'ticket_update' ? 'Update a ticket. Follow the ticket_create template for title and description. A Story may be reparented under an Epic or another Story. Only a human can edit Epic intent. Autonomous changes to an unlocked Story’s intent require ticket_proposal_create.'
+    : name === 'ticket_proposal_create' ? 'Propose a change to a Story for the product owner to approve. The decision card shows only a title and one explanation, so the owner must be able to decide from the card without opening the ticket. Write summary as ONE plain Chinese title sentence (6–40 chars) that names the ticket and states what the owner is deciding. Write one complete Chinese explanation in impact, using 1–3 entries (4–60 chars each) that read as one sentence when joined. Include what changes and why, with a short quote in the form 「原：…」→「改：…」. Never paste diffs, Markdown headings, code, file paths or spec test IDs into summary or impact. Put the full rationale in reason.'
+    : name === 'ticket_update' ? 'Update a ticket. Follow the ticket_create template for title and description. Only a human can edit Epic intent. Always use ticket_proposal_create for Story intent changes, even during a user conversation. Never use the CLI to bypass approval. Never rewrite a person’s own words (human_input); writing description completes a pending enrichment round.'
+    : method === 'ticket.retryDelivery' ? 'Retry delivery of the existing candidate after correcting spec commands or resolving a transient failure. Rechecks outstanding gates without starting a Worker or spending a Worker round.'
     : name === 'ticket_comment' ? 'Leave a conclusion that needs to stay on the ticket or answer a user comment there. Give the result and any next action in one to three lines.'
     : name === 'evidence_inspect' ? 'Inspect recorded ticket acceptance artifacts and spec test evidence.'
     : name === 'intent_sync_start' ? 'Start a persistent planner session in the Story or Epic’s root project channel. Optionally supply user feedback as reason.'
@@ -266,7 +276,7 @@ function scopedTicketResult(root: string, projects: ReadonlySet<string>, result:
     const json = JSON.stringify(result, (field, value) => {
       if (Array.isArray(value)) {
         if (['children', 'story_tasks'].includes(field)) return value.filter(child => visible(child.key))
-        if (['blocks', 'blocked_by', 'stories', 'tasks', 'covered'].includes(field)) return value.filter(visible)
+        if (['blocks', 'blocked_by', 'stories', 'tasks', 'covered', 'created_tasks', 'covered_tasks'].includes(field)) return value.filter(visible)
       }
       if (field === 'plans' && isPlainObject(value)) return Object.fromEntries(Object.entries(value).filter(([key]) => visible(key)))
       if (typeof value !== 'string') return value
@@ -356,7 +366,6 @@ export function createAgentToolRunner(deps: { rpc: Pick<RpcRouter, 'invoke'> }):
         }
         const { params } = methodRegistry[method]
         if (typeof params === 'object' && Object.hasOwn(params.properties ?? {}, 'actor')) args.actor = `bot:${ctx.botId}`
-        if (typeof params === 'object' && Object.hasOwn(params.properties ?? {}, 'intentAuthority')) args.intentAuthority = ctx.wakeSource === 'user' ? 'conversation' : 'autonomous'
         if (method === 'ticket.comment') args.author = `bot:${ctx.botId}`
         if (method === 'channel.card.post') {
           const card = args.card as { kind?: string; ticketKey?: unknown; project?: unknown } | undefined
@@ -380,7 +389,7 @@ export function createAgentToolRunner(deps: { rpc: Pick<RpcRouter, 'invoke'> }):
           if (!decision && sourceThreadRootId) args.threadRootId ??= sourceThreadRootId
           return done(await deps.rpc.invoke(method, args, { relayHops: (ctx.relayHops ?? 0) + 1, actor: `bot:${ctx.botId}`, sourceThreadRootId }))
         }
-        const invokeContext = { relayHops: (ctx.relayHops ?? 0) + 1, wakeSource: ctx.wakeSource,
+        const invokeContext = { relayHops: (ctx.relayHops ?? 0) + 1, wakeSource: ctx.wakeSource, enrichment: ctx.enrichment,
           actor: `bot:${ctx.botId}`, signal: ctx.signal, syncProject,
           allowedProjects: allowedProjects && ((project: string) => projectAllowed(allowedProjects, project)) }
         const result = await deps.rpc.invoke(method, args, invokeContext)
@@ -400,6 +409,17 @@ export function createAgentToolRunner(deps: { rpc: Pick<RpcRouter, 'invoke'> }):
       switch (call.name) {
         case 'agent':
           return await runAgentTool(args, call.id, ctx)
+        case 'notify_user': {
+          if (!ctx.notifyUser) return failed('User alerts are unavailable here.')
+          const alert = readAlert(args)
+          if (!alert) return failed('Provide a one-line title (1–60 characters), summary (1–500), valid severity and optional ticket key.')
+          if (alert.ticketKey) {
+            const ticket = await deps.rpc.invoke('ticket.get', { key: alert.ticketKey }) as TicketView
+            checkTicket(await ctx.currentProjectScope(), ticket)
+          }
+          await ctx.notifyUser(alert)
+          return done({ queued: true })
+        }
         case 'message': {
           const trigger = messageTrigger(args, await ctx.messageScope(), { runId: ctx.runId, callId: call.id })
           await ctx.message(trigger)

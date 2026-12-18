@@ -12,6 +12,7 @@ enableGlobalVirtualStore: false
 # The override below enforces the Vite 6.4.5 security floor.
 # AJV consumers receive fast-uri transitively; 3.1.9 fixes the current URL parsing advisories.
 # KaTeX reaches us via mermaid; advisory floor is >=0.18.2 (prototype pollution). 0.18.10 is the highest non-deprecated 0.18.x (0.18.11 was published with breaking changes).
+# semver 6.x reaches us via @babel/core (Vite React plugin); 6.3.2 fixes the range-parsing ReDoS (GHSA-rfgr-cjwv-66j6).
 # Scoped overrides for audited vulnerable transitives; each pin is the patched release for its advisory range.
 overrides:
   tar@<7.5.21: 7.5.22
@@ -29,6 +30,7 @@ overrides:
   'hono@<4.13.5': 4.13.5
   'katex@<0.18.2': 0.18.10
   'minimatch@>=7.0.0 <11.0.9': 11.0.9
+  'semver@>=6.0.0 <6.3.2': 6.3.2
 
 # Pinned workspace dependencies whose install scripts are required for
 # TS/Vite tooling.

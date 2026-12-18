@@ -8,7 +8,8 @@ export { MODEL_ROLE_SLOTS, type ModelRoleSlot } from '@wrenyard/protocol'
 type ModelConfig = Pick<WrenyardServiceConfig, 'models'>
 
 export function effectiveEndpoint(config: Pick<WrenyardServiceConfig, 'endpoint'>): WrenyardEndpointConfig {
-  return config.endpoint ?? { url: DEFAULT_ENDPOINT_URL, token: DEFAULT_ENDPOINT_TOKEN }
+  // Pi requires a nonempty key even for a loopback server without authentication.
+  return { url: config.endpoint?.url ?? DEFAULT_ENDPOINT_URL, token: config.endpoint?.token || DEFAULT_ENDPOINT_TOKEN }
 }
 
 /** The slots a role without its own model runs on, most specific first. Only the reviewer still shares the Bot slot. */

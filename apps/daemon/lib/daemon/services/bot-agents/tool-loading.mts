@@ -7,7 +7,7 @@ const TOOL_GROUPS = {
   ] },
   ticket_write: { description: 'Create and update tickets, propose changes, comment, start sync and deliver work.', tools: [
     'ticket_create', 'ticket_update', 'ticket_proposal_create', 'ticket_comment', 'ticket_transition', 'ticket_reopen',
-    'ticket_close', 'ticket_link', 'ticket_unlink', 'ticket_spec', 'intent_sync_start', 'ticket_deliver',
+    'ticket_close', 'ticket_link', 'ticket_unlink', 'ticket_spec', 'intent_sync_start', 'ticket_deliver', 'ticket_retry_delivery', 'ticket_reverify',
   ] },
   docs_read: { description: 'Inspect projects and read workspace documents.', tools: [
     'project_list', 'project_describe', 'project_worktree_list', 'workspace_doc_list', 'workspace_doc_read',
@@ -19,7 +19,7 @@ const TOOL_GROUPS = {
   card: { description: 'Post channel cards and, with channel authority, decision cards.', tools: ['channel_post_card'] },
   agent: { permission: 'agent', description: 'Run a one-shot background task to inspect code, diagnose local state or verify a result.', tools: ['agent'] },
   memory: { description: 'Read and update your memories and identity.', tools: ['memory'] },
-  routine: { description: 'Manage your routines on this device.', tools: ['routine'] },
+  routine: { description: 'Manage scheduled routines and send final alerts with notify_user when messaging is enabled.', tools: ['routine', 'notify_user'] },
   history: { description: 'View uploaded images from the current channel conversation.', tools: ['evidence_view'] },
 } satisfies Record<string, { description: string; permission?: BotPermission; tools: string[] }>
 
@@ -32,7 +32,7 @@ export function isBotToolGroup(value: unknown): value is BotToolGroup {
 }
 
 export function toolPermission(name: string): BotPermission | undefined {
-  return name === 'message' ? 'message' : toolGroups.get(name)?.permission
+  return name === 'message' || name === 'notify_user' ? 'message' : toolGroups.get(name)?.permission
 }
 
 export const LOAD_TOOLS: ToolSpec = {

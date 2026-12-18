@@ -248,6 +248,16 @@ export interface ProjectCommitResult {
 
 // ─── project.register ──────────────────────────────────────────────────
 
+export interface ProjectProbeParams {
+  checkout_path: string
+}
+
+export interface ProjectProbeResult extends ProjectProbeParams {
+  project: string
+  default_branch: string
+  ci: string[]
+}
+
 export interface ProjectRegisterParams {
   project: string
   description: string

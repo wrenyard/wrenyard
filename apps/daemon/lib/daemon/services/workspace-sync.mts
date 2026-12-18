@@ -45,7 +45,7 @@ const nulList = (text: string) => text.split('\0').filter(Boolean)
 const covers = (entry: string, path: string) => entry.endsWith('/') ? path.startsWith(entry) : path === entry
 
 async function syncWorkspace(workspace: string, envName: string, log: WorkspaceSyncLog): Promise<Outcome> {
-  const env = { ...process.env, GIT_TERMINAL_PROMPT: '0', LC_ALL: 'C' }
+  const env = { ...process.env, GIT_TERMINAL_PROMPT: '0', GIT_OPTIONAL_LOCKS: '0', LC_ALL: 'C' }
   const git = (args: string[], timeout?: number) => runGit(workspace, ['-c', 'submodule.recurse=false', ...args], { env, timeout, work: 'git' })
   const checked = async (args: string[], reason: string) => {
     const result = await git(args)
@@ -77,55 +77,50 @@ async function syncWorkspace(workspace: string, envName: string, log: WorkspaceS
   }
   const indexEntries = () => checked(['diff', '--cached', '--name-only', '-z', '--ignore-submodules=none'], 'Could not inspect the Git index.')
 
-  let staged: string
   let changed = false
   const largeFiles: string[] = []
-  const releaseCommit = await acquireBoardLockAsync(ticketsDir, false, 'workspace.commit')
-  try {
-    const skipped = await checkoutChanged('before staging')
-    if (skipped) return skipped
-    staged = await indexEntries()
-    if (!staged) {
-      // A pathspec that matches nothing fails the whole command, so only name
-      // allowlisted paths that exist on disk or still have tracked files.
-      const tracked = nulList(await checked(['ls-files', '-z', '--', ...WORKSPACE_SYNC_PATHS], 'Could not inspect tracked workspace files.'))
-      const present = await Promise.all(WORKSPACE_SYNC_PATHS.map(async entry =>
-        await exists(join(workspace, entry)) || tracked.some(path => covers(entry, path))))
-      const candidates = WORKSPACE_SYNC_PATHS.filter((_, index) => present[index])
-      if (candidates.length) {
-        const pending = await checked(['status', '--porcelain=v1', '-z', '--untracked-files=all', '--no-renames', '--', ...candidates, ...boardStatePaths],
-          'Could not inspect workspace changes.')
-        for (const record of nulList(pending)) {
-          const path = record.slice(3)
-          if (record[1] === 'D') continue
-          const stats = await lstat(join(workspace, path)).catch(() => undefined)
-          if (stats?.isFile() && stats.size > WORKSPACE_SYNC_MAX_FILE_BYTES) largeFiles.push(path)
-        }
-        for (const path of largeFiles) log('warn', 'workspace sync skipped a large file', { path, limitBytes: WORKSPACE_SYNC_MAX_FILE_BYTES })
-        const exclusions = [...boardStatePaths, ...largeFiles.map(excluded)]
+  const staged = await indexEntries()
+  if (!staged) {
+    // Status includes tracked deletions even when the directory itself is gone.
+    const pending = await checked(['--no-optional-locks', 'status', '--porcelain=v1', '-z', '--untracked-files=all', '--no-renames', '--', ...WORKSPACE_SYNC_PATHS, ...boardStatePaths],
+      'Could not inspect workspace changes.')
+    const paths: string[] = []
+    for (const record of nulList(pending)) {
+      const path = record.slice(3)
+      const stats = record[1] === 'D' ? undefined : await lstat(join(workspace, path)).catch(() => undefined)
+      if (stats?.isFile() && stats.size > WORKSPACE_SYNC_MAX_FILE_BYTES) {
+        largeFiles.push(path)
+        log('warn', 'workspace sync skipped a large file', { path, limitBytes: WORKSPACE_SYNC_MAX_FILE_BYTES })
+      } else paths.push(path)
+    }
+    const candidates = WORKSPACE_SYNC_PATHS.filter(entry => paths.some(path => covers(entry, path)))
+    if (candidates.length) {
+      const exclusions = [...boardStatePaths, ...largeFiles.map(excluded)]
+      const skipped = await checkoutChanged('before staging')
+      if (skipped) return skipped
+      const releaseCommit = await acquireBoardLockAsync(ticketsDir, false, 'workspace.commit')
+      try {
         await checked(['add', '--all', '--', ...candidates, ...exclusions], 'Could not stage workspace files.')
         // Commit and unstage only entries Git now knows; others fail an --only pathspec.
         const added = nulList(await checked(['diff', '--cached', '--name-only', '-z', '--', ...candidates, ...exclusions], 'Could not inspect staged workspace files.'))
-        const syncPaths = [...candidates.filter(entry => added.some(path => covers(entry, path))), ...exclusions]
-        let needsRollback = added.length > 0
-        try {
-          if (added.length) {
+        if (added.length) {
+          const syncPaths = [...candidates.filter(entry => added.some(path => covers(entry, path))), ...exclusions]
+          try {
             const skipped = await checkoutChanged('before committing')
             if (skipped) return skipped
             // A path-limited commit also keeps any concurrently staged non-allowlisted files out.
             await checked(['commit', '--only', '-m', `chore(workspace): sync from ${envName}`, '--', ...syncPaths], 'Could not commit workspace files.')
             changed = true
-            needsRollback = false
-          }
-        } finally {
-          // Only clear our own staging, and only while the original checkout is still current.
-          if (needsRollback && !await checkoutChanged('during the commit')) {
-            await checked(['restore', '--staged', '--', ...syncPaths], 'Git could not unstage the workspace files.')
+          } finally {
+            // Only clear our own staging, and only while the original checkout is still current.
+            if (!changed && !await checkoutChanged('during the commit')) {
+              await checked(['restore', '--staged', '--', ...syncPaths], 'Git could not unstage the workspace files.')
+            }
           }
         }
-      }
+      } finally { await releaseCommit() }
     }
-  } finally { await releaseCommit() }
+  }
   const notes = () => [
     staged ? 'Workspace commit skipped because the index already contained staged changes.' : '',
     largeFiles.length ? `Skipped ${largeFiles.length} file(s) larger than 10 MB: ${largeFiles.slice(0, 5).join(', ')}${largeFiles.length > 5 ? ', ...' : ''}.` : '',
@@ -177,17 +172,15 @@ async function syncWorkspace(workspace: string, envName: string, log: WorkspaceS
   }
 
   let integrated: 'fast-forwarded' | 'rebased' | undefined
-  let ahead = 0
+  const counts = await compare()
+  let ahead = counts.ahead
   let stash: string | undefined
   let restoreFailure: string | undefined
   const integrate = async (): Promise<Outcome | undefined> => {
     const skipped = await checkoutChanged('during fetch')
     if (skipped) return finish(skipped.result, skipped.reason)
-    const counts = await compare()
-    ahead = counts.ahead
-    if (!counts.behind) return
     // Ignored files (caches, build output) never count as local changes here.
-    const dirty = nulList(await checked(['status', '--porcelain=v1', '-z', '--no-renames', '--untracked-files=all', '--ignore-submodules=none', '--', ...localPaths],
+    const dirty = nulList(await checked(['--no-optional-locks', 'status', '--porcelain=v1', '-z', '--no-renames', '--untracked-files=all', '--ignore-submodules=none', '--', ...localPaths],
       'Could not inspect workspace changes before integrating origin.')).map(record => record.slice(3))
     const indexClean = !await indexEntries()
     const incoming = dirty.length || ahead ? await incomingPaths() : []
@@ -229,20 +222,22 @@ async function syncWorkspace(workspace: string, envName: string, log: WorkspaceS
   }
 
   let stopped: Outcome | undefined
-  const releaseIntegration = await acquireBoardLockAsync(ticketsDir, true, 'workspace.integrate')
-  try {
+  if (counts.behind) {
+    const releaseIntegration = await acquireBoardLockAsync(ticketsDir, true, 'workspace.integrate')
     try {
-      stopped = await integrate()
-    } finally {
-      if (stash) restoreFailure = await restoreLocalChanges(stash)
-    }
-  } finally {
-    try {
-      if (integrated) {
-        invalidateProjectCache()
-        await TicketBoard.invalidateSnapshot(workspace)
+      try {
+        stopped = await integrate()
+      } finally {
+        if (stash) restoreFailure = await restoreLocalChanges(stash)
       }
-    } finally { await releaseIntegration() }
+    } finally {
+      try {
+        if (integrated) {
+          invalidateProjectCache()
+          await TicketBoard.invalidateSnapshot(workspace)
+        }
+      } finally { await releaseIntegration() }
+    }
   }
   if (integrated) {
     void publishWrenyardEvent({ id: randomUUID(), kind: 'ticket.board_changed', source: 'workspace-sync', severity: 'info',

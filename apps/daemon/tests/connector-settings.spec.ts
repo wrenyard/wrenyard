@@ -111,7 +111,7 @@ async function createHarness(onFinished: (fn: () => Promise<void>) => void, conn
     channels, wakeExternal: kernel.wakeExternal, log,
   })
   kernel.attachConnectors(connectors)
-  registerConnectorHandlers(rpc, { connectors })
+  registerConnectorHandlers(rpc, { connectors, configPath: join(configDir, 'config.json') })
   await kernel.ensureProjectBot('demo')
   await kernel.start()
   await connectors.start()

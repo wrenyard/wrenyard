@@ -1,10 +1,12 @@
-// L3 half of project-wyproj.spec.ts: these tests start real child processes (git). The in-process cases stay in
+// L3 covers real Git processes and filesystem notifications. The in-process cases stay in
 // project-wyproj.spec.ts. docs/development.md describes the test tiers.
-import { mkdirSync, mkdtempSync, readdirSync, realpathSync, rmSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { invalidateProjectCache } from '../lib/core/project/loader.mts'
+import { stringify } from 'yaml'
+import { discoverProjects, invalidateProjectCache } from '../lib/core/project/loader.mts'
+import { watchProjectDefinitions } from '../lib/daemon/services/watch-project-definitions.mts'
 import type { MethodParams, MethodResult, WrenyardMethod } from '../lib/protocol/registry.mts'
 import { registerProjectHandlers } from '../lib/server/handlers/project.mts'
 import { RpcRouter } from '../lib/server/rpc-router.mts'
@@ -40,5 +42,49 @@ describe('Project registration files', () => {
       .toEqual({ project: 'demo/sub', file: 'projects/demo/sub/sub.wyproj', path: checkout, registered: true })
     expect(readdirSync(join(workspace, 'projects', 'demo', 'sub'))).toEqual(['sub.wyproj'])
     expect(await call('project.describe', { project: 'demo/sub' })).toMatchObject({ name: 'demo/sub', path: checkout, noWorktree: true })
+  })
+
+  it('refreshes cached definitions on real .wyproj and .fmproj file notifications', async () => {
+    const projects = join(workspace, 'projects')
+    mkdirSync(projects)
+    let wake: (() => void) | undefined
+    const onError = vi.fn()
+    const stop = watchProjectDefinitions(workspace, async () => {
+      invalidateProjectCache()
+      wake?.()
+    }, onError)
+
+    async function writeAndWait(name: string, extension: string, description: string) {
+      const directory = join(projects, name)
+      const file = join(directory, `${name}.${extension}`)
+      // A native watcher can still be attaching when the first write occurs.
+      for (let attempt = 0; attempt < 5; attempt++) {
+        const reported = await new Promise<boolean>(resolve => {
+          const timer = setTimeout(() => resolve(false), 2000)
+          wake = () => { clearTimeout(timer); resolve(true) }
+          mkdirSync(directory, { recursive: true })
+          writeFileSync(file, stringify({ name, description }))
+        })
+        wake = undefined
+        if (reported) {
+          expect(discoverProjects(workspace).get(name)?.config.description).toBe(description)
+          return
+        }
+      }
+      throw new Error(`The watcher did not report the change to ${name}.${extension}`)
+    }
+
+    try {
+      expect(discoverProjects(workspace).size).toBe(0)
+      await writeAndWait('a', 'wyproj', 'a fixture')
+      await writeAndWait('b', 'fmproj', 'b fixture')
+      await writeAndWait('a', 'wyproj', 'Edited fixture')
+      await writeAndWait('b', 'fmproj', 'Edited legacy')
+      expect(discoverProjects(workspace).has('c')).toBe(false)
+      await writeAndWait('c', 'wyproj', 'c fixture')
+      expect(onError).not.toHaveBeenCalled()
+    } finally {
+      await stop()
+    }
   })
 })

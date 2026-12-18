@@ -36,7 +36,7 @@ function readDirectoryWidth() {
 
 export function ShellColumns({ page, open, fullscreen, directoryOpen, directory, main, detail, workEmpty, parkedPage }: {
   page: ShellPage; open: boolean; fullscreen: boolean; directoryOpen: boolean;
-  directory: ReactNode; main: ReactNode; detail: (full: boolean) => ReactNode; workEmpty: ReactNode; parkedPage: ReactNode;
+  directory: ReactNode; main: ReactNode; detail: (full: boolean, narrow: boolean) => ReactNode; workEmpty: ReactNode; parkedPage: ReactNode;
 }) {
   const group = useRef<HTMLDivElement>(null);
   const [narrow, setNarrow] = useState(false);
@@ -86,12 +86,12 @@ export function ShellColumns({ page, open, fullscreen, directoryOpen, directory,
       {(columns.main || (work && columns.detail)) && <ResizablePanel id="main" minSize={paneMin}
         data-shell-column={work ? (columns.detail ? 'detail' : 'work-canvas') : primaryPage(page) === 'channel' ? 'conversation' : page}
         className="flex h-full min-w-0 flex-col bg-surface-canvas" style={{ overflow: 'clip' }}>
-        {work ? (columns.detail ? detail(fullDetail) : workEmpty) : main}
+        {work ? (columns.detail ? detail(fullDetail, narrow) : workEmpty) : main}
       </ResizablePanel>}
       {split && <ResizableHandle id="detail-divider" aria-label="调整详情宽度" />}
       {!work && columns.detail && <ResizablePanel id="detail" minSize={paneMin} data-shell-column="detail"
         className="h-full min-w-0 bg-surface-canvas" style={{ overflow: 'clip' }}>
-        {detail(fullDetail)}
+        {detail(fullDetail, narrow)}
       </ResizablePanel>}
     </ResizablePanelGroup>
   </>;

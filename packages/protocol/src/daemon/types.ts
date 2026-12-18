@@ -1,4 +1,5 @@
 import type { JsonSchema } from '../common/jsonrpc.ts'
+import { ADMISSION_ZONES, PRESSURE_REASONS, type AdmissionStatus } from '../workspace/router-resources.ts'
 
 export interface DaemonShutdownParams {
   reason?: string
@@ -76,12 +77,14 @@ export interface DaemonStatusResult {
   activeExecutionCount: number
   web?: { enabled: boolean; port: number | null; url: string | null }
   workspaceRoot?: string
+  workspaceConfigured?: boolean
   selfUpdate?: SelfUpdateStatus
   /** Device name of this daemon (configured `envName`, else the host name); optional for older daemons. */
   envName?: string
   /** Suite version of the running daemon; optional for older daemons. */
   version?: string
   workspaceSync?: WorkspaceSyncStatus
+  admission?: AdmissionStatus
   lowDisk: { status: 'ok' | 'low' | 'unavailable'; availableBytes: number | null; minimumBytes: number; error: string | null }
 }
 
@@ -100,6 +103,7 @@ export const daemonStatusResultSchema = {
     idle: { type: 'boolean' },
     activeExecutionCount: { type: 'integer', minimum: 0 },
     workspaceRoot: { type: 'string' },
+    workspaceConfigured: { type: 'boolean' },
     selfUpdate: {
       type: 'object', required: ['enabled', 'currentVersion', 'phase'], additionalProperties: false,
       properties: {
@@ -110,6 +114,16 @@ export const daemonStatusResultSchema = {
     envName: { type: 'string' },
     version: { type: 'string' },
     workspaceSync: workspaceSyncStatusSchema,
+    admission: {
+      type: 'object', required: ['zone', 'reason', 'diskFreeGB', 'memUsedPct', 'cpuBusyPct'], additionalProperties: false,
+      properties: {
+        zone: { type: 'string', enum: ADMISSION_ZONES },
+        reason: { enum: [...PRESSURE_REASONS, null] },
+        diskFreeGB: { type: ['number', 'null'], minimum: 0 },
+        memUsedPct: { type: ['number', 'null'], minimum: 0, maximum: 100 },
+        cpuBusyPct: { type: ['number', 'null'], minimum: 0, maximum: 100 },
+      },
+    },
     web: { type: 'object', required: ['enabled', 'port', 'url'], properties: { enabled: { type: 'boolean' }, port: { type: ['integer', 'null'] }, url: { type: ['string', 'null'] } }, additionalProperties: false },
     lowDisk: { type: 'object', required: ['status', 'availableBytes', 'minimumBytes', 'error'], properties: { status: { type: 'string', enum: ['ok', 'low', 'unavailable'] }, availableBytes: { type: ['integer', 'null'], minimum: 0 }, minimumBytes: { type: 'integer', minimum: 0 }, error: { type: ['string', 'null'] } }, additionalProperties: false },
   },

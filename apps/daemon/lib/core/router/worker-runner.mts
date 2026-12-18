@@ -39,7 +39,8 @@ async function workerPrompt(workspace: string, ticket: Ticket, taskContext: stri
   const specs = await Promise.all(ticket.spec_paths.map(path => resolveWorkspaceSpecPath(workspace, path)))
   const acceptance = ticket.acceptance
   return [
-    `# ${ticket.key} ${ticket.title}`, ticket.description.trim(), taskContext, ticketThreadBrief(ticket),
+    `# ${ticket.key} ${ticket.title}`, ticket.human_input && `## Original request\n${ticket.human_input}`,
+    ticket.description.trim(), taskContext, ticketThreadBrief(ticket),
     specs.length && ['## Spec paths', ...specs.map(spec => spec.path)].join('\n'),
     ticket.spec_tests.length && ['## Spec tests', ...ticket.spec_tests.map(test =>
       [test.id, test.feature, test.rule, test.rule_description, test.example, test.spec_path].filter(Boolean).join(' | '))].join('\n'),

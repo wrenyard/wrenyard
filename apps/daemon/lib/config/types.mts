@@ -30,10 +30,11 @@ export type ModelSlotConfig = ModelChoice
 
 export type WrenyardModelsConfig = Partial<Record<ModelConfigSlot, ModelSlotConfig>>
 
+/** The hosted Web App: the only origin allowed when `web.allowedOrigins` is not configured. */
+export const hostedWebOrigin = 'https://app.wrenyard.com'
+
 export interface WebConfig {
   allowedOrigins?: string[]
-  /** Bearer credential for explicitly allowed web origins connecting over loopback. */
-  loopbackToken?: string
   cfAccess?: { teamDomain: string; aud: string }
 }
 
@@ -67,7 +68,17 @@ export interface NodeRegistryConfig {
   agentTasks?: boolean
 }
 
+export type AlertSeverity = 'info' | 'warning' | 'critical'
+
+export interface BotAlertsConfig {
+  app?: boolean
+  /** Per-connector overrides keyed by device-local connector id. */
+  connectors?: Record<string, boolean>
+  bark?: { enabled: boolean; url: string; minSeverity?: AlertSeverity }
+}
+
 export interface WrenyardServiceConfig {
+  botAlerts?: BotAlertsConfig
   web?: WebConfig
   /** Peer devices and the relay switch, published by `/api/health`; absent when the device registers none. */
   nodes?: NodeRegistryConfig
@@ -87,4 +98,6 @@ export interface WrenyardServiceConfig {
   /** `workerTimeoutMs` limits every external Pi session; `botTimeoutMs` limits one ticket channel Bot turn. */
   router?: ({ intervalMs?: number; workerTimeoutMs?: number; botTimeoutMs?: number; maxWorkerRounds?: number; reviewerMaxToolCalls?: number; pauseGraceMs?: number; drainMode?: 'turn' | 'instant' } & WorktreeRootConfig)
   workspaceRoot: string
+  /** The config directory was used because no workspace was selected. */
+  workspaceFallback?: boolean
 }

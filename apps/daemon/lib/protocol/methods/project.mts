@@ -55,6 +55,8 @@ export type {
   ProjectListParams,
   ProjectListResult,
   ProjectOverview,
+  ProjectProbeParams,
+  ProjectProbeResult,
   ProjectPullParams,
   ProjectPullResult,
   ProjectPushParams,
@@ -516,6 +518,21 @@ export const projectCommitResultSchema = {
 } as const satisfies JsonSchema
 
 // ─── project.register ──────────────────────────────────────────────────
+
+export const projectProbeParamsSchema = {
+  type: 'object', required: ['checkout_path'], additionalProperties: false,
+  properties: { checkout_path: { type: 'string', minLength: 1 } },
+} as const satisfies JsonSchema
+
+export const projectProbeResultSchema = {
+  type: 'object', required: ['checkout_path', 'project', 'default_branch', 'ci'], additionalProperties: false,
+  properties: {
+    ...projectProbeParamsSchema.properties,
+    project: { type: 'string', minLength: 1 },
+    default_branch: { type: 'string' },
+    ci: { type: 'array', items: { type: 'string', minLength: 1 } },
+  },
+} as const satisfies JsonSchema
 
 export const projectRegisterParamsSchema = {
   type: 'object',

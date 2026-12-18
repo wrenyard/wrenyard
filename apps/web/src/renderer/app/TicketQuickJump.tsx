@@ -14,6 +14,7 @@ import {
   recordRecentTicketKey, useTicketQuickJumpOpen, type QuickJumpTicket,
 } from '../lib/ticket-quick-jump';
 import { StatusLabel } from '../components/status-label';
+import { projectJumpForTicket, type ProjectJump } from '../pages/board/model';
 import { statusTone } from '../pages/board/status';
 import { useTicketSummaries } from '../lib/ticket-queries';
 import { PRIMARY_NAV, type PrimaryPage } from './nav';
@@ -26,6 +27,7 @@ type Props = {
   generation: number; channels?: Workspace['channels']; bots?: Workspace['bots']; dark: boolean; leftOpen?: boolean;
   onPage: (page: PrimaryPage | 'settings') => void;
   onProject: (group: string) => void;
+  onProjectTicket?: (jump: ProjectJump) => void;
   onConversation: (target: ConversationLocation) => void;
 };
 type NamedResult = { id: string; label: string; aliases?: readonly string[]; hint?: string; icon: LucideIcon; open: () => void };
@@ -48,7 +50,7 @@ export function TicketQuickJump(props: Props) {
   </CommandDialog>;
 }
 
-function TicketQuickJumpSearch({ generation, channels, bots, dark, leftOpen, onPage, onProject, onConversation, input }: Props & { input: Ref<HTMLInputElement> }) {
+function TicketQuickJumpSearch({ generation, channels, bots, dark, leftOpen, onPage, onProject, onProjectTicket, onConversation, input }: Props & { input: Ref<HTMLInputElement> }) {
   const [query, setQuery] = useState('');
   const [recentKeys] = useState(readRecentTicketKeys);
   const [selection, setSelection] = useState('');
@@ -132,12 +134,12 @@ function TicketQuickJumpSearch({ generation, channels, bots, dark, leftOpen, onP
   useEffect(() => {
     if (!waitingKey || waitingKey !== candidate) return;
     const resolved = cached ?? found;
-    if (resolved) jumpToTicket(resolved.key, generation);
+    if (resolved) jumpToTicket(resolved, generation, onProjectTicket);
     else if (failure) setWaitingKey(undefined);
-  }, [waitingKey, candidate, cached, found, generation, failure]);
+  }, [waitingKey, candidate, cached, found, generation, failure, onProjectTicket]);
 
   function ticketRow(ticket: QuickJumpTicket) {
-    return <CommandItem key={ticket.key} value={ticket.key} onSelect={() => jumpToTicket(ticket.key, generation)}>
+    return <CommandItem key={ticket.key} value={ticket.key} onSelect={() => jumpToTicket(ticket, generation, onProjectTicket)}>
       <TicketTypeIcon type={ticket.type} />
       <span className="shrink-0 font-mono text-xs tabular-nums text-muted-foreground">{ticket.key}</span>
       <span className="min-w-0 flex-1 truncate font-medium text-foreground" title={ticket.title}>{ticket.title}</span>
@@ -168,10 +170,7 @@ function TicketQuickJumpSearch({ generation, channels, bots, dark, leftOpen, onP
     <CommandList label="搜索结果">
       {promoted && <CommandGroup heading={promotedGroup?.heading}>{namedRow(promoted)}</CommandGroup>}
       {direct && <CommandGroup heading="单号直达">
-        {found ? ticketRow(found) : <CommandItem value={direct} onSelect={() => {
-          if (pending) setWaitingKey(pending);
-          else jumpToTicket(direct, generation);
-        }}>打开单据 {direct}…</CommandItem>}
+        {found ? ticketRow(found) : <CommandItem value={direct} onSelect={() => setWaitingKey(direct)}>打开单据 {direct}…</CommandItem>}
       </CommandGroup>}
       {matches?.length ? <CommandGroup>{matches.map(ticketRow)}</CommandGroup> : null}
       {recent?.length ? <CommandGroup heading="最近访问">{recent.map(ticketRow)}</CommandGroup> : null}
@@ -191,8 +190,10 @@ function TicketQuickJumpSearch({ generation, channels, bots, dark, leftOpen, onP
   </Command>;
 }
 
-function jumpToTicket(ticketKey: string, generation: number): void {
-  recordRecentTicketKey(ticketKey);
+function jumpToTicket(ticket: QuickJumpTicket, generation: number, onProjectTicket: Props['onProjectTicket']): void {
+  recordRecentTicketKey(ticket.key);
   closeTicketQuickJump();
-  openSidePanel({ view: 'ticket', generation, ticketKey });
+  const jump = onProjectTicket && projectJumpForTicket(ticket);
+  openSidePanel({ view: 'ticket', generation, ticketKey: ticket.key }, { split: Boolean(jump) });
+  if (jump) onProjectTicket(jump);
 }

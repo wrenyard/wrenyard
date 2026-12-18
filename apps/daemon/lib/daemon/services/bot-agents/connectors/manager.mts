@@ -27,6 +27,7 @@ import {
   NON_MEMBER_NOTICE_WINDOW_MS,
   UNAUTHORIZED_EXTERNAL_REPLY,
   unreceivedAttachmentNote,
+  type AlertPushRecord,
   type ConnectorFactory,
   type DecisionPushRecord,
   type ExternalCallbackQuery,
@@ -57,7 +58,8 @@ interface PersistedConnectorState {
   rejectedNoticeAt: Record<string, number>
   lastRejectedMemberId: Record<string, string>
   outbox: OutboxEntry[]
-  decisionPushes: DecisionPushRecord[]
+  /** Retain the original on-disk key for pending buttons across restarts. */
+  decisionPushes: (DecisionPushRecord | AlertPushRecord)[]
 }
 
 interface LiveConnector {
@@ -91,7 +93,9 @@ export interface CreateConnectorManagerOptions {
   channels: ChannelStore
   /** True when the wake was accepted or was already known to the kernel. */
   wakeExternal: (request: ExternalWakeRequest) => Promise<boolean>
-  /** Resolve a decision card exactly as the Web App does (`channel.card.action`). Without it no decision is pushed. */
+  proactiveEnabled?: (connectorId: string) => boolean
+  alertEnabled?: (connectorId: string) => boolean
+  /** Resolve a decision card exactly as the Web App does (`channel.card.action`). */
   actOnCard?: (params: ChannelCardActionParams) => Promise<ChannelCardActionResult>
   now?: () => number
   log: (level: 'info' | 'warn' | 'error', message: string) => void
@@ -109,6 +113,7 @@ export interface ConnectorManager {
   setEnabled(params: ConnectorSetEnabledParams): Promise<ConnectorRecord>
   remove(id: string): Promise<void>
   canReplyWithTickets(connectorId: string, botId: string): boolean
+  sendProactive(botId: string, alertId: string, text: string): Promise<void>
   enqueueReply(reply: ExternalReplyRecord): Promise<void>
   flushOutbox(connectorId?: string): Promise<void>
   /** Show or hide the platform typing indicator of one conversation while the Bot works on its turn. */
@@ -221,6 +226,12 @@ function parsePersistedState(raw: string): PersistedConnectorState {
     for (const entry of parsed.decisionPushes) {
       const restored = readDecisionPushRecord(entry)
       if (restored) state.decisionPushes.push(restored)
+      else if (isPlainObject(entry) && typeof entry.botId === 'string' && typeof entry.ref === 'string' &&
+        typeof entry.connectorId === 'string' && typeof entry.chatId === 'string' && typeof entry.text === 'string' &&
+        typeof entry.createdAt === 'string' && (entry.status === 'pending' || entry.status === 'collapsed' || entry.status === 'failed')) {
+        state.decisionPushes.push({ botId: entry.botId, ref: entry.ref, connectorId: entry.connectorId,
+          chatId: entry.chatId, text: entry.text, createdAt: entry.createdAt, status: entry.status })
+      }
     }
   }
   return state
@@ -478,7 +489,7 @@ export function createConnectorManager(options: CreateConnectorManagerOptions): 
         options.log('warn', `connector ${connectorId} failed to send reply: ${sanitizeConnectorText(errorText(error), live.secrets)}`)
       }
     }
-    if (canSend && live) await flushDecisionPushes(connectorId)
+    if (canSend && live) await flushProactivePushes(connectorId)
   }
 
   /**
@@ -543,17 +554,37 @@ export function createConnectorManager(options: CreateConnectorManagerOptions): 
     await flushOutbox(reply.connectorId)
   }
 
-  /**
-   * A decision that waits for a human in a project channel goes to the private chat of every listed member of
-   * each connection of that channel's Owner Bot that can show buttons; an empty allowlist has no member to
-   * address, so it offers no decision. Decisions that existed before a connection was enabled are never
-   * offered: only what is posted from here on is seen.
-   */
+  function proactiveTargets(botId: string) {
+    return [...runtimes.values()].filter(({ entry }) => entry.botId === botId && entry.enabled &&
+      entry.members.length > 0 && options.proactiveEnabled?.(entry.id) !== false)
+  }
+
+  function alertTargets(botId: string) {
+    return [...runtimes.values()].filter(({ entry }) => entry.botId === botId && entry.enabled &&
+      entry.members.length > 0 && (options.alertEnabled ? options.alertEnabled(entry.id) : options.proactiveEnabled?.(entry.id) !== false))
+  }
+
+  async function sendProactive(botId: string, alertId: string, text: string): Promise<void> {
+    if (stopped) return
+    const targets = alertTargets(botId)
+    if (!targets.length) return
+    for (const { entry } of targets) {
+      for (const { id: chatId } of entry.members) {
+        const ref = createHash('sha256').update(JSON.stringify([alertId, entry.id, chatId])).digest('hex')
+        if (state.decisionPushes.some(push => push.ref === ref)) continue
+        state.decisionPushes.push({ ref, connectorId: entry.id, botId, chatId, text, status: 'pending', createdAt: new Date(now()).toISOString() })
+      }
+    }
+    await persist()
+    await Promise.all(targets.map(({ entry }) => flushOutbox(entry.id)))
+  }
+
+  /** Only newly posted decisions go to the owner's listed members. */
   function decisionPosted(channel: ChannelRecord, message: ChannelMessage): void {
-    if (stopped || !options.actOnCard || !channel.rootProject || channel.external) return
+    if (stopped || !channel.rootProject || channel.external) return
     const pending = pendingDecisionCards(channel, message)
     if (pending.length === 0) return
-    const targets = [...runtimes.values()].filter(live => live.entry.botId === channel.ownerBotId && live.connector.sendButtons)
+    const targets = proactiveTargets(channel.ownerBotId)
     if (targets.length === 0) return
     for (const live of targets) {
       for (const cardIndex of pending) {
@@ -566,7 +597,7 @@ export function createConnectorManager(options: CreateConnectorManagerOptions): 
             messageId: message.id,
             cardIndex,
             chatId: member.id,
-            text: decisionPushText(channel, card),
+            text: decisionPushText(channel, { ...card, ticketKey: card.ticketKey ?? message.ticketKey }),
             options: card.options.map(option => option.label),
             status: 'pending',
             createdAt: new Date(now()).toISOString(),
@@ -581,14 +612,14 @@ export function createConnectorManager(options: CreateConnectorManagerOptions): 
   }
 
   /**
-   * Sends the decision pushes still pending for one connector, oldest first. A refusal for good (the member
+   * Sends the pushes still pending for one connector, oldest first. A refusal for good (the member
    * never opened the chat, or blocked the Bot) fails that one push; a network fault leaves the rest for the
    * next flush, so neither holds back the replies that follow.
    */
-  async function flushDecisionPushes(connectorId: string): Promise<void> {
+  async function flushProactivePushes(connectorId: string): Promise<void> {
     if (stopped) return
     const live = runtimes.get(connectorId)
-    if (!live || live.status.status !== 'connected' || !live.connector.sendButtons) return
+    if (!live || live.status.status !== 'connected') return
     const currentTime = now()
     for (const push of state.decisionPushes) {
       if (stopped) return
@@ -596,25 +627,36 @@ export function createConnectorManager(options: CreateConnectorManagerOptions): 
       const entry = loadedEntries.get(connectorId)
       const createdAtMs = Date.parse(push.createdAt)
       // A member this connection no longer lets wake the Bot is offered nothing.
+      const enabledForPush = 'botId' in push
+        ? (options.alertEnabled ? options.alertEnabled(connectorId) : options.proactiveEnabled?.(connectorId) !== false)
+        : options.proactiveEnabled?.(connectorId) !== false
       if ((Number.isFinite(createdAtMs) && currentTime - createdAtMs >= EXTERNAL_REPLY_EXPIRY_MS) ||
-          !entry || !memberAuthorized(entry, push.chatId)) {
+          !entry?.enabled || !enabledForPush || !entry.members.some(member => member.id === push.chatId) ||
+          ('botId' in push && entry.botId !== push.botId)) {
         push.status = 'failed'
         await persist()
         continue
       }
+      const kind = 'options' in push ? 'decision' : 'alert'
       try {
-        push.platformMessageId = await live.connector.sendButtons(push.chatId, push.text, decisionButtons(push))
-        push.status = 'delivered'
+        if ('options' in push && live.connector.sendButtons && options.actOnCard) {
+          push.platformMessageId = await live.connector.sendButtons(push.chatId, push.text, decisionButtons(push))
+          push.status = 'delivered'
+        } else {
+          const text = 'options' in push ? `${push.text}\n可选操作：${push.options.join(' / ')}\n请在工坊的「待我拍板」中处理。` : push.text
+          await live.connector.sendProactive(push.chatId, text)
+          push.status = 'collapsed'
+        }
         push.sentAt = new Date(now()).toISOString()
         await persist()
       } catch (error) {
         if (error instanceof ExternalRequestRefused && (error.status === 400 || error.status === 403)) {
           push.status = 'failed'
           await persist()
-          options.log('warn', `connector ${connectorId}: decision push ${push.ref} was refused for good (HTTP ${error.status})`)
+          options.log('warn', `connector ${connectorId}: ${kind} push ${push.ref} was refused for good (HTTP ${error.status})`)
           continue
         }
-        options.log('warn', `connector ${connectorId}: decision push ${push.ref} failed: ${sanitizeConnectorText(errorText(error), live.secrets)}`)
+        options.log('warn', `connector ${connectorId}: ${kind} push ${push.ref} failed: ${sanitizeConnectorText(errorText(error), live.secrets)}`)
         return
       }
     }
@@ -666,7 +708,7 @@ export function createConnectorManager(options: CreateConnectorManagerOptions): 
       }
       const press = parseDecisionCallback(callback.data)
       const push = press && state.decisionPushes.find(item => item.connectorId === connectorId && item.ref === press.ref && item.chatId === callback.chatId)
-      if (!press || !push) {
+      if (!press || !push || !('options' in push)) {
         await answer(DECISION_GONE, true)
         return
       }
@@ -1027,6 +1069,7 @@ export function createConnectorManager(options: CreateConnectorManagerOptions): 
       return entry?.botId === botId && entry.enabled && entry.ticketReplies === true
     },
 
+    sendProactive,
     enqueueReply,
 
     flushOutbox,

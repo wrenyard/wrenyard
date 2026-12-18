@@ -1,6 +1,4 @@
-// L3 half of intent-lock-proposals.spec.ts: these tests start real child processes (git, sh, ps). The in-process cases stay in
-// intent-lock-proposals.spec.ts. docs/development.md describes the test tiers.
-// Source: Story intent lock, Epic human editing and change proposals, ILP_1a through ILP_1h.
+// Story change proposals and managed CLI calls over IPC.
 import { execFileSync } from 'node:child_process'
 import { createRequire } from 'node:module'
 import { pathToFileURL } from 'node:url'
@@ -110,7 +108,7 @@ it.each(['description', 'parent', 'type', 'acceptance', 'spec_paths'] as const)(
   const patches = { description: { description: '## 验收标准\n保留列顺序' }, parent: { parent: epic.key }, type: { type: 'task' as const },
     acceptance: { acceptance: { command: 'check-export' } }, spec_paths: { addPaths: ['report.md'] } }
   await call('ticket.update', { key, ...patches[field] })
-  await expect(click(p.decision_id, 'accept_and_lock')).rejects.toMatchObject(errorCode('proposal_stale'))
+  await expect(click(p.decision_id, 'accept')).rejects.toMatchObject(errorCode('proposal_stale'))
   bind()
   expect(await get()).toMatchObject({ title: '导出报告', proposals: [{ status: 'stale' }] })
   expect((await thread(p.decision_id)).root.cards![0]).toMatchObject({ resolvedOptionId: 'stale' })
@@ -122,6 +120,18 @@ async function connectCli() {
   ipc = await createIpcServer({ path: process.env.WRENYARD_IPC_PATH!, onMessage: request => rpc.handleMessage(request) })
 }
 
+it('lists and resolves proposals through the local CLI', async () => {
+  await connectCli()
+  const output = vi.spyOn(console, 'log').mockImplementation(() => {})
+  const first = (await propose()).proposals![0]
+  expect(await handleTicket(['proposal', 'list', '--project', 'reports', '--status', 'pending', '--json'])).toBe(0)
+  expect(JSON.parse(output.mock.lastCall![0])).toMatchObject([{ key, id: first.id }])
+  expect(await handleTicket(['proposal', 'reject', key, first.id])).toBe(0)
+  const next = (await propose()).proposals!.at(-1)!
+  expect(await handleTicket(['proposal', 'accept', key, next.id])).toBe(0)
+  expect((await thread(next.decision_id)).root.cards![0]).toMatchObject({ resolvedOptionId: 'accept' })
+})
+
 it('ILP_1b and ILP_1h enforce worker identity in CLI calls and deny the Bot shell', async () => {
   await connectCli()
   const checkout = join(root, 'checkout')
@@ -129,8 +139,9 @@ it('ILP_1b and ILP_1h enforce worker identity in CLI calls and deny the Bot shel
   execFileSync('git', ['-c', 'user.name=Test', '-c', 'user.email=dev@example.org', 'commit', '--allow-empty', '-qm', 'init'], { cwd: checkout })
   const p = (await propose()).proposals![0]
   const epic = await call('ticket.create', { type: 'epic', project: 'reports', title: '报告计划' })
-  const commands = [['lock', key], ['unlock', key], ['lock', key, '--actor', 'human'], ['unlock', key, '--actor=local'],
-    ['sync', key], ['proposal', 'accept', key, p.id], ['proposal', 'reject', key, p.id], ['update', epic.key, '--title', '修改报告计划']]
+  const commands = [['update', key, '--title', '修改报告', '--actor', 'human'], ['update', epic.key, '--title', '修改报告计划', '--actor=local'],
+    ['sync', key], ['proposal', 'accept', key, p.id], ['proposal', 'reject', key, p.id],
+    ['update', key, '--title', '修改报告'], ['update', epic.key, '--title', '修改报告计划']]
   const executable = join(root, 'model.mjs')
   // The scripted model invokes the source CLI with the exact child environment.
   const cli = new URL('../../cli/src/index.mts', import.meta.url).href
@@ -160,8 +171,8 @@ it('ILP_1b and ILP_1h enforce worker identity in CLI calls and deny the Bot shel
   for (const { exits, errors } of observed) {
     expect(exits).toEqual(commands.map(() => 1))
     expect(errors).toHaveLength(commands.length)
-    expect(errors.slice(0, -1).every((error: string) => error.startsWith('forbidden_actor:'))).toBe(true)
-    expect(errors.at(-1)).toBe('Ticket-scoped agents may inspect work and report through their ticket conversation.')
+    expect(errors.slice(0, -2).every((error: string) => error.startsWith('forbidden_actor:'))).toBe(true)
+    expect(errors.slice(-2)).toEqual(Array(2).fill('Ticket-scoped agents may inspect work and report through their ticket conversation.'))
   }
   expect((await call('ticket.get', { key: epic.key })).title).toBe(epic.title)
   expect((await get()).proposals![0].status).toBe('pending')

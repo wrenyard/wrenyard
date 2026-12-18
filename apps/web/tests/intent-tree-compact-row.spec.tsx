@@ -1,7 +1,6 @@
 // @vitest-environment happy-dom
 // @vitest-environment-options {"url":"app://localhost/index.html"}
-// Source: 2026-12-04-wrenyard-v2-mobile-intent-tree-layout-fix.md (MIT_1a–1f), the row layout decisions of
-// 2026-12-10 in the Story lifecycle spec §3.2 (item 2.1), and 2026-12-12-wrenyard-v2-mobile-projects-tree-layout.md (MPT_2a–2g).
+// Compact intent rows and regular metadata columns.
 import * as React from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { QueryClient, QueryClientProvider, useQuery } from '@tanstack/react-query';
@@ -28,7 +27,6 @@ import { setAllNodes } from '../src/renderer/pages/board/intent-tree-collapse';
 import { LayoutProvider, type ShellLayout } from '../src/renderer/lib/layout';
 import { ColumnPageProvider } from '../src/renderer/lib/column-header';
 import { transport, type NodeState } from '../src/renderer/lib/node-transport';
-import { offlineOwnerLabel, offlineOwnerShortLabel } from '../src/renderer/lib/offline-owner';
 import { createWorkspaceBridge, type WorkspaceBridge, type WorkspaceResult } from '../src/workspace-bridge';
 
 const generation = 1;
@@ -58,7 +56,6 @@ async function seed() {
   for (const story of [long, short]) {
     await ticket.create({ title: '导出样例', type: 'task', parent: story.key, project });
   }
-  await ticket.lock({ key: long.key, locked: true });
   return { epic, parent, long, short, branch, deep, deeper };
 }
 
@@ -111,62 +108,28 @@ afterEach(async () => {
 });
 
 describe('Responsive intent tree rows', () => {
-  it('MIT_1a places a long title above its ordered metadata and independent actions', async () => {
+  it('keeps only the type icon and a single full-width title beside the compact disclosure slot', async () => {
     await mount();
-    const { title, key } = tickets.long;
-    const headline = titleButton(title)!;
-    const meta = headline.nextElementSibling!;
-    const keyLink = meta.firstElementChild!;
-    const columns = meta.lastElementChild!;
-    const progress = columns.querySelector('[role="progressbar"]');
-    const lock = button(columns, `解锁 ${key}`);
-    const sync = button(columns, `同步 ${key}`);
-    // The title owns the first line and wraps there.
-    expect(headline.classList).toContain('w-full');
-    expect(headline.lastElementChild?.classList).toContain('break-words');
-    expect(headline.textContent).toContain(title);
-    expect(headline.textContent).not.toContain(key);
-    expect(headline.querySelector('button')).toBeNull();
-    // The key link starts the second line under the title text and opens the detail panel.
-    expect(keyLink.textContent).toBe(key);
-    expect(keyLink.getAttribute('aria-label')).toBe(`打开 ${key}`);
-    expect([...keyLink.classList]).toEqual(expect.arrayContaining(['min-h-11', 'min-w-11', 'justify-start']));
-    expect([...keyLink.classList]).not.toContain('ml-6');
-    // The columns stay right-aligned in the order progress, Sync and lock.
-    expect([...columns.classList]).toEqual(expect.arrayContaining(['ml-auto', 'shrink-0']));
-    expect(progress?.getAttribute('aria-valuemax')).toBe('1');
-    expect([progress?.parentElement, lock, sync].every(Boolean)).toBe(true);
-    expect(Array.from(columns.children)).toEqual([progress?.parentElement, sync, lock]);
-  });
-
-  it('MIT_1b keeps the lock control in the last column for long and short titles and shows it without a hover', async () => {
-    await mount();
-    const { long, short } = tickets;
-    for (const [story, action] of [[long, '解锁'], [short, '锁定']] as const) {
-      const lock = button(row(story.title), `${action} ${story.key}`)!;
-      const columns = metaRow(story.title).lastElementChild!;
-      expect(lock.parentElement).toBe(columns);
-      expect(lock.previousElementSibling).toBe(button(columns, `同步 ${story.key}`));
-      expect(lock.nextElementSibling).toBeNull();
-      expect(lock.className).not.toMatch(/opacity-0/);
-      expect(lock.getAttribute('aria-pressed')).toBe(String(story === long));
+    for (const { title, key, type } of Object.values(tickets)) {
+      const item = row(title);
+      const headline = titleButton(title)!;
+      expect([...item.classList]).toEqual(expect.arrayContaining(['h-11', 'flex-nowrap', 'items-center']));
+      expect(item.children).toHaveLength(2);
+      expect(item.lastElementChild).toBe(headline);
+      expect([...headline.classList]).toEqual(expect.arrayContaining(['h-full', 'flex-1', 'min-w-0', 'after:inset-0',
+        type === 'epic' ? 'font-semibold' : 'font-normal']));
+      expect(headline.children).toHaveLength(2);
+      expect(headline.querySelector('svg')?.getAttribute('aria-label')).toBe(type === 'epic' ? '史诗' : '故事');
+      expect(headline.lastElementChild?.classList).toContain('truncate');
+      expect(headline.lastElementChild?.textContent).toBe(title);
+      expect(item.textContent).not.toContain(key);
+      expect(item.querySelector('[role="progressbar"], [data-sync-state], [aria-label^="锁定"]')).toBeNull();
     }
   });
 
-  it('MIT_1c keeps the compact touch targets while reducing the space taken by controls', async () => {
+  it('keeps the 44px compact toggle and aligns leaf icons with branches', async () => {
     await mount();
-    const { long, short, branch } = tickets;
-    // Sync and lock are the same 44px square; the button itself is the whole touch target, with no overlap.
-    const sync = button(row(long.title), `同步 ${long.key}`)!;
-    const lock = button(row(long.title), `解锁 ${long.key}`)!;
-    for (const control of [sync, lock]) {
-      expect(control.className).not.toMatch(/(?:^|\s)border(?:-|\s|$)/);
-      expect([...control.classList]).toEqual(expect.arrayContaining(['size-11']));
-      expect(control.classList).not.toContain('before:-inset-2');
-    }
-    expect(sync.nextElementSibling).toBe(lock);
-    const keyLink = metaRow(long.title).firstElementChild!;
-    expect([...keyLink.classList]).toEqual(expect.arrayContaining(['min-h-11', 'min-w-11', 'justify-start']));
+    const { short, branch } = tickets;
     const toggle = button(row(branch.title), `折叠 ${branch.key}`)!;
     expect([...toggle.classList]).toEqual(expect.arrayContaining(['size-11', '-mx-2.5']));
     const placeholder = row(short.title).firstElementChild!;
@@ -192,13 +155,6 @@ describe('Responsive intent tree rows', () => {
     expect([...fourthLevel.classList]).not.toContain('border-l');
   });
 
-  it.each(['compact', 'regular'] as const)('MIT_1e shows the lock only on the Story in %s layout', async layout => {
-    await mount(layout);
-    const { epic, short } = tickets;
-    for (const action of ['锁定', '解锁']) expect(button(row(epic.title), `${action} ${epic.key}`)).toBeNull();
-    expect(button(row(short.title), `锁定 ${short.key}`)).toBeTruthy();
-  });
-
   it('MIT_1f makes the regular row horizontal at the 42rem container breakpoint and keeps Sync an icon button', async () => {
     await mount('regular');
     const { title, key } = tickets.long;
@@ -209,52 +165,13 @@ describe('Responsive intent tree rows', () => {
     expect([...headline.classList]).not.toContain('@2xl/main:flex-1');
     expect([...meta.classList]).toEqual(expect.arrayContaining(['flex-nowrap', 'pl-5.5', '@2xl/main:contents', '@2xl/main:pl-0']));
     expect([...meta.firstElementChild!.classList]).not.toContain('ml-6');
-    // Sync is an icon button like lock: it shows no text, and a data attribute names its state.
     const sync = button(row(title), `同步 ${key}`)!;
     expect(sync.textContent).toBe('');
     expect(sync.getAttribute('data-sync-state')).toBe('idle');
     expect(sync.querySelector('svg')).toBeTruthy();
   });
 
-  it('MPT_2a wraps all compact auxiliary items into one single non-wrapping sibling row after the title', async () => {
-    const task = await api.ticket.create({ title: '后台执行任务', type: 'task', parent: tickets.short.key, project: 'demo' });
-    TicketBoard.run(dir, false, board => {
-      board.move(task.key, 'in_progress', 'local');
-      board.addSession(task.key, { sessionId: 'worker-1', kind: 'router-worker', model: 'demo' }, 'local');
-    });
-    await mount('compact');
-    // Plain row without status: [keyLink, columns].
-    const plainHeadline = titleButton(tickets.long.title)!;
-    expect(plainHeadline.parentElement!.children).toHaveLength(2);
-    const plainMeta = plainHeadline.nextElementSibling!;
-    expect(plainMeta.nextElementSibling).toBeNull();
-    expect([...plainMeta.classList]).toEqual(expect.arrayContaining(['flex-nowrap', 'pl-5.5']));
-    expect(plainMeta.children).toHaveLength(2);
-    expect(plainMeta.children[0].textContent).toBe(tickets.long.key);
-    expect([...plainMeta.children[1].classList]).toEqual(expect.arrayContaining(['ml-auto', 'shrink-0']));
-    // Row with status: [keyLink, statusWrapper, columns].
-    const activeHeadline = titleButton(tickets.short.title)!;
-    expect(activeHeadline.parentElement!.children).toHaveLength(2);
-    const activeMeta = activeHeadline.nextElementSibling!;
-    expect([...activeMeta.classList]).toEqual(expect.arrayContaining(['flex-nowrap', 'pl-5.5']));
-    expect(activeMeta.children).toHaveLength(3);
-    expect(activeMeta.children[0].textContent).toBe(tickets.short.key);
-    expect(activeMeta.children[1].querySelector('[data-working-agents]')).toBeTruthy();
-    expect([...activeMeta.children[2].classList]).toEqual(expect.arrayContaining(['ml-auto', 'shrink-0']));
-  });
-
-  it('MPT_2b aligns compact key links to the start edge with 44px touch targets and no ml-6 or justify-center', async () => {
-    await mount('compact');
-    for (const story of [tickets.epic, tickets.long, tickets.short]) {
-      const keyLink = metaRow(story.title).firstElementChild!;
-      expect(keyLink.textContent).toBe(story.key);
-      expect([...keyLink.classList]).toEqual(expect.arrayContaining(['min-h-11', 'min-w-11', 'justify-start']));
-      expect([...keyLink.classList]).not.toContain('ml-6');
-      expect([...keyLink.classList]).not.toContain('justify-center');
-    }
-  });
-
-  it('MPT_2c renders compact offline status with WifiOff, short label, full aria-label, shrinkable wrapper and single running avatar', async () => {
+  it('shows offline devices and active agents only on regular rows', async () => {
     const offlineTask = await api.ticket.create({ title: '离线设备任务', type: 'task', parent: tickets.short.key, project: 'demo', env: 'peer-offline' });
     const busyTask = await api.ticket.create({ title: '多路并行任务', type: 'task', parent: tickets.long.key, project: 'demo', env: 'local-host' });
     TicketBoard.run(dir, false, board => {
@@ -272,41 +189,10 @@ describe('Responsive intent tree rows', () => {
     vi.spyOn(transport, 'settled').mockReturnValue(true);
     vi.spyOn(transport, 'nodes').mockReturnValue(nodes);
     await mount('compact');
-    const stored = await api.ticket.get({ key: offlineTask.key });
-    const owner = { device: 'peer-offline', updatedAt: stored.updated_at };
-    const meta = metaRow(tickets.short.title);
-    const badge = meta.querySelector<HTMLElement>('[data-device-offline]')!;
-    expect(badge).toBeTruthy();
-    expect(badge.querySelector('svg')).toBeTruthy();
-    expect(badge.textContent).toBe(offlineOwnerShortLabel(owner, Date.now()));
-    expect(badge.getAttribute('aria-label')).toBe(offlineOwnerLabel(owner, Date.now()));
-    const wrapper = badge.parentElement!;
-    expect([...wrapper.classList]).toEqual(expect.arrayContaining(['min-w-0', 'overflow-hidden']));
-    // Running agents in compact mode keep 1 avatar + dot with no +n overflow badge and keep full aria-label.
-    const running = metaRow(tickets.long.title).querySelector<HTMLElement>('[data-working-agents="4"]')!;
-    expect(running).toBeTruthy();
-    expect(running.getAttribute('aria-label')).toBe('4 个 Agent 正在工作');
-    expect(running.querySelectorAll('[style*="mask-image"]')).toHaveLength(1);
-    expect(running.textContent).toBe('');
-    expect([...running.parentElement!.classList]).toEqual(expect.arrayContaining(['min-w-0', 'overflow-hidden']));
-  });
-
-  it('MPT_2d aligns compact root and nested rows and stops indenting at level 4', async () => {
-    await mount('compact');
-    const { epic, parent, long, deep, deeper } = tickets;
-    expect([...row(epic.title).classList]).toEqual(expect.arrayContaining(['mx-2', 'px-2', 'pt-2', 'pb-0']));
-    expect([...row(epic.title).classList]).not.toContain('py-1.5');
-    for (const child of [parent, long, deep, deeper]) {
-      expect([...row(child.title).classList]).toEqual(expect.arrayContaining(['ml-0', 'mr-2', 'pl-1', 'pr-2', 'pt-2', 'pb-0']));
-      expect([...row(child.title).classList]).not.toContain('mx-2');
-      expect([...row(child.title).classList]).not.toContain('px-2');
-    }
-    expect([...list(parent.title).classList]).toEqual(expect.arrayContaining(['ml-[27px]', 'border-l']));
-    expect([...list(long.title).classList]).toEqual(expect.arrayContaining(['ml-[15px]', 'border-l']));
-    expect([...list(deep.title).classList]).toEqual(expect.arrayContaining(['ml-[15px]', 'border-l']));
-    expect([...list(deeper.title).classList]).not.toContain('ml-[15px]');
-    expect([...list(deeper.title).classList]).not.toContain('ml-[27px]');
-    expect([...list(deeper.title).classList]).not.toContain('border-l');
+    expect(document.querySelector('[data-device-offline], [data-working-agents]')).toBeNull();
+    await mount('regular');
+    expect(metaRow(tickets.short.title).querySelector('[data-device-offline]')).toBeTruthy();
+    expect(metaRow(tickets.long.title).querySelector('[data-working-agents="4"]')).toBeTruthy();
   });
 
   it('MPT_2e aligns the compact project group chevron with row chevrons using size-11 and -mx-2.5', async () => {
@@ -323,18 +209,12 @@ describe('Responsive intent tree rows', () => {
     expect([...meta.classList]).toEqual(expect.arrayContaining(['@2xl/main:contents', '@2xl/main:pl-0']));
   });
 
-  it('MPT_2g renders the compact toolbar with pl-1.5 pr-4, right-aligned ghost Create button and Plus icon', async () => {
+  it('MPT_2g keeps only archive and collapse controls in the compact project toolbar', async () => {
     await mount('compact');
     const toolsSlot = document.querySelector<HTMLElement>('[data-column-tools]')!;
     const toolbar = toolsSlot.parentElement!;
     expect([...toolbar.classList]).toEqual(expect.arrayContaining(['pl-1.5', 'pr-4']));
     expect([...toolbar.classList]).not.toContain('px-2');
-    const filterRow = toolsSlot.firstElementChild!;
-    expect([...filterRow.classList]).toContain('justify-between');
-    const createButton = Array.from(toolsSlot.querySelectorAll('button')).find(el => el.textContent === '新建单据')!;
-    expect(createButton).toBeTruthy();
-    expect(createButton.getAttribute('data-variant')).toBe('ghost');
-    expect([...createButton.classList]).toContain('min-h-11');
-    expect(createButton.querySelector('svg')).toBeTruthy();
+    expect(Array.from(toolsSlot.querySelectorAll('button'), el => el.getAttribute('aria-label'))).toEqual(['显示已归档', '全部收起']);
   });
 });

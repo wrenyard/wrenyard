@@ -4,7 +4,12 @@ import { join } from 'node:path'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { normalizeWrenyardServiceConfig } from '../lib/config/normalize.mts'
 import { WORKTREE_METADATA_DIR } from '../lib/core/storage/legacy-state.mts'
+import * as worktrees from '../lib/core/project/worktree-driver.mts'
+import { reviewIntentHash } from '../lib/core/ticket/intent-tree.mts'
+import { TicketBoard } from '../lib/core/ticket/store.mts'
 import { runGit } from '../lib/core/vcs/git.mts'
+import * as acceptance from '../lib/core/router/acceptance.mts'
+import * as registry from '../lib/daemon/execution/run-registry.mts'
 import { PiRuntimeService } from '../lib/daemon/execution/pi-runtime-service.mts'
 import { TicketRouterService } from '../lib/daemon/services/ticket-router-service.mts'
 import { registerTicketHandlers } from '../lib/server/handlers/ticket.mts'
@@ -78,6 +83,78 @@ afterEach(() => vi.resetAllMocks())
 const success = (stdout = '') => ({ code: 0, stdout, stderr: '' })
 const status = () => call('router.status', {})
 
+it.for([1, 4])('handles %i unexpected fast-forward failures on a verified delivery', async (failures, { onTestFinished }) => {
+  vi.useFakeTimers({ toFake: ['Date'] })
+  onTestFinished(() => { vi.useRealTimers(); vi.restoreAllMocks() })
+  const { key } = await call('ticket.create', { project, title: 'Deliver a verified change' })
+  const ticket = await TicketBoard.mutateAsync(service.workspace, board => {
+    board.claim(key, { todo_id: id, worktree_id: id, branch })
+    return board.handoff(key, candidate)
+  })
+  const hash = reviewIntentHash(ticket)
+  const { engine } = service
+  const now = new Date().toISOString()
+  engine.state.writeTodo({ id, ticket_key: key, project, status: 'ready', attempt: 1, worktree_id: id, worktree_path: path,
+    branch, base_sha: base, candidate_commit: candidate, verified_commit: candidate, verified_intent: hash, merged_commit: null,
+    delivery_intent: { key: `deliver:${key}:${candidate}`, candidate, target_branch: 'main', target_before: base, rebased: candidate,
+      step: 'verified', review_hash: hash, push: false, worktree_id: id, branch, input: { todo_id: id } },
+    worker: { client: 'pi', model: 'fixture/model', reasoning_effort: 'low', pid: null, started_at: now, finished_at: now,
+      exit_code: 0, result_file: join(root, 'result') }, error: null, blocked_reason: null, created_at: now, updated_at: now })
+  const gitDir = join(checkout, '.git', 'worktrees', id)
+  await mkdir(gitDir, { recursive: true })
+  await writeFile(join(path, '.git'), `gitdir: ${gitDir}\n`)
+  await writeFile(join(gitDir, 'gitdir'), `${join(path, '.git')}\n`)
+  await writeFile(join(gitDir, 'index'), 'fixture index')
+  vi.mocked(runGit).mockImplementation(async (_cwd, args) => {
+    if (args.includes('--absolute-git-dir')) return success(gitDir)
+    if (args.includes('--show-toplevel')) return success(checkout)
+    if (args[0] === 'branch') return success(branch)
+    if (args[0] === 'rev-parse') return success(candidate)
+    if (args.includes('rev-parse') || args.includes('merge-base')) return success(base)
+    return success()
+  })
+  const log = vi.spyOn(console, 'warn').mockImplementation(() => {})
+  let attempts = 0
+  const rebase = vi.fn()
+  vi.spyOn(worktrees, 'openIntegration').mockResolvedValue({ targetBranch: 'main', targetHead: async () => base,
+    contains: async () => false, matches: async () => true, restore: async () => true, rebase,
+    async apply() {
+      if (++attempts <= failures) throw Object.assign(new Error(`busy ${attempts} token=hidden at ${path}\nmore context`), { code: 'EAGAIN', exitCode: 75 })
+    } })
+  vi.spyOn(worktrees, 'cleanupWorktree').mockResolvedValue(null)
+  await engine.reconcile()
+  for (const [index, delay] of [15_000, 45_000, 90_000].slice(0, failures).entries()) {
+    const due = Date.now() + delay
+    expect(engine.state.readTodo(id)).toMatchObject({ status: 'ready', delivery_intent: { step: 'verified' },
+      router_retry: { attempts: index + 1, retry_at: new Date(due).toISOString() } })
+    expect(engine.state.activeSlots()).toHaveLength(0)
+    const { meta } = await call('ticket.get', { key })
+    expect(meta?.candidate_commit).toBe(candidate)
+    expect(meta?.last_failure).toBeUndefined()
+    vi.setSystemTime(due - 1)
+    await engine.reconcile()
+    expect(attempts).toBe(index + 1)
+    vi.setSystemTime(due)
+    await engine.reconcile()
+  }
+  expect(rebase).not.toHaveBeenCalled()
+  expect(engine.state.readTodo(id).router_retry).toBeUndefined()
+  const updated = await call('ticket.get', { key })
+  const history = updated.history.filter(entry => entry.field === 'last_failure')
+  if (failures === 1) {
+    expect(updated.status).toBe('done')
+    expect(history).toHaveLength(0)
+  } else {
+    const detail = '[merge_ff] Error EAGAIN exit 75: busy 4 token=[REDACTED] at [path]'
+    expect(updated.meta?.last_failure).toMatchObject({ code: 'router_failed', stage: 'merge_ff', error_type: 'Error',
+      error_code: 'EAGAIN', exit_code: 75, detail })
+    expect(history).toMatchObject([{ summary: 'router_failed', reason: detail }])
+  }
+  const logs = JSON.stringify(log.mock.calls)
+  expect(logs).toContain('more context')
+  expect(logs).not.toContain('hidden')
+})
+
 it('answers status and ticket reads before a tick finishes scanning a todo file', async () => {
   const { key } = await call('ticket.create', { title: 'Track the release', type: 'story' })
   const dir = service.engine.state.todosDir
@@ -103,6 +180,74 @@ it('answers status and ticket reads before a tick finishes scanning a todo file'
     await tick
   }
   await expect(status()).resolves.toMatchObject({ heartbeat: expect.any(String) })
+})
+
+it.for([false, true])('retries corrected and failed gates without a Worker (rebased: %s)', async (rebased, { onTestFinished }) => {
+  onTestFinished(() => { vi.restoreAllMocks() })
+  const commit = rebased ? newer : candidate
+  const tests = ['heavy', 'broken', 'flaky', 'reset', 'recreated'].map(command => ({ id: command, command, feature: 'Export', rule: 'Validate',
+    example: command, kind: 'example' as const, status: 'pending' as const }))
+  const { key } = await call('ticket.create', { project, title: 'Deliver the reviewed change', spec_tests: tests })
+  const now = new Date().toISOString()
+  TicketBoard.run(service.workspace, false, board => {
+    board.claim(key, { todo_id: id, worktree_id: id, branch })
+    board.chargeWorkerRound(key, 1)
+    const ticket = board.handoff(key, candidate)
+    board.recordReview(key, candidate, reviewIntentHash(ticket), { whatChanged: 'Export', whatVerified: 'Review', reason: 'Check', decisionNeeded: true }, [])
+  })
+  service.engine.state.writeTodo({ id, ticket_key: key, project, status: 'ready', attempt: 1, worktree_id: id,
+    worktree_path: path, branch, base_sha: base, candidate_commit: candidate, verified_commit: null, merged_commit: null,
+    worker: { client: 'pi', model: 'fixture/model', reasoning_effort: 'low', pid: null, started_at: now, finished_at: now, exit_code: 0,
+      result_file: join(root, 'result') }, error: null, blocked_reason: null, created_at: now, updated_at: now })
+  const gitDir = join(checkout, '.git', 'worktrees', id)
+  await mkdir(gitDir, { recursive: true })
+  await writeFile(join(path, '.git'), `gitdir: ${gitDir}\n`)
+  await writeFile(join(gitDir, 'gitdir'), `${join(path, '.git')}\n`)
+  await writeFile(join(gitDir, 'index'), 'fixture index')
+  vi.mocked(runGit).mockImplementation(async (_cwd, args) => {
+    if (args.includes('--absolute-git-dir')) return success(gitDir)
+    if (args[0] === 'branch') return success(branch)
+    if (args[0] === 'for-each-ref') return success(`refs/heads/main\0${base}\0${checkout}\0`)
+    if (args.includes('--show-toplevel')) return success(checkout)
+    if (args[1] === 'rev-parse' || args[1] === 'merge-base') return success(base)
+    if (args[0] === 'rev-parse') return success(candidate)
+    return success()
+  })
+  const apply = vi.fn(async () => {})
+  vi.spyOn(registry, 'processIdentity').mockImplementation(async pid => ({ pid, started_at: 'fixture' }))
+  vi.spyOn(worktrees, 'cleanupWorktree').mockResolvedValue(null)
+  vi.spyOn(worktrees, 'openIntegration').mockResolvedValue({ targetBranch: 'main', targetHead: async () => base, contains: async () => false,
+    matches: async () => true, rebase: vi.fn(async () => commit).mockResolvedValueOnce(candidate), restore: async () => true, apply })
+  let recovered = false
+  const runCommand = vi.spyOn(acceptance, 'runCommand').mockImplementation(async (_, command) => {
+    const passed = command !== 'broken' && (command !== 'flaky' || recovered)
+    return { passed, exit: passed ? '0' : '1', matched: false, output: '', outputLength: 0 }
+  })
+  const failure = vi.spyOn(service.chat!, 'gateFailed').mockResolvedValue()
+  const first = await call('ticket.retryDelivery', { key })
+  expect(first.spec_tests.map(test => test.status)).toEqual(['passed', 'failed', 'failed', 'passed', 'passed'])
+  expect(first.meta?.last_failure?.code).toBe('failed_spec_tests')
+  expect(first.meta?.candidate_commit).toBe(candidate)
+  expect(first.meta?.review_summary).toBeUndefined()
+  expect(failure).toHaveBeenCalledOnce()
+  expect(apply).not.toHaveBeenCalled()
+  TicketBoard.run(service.workspace, false, board => {
+    if (rebased) board.recordGateFailure(key, { code: 'checkout_not_ready', detail: 'Checkout unavailable' })
+    board.handOffFailure(key, 'Correct the command')
+    board.update(key, { specs: {
+      changes: [{ id: 'reset', status: 'pending' }],
+      remove: ['broken', 'recreated'],
+      add: [{ ...tests[1], id: 'replacement', command: 'corrected' }, { ...tests[4], id: 'new-item' }],
+    } }, 'bot:sample-bot')
+  })
+  recovered = true
+  runCommand.mockClear()
+  const result = await call('ticket.retryDelivery', { key, actor: 'bot:sample-bot' })
+  expect(result).toMatchObject({ status: 'done', spec_summary: { passed: 5 }, meta: { candidate_commit: candidate, worker_rounds: 1, commit } })
+  expect(result.meta?.last_failure).toBeUndefined()
+  expect(result.meta?.delivery_retry).toBeUndefined()
+  expect(runCommand.mock.calls.map(([, command]) => command)).toEqual([...(rebased ? ['heavy'] : []), 'flaky', 'reset', 'corrected', 'recreated'])
+  expect(apply).toHaveBeenCalledWith(commit, base, branch)
 })
 
 it.each(['intent', 'HEAD'] as const)('rejects a delivery when its %s changes during a Git probe', async changed => {

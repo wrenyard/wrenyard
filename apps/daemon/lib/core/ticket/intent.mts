@@ -5,8 +5,7 @@ type Node = Pick<Ticket, 'key' | 'type' | 'parent'>
 export function isHumanActor(actor: string, isRegisteredBot?: (id: string) => boolean): boolean {
   const id = actor.trim()
   if (id === 'local' || id === 'human') return true
-  return Boolean(id) && !['system', 'router', 'ticket-bot', 'worker', 'session'].includes(id) &&
-    !/^(?:bot|story-bot|ticket-bot|worker|planner):/.test(id) && !isRegisteredBot?.(id)
+  return Boolean(id) && !/^(?:system|router|agent|bot|story-bot|ticket-bot|worker|planner|reviewer|session)(?:$|:)/.test(id) && !isRegisteredBot?.(id)
 }
 
 /** Only tasks, subtasks and bugs execute. A subtask runs inside its nearest task or bug. Epics and Stories never execute. */

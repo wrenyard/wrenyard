@@ -170,7 +170,8 @@ describe('Composer single-line and multi-line layout', () => {
     await type('请看下 **布局**');
     await React.act(() => field().dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true })));
     expect(send).toHaveBeenCalledWith('请看下 **布局**', []);
-    await React.act(async () => { await vi.waitFor(() => expect(form.querySelector('[role="status"]')?.textContent).toContain('单据助手正在回复')); });
+    await React.act(async () => { await vi.waitFor(() => expect(form.previousElementSibling?.textContent).toBe('单据助手正在回复…')); });
+    expect(form.querySelector('[role="status"]')).toBeNull();
     expect(mode()).toBe('compact');
     await React.act(async () => { release(); });
     expect(field().value).toBe('');

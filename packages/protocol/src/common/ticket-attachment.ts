@@ -5,6 +5,7 @@ export const TICKET_ATTACHMENT_TYPES = [
   ...TICKET_IMAGE_TYPES,
   'text/markdown',
   'text/plain',
+  'text/html',
   'application/pdf',
   'video/mp4',
   'video/webm',

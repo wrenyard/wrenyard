@@ -5,6 +5,7 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { DEFAULT_ENDPOINT_TOKEN, DEFAULT_ENDPOINT_URL, DEFAULT_REASONING_EFFORT } from '@wrenyard/models'
 import { MODEL_CONFIG_SLOTS, MODEL_ROLE_SLOTS, type ModelSettingsSnapshot } from '@wrenyard/protocol'
 import { loadWrenyardServiceConfig, normalizeWrenyardServiceConfig, resolveRoleLaunchModel, resolveRoleModel } from '../lib/config/index.mts'
+import { watchServiceConfig } from '../lib/config/manager.mts'
 import type { EndpointFetch } from '../lib/daemon/services/endpoint-models.mts'
 import { registerModelSettingsHandlers } from '../lib/server/handlers/model-settings.mts'
 import { RpcRouter } from '../lib/server/rpc-router.mts'
@@ -29,6 +30,73 @@ function write(config: unknown) { writeFileSync(path, JSON.stringify(config)) }
 function load() { return loadWrenyardServiceConfig(path, { env: {} }) }
 function read() { return router.invoke('config.models.get', {}, { transport: 'ipc' }) as Promise<ModelSettingsSnapshot> }
 function set(models: unknown) { return router.invoke('config.models.set', { models }, { transport: 'ipc' }) as Promise<ModelSettingsSnapshot> }
+
+describe('Model endpoint settings', () => {
+  const ipc = { transport: 'ipc' }
+  const url = 'https://example.org/v1'
+  const token = 'example-credential'
+
+  it('limits all endpoint operations to owner IPC', async () => {
+    for (const method of ['get', 'test', 'set']) {
+      const params = method === 'get' ? {} : { url, token }
+      const name = `config.models.endpoint.${method}`
+      await expect(router.invoke(name, params, { transport: 'session' })).rejects.toMatchObject({ data: { code: 'endpoint_forbidden' } })
+      await expect(router.invoke(name, params, { ...ipc, actor: 'bot:helper' })).rejects.toMatchObject({ data: { code: 'forbidden_actor' } })
+    }
+  })
+
+  it('probes without saving, then publishes the endpoint to the live config without returning the key', async () => {
+    const config = { models: { default: general }, endpoint: { url, token }, extra: true }
+    write(config)
+    const live = watchServiceConfig(path, load())
+    const requests: unknown[] = []
+    registerModelSettingsHandlers(router, path, { refresh: live.refresh, fetch: async (target, init) => {
+      requests.push([target, new Headers(init?.headers).get('Authorization'), init?.redirect])
+      return Response.json({ data: [{ id: 'example/model' }, { id: token }, { id: 'another', name: `Bearer ${token}` }] })
+    } })
+    try {
+      const summary = { url, tokenConfigured: true }
+      expect(await router.invoke('config.models.endpoint.get', {}, ipc)).toEqual(summary)
+      expect(await router.invoke('config.models.endpoint.test', { url: `${url}/` }, ipc)).toEqual([
+        { id: 'example/model', displayName: 'example/model' },
+      ])
+      expect(requests).toEqual([[`${url}/models`, `Bearer ${token}`, 'error']])
+      expect(JSON.parse(readFileSync(path, 'utf8'))).toEqual(config)
+      const replacement = { url: 'https://new.example/v1', token: 'replacement-credential' }
+      expect(await router.invoke('config.models.endpoint.set', replacement, ipc)).toEqual({ url: replacement.url, tokenConfigured: true })
+      await router.invoke('config.models.endpoint.set', { url: replacement.url }, ipc)
+      expect(live.read().endpoint).toEqual(replacement)
+      expect(JSON.parse(readFileSync(path, 'utf8'))).toEqual({ ...config, endpoint: replacement })
+    } finally { live.close() }
+  })
+
+  it('rejects insecure URLs and never reuses a key at another base URL', async () => {
+    const config = { endpoint: { url, token } }
+    write(config)
+    let calls = 0
+    registerModelSettingsHandlers(router, path, { fetch: async () => { calls++; throw new Error(token) } })
+    for (const method of ['config.models.endpoint.test', 'config.models.endpoint.set']) {
+      for (const bad of ['http://example.org', 'http://127.0.0.1.example.org', 'ftp://localhost', 'https://user@example.org', `${url}?key=secret`, `${url}#fragment`]) {
+        await expect(router.invoke(method, { url: bad, token }, ipc)).rejects.toMatchObject({ data: { code: 'invalid_endpoint_url' } })
+      }
+      await expect(router.invoke(method, { url: `${url}/other` }, ipc)).rejects.toMatchObject({ data: { code: 'endpoint_token_required' } })
+    }
+    expect(calls).toBe(0)
+    expect(JSON.parse(readFileSync(path, 'utf8'))).toEqual(config)
+    const response = await router.handleMessage({ jsonrpc: '2.0', id: 1, method: 'config.models.endpoint.test', params: { url } }, ipc)
+    expect(response).toMatchObject({ error: { data: { code: 'endpoint_test_failed' } } })
+    expect(JSON.stringify(response)).not.toContain(token)
+  })
+
+  it('allows token-free HTTP only on loopback and clears the previous provider credential', async () => {
+    write({ endpoint: { url, token } })
+    for (const host of ['127.0.0.1', '[::1]', 'localhost']) {
+      const local = `http://${host}:11434/v1`
+      expect(await router.invoke('config.models.endpoint.set', { url: local }, ipc)).toEqual({ url: local, tokenConfigured: false })
+      expect(load().endpoint).toEqual({ url: local, token: '' })
+    }
+  })
+})
 
 // Unified Bot / Worker architecture §7, UBW_1a; planner slot and single Bot slot spec, part 1.
 describe('Role model settings', () => {
@@ -159,7 +227,7 @@ describe('Role model settings', () => {
     }
     write({ ...historical, foreign, models: { futureRole: foreign, default: general, worker: { ...worker, budget: foreign, fallback: { ...backup, extra: 2 } } } })
     const original = readFileSync(path, 'utf8')
-    expect(load()).toEqual({ service: { enabled: true }, workspaceRoot: dir, models: { default: general, worker } })
+    expect(load()).toEqual({ service: { enabled: true }, workspaceRoot: dir, workspaceFallback: true, models: { default: general, worker } })
     expect(readFileSync(path, 'utf8')).toBe(original)
     const snapshot = await set({ worker: { model: 'example/next' } })
     const chosen = { model: 'example/next', reasoningEffort: DEFAULT_REASONING_EFFORT }
@@ -233,6 +301,7 @@ describe('Role model settings', () => {
     write({ models: { default: general } })
 
     const snapshot = await endpointRouter.invoke('config.models.get', {}, { transport: 'ipc' }) as ModelSettingsSnapshot
+    expect(snapshot.endpointConfigured).toBe(false)
     expect(snapshot.availableModels).toEqual([{ id: 'example/default', displayName: 'Default Model' }])
     expect(requests).toEqual([{ url: `${DEFAULT_ENDPOINT_URL}/models`, auth: `Bearer ${DEFAULT_ENDPOINT_TOKEN}` }])
   })
@@ -247,6 +316,7 @@ describe('Role model settings', () => {
     write({ endpoint: { url: 'https://offline.example/v1', token: 'example-token' }, models: { default: general } })
 
     const readSnapshot = await endpointRouter.invoke('config.models.get', {}, { transport: 'ipc' }) as ModelSettingsSnapshot
+    expect(readSnapshot.endpointConfigured).toBe(true)
     expect(readSnapshot.availableModels).toEqual([])
     expect(readSnapshot.effective.default?.primary).toEqual(general)
 

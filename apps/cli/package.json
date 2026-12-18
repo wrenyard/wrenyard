@@ -13,7 +13,8 @@
     "@wrenyard/daemon": "workspace:*",
     "tsx": "^4.22.4",
     "@wrenyard/paths": "workspace:*",
-    "@wrenyard/protocol": "workspace:*"
+    "@wrenyard/protocol": "workspace:*",
+    "yaml": "^2.7.0"
   },
   "devDependencies": {
     "@types/node": "^22.0.0",

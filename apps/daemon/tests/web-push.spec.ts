@@ -166,6 +166,14 @@ it('migrates v6 subscriptions before dispatch and persists grouped opt-ins acros
     expect(store.status(endpoint).lastDelivery?.kind).toBe('review')
     expect(store.status(optedOut).lastDelivery).toBeUndefined()
     expect(store.status(customized).lastDelivery?.kind).toBe('done')
+    const alertEvent = { id: 'alert', kind: 'bot.alert', source: 'bot', refs: {}, severity: 'warning' as const, occurredAt: '',
+      data: { botId: 'helper', title: 'Queue blocked', detail: 'Check the export.' } }
+    const alert = eventNotification(alertEvent)!
+    expect(alert).toMatchObject({ kind: 'bot.alert', url: '/dm?id=helper', body: 'Check the export.' })
+    await store.dispatch(alert, online)
+    expect(store.status(optedOut).lastDelivery).toBeUndefined()
+    expect(store.status(endpoint).lastDelivery).toMatchObject({ kind: 'bot.alert', outcome: 'online' })
+    expect(eventNotification({ ...alertEvent, data: { ...alertEvent.data, app: false } })).toBeUndefined()
     await store.subscribe({ endpoint, keys, filters: [...notificationKindGroups.tickets] })
     await store.close()
     store = await WebPushStore.open(root, log)

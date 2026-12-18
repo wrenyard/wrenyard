@@ -3,7 +3,7 @@ import { basename } from 'node:path'
 import { parseArgs, type ParseArgsOptionsConfig } from 'node:util'
 import { MAX_TICKET_ATTACHMENT_BYTES, MAX_TICKET_ATTACHMENTS_PER_UPLOAD } from '@wrenyard/protocol/common'
 import { RUNTIME_TODO_STATUSES } from '../router/types.mts'
-import { TICKET_AUTHORING_TEMPLATE } from '@wrenyard/protocol/workspace'
+import { STORY_SYNC_LABELS, TICKET_AUTHORING_TEMPLATE } from '@wrenyard/protocol/workspace'
 import { boardColumns, formatBoard, formatDetail, formatList, formatMutation, formatSessions, formatSpecs } from '../ticket/format.mts'
 import { importSpecs, inlineSpec, specInput } from '@wrenyard/daemon/core/ticket/spec-items'
 import { normalizeKey } from '../ticket/store.mts'
@@ -11,6 +11,7 @@ import {
   assertSessionTarget, ACCEPTANCE_MODES, choice, priority, REOPEN_TARGETS, SPEC_TEST_STATUSES, TICKET_RESOLUTIONS, TICKET_SESSION_KINDS, TICKET_SESSION_STATUSES, TICKET_STATUSES, TICKET_TYPES, TicketError,
   type SpecEdits, type SpecTestStatus, type TicketAcceptanceSpec, type TicketE2EInput, type TicketSessionInput, type TicketView,
 } from '../ticket/types.mts'
+import { managedAgentActor } from '@wrenyard/control/transport'
 import { ticketRequest } from '../ticket/client.mts'
 import type { TicketMethod, TicketParams, TicketResults } from '@wrenyard/daemon/protocol/methods/ticket'
 
@@ -19,7 +20,7 @@ const many = { type: 'string', multiple: true } as const
 const flag = { type: 'boolean' } as const
 const common = { workspace: text, config: text, json: flag, help: { ...flag, short: 'h' } } as const
 const acceptanceFlags = { 'acceptance-mode': text, 'acceptance-cmd': text, 'expect-output': many }
-const editable = { ...acceptanceFlags, type: text, env: text, 'deliver-to': text, title: text, description: text, 'description-file': text, attach: many, priority: text, assignee: text, parent: text, 'spec-tests-file': text, e2e: many }
+const editable = { ...acceptanceFlags, type: text, env: text, 'deliver-to': text, title: text, 'human-input': text, description: text, 'description-file': text, attach: many, priority: text, assignee: text, parent: text, 'spec-tests-file': text, e2e: many }
 const dependencies = { blocks: many, 'blocked-by': many }
 const filters = { status: many, type: many, priority: many, project: text, 'include-archived': flag, label: many, parent: text, assignee: text, search: text }
 const movement = { resolution: text, reason: text, actor: text }
@@ -29,13 +30,13 @@ const markStatuses = { check: 'passed', uncheck: 'pending', fail: 'failed', skip
 const sessionFlags = { kind: text, model: text, status: text, 'pi-session': text, actor: text }
 const options = {
   create: { ...editable, ...dependencies, status: text, project: text, prefix: text, reporter: text, label: many, spec: many, 'spec-test': many,
-    'source-channel': text, 'source-thread': text },
-  update: { ...editable, actor: text, unassign: flag, worktree: text, 'release-worktree': flag, labels: text, 'add-label': many, 'remove-label': many, 'add-spec': many, 'remove-spec': many,
+    'source-channel': text, 'source-thread': text, enrich: flag },
+  update: { ...editable, actor: text, unassign: flag, worktree: text, 'release-worktree': flag, 'enrichment-done': flag, labels: text, 'add-label': many, 'remove-label': many, 'add-spec': many, 'remove-spec': many,
     'replace-spec-tests': flag, 'add-spec-test': many, 'check-spec-test': many, 'uncheck-spec-test': many, 'fail-spec-test': many, 'skip-spec-test': many,
     'spec-test-evidence': many, 'spec-test-status': many, 'remove-spec-test': many },
-  deliver: { commit: text, todo: text, evidence: many, 'evidence-summary': text, actor: text },
-  lock: { actor: text }, unlock: { actor: text }, sync: { actor: text, reason: text },
-  proposal: { status: text, project: text, lock: flag, actor: text },
+  deliver: { retry: flag, commit: text, todo: text, evidence: many, 'evidence-summary': text, actor: text },
+  sync: { actor: text, reason: text, instruction: text, doc: many, attach: many },
+  proposal: { status: text, project: text, actor: text },
   tree: { project: text, 'include-archived': flag }, list: filters, board: filters, show: {}, transition: movement, close: movement, reopen: { to: text, reason: text, actor: text },
   comment: { author: text, body: { ...text, short: 'm' }, text, attach: many },
   link: { ...dependencies, parent: text, actor: text }, unlink: { ...dependencies, parent: flag, actor: text },
@@ -45,9 +46,9 @@ const options = {
 
 type Command = keyof typeof options
 const syntax: Record<Command, string> = {
-  lock: '<key>', unlock: '<key>', sync: '<key> [--reason <text>]', proposal: 'list [--project <id>] [--status <status>] | accept <key> <proposal-id> [--lock] | reject <key> <proposal-id>',
-  tree: '[--project <project>] [--include-archived]', create: '--title <title>', update: '<key>', list: '', board: '', show: '<key>', transition: '<key> <status>', close: '<key>',
-  deliver: '<key>', reopen: '<key> [--to <todo|backlog|in_progress>]',
+  sync: '<key> [--instruction <text>] [--doc <docId>] [--attach <file>] [--reason <text>]', proposal: 'list [--project <id>] [--status <status>] | accept <key> <proposal-id> | reject <key> <proposal-id>',
+  tree: '[--project <project>] [--include-archived]', create: '[--title <title>] [--human-input <text>]', update: '<key>', list: '', board: '', show: '<key>', transition: '<key> <status>', close: '<key>',
+  deliver: '<key> [--retry]', reopen: '<key> [--to <todo|backlog|in_progress>]',
   comment: '<key> [--body <text>] [--attach <file>]', link: '<key>', unlink: '<key>', spec: '<key> <add|check|uncheck|fail|skip|remove|list> [test-id]',
   session: '<key> <add|update|list> [session-id]', runtime: 'list [--project <project>] [--status <status>] | show <id>',
 }
@@ -59,13 +60,15 @@ function commandHelp(command: Command): string {
   const help = [`Usage: wrenyard ticket ${command} ${syntax[command]} [options]`, ...Object.entries(flags).map(([name, option]) =>
     `  --${name}${option.short ? `, -${option.short}` : ''}${name === 'deliver-to' ? ' <branch>' : name === 'env' ? ' <name>' : option.type === 'string' ? ' <value>' : ''}${option.multiple ? ' (repeatable)' : ''}`)].join('\n')
   if (command === 'list' || command === 'board') return `${help}\n  --no-include-archived  Hide completed and cancelled Epics and Stories.`
+  if (command === 'sync') return `${help}\n  --doc accepts a workspace document name, YYYY-MM-DD/slug or a unique project slug.`
   if (command !== 'create' && command !== 'update') return help
   const lifecycle = command === 'create' ? '\n\nTask, Bug and Subtask start in todo. Story and Epic start in backlog (未启动); only a person moves them to done or cancelled.' : ''
   const target = 'Use --deliver-to <branch> to integrate into an existing local branch. Set a non-default branch on the execution device with the project checkout. The branch is locked once work starts or a worktree is bound.'
   const e2e = 'Use --e2e "<title>[::<description>]" to declare E2E acceptance items. Repeat the flag for multiple items; update replaces the whole list. Declarations lock after the ticket enters review.'
   const reset = command === 'update' ? ' Use --deliver-to default to reset the target.' : ''
   const device = 'Execution tickets require a device. Use --env <name> to assign one. New execution tickets default to the local device.'
-  return `${help}${lifecycle}\n\n${device}\n\n${target}${reset}\n\n${e2e}\n\n${TICKET_AUTHORING_TEMPLATE}`
+  const words = 'Use --human-input <text> for the person’s own plain-text words; they are shown verbatim and stay separate from the AI-supplied detail in --title, --description, --spec and --e2e. Supply both at once to file a complete ticket. Supply --human-input alone and the ticket takes a placeholder title from its first sentence and waits for the project channel Bot to complete it.'
+  return `${help}${lifecycle}\n\n${words}\n\n${device}\n\n${target}${reset}\n\n${e2e}\n\n${TICKET_AUTHORING_TEMPLATE}`
 }
 
 function parse<const T extends ParseArgsOptionsConfig>(args: string[], schema: T, count: number, command: Command) {
@@ -160,14 +163,11 @@ function mutate<M extends Exclude<Extract<TicketMethod, `ticket.${string}`>, 'ti
 
 async function dispatch(command: Command, args: string[]): Promise<void> {
   switch (command) {
-    case 'lock': case 'unlock': {
-      const { values, positionals: [key] } = parse(args, options[command], 1, command)
-      return mutate(values, command === 'lock' ? 'Locked' : 'Unlocked', 'ticket.lock', { key, locked: command === 'lock', actor: values.actor })
-    }
     case 'sync': {
       const { values, positionals: [input] } = parse(args, options.sync, 1, command)
       const key = normalizeKey(input)
-      return run(values, 'ticket.startSync', { key, actor: values.actor, reason: values.reason, entry: 'cli' },
+      return run(values, 'ticket.startSync', { key, actor: values.actor, reason: values.reason, entry: 'cli',
+        instruction: values.instruction, doc_ids: values.doc, uploads: await uploadAttachments(values, values.attach) },
         sync => `Started planner session ${sync.sessionId} for ${key} (${sync.stories.join(', ')})`)
     }
     case 'proposal': {
@@ -181,16 +181,16 @@ async function dispatch(command: Command, args: string[]): Promise<void> {
         return
       }
       if (action !== 'accept' && action !== 'reject') throw new Error(`Usage: wrenyard ticket proposal ${syntax.proposal}`)
-      const { values, positionals: [key, proposalId] } = parse(rest, { actor: text, lock: flag }, 2, command)
-      if (values.lock && action === 'reject') throw new Error('--lock requires accept.')
-      return mutate(values, 'Resolved proposal on', 'ticket.proposal.resolve', { key, proposalId, decision: values.lock ? 'accept_and_lock' : action, actor: values.actor })
+      const { values, positionals: [key, proposalId] } = parse(rest, { actor: text }, 2, command)
+      return mutate(values, 'Resolved proposal on', 'ticket.proposal.resolve', { key, proposalId, decision: action, actor: values.actor })
     }
     case 'create': {
       const { values: v } = parse(args, options.create, 0, command)
       return mutate(v, 'Created', 'ticket.create', {
-        title: required(v.title, '--title'), type: choice(TICKET_TYPES, v.type ?? 'task', 'type'),
+        title: v.title === undefined ? undefined : required(v.title, '--title'), type: choice(TICKET_TYPES, v.type ?? 'task', 'type'),
         status: v.status === undefined ? undefined : choice(TICKET_STATUSES, v.status, 'status'),
         priority: priority(v.priority ?? 'medium'), project: v.project === undefined ? null : required(v.project, '--project'), prefix: v.prefix, description: description(v.description, v['description-file']),
+        human_input: v['human-input'], enrich: v.enrich === true ? true : undefined,
         env: v.env, deliver_to: v['deliver-to'],
         acceptance: acceptance(v), reporter: v.reporter, assignee: v.assignee, parent: v.parent === undefined ? undefined : normalizeKey(v.parent),
         blocks: v.blocks, blocked_by: v['blocked-by'], labels: csv(v.label), spec_paths: v.spec, spec_tests: additions(v['spec-tests-file'], v['spec-test']), e2e: e2eItems(v.e2e),
@@ -205,10 +205,10 @@ async function dispatch(command: Command, args: string[]): Promise<void> {
           for (const node of nodes) {
             const state = node.cancelled_reason && node.status === 'cancelled' ? `cancelled: ${node.cancelled_reason}` : node.status
             const tags = [state]
-            if (node.syncState && node.status !== 'done' && node.status !== 'cancelled') tags.push(node.syncState)
+            if (node.syncState && STORY_SYNC_LABELS[node.syncState]) tags.push(node.syncState)
             if (node.type === 'epic' && node.syncing) tags.push('同步中')
             if (node.progress) tags.push(`${node.progress.completed}/${node.progress.total}`)
-            lines.push(`${indent}${node.type} ${node.key} ${node.lock ? '🔒 ' : ''}${node.title} ${tags.map(tag => `[${tag}]`).join(' ')}`)
+            lines.push(`${indent}${node.type} ${node.key} ${node.title} ${tags.map(tag => `[${tag}]`).join(' ')}`)
             render(node.children, `${indent}  `)
           }
         }
@@ -252,6 +252,7 @@ async function dispatch(command: Command, args: string[]): Promise<void> {
       }
       return mutate(v, 'Updated', 'ticket.update', { key,
         title: v.title === undefined ? undefined : required(v.title, '--title'), type: v.type === undefined ? undefined : choice(TICKET_TYPES, v.type, 'type'),
+        human_input: v['human-input'], enrichment_done: v['enrichment-done'] === true ? true : undefined,
         env: v.env, deliver_to: v['deliver-to'] === 'default' ? null : v['deliver-to'],
         description: description(v.description, v['description-file']), priority: v.priority === undefined ? undefined : priority(v.priority),
         parent: parentKey(v.parent), assignee: v.unassign ? null : v.assignee,
@@ -262,6 +263,10 @@ async function dispatch(command: Command, args: string[]): Promise<void> {
     }
     case 'deliver': {
       const { values: v, positionals: [key] } = parse(args, options.deliver, 1, command)
+      if (v.retry) {
+        if (v.commit || v.todo || v.evidence || v['evidence-summary']) throw new Error('--retry uses the existing candidate and evidence.')
+        return mutate(v, 'Requested delivery retry for', 'ticket.retryDelivery', { key, actor: v.actor })
+      }
       return mutate(v, 'Delivered', 'ticket.deliver', { key,
         commit: v.commit, todo_id: v.todo, evidence: v.evidence, evidence_summary: v['evidence-summary'], actor: v.actor ?? 'local',
       })
@@ -358,7 +363,7 @@ export async function handleTicket([name, ...args]: string[]): Promise<number> {
     const command = Object.hasOwn(aliases, name) ? aliases[name] : name as Command
     if (!Object.hasOwn(options, command)) throw new Error(usage)
     if (args.includes('--help') || args.includes('-h')) { console.log(commandHelp(command)); return 0 }
-    if (process.env.WRENYARD_AGENT_ACTOR !== undefined && args.some(arg => /^--(?:actor|author|reporter)(?:=|$)/.test(arg))) {
+    if (managedAgentActor() !== undefined && args.some(arg => /^--(?:actor|author|reporter)(?:=|$)/.test(arg))) {
       throw new TicketError('forbidden_actor', 'Agent commands use the identity assigned by the daemon.')
     }
     await dispatch(command, args)

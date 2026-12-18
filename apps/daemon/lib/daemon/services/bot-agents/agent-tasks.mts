@@ -34,6 +34,7 @@ type TaskResult = { status: Exclude<TaskStatus, 'queued' | 'running'>; conclusio
 
 interface TaskOrigin {
   botId: string
+  routineId?: string
   channel?: { channelId: string; threadRootId?: string }
   group?: boolean
   hops?: number
@@ -112,7 +113,7 @@ function taskPending(task: Pick<AgentTask, 'status'>): boolean {
 }
 
 function sameConversation(task: AgentTask, origin: TaskOrigin): boolean {
-  return task.botId === origin.botId && !!task.group === !!origin.group &&
+  return task.botId === origin.botId && task.routineId === origin.routineId && !!task.group === !!origin.group &&
     task.channel?.channelId === origin.channel?.channelId && task.channel?.threadRootId === origin.channel?.threadRootId
 }
 
@@ -503,7 +504,7 @@ export function createAgentTasks(options: {
           if (Object.hasOwn(records, id)) return { taskId: id, nodeId: records[id].nodeId }
           const { botId, channel, group, hops, external } = origin
           const record: AgentTask = {
-            id, wakeId, nodeId, task, cwd, project, botId, group, hops, status: 'queued',
+            id, wakeId, nodeId, task, cwd, project, botId, group, hops, routineId: origin.routineId, status: 'queued',
             ...(external && { external }),
             channel: channel && { channelId: channel.channelId, threadRootId: channel.threadRootId },
           }
@@ -547,6 +548,7 @@ export function createAgentTasks(options: {
           wakeId,
           nodeId: selection.nodeId,
           remote: true,
+          routineId: origin.routineId,
           deadlineAt: now() + remoteTimeoutMs,
           task,
           project,

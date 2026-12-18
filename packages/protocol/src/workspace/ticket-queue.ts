@@ -1,14 +1,26 @@
 import { hasInboxDecision, needsReview } from '../channel.ts'
-import type { TicketQueueRow, TicketSummary } from './ticket-types.ts'
+import type { TicketLiveStage, TicketQueueRow, TicketSummary } from './ticket-types.ts'
+
+type QueueActivity = Pick<TicketQueueRow, 'activeKind' | 'activeStage'>
+
+export function ticketQueueActivity(kind: TicketLiveStage['kind']): QueueActivity {
+  switch (kind) {
+    case 'worker': case 'reviewer': case 'planner': return { activeKind: 'agent' }
+    case 'ticket_bot': return { activeKind: 'bot' }
+    case 'spec_tests': case 'project_ci': case 'acceptance': return { activeKind: 'ci' }
+    case 'preflight': case 'rebase': case 'merge': case 'cleanup': return { activeKind: 'preparing', activeStage: kind }
+    case 'waiting_lock': case 'waiting_backoff': return { activeKind: 'system_wait', activeStage: kind }
+  }
+}
 
 /** The fields the queue uses, shared by daemon reads and confirmed Web writes. */
-export function ticketQueueRow(ticket: TicketSummary & { activeKind?: 'ci' | 'bot' }): TicketQueueRow {
+export function ticketQueueRow(ticket: TicketSummary & QueueActivity): TicketQueueRow {
   const { key, title, project, type, status, priority, env, updated_at, completed_at, labels, syncState, inboxVisible, meta, decisionCard } = ticket
   const activeSessions = ticket.sessions?.filter(session => session.status === 'running' &&
-    (session.kind === 'router-worker' || session.kind === 'worker' || session.kind === 'reviewer')).length ?? 0
+    (session.kind === 'router-worker' || session.kind === 'worker' || session.kind === 'reviewer' || session.kind === 'planner')).length ?? 0
   const automation = !activeSessions && status === 'in_progress' && (meta?.todo_id || meta?.pending_instruction?.kind === 'approve')
   const bot = ticket.sessions?.some(session => session.status === 'running' && session.kind === 'story-bot')
-  const activeKind = ticket.activeKind ?? (bot ? 'bot' : activeSessions ? 'agent' : automation ? 'ci' : undefined)
+  const activeKind = ticket.activeKind ?? (bot ? 'bot' : activeSessions ? 'agent' : undefined)
   const pending = ticket.proposals?.filter(proposal => proposal.status === 'pending').map(proposal => proposal.created_at).sort()[0]
   const reviewNeeded = inboxVisible !== false && (needsReview(ticket) || hasInboxDecision(ticket) || pending !== undefined)
   const blockedReason = ticket.blocked_reason || meta?.escalation?.summary
@@ -16,6 +28,7 @@ export function ticketQueueRow(ticket: TicketSummary & { activeKind?: 'ci' | 'bo
   return {
     key, title, project, type, status, priority, env, updated_at, labels, syncState, inboxVisible, activeSessions,
     ...(activeKind && { activeKind }),
+    ...(ticket.activeStage && { activeStage: ticket.activeStage }),
     ...(automation && { automation: true }),
     ...(ticket.upstream_paused ? { upstream_paused: ticket.upstream_paused } : meta?.last_failure && { gateFailed: true }),
     ...(reviewNeeded && { reviewNeeded: true }),

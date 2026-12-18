@@ -190,21 +190,24 @@ function lockOwnerAlive(path: string, observe?: (owner: BoardLockOwner) => void,
   return true
 }
 
-export function boardHasLiveWriter(dir: string): boolean {
-  if (activeLocks.has(dir) || acquiringLocks.has(dir)) return true
+export function boardWriter(dir: string): BoardLockOwner | undefined {
+  const local = activeLocks.get(dir)
+  if (local) return local
+  if (acquiringLocks.has(dir)) return { operation: 'unknown' }
   const lock = join(dir, '.lock')
-  if (!existsSync(lock)) return false
+  if (!existsSync(lock)) return
   try {
     const owner = readdirSync(lock).find(name => /^owner(?:\.\d+)?\.json$/.test(name))
-    return owner !== undefined && lockOwnerAlive(join(lock, owner))
+    let writer: BoardLockOwner | undefined
+    if (owner) lockOwnerAlive(join(lock, owner), value => { writer = value })
+    return writer
   } catch (error) {
-    if (hasCode(error, 'ENOENT')) return false
-    throw error
+    if (!hasCode(error, 'ENOENT')) throw error
   }
 }
 
-export function boardWriteInProgress(dir: string): boolean {
-  return activeLocks.has(dir) || acquiringLocks.has(dir) || existsSync(join(dir, '.lock')) || existsSync(join(dir, JOURNAL))
+export function boardTransactionPending(dir: string): boolean {
+  return existsSync(join(dir, JOURNAL))
 }
 
 function* boardLock(dir: string, waitForLocal: boolean, operation?: BoardOperation): Generator<number, () => void> {

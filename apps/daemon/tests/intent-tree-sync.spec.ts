@@ -58,16 +58,18 @@ it('accepts only the running planner bound to the round and persists the complet
   const path = 'docs/specs/2026-01-01/report.md'
   mkdirSync(join(dir, 'docs/specs/2026-01-01'), { recursive: true })
   writeFileSync(join(dir, path), '# Report')
-  const tasks: SyncWorkInput[] = [{ title: '显示进度', blocked_by: ['a'], priority: 'high', attachments: [upload.sha256], spec_paths: [path],
+  const prototype = 'docs/design.html'
+  writeFileSync(join(dir, prototype), '<title>Design</title>')
+  const tasks: SyncWorkInput[] = [{ title: '显示进度', blocked_by: ['a'], priority: 'high', attachments: [upload.sha256], spec_paths: [path, prototype],
     e2e: [{ title: '导出' }], spec_tests: [{ feature: '报表', rule: '编码', example: '中文', kind: 'example', command: 'verify' }] },
     { ref: 'a', title: '生成报表' }]
   const files = await prepareSyncFiles(dir, run(b => b.view(key)), tasks)
   const saved = run(b => b.syncPlanned(key, '导出', actor, tasks, id, ['是否需要合计？'], files))
   const [first, second] = saved.children
-  expect(saved.syncState).toBe('synced')
+  expect(saved.syncState).toBeUndefined()
   expect(saved.sessions?.[0].planner?.plans[key].questions).toEqual(['是否需要合计？'])
   expect(first.blocks).toEqual([second.key])
-  expect(run(b => b.view(second.key))).toMatchObject({ blocked_by: [first.key], priority: 'high', reporter: actor, spec_paths: [path],
+  expect(run(b => b.view(second.key))).toMatchObject({ blocked_by: [first.key], priority: 'high', reporter: actor, spec_paths: [path, prototype],
     attachments: [{ id: upload.sha256 }], e2e: [{ title: '导出' }], spec_tests: [{ status: 'pending', command: 'verify' }] })
 })
 
@@ -129,7 +131,7 @@ it('SYN_1a projects a Story sync state alongside the in-flight flag', () => {
   expect(root.children.map(child => child.key)).toContain(key)
   const row = node(key)
   for (const field of ['sync', 'intent_hash', 'confirmed_by', 'evidence_expired']) expect(row).not.toHaveProperty(field)
-  expect(row).toMatchObject({ syncing: false, syncState: 'unsynced' })
+  expect(row).toMatchObject({ syncing: false, syncState: undefined })
   const { ticket } = run(b => b.sync(key, 'local'))
   expect(node(key)).toMatchObject({ syncing: true, syncState: 'syncing', status: 'in_progress' })
   expect(node(epic).syncing).toBe(true)
@@ -154,7 +156,7 @@ it('SYN_1b opens one round per Story, idempotently, and an Epic opens rounds for
   expect(opened.ticket.spec_tests[0].status).toBe('pending')
   const all = run(b => b.sync(epic, 'local'))
   expect(all.stories.sort()).toEqual([first, second].sort())
-  expect(run(b => b.view(synced))).toMatchObject({ status: 'done', syncState: 'synced' })
+  expect(run(b => b.view(synced))).toMatchObject({ status: 'done', syncState: undefined })
   const task = run(b => b.create({ type: 'task', title: 'Add CSV writer', project: 'reports' })).key
   expect(() => run(b => b.sync(task, 'local'))).toThrow('只能同步 Epic 或 Story')
 })
@@ -187,7 +189,7 @@ it('SYN_2a never makes an Epic or a Story an execution unit', () => {
 })
 
 // Source: Story lifecycle specification, single-shot Planner sync.
-it('SYN_3a records sync while the planned tasks with the Story labels are still queued', async () => {
+it('SYN_3a ends sync while the planned tasks with the Story labels are still queued', async () => {
   const key = story('pending', undefined, ['export'])
   run(b => openPlanner(b, key))
   const planned = plan(key, '导出缺少合计行。', [{ title: '为报表导出添加合计行', description: '当导出 CSV 时，末行应包含合计。' }, { title: '导出按钮显示进度' }])
@@ -197,38 +199,37 @@ it('SYN_3a records sync while the planned tasks with the Story labels are still 
   for (const { key: task } of tasks) {
     expect(run(b => b.view(task))).toMatchObject({ type: 'task', status: 'todo', parent: key, project: 'reports', labels: ['export'], reporter: `planner:${key}` })
   }
-  expect(node(key)).toMatchObject({ syncing: false, syncState: 'synced' })
+  expect(node(key)).toMatchObject({ syncing: false, syncState: undefined })
+  expect(run(b => b.list({ type: ['story'] }))[0].syncState).toBeUndefined()
   const [first, second] = tasks.map(task => task.key)
   review(first)
-  const delivery = new TicketDelivery(dir, new ProjectManager(), new RouterStateStore(dir))
+  const delivery = new TicketDelivery(dir, new ProjectManager({ workspaceRoot: dir }), new RouterStateStore(dir))
   await delivery.deliver(first, { evidence: [await image(first)] })
   expect(run(b => b.view(key)).status).toBe('in_progress')
   review(second)
   run(b => b.move(second, 'done', 'router'))
-  // The finished round only records alignment: the Story stays in progress for a person to close.
+  // The Story stays in progress for a person to close.
   const synced = run(b => b.view(key))
-  expect(synced).toMatchObject({ status: 'in_progress', syncState: 'synced', spec_tests: [{ status: 'pending' }] })
+  expect(synced).toMatchObject({ status: 'in_progress', syncState: undefined, spec_tests: [{ status: 'pending' }] })
   expect(synced.sync_round).toBeUndefined()
   expect(synced.meta?.review_summary).toBeUndefined()
   expect(synced.meta?.acceptance_evidence).toBeUndefined()
-  expect(synced.history.at(-1)).toMatchObject({ field: 'sync_snapshot', reason: '导出缺少合计行。' })
+  expect(synced.history.at(-1)).toMatchObject({ field: 'sync_round', reason: '导出缺少合计行。', summary: 'Sync round completed' })
   expect(() => run(b => b.move(key, 'done', 'router'))).toThrow(expect.objectContaining({ code: 'forbidden_actor' }))
   expect(run(b => b.move(key, 'done', 'local')).status).toBe('done')
   expect(run(b => b.view(first)).meta?.acceptance_evidence.map(item => item.uri)).toEqual([`state://evidence/${first}/result.png`])
 })
 
-it('SYN_3b records sync immediately when no work is needed and detects later intent edits', () => {
+it('SYN_3b keeps sync idle after a no-work plan and later intent edits', () => {
   const key = story()
   run(b => openPlanner(b, key))
   expect(() => plan(key, '   ')).toThrow('human-readable')
   const synced = plan(key, '实现与描述一致，无需补齐。')
-  expect(synced).toMatchObject({ status: 'in_progress', syncState: 'synced' })
-  expect(synced.history.at(-1)).toMatchObject({ field: 'sync_snapshot', reason: '实现与描述一致，无需补齐。' })
+  expect(synced).toMatchObject({ status: 'in_progress', syncState: undefined })
+  expect(synced.history.at(-1)).toMatchObject({ field: 'sync_round', reason: '实现与描述一致，无需补齐。' })
   expect(plan(key, 'again')).toEqual(synced)
-  expect(run(b => b.update(key, { description: 'Acceptance criteria: export a filtered report.' }, 'local')).syncState).toBe('unsynced')
-  expect(run(b => b.update(key, { description: synced.description }, 'local')).syncState).toBe('synced')
-  run(b => b.update(key, { title: 'Export a filtered report' }, 'local'))
-  expect(node(key)).toMatchObject({ syncing: false, syncState: 'unsynced' })
+  expect(run(b => b.update(key, { description: 'Acceptance criteria: export a filtered report.' }, 'local')).syncState).toBeUndefined()
+  expect(node(key)).toMatchObject({ syncing: false, syncState: undefined })
 })
 
 it('SYN_3c waits for the plan before completing sync, even when an early task already finished', () => {
@@ -239,7 +240,7 @@ it('SYN_3c waits for the plan before completing sync, even when an early task al
   run(b => b.move(early, 'done', 'router'))
   expect(run(b => b.view(key)).status).toBe('in_progress')
   const planned = plan(key, '只剩编码问题，已修复。')
-  expect(planned).toMatchObject({ status: 'in_progress', syncState: 'synced' })
+  expect(planned).toMatchObject({ status: 'in_progress', syncState: undefined })
   const idle = story()
   expect(() => plan(idle, 'x')).toThrow(expect.objectContaining({ code: 'forbidden_actor' }))
 })

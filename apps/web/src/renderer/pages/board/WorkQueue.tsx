@@ -1,11 +1,11 @@
 import { useState, type ReactNode } from 'react';
-import { PanelLeftClose } from 'lucide-react';
+import { PanelLeftClose, TriangleAlert } from 'lucide-react';
+import { MIN_ADMISSION_DISK_GB, type AdmissionStatus } from '@wrenyard/protocol/workspace';
 import { cn } from 'cn';
 import type { ChannelRecord } from '@wrenyard/protocol/channel';
 import type { WorkspaceBridge } from '../../../workspace-bridge';
-import { ColumnActions, PageContent, PageHeader, PageTitle } from '../../components/page';
+import { PageContent, PageHeader, PageTitle } from '../../components/page';
 import { Button } from '../../components/ui/button';
-import { NativeSelect } from '../../components/ui/native-select';
 import { WorkStatusIcon } from '../../components/WorkStatusIcon';
 import { useNow } from '../../hooks/use-now';
 import { shell } from '../../lib/desktop';
@@ -13,8 +13,7 @@ import { useShellLayout } from '../../lib/layout';
 import { NO_DEVICES, offlineOwner, offlineOwnerLabel, type Devices, type OfflineOwner } from '../../lib/offline-owner';
 import { openSidePanel } from '../../lib/side-panel';
 import { CreateTicketButton } from './CreateTicketButton';
-import { pauseDetail, pauseLabel, repairBadge, ticketTypeLabels, workDecisionKey, workStatus, type WorkTicket, type groupWork, type WorkItem } from './model';
-import { TicketFilterActions, ticketField } from './TicketFilters';
+import { pauseDetail, pauseLabel, repairBadge, workDecisionKey, workStatus, type WorkTicket, type groupWork, type WorkItem } from './model';
 
 const PAGE_SIZE = 20;
 
@@ -23,7 +22,22 @@ function OfflineText({ owner }: { owner: OfflineOwner }) {
   return <span className="truncate" title={label}>{label}</span>;
 }
 
-export function WorkQueue({ work, tickets, channels = [], devices = NO_DEVICES, selected, generation, api = shell, onCollapse, emptyState }: {
+function brakeMessage({ reason, diskFreeGB, memUsedPct, cpuBusyPct }: AdmissionStatus) {
+  switch (reason) {
+    case 'disk': {
+      const free = diskFreeGB === null ? '' : ` ${Math.floor(diskFreeGB * 10) / 10} GB`;
+      return `磁盘可用空间${free}，低于 ${MIN_ADMISSION_DISK_GB} GB。请清理磁盘，空间充足后自动恢复。`;
+    }
+    case 'cpu': return `CPU 负载过高${cpuBusyPct === null ? '' : `（${Math.round(cpuBusyPct)}%）`}。负载降低后自动恢复。`;
+    case 'memory': return `内存占用过高${memUsedPct === null ? '' : `（${Math.round(memUsedPct)}%）`}。释放内存后自动恢复。`;
+    case 'swap': return '交换空间用量增长过快。请释放内存，压力缓解后自动恢复。';
+    case 'sampler': return '无法读取系统资源。采样恢复正常后自动恢复。';
+    default: return '系统资源紧张，压力缓解后自动恢复。';
+  }
+}
+
+export function WorkQueue({ work, tickets, admission, channels = [], devices = NO_DEVICES, selected, generation, api = shell, onCollapse, emptyState }: {
+  admission?: AdmissionStatus;
   work: ReturnType<typeof groupWork>; tickets: readonly WorkTicket[]; channels?: readonly ChannelRecord[]; devices?: Devices;
   selected?: string; generation: number; api?: WorkspaceBridge; onCollapse?: () => void; emptyState?: ReactNode;
 }) {
@@ -34,74 +48,38 @@ export function WorkQueue({ work, tickets, channels = [], devices = NO_DEVICES, 
   );
   const textStyle = cn('flex min-w-0 flex-1 flex-col', compact ? 'gap-1.5' : 'gap-1');
   const titleStyle = cn(compact ? 'text-[15px]' : 'text-[13.5px]', 'truncate font-medium leading-snug');
-  const [search, setSearch] = useState('');
-  const [project, setProject] = useState('all');
-  const [type, setType] = useState('all');
   const projectsByChannel = new Map(channels.map(channel => [channel.id, channel.rootProject ?? null]));
   const decisions = work.attention.flatMap(item => 'decision' in item ? [item.decision] : []);
   const projects = [...new Set([
     ...tickets.flatMap(ticket => ticket.project ? [ticket.project] : []),
     ...decisions.flatMap(decision => projectsByChannel.get(decision.channelId) ?? []),
   ])].sort();
-  const selectedProject = project === 'all' ? undefined : project === 'none' ? null : project.slice(8);
-  const term = search.trim().toLowerCase();
-  const filtered = Boolean(term) || selectedProject !== undefined || type !== 'all';
-  const matchesProject = (value: string | null) => selectedProject === undefined || value === selectedProject;
-  const matchesTerm = (values: readonly (string | undefined)[]) => !term || values.some(value => value?.toLowerCase().includes(term));
-  const matchesTicket = (ticket: WorkTicket) => matchesProject(ticket.project) && (type === 'all' || type === ticket.type) &&
-    matchesTerm([ticket.key, ticket.title, ticket.project ?? undefined,
-      'activeSessions' in ticket ? ticket.decision?.prompt : ticket.decisionCard?.card.prompt, ...ticket.labels]);
   const byKey = new Map(tickets.map(ticket => [ticket.key, ticket]));
-  const rows = {
-    attention: work.attention.filter(item => {
-      if ('ticket' in item) return matchesTicket(item.ticket);
-      const { decision } = item;
-      return (type === 'all' || type === 'decision') && matchesProject(projectsByChannel.get(decision.channelId) ?? null) &&
-        matchesTerm([decision.card.prompt, decision.card.summary, decision.channelName, decision.text]);
-    }),
-    working: work.working.filter(matchesTicket),
-    queued: work.queued.filter(matchesTicket),
-    completed: work.completed.filter(matchesTicket),
-  };
-  const actions = <TicketFilterActions active={filtered} action={
-    <CreateTicketButton api={api} generation={generation} defaultType="task" project={selectedProject} projects={projects} />
-  }>
-    <div className="grid gap-2 [&_input]:min-h-11 [&_select]:min-h-11">
-      <input type="search" aria-label="搜索单据" placeholder="关键词" value={search} onChange={event => setSearch(event.target.value)} className={ticketField} />
-      <NativeSelect aria-label="项目" value={project} onChange={event => setProject(event.target.value)} className={ticketField}>
-        <option value="all">全部项目</option><option value="none">无项目</option>
-        {selectedProject && !projects.includes(selectedProject) && <option value={project}>{selectedProject}</option>}
-        {projects.map(id => <option key={id} value={`project:${id}`}>{id}</option>)}
-      </NativeSelect>
-      <NativeSelect aria-label="类型" value={type} onChange={event => setType(event.target.value)} className={ticketField}>
-        <option value="all">全部类型</option>
-        {Object.entries(ticketTypeLabels).map(([id, label]) => <option key={id} value={id}>{label}</option>)}
-        <option value="decision">频道决策</option>
-      </NativeSelect>
-    </div>
-  </TicketFilterActions>;
+  const create = <CreateTicketButton api={api} generation={generation} defaultType="task" projects={projects} />;
   return <div data-page="work" className={cn('flex h-full min-h-0 flex-col', !compact && 'bg-surface-shell')}>
     {compact ? <>
-      <PageHeader tools><PageTitle>工作</PageTitle></PageHeader>
-      <ColumnActions>{actions}</ColumnActions>
+      <PageHeader><PageTitle>工作</PageTitle></PageHeader>
+      {create}
     </> : <header className="flex h-11 shrink-0 items-center gap-1.5 border-b border-border px-2">
       <h1 className="mr-auto truncate pl-2 text-sm font-semibold">工作</h1>
-      {actions}
+      {create}
       {onCollapse && <Button variant="ghost" size="icon-sm" aria-label="收起工作队列" title="收起工作队列" onClick={onCollapse}>
         <PanelLeftClose />
       </Button>}
     </header>}
+    {admission?.zone === 'brake' && <div role="status" className="flex shrink-0 gap-2 border-b border-warning/30 bg-warning/10 px-4 py-2 text-sm">
+      <TriangleAlert aria-hidden="true" className="mt-0.5 size-4 shrink-0 text-warning" />
+      <p><strong>已暂停启动新任务。</strong>{brakeMessage(admission)}</p>
+    </div>}
     <PageContent flush aria-label="工作队列" className="bg-surface-shell">
       {emptyState && Object.values(work).every(group => !group.length) ? emptyState : <>
-        {filtered && Object.values(rows).every(group => !group.length) &&
-          <p className="px-4 py-8 text-center text-sm text-muted-foreground">没有匹配的单据</p>}
-        {compact && !filtered && !rows.attention.length && !rows.working.length && !rows.queued.length &&
+        {compact && !work.attention.length && !work.working.length && !work.queued.length &&
           <p className="px-4 py-8 text-center text-sm text-muted-foreground">现在没有需要处理的任务</p>}
-        <div key={JSON.stringify([term, project, type])} className={cn(!compact && 'px-2')}>
-          <WorkGroup title="需要关注" rows={rows.attention} renderRow={renderAttention} />
-          <WorkGroup title="工作中" rows={rows.working} renderRow={renderTicket} />
-          <WorkGroup title="排队中" rows={rows.queued} renderRow={renderTicket} />
-          <WorkGroup title="最近完成" rows={rows.completed} renderRow={renderTicket} paged={false} />
+        <div className={compact ? 'pb-20' : 'px-2'}>
+          <WorkGroup title="需要关注" rows={work.attention} renderRow={renderAttention} />
+          <WorkGroup title="工作中" rows={work.working} renderRow={renderTicket} />
+          <WorkGroup title="排队中" rows={work.queued} renderRow={renderTicket} />
+          <WorkGroup title="最近完成" rows={work.completed} renderRow={renderTicket} paged={false} />
         </div>
       </>}
     </PageContent>
@@ -175,6 +153,6 @@ export function WorkEmpty({ queued, generation }: { queued: number; generation: 
   return <div className="flex min-h-0 flex-1 flex-col items-center justify-center gap-3 px-4 py-10 text-center text-sm">
     <p>现在没有需要处理的任务</p>
     {queued > 0 && <p className="text-xs text-muted-foreground">排队中 {queued}</p>}
-    <CreateTicketButton api={shell} generation={generation} defaultType="task" projects={[]} labeled />
+    <CreateTicketButton api={shell} generation={generation} defaultType="task" projects={[]} label="新建单据" />
   </div>;
 }

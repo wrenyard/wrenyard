@@ -6,7 +6,9 @@ import { defaultScheduler, notifyManager, QueryClient, QueryClientProvider } fro
 import { Window } from 'happy-dom';
 import { describe, expect, it, vi } from 'vitest';
 import { RpcRouter, registerModelSettingsHandlers } from '../../../tests/spec/_web-daemon';
-import { createWorkspaceBridge, type WorkspaceBridge } from '../src/workspace-bridge';
+import { createWorkspaceBridge, type WorkspaceBridge, type WorkspaceResult } from '../src/workspace-bridge';
+import { LOCAL_NODE_URL } from '../src/renderer/lib/connection-profiles';
+import { transport as nodes } from '../src/renderer/lib/node-transport';
 import {
   ModelSettings,
   buildModelSelectOptions,
@@ -26,6 +28,7 @@ async function withModelSettingsView(
   run: (ctx: {
     win: Window;
     path: string;
+    peerPath: string;
     requests: Map<string, Promise<unknown>>;
     /** The parameters of the latest call per method. */
     sent: Map<string, unknown>;
@@ -37,7 +40,7 @@ async function withModelSettingsView(
   const path = join(dir, 'config.json');
   const win = new Window();
   vi.stubGlobal('window', win);
-  for (const key of ['document', 'HTMLElement', 'Element', 'Node', 'Event', 'getComputedStyle', 'MutationObserver'] as const) {
+  for (const key of ['document', 'HTMLElement', 'Element', 'Node', 'Event', 'CustomEvent', 'getComputedStyle', 'MutationObserver'] as const) {
     vi.stubGlobal(key, win[key]);
   }
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
@@ -51,17 +54,34 @@ async function withModelSettingsView(
     registerModelSettingsHandlers(router, path, endpointFetch ? { fetch: endpointFetch } : undefined);
     const requests = new Map<string, Promise<unknown>>();
     const sent = new Map<string, unknown>();
-    transport.config = createWorkspaceBridge(async (method, params) => {
-      const request = router.invoke(method, params, { transport: 'ipc' });
-      requests.set(method, request);
+    const peerPath = join(dir, 'peer.json');
+    writeFileSync(peerPath, JSON.stringify({ models: { default: { model: 'example/remote' } } }));
+    const peer = new RpcRouter();
+    registerModelSettingsHandlers(peer, peerPath, { fetch: async () => Response.json({ data: [{ id: 'example/peer' }] }) });
+    const remote = { nodeId: 'aaaaaaaa-0000-4000-8000-000000000001', envName: 'Peer', reach: 'lan', ageMs: 0, version: '2' };
+    const offline = { ...remote, nodeId: 'bbbbbbbb-0000-4000-8000-000000000002', envName: 'Away', reach: undefined };
+    const via = `${LOCAL_NODE_URL}/n/${remote.nodeId}`;
+    vi.stubGlobal('fetch', vi.fn(async (url: string, init: RequestInit) => {
+      if (url === `${LOCAL_NODE_URL}/api/health`) return Response.json({ ok: true, envName: 'Local', mesh: { nodes: [remote, offline] } });
+      if (url === `${via}/api/health`) return Response.json({ ok: true, ...remote });
+      const target = url === `${via}/api/rpc` ? peer : url === `${LOCAL_NODE_URL}/api/rpc` ? router : undefined;
+      if (!target) throw new Error(`Unexpected URL ${url}`);
+      const { method, params } = JSON.parse(String(init.body));
+      if (method === 'project.catalog') return Response.json({ result: [] });
       sent.set(method, params);
-      return await request as never;
+      return Response.json({ result: await target.invoke(method, params, { transport: 'ipc' }) });
+    }));
+    await nodes.refresh();
+    transport.config = createWorkspaceBridge((method, params) => {
+      const request = nodes.invoke<WorkspaceResult<typeof method>>(method, params);
+      requests.set(method, request);
+      return request;
     }).config;
     await act(async () => { root.render(<QueryClientProvider client={cache}><ModelSettings active /></QueryClientProvider>); });
-    await act(async () => { await requests.get('config.models.get'); });
+    await act(async () => { await Promise.all([requests.get('config.models.get'), requests.get('config.models.endpoint.get')]); });
     const field = (name: string) => win.document.querySelector(`fieldset[aria-label="${name}"]`)!;
     const selectsOf = (name: string) => Array.from(field(name).querySelectorAll('select')) as unknown as HTMLSelectElement[];
-    await run({ win, path, requests, sent, field, selectsOf });
+    await run({ win, path, peerPath, requests, sent, field, selectsOf });
   } finally {
     await act(async () => { root.unmount(); });
     notifyManager.setScheduler(defaultScheduler);
@@ -102,6 +122,109 @@ describe('Model settings', () => {
     ]);
   });
 
+  it('tests a preset without writing, then saves and refreshes all five role selectors', async () => {
+    const original = { endpoint: { url: 'https://example.org/v1', token: 'original-credential' } };
+    const endpointFetch: EndpointFetch = async (url, init) => {
+      const openai = url === 'https://api.openai.com/v1/models';
+      if (openai && new Headers(init?.headers).get('Authorization') !== 'Bearer replacement-credential') return new Response(null, { status: 401 });
+      return Response.json({ data: [{ id: openai ? 'new-model' : 'old-model' }] });
+    };
+    await withModelSettingsView(original, endpointFetch, async ({ win, path, requests, sent, selectsOf }) => {
+      const section = win.document.querySelector('section[aria-label="模型端点"]')!;
+      const preset = section.querySelector('select')!;
+      const url = section.querySelector<HTMLInputElement>('input[type=url]')!;
+      const password = () => section.querySelector<HTMLInputElement>('input[type=password]')!;
+      const [test, save] = section.querySelectorAll('button');
+      expect(Array.from(preset.options, option => option.textContent)).toEqual(['OpenRouter', 'OpenAI', 'Ollama', '自定义 OpenAI 兼容端点']);
+      expect(url.value).toBe(original.endpoint.url);
+      expect(section.textContent).toContain('已配置');
+      expect(password().value).toBe('');
+      password().value = 'unsaved-credential';
+      await act(async () => {
+        preset.value = 'https://api.openai.com/v1';
+        preset.dispatchEvent(new win.Event('change', { bubbles: true }));
+      });
+      expect(url.value).toBe('https://api.openai.com/v1');
+      expect(password().value).toBe('');
+      expect(section.textContent).not.toContain('已配置');
+      password().value = 'replacement-credential';
+      await act(async () => { test.click(); await requests.get('config.models.endpoint.test'); });
+      expect(section.textContent).toContain('连接成功，获取到 1 个模型');
+      expect(JSON.parse(readFileSync(path, 'utf8'))).toEqual(original);
+      expect(selectsOf('默认')[0].options[1].value).toBe('old-model');
+      await act(async () => { save.click(); await requests.get('config.models.endpoint.set'); });
+      await act(async () => { await requests.get('config.models.get'); });
+      const endpoint = { url: url.value, token: 'replacement-credential' };
+      expect(sent.get('config.models.endpoint.set')).toEqual(endpoint);
+      expect(JSON.parse(readFileSync(path, 'utf8'))).toEqual({ endpoint });
+      expect(password().value).toBe('');
+      expect(section.textContent).toContain('已配置');
+      for (const role of ['默认', 'Worker', '评审员', '规划员', 'Bot']) {
+        expect(Array.from(selectsOf(role)[0].options, option => option.value)).toEqual(['', 'new-model']);
+      }
+    });
+  });
+
+  it('loads and saves only the selected device, discards previous drafts and blocks offline writes', async () => {
+    const config = { models: { default: { model: 'example/local' } } };
+    await withModelSettingsView(config, undefined, async ({ win, path, peerPath, requests, sent, selectsOf, field }) => {
+      const [local, peer, away] = win.document.querySelectorAll<HTMLButtonElement>('[aria-label="节点环境"] button');
+      expect(local.getAttribute('aria-pressed')).toBe('true');
+      expect(local.textContent).toContain('本机直连');
+      expect(peer.textContent).toContain('局域网直连');
+      expect(away.textContent).toContain('离线');
+      const changeModel = async (slot: string, value: string) => act(async () => {
+        const select = selectsOf(slot)[0];
+        select.value = value;
+        select.dispatchEvent(new win.Event('change', { bubbles: true }));
+      });
+      await changeModel('默认', '');
+      await act(async () => { peer.click(); });
+      await act(async () => { await requests.get('config.models.get'); });
+      expect(sent.get('config.models.get')).toEqual({});
+      expect(selectsOf('默认')[0].value).toBe('example/remote');
+      expect(field('Worker').textContent).toContain('example/remote · 继承默认');
+      await changeModel('Worker', 'example/peer');
+      await act(async () => { win.document.querySelector<HTMLButtonElement>('button[type="submit"]')!.click(); });
+      await act(async () => { await requests.get('config.models.set'); });
+      expect(JSON.parse(readFileSync(peerPath, 'utf8')).models).toEqual({
+        default: { model: 'example/remote' }, worker: { model: 'example/peer' },
+      });
+      expect(JSON.parse(readFileSync(path, 'utf8'))).toEqual(config);
+      const lastRead = requests.get('config.models.get');
+      await act(async () => { away.click(); });
+      expect(requests.get('config.models.get')).toBe(lastRead);
+      expect(win.document.querySelector('[role="alert"]')?.textContent).toContain('离线');
+      expect(win.document.querySelector('form')).toBeNull();
+      await act(async () => { local.click(); });
+      await act(async () => { await requests.get('config.models.get'); });
+      expect(selectsOf('默认')[0].value).toBe('example/local');
+      expect(win.document.body.textContent).not.toContain('已保存');
+    });
+  });
+
+  it('locks cached slots and refuses targeted saves when the selected RPC route fails', async () => {
+    const config = { models: { default: { model: 'example/local' } } };
+    await withModelSettingsView(config, undefined, async ({ win, selectsOf, sent }) => {
+      const model = selectsOf('默认')[0];
+      await act(async () => {
+        model.value = '';
+        model.dispatchEvent(new win.Event('change', { bubbles: true }));
+      });
+      const submit = win.document.querySelector<HTMLButtonElement>('button[type="submit"]')!;
+      expect(submit.disabled).toBe(false);
+      vi.mocked(fetch).mockRejectedValueOnce(new TypeError('Failed to fetch'));
+      await act(async () => { submit.click(); });
+      expect(win.document.querySelector('[role="alert"]')?.textContent).toContain('RPC 不可达');
+      expect(win.document.querySelectorAll('fieldset[disabled]')).toHaveLength(5);
+      expect(submit.disabled).toBe(true);
+      await expect(nodes.invoke('config.models.set', { nodeKey: 'local', models: {} })).rejects.toMatchObject({ code: 'NODE_OFFLINE' });
+      expect(sent.has('config.models.set')).toBe(false);
+      await act(async () => { await nodes.invoke('config.models.get'); });
+      expect(submit.disabled).toBe(false);
+    });
+  });
+
   // Planner slot and single Bot slot spec, part 1.
   it('renders only the five slots in order, with dropdowns, and merges retired Bot keys into Bot when saving', async () => {
     const shared = { model: 'example/shared', reasoningEffort: 'low', fallback: { model: 'example/backup', reasoningEffort: 'medium' } };
@@ -121,7 +244,7 @@ describe('Model settings', () => {
     await withModelSettingsView(config, endpointFetch, async ({ win, path, requests, sent, field, selectsOf }) => {
       const sections = Array.from(win.document.querySelectorAll('fieldset'), element => element.getAttribute('aria-label'));
       expect(sections).toEqual(['默认', 'Worker', '评审员', '规划员', 'Bot']);
-      expect(win.document.querySelectorAll('input')).toHaveLength(0);
+      expect(win.document.querySelectorAll('fieldset input')).toHaveLength(0);
       expect(field('Worker').textContent).toContain('example/general · 继承默认');
       expect(field('规划员').textContent).toContain('example/general · 继承默认');
       expect(field('默认').textContent).toContain('仅文本');

@@ -117,7 +117,7 @@ describe('Default branch delivery', () => {
     const parent = executionType === 'subtask'
       ? (await box.rpc<TicketView>('ticket.create', { title: 'Plan ledger checks', project: 'ledger' })).key
       : null
-    const actor = 'reviewer'
+    const actor = 'human'
     git(checkout, 'branch', 'release')
     const created = await box.rpc<TicketView>('ticket.create', {
       title: 'Review ledger checks', project: 'ledger', type: executionType, parent, deliver_to: 'release',
@@ -164,13 +164,13 @@ describe('Default branch delivery', () => {
     const stored = JSON.parse(readFileSync(path, 'utf8'))
     writeFileSync(path, JSON.stringify({ ...stored, deliver_to: 'release' }))
 
-    const restored = await box.rpc<TicketView>('ticket.update', { key, type: 'task', actor: 'reviewer' })
+    const restored = await box.rpc<TicketView>('ticket.update', { key, type: 'task', actor: 'human' })
     expect(restored).toMatchObject({ type: 'task', delivery_target: { branch: 'trunk', push: false, isDefault: true } })
     expect(restored).not.toHaveProperty('deliver_to')
     const saved = JSON.parse(readFileSync(path, 'utf8')) as TicketView
     expect(saved).not.toHaveProperty('deliver_to')
     expect(saved.history.filter(entry => entry.field === 'deliver_to')).toMatchObject([
-      { actor: 'reviewer', action: 'updated', field: 'deliver_to', from: 'release', summary: 'Cleared the delivery target' },
+      { actor: 'human', action: 'updated', field: 'deliver_to', from: 'release', summary: 'Cleared the delivery target' },
     ])
   })
 

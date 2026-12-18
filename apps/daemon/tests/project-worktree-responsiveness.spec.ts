@@ -86,7 +86,7 @@ const pathInput = longPaths.join('\0') + '\0'
 
 it('stages long path lists via stdin and rolls back a staged mismatch in bounded batches', async () => {
   const git = vi.mocked(runGit).mockImplementation(async (_, args) => {
-    if (args[0] === 'status') return success(longPaths.map(path => `?? ${path}\0`).join(''))
+    if (args.includes('status')) return success(longPaths.map(path => `?? ${path}\0`).join(''))
     // The empty cached diff after add forces rollback of the whole selection.
     return success()
   })
@@ -115,7 +115,7 @@ it('restores replayed paths via stdin without staging files previously removed f
     if (args[0] === 'rev-parse') return success('base')
     if (args[0] === 'for-each-ref') return success('refs/heads/main\0target\0\0')
     if (args[0] === 'rev-list') return success('1')
-    if (args[0] === 'status') return success('D  tracked.txt\0' + longPaths.map(path => ` D ${path}\0`).join(''))
+    if (args.includes('status')) return success('D  tracked.txt\0' + longPaths.map(path => ` D ${path}\0`).join(''))
     const output = args.find(arg => arg.startsWith('--output='))
     if (output) await writeFile(output.slice('--output='.length), args.includes('--cached') ? '' : 'unstaged patch')
     if (args[0] === 'write-tree') return success('staged')
@@ -139,7 +139,7 @@ function existingTreeStatus(cwd: string, args: readonly string[]) {
     expect(args).toEqual(['symbolic-ref', '--quiet', '--short', 'HEAD'])
     return id === detached ? failure : success(`${branch(id)}\n`)
   }
-  expect(args).toEqual(['status', '--porcelain'])
+  expect(args).toEqual(['--no-optional-locks', 'status', '--porcelain', '-unormal'])
   return id === second ? success('?? scratch.txt\n') : success()
 }
 
@@ -149,7 +149,7 @@ it('keeps branch, cleanliness and ID order while a later lightweight RPC passes 
   const resume = gate()
   vi.mocked(runGit).mockImplementation(async (cwd, args, options) => {
     expect(options?.gitBin).toBe('fixture-git')
-    if (args[0] === 'status' && cwd === treePath(second)) {
+    if (args.includes('status') && cwd === treePath(second)) {
       entered.release()
       await resume.waiting
     }
@@ -175,6 +175,42 @@ it('keeps branch, cleanliness and ID order while a later lightweight RPC passes 
   await expect(rpc.invoke('project.status', { project })).resolves.toMatchObject({ worktrees: await listing })
 })
 
+it('shares a project scan, isolates cancellation and refreshes after five seconds or a write', async ({ onTestFinished }) => {
+  const now = vi.spyOn(Date, 'now').mockReturnValue(Date.now())
+  onTestFinished(() => { now.mockRestore() })
+  const entered = gate()
+  const resume = gate()
+  let modified = false
+  const git = vi.mocked(runGit).mockImplementation(async (cwd, args, options) => {
+    if (args.includes('status')) {
+      entered.release()
+      await resume.waiting
+      options?.signal?.throwIfAborted()
+      if (modified && cwd === treePath(first)) return success(' M tracked.txt\n')
+    }
+    return existingTreeStatus(cwd, args)
+  })
+  const scans = () => git.mock.calls.filter(([, args]) => args.includes('status')).length
+  const controller = new AbortController()
+  const cancelled = manager.listWorktrees(project, controller.signal)
+  const listing = manager.listWorktrees(project)
+  await entered.waiting
+  controller.abort()
+  await expect(cancelled).rejects.toThrow()
+  resume.release()
+  const trees = await listing
+  expect(trees.map(tree => tree.clean)).toEqual([true, false, true])
+  now.mockReturnValue(Date.now() + 4_999)
+  expect(await manager.status(project)).toMatchObject({ worktrees: trees })
+  expect(scans()).toBe(3)
+  now.mockReturnValue(Date.now() + 1)
+  await manager.listWorktrees(project)
+  expect(scans()).toBe(6)
+  await manager.withWorktreeLock(project, undefined, async () => { modified = true })
+  expect((await manager.listWorktrees(project))[0].clean).toBe(false)
+  expect(scans()).toBe(9)
+})
+
 it('forwards cancellation to Git during removal and retains the worktree and its metadata', async () => {
   const entered = gate()
   const controller = new AbortController()
@@ -182,7 +218,7 @@ it('forwards cancellation to Git during removal and retains the worktree and its
   await writeFile(join(treePath(second), '.git'), 'gitdir: fixture\n')
   vi.mocked(runGit).mockImplementation(async (cwd, args, options) => {
     expect(cwd).toBe(treePath(second))
-    expect(args).toEqual(['status', '--porcelain', '-uall', '--ignore-submodules=none'])
+    expect(args).toEqual(['--no-optional-locks', 'status', '--porcelain', '-unormal', '--ignore-submodules=none'])
     const signal = options?.signal
     expect(signal).toBe(controller.signal)
     const stopped = new Promise<void>(resolve => signal!.addEventListener('abort', () => resolve(), { once: true }))

@@ -17,11 +17,13 @@ import { backSidePanel, closeSidePanel, getSidePanelState, openSidePanel, toggle
 import { useTicketQuickJumpOpen } from '../lib/ticket-quick-jump';
 import { listen } from '../lib/window-events';
 import { AgentsPage } from '../pages/agents';
+import { AddProjectDialog } from '../pages/board/AddProjectDialog';
 import { BoardPage } from '../pages/board/BoardPage';
+import { Onboarding } from '../pages/board/Onboarding';
 import { CreateTicketHost } from '../pages/board/CreateTicketButton';
 import { WorkEmpty, WorkQueue } from '../pages/board/WorkQueue';
-import { isArchived, workDecisionKey, type ProjectJump } from '../pages/board/model';
-import type { TicketView } from '@wrenyard/protocol/workspace';
+import { workDecisionKey, type ProjectJump } from '../pages/board/model';
+import { admissionStatus } from '@wrenyard/protocol/workspace';
 import { ChannelsPage } from '../pages/channels/ChannelsPage';
 import { RoutinesPage } from '../pages/routines/RoutinesPage';
 import { SettingsDialog, SettingsPage } from '../pages/settings';
@@ -101,7 +103,7 @@ export function AppShell() {
   const entry = primaryPage(activePage);
   const panel = useSidePanelState();
   const detailOpen = panel.stack.length > 0;
-  const workspace = useWorkspace(true, activePage);
+  const workspace = useWorkspace(true);
   const mobileNavigation = useShellStack(page, workspace, compact);
   const { generation } = workspace;
   const pages = usePaneHost('contents');
@@ -110,6 +112,7 @@ export function AppShell() {
   const [visited, setVisited] = useState<ReadonlySet<ShellPage>>(() => new Set([activePage]));
   const [queueOpen, setQueueOpen] = useState(true);
   const [channelDirectoryOpen, setChannelDirectoryOpen] = useState(true);
+  const [addingProject, setAddingProject] = useState<number>();
   const [projectJump, setProjectJump] = useState<ProjectJump & { generation: number }>();
   const afterDetail = useRef<{ page: ShellPage; generation: number; run: () => void }>(undefined);
   const { dark } = useAppearance();
@@ -202,7 +205,10 @@ export function AppShell() {
   const activityItems = activity.data?.items ?? [];
   const activityRead = useActivityReadState(activityItems);
   const activityFeed = <ActivityFeedView items={activityItems} {...activityRead} pending={activity.isPending} failed={activity.isError}
-    retry={() => { void activity.refetch(); }} onOpen={item => activityOverlay.close(() => workspace.openTicket(item.ticketKey, item.ticketType))} />;
+    retry={() => { void activity.refetch(); }} onOpen={item => activityOverlay.close(() => {
+      if (item.kind === 'bot.alert') void workspace.select({ page: 'dm', id: item.botId });
+      else workspace.openTicket(item.ticketKey, item.ticketType);
+    })} />;
 
   useEffect(() => listen(TOGGLE_COLOR_MODE, () => savePreference({ id: 'appearance.colorMode', value: dark ? 'light' : 'dark' })), [dark, savePreference]);
 
@@ -301,13 +307,20 @@ export function AppShell() {
     } else void selectEntry(next);
   }
 
-  function locateStory(ticket: TicketView) {
-    openProject({ storyKey: ticket.key, archived: isArchived(ticket) });
+  function revealProjectNode(jump: ProjectJump) {
+    setProjectJump({ generation, ...jump });
+  }
+
+  function locateTicket(jump: ProjectJump, narrow = compact) {
+    if (activePage !== 'projects') return openProject(jump);
+    revealProjectNode(jump);
+    if (narrow) closeSidePanel();
+    else if (panel.fullscreen) toggleSidePanelFullscreen();
   }
 
   function openProject(jump: ProjectJump) {
     navigateFromSearch('projects', () => {
-      setProjectJump({ generation, ...jump });
+      revealProjectNode(jump);
       void navigate('projects', undefined, compact ? { replace: true } : undefined);
     });
   }
@@ -319,13 +332,29 @@ export function AppShell() {
     });
   }
 
+  function openSetup(category: 'session' | 'models') {
+    if (compact) mobileNavigation.setCategory(category);
+    void navigate('settings', category === 'session' && !compact ? { target: 'session.workspace' } : { category });
+  }
+
+  const workspaceReady = workspace.workspaceStatus === 'configured';
+  const endpointReady = workspace.models.data?.endpointConfigured === true;
+  const projects = Array.isArray(workspace.projects.data) ? workspace.projects.data.map(project => project.name) : [];
+  function addProject() {
+    setAddingProject(generation);
+  }
+  const showSetup = workspace.workspaceStatus && (!workspaceReady || !projects.length || !endpointReady || !workspace.tickets.data?.length);
+  const onboarding = showSetup && <Onboarding generation={generation} workspaceReady={workspaceReady} endpointReady={endpointReady}
+    projects={projects} onWorkspace={() => openSetup('session')} onModels={() => openSetup('models')} onAdd={addProject} />;
+
   function renderPage(id: ShellPage) {
     if (id === 'settings') return <SettingsPage />;
     if (id === 'channel' || id === 'dm') return <ConversationPage page={id} workspace={workspace}
       actions={!compact && !channelDirectoryOpen && <ExpandDirectory label="展开频道目录" onClick={() => setChannelDirectoryOpen(true)} />} />;
-    if (id === 'projects') return <WorkspacePage page={id} workspace={workspace}>
-      {workspace.tickets.data && <BoardPage tickets={workspace.tickets.data} generation={generation}
-        projectJump={projectJump?.generation === generation ? projectJump : undefined} />}
+    if (id === 'projects') return <WorkspacePage page={id} workspace={workspace}
+      actions={<Button size="sm" variant="outline" onClick={addProject}>添加项目</Button>}>
+      {workspace.tickets.data ? <BoardPage tickets={workspace.tickets.data} generation={generation} registered={projects} onboarding={onboarding}
+        projectJump={projectJump?.generation === generation ? projectJump : undefined} /> : !workspaceReady && onboarding}
     </WorkspacePage>;
     if (id === 'work') {
       const { tickets, channels, work, devices } = workspace;
@@ -335,8 +364,10 @@ export function AppShell() {
         {channels.isError && <p>读取频道决策失败 · {channels.error.message}</p>}
         {loading && <p>正在读取工作队列…</p>}
       </div>;
+      const resources = workspace.router.data?.resources;
       return <WorkQueue key={generation} work={work} tickets={tickets.data ?? []} channels={channels.data?.channels} devices={devices}
-        generation={generation} selected={activePage === id ? panel.stack[0]?.id : undefined} emptyState={emptyState} onCollapse={() => setQueueOpen(false)} />;
+        admission={resources && admissionStatus(resources)}
+        generation={generation} selected={activePage === id ? panel.stack[0]?.id : undefined} emptyState={emptyState || (compact && onboarding)} onCollapse={() => setQueueOpen(false)} />;
     }
     return id === 'agents' ? <AgentsPage /> : <RoutinesPage />;
   }
@@ -345,7 +376,9 @@ export function AppShell() {
   const expandQueue = !queueOpen && <ExpandDirectory label="展开工作队列" onClick={() => setQueueOpen(true)} />;
   const workEmpty = <>
     {!queueOpen && <header className="flex h-11 shrink-0 items-center border-b px-2">{expandQueue}</header>}
-    {workspace.workReady ? <WorkEmpty queued={workspace.work.queued.length} generation={generation} />
+    {onboarding && !workspace.unfinishedWorkCount && !workspace.work.completed.length && (workspace.workReady || !workspaceReady)
+      ? <div className="flex min-h-0 flex-1 overflow-auto">{onboarding}</div>
+      : workspace.workReady ? <WorkEmpty queued={workspace.work.queued.length} generation={generation} />
       : <p role="status" className="m-auto text-sm text-muted-foreground">正在读取工作队列…</p>}
   </>;
   const unreadActivity = activityRead.unreadIds.size;
@@ -366,7 +399,7 @@ export function AppShell() {
         unreadChannels={unreadChannels.size} activityOpen={activityOverlay.open} onActivity={activityOverlay.toggle} onSelectEntry={selectEntry}>
         <div ref={pages.attach} className="contents" />
       </MobileShell>
-      <SidePanel api={shell} workspace={workspace} onLocateStory={locateStory} />
+      <SidePanel api={shell} workspace={workspace} onLocateTicket={locateTicket} />
     </> : <div data-shell-content="" className="flex min-h-0 flex-1">
       <IconRail page={activePage} settingsOpen={settingsDialogOpen} workspace={workspace} unreadChannels={unreadChannels.size}
         onSelect={selectEntry}
@@ -377,8 +410,8 @@ export function AppShell() {
           directoryOpen={directoryOpen}
           directory={<div className="contents" ref={activePage === 'work' ? pages.attach : channelDirectory.attach} />}
           main={<div ref={pages.attach} className="contents" />}
-          detail={full => <SidePanel api={shell} workspace={workspace} overlay={full} workCanvas={workCanvas} onLocateStory={locateStory}
-            actions={workCanvas ? expandQueue : undefined} />}
+          detail={(full, narrow) => <SidePanel api={shell} workspace={workspace} overlay={full} workCanvas={workCanvas}
+            onLocateTicket={jump => locateTicket(jump, narrow)} actions={workCanvas ? expandQueue : undefined} />}
           parkedPage={<div ref={pages.attach} hidden inert />}
           workEmpty={workEmpty} />
       </div>
@@ -391,9 +424,13 @@ export function AppShell() {
       <MobileTopBar canBack slots={false} title="动态" onBack={() => activityOverlay.close()} />
       <div className="min-h-0 flex-1 overflow-auto pb-(--safe-bottom)">{activityFeed}</div>
     </section>}
+    {addingProject === generation && <AddProjectDialog generation={generation} onClose={() => setAddingProject(undefined)}
+      selectWorkspace={workspaceReady ? undefined : () => { setAddingProject(undefined); openSetup('session'); }}
+      onAdded={group => { setAddingProject(undefined); openProject({ group }); }} />}
     {!compact && <SettingsDialog open={settingsDialogOpen} requestToken={settingsModal.requestToken}
       target={settingsModal.target} onClose={closeSettingsModal} />}
     <TicketQuickJump generation={generation} channels={workspace.channels} bots={workspace.bots} dark={dark} leftOpen={leftOpen}
+      onProjectTicket={activePage === 'projects' ? revealProjectNode : undefined}
       onPage={openSearchPage} onProject={group => openProject({ group })} onConversation={openSearchConversation} />
   </div>;
   return <CreateTicketHost api={shell} generation={generation}>{content}</CreateTicketHost>;

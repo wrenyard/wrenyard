@@ -235,7 +235,7 @@ async function attachedBranch(cwd: string): Promise<string | null> {
 }
 
 async function isClean(cwd: string): Promise<boolean> {
-  const result = await runGit(cwd, ['status', '--porcelain'], { work: 'git' })
+  const result = await runGit(cwd, ['--no-optional-locks', 'status', '--porcelain', '-unormal'], { work: 'git' })
   return result.code === 0 && result.stdout.trim() === ''
 }
 
@@ -291,7 +291,7 @@ export class GitRepository {
   async status(): Promise<GitStatus> {
     await this.assertOwnRoot()
     const cwd = this.root
-    const result = await runGit(cwd, ['status', '--porcelain=v1', '-z', '--branch', '--untracked-files=all'], { work: 'git' })
+    const result = await runGit(cwd, ['--no-optional-locks', 'status', '--porcelain=v1', '-z', '--branch', '--untracked-files=all'], { work: 'git' })
     if (result.code !== 0) {
       throw new VcsError('git_status_failed', result.stderr.trim() || `git status failed in ${cwd}`)
     }

@@ -276,6 +276,10 @@ class WeComConnector implements ExternalConnector {
     pending.finish(code)
   }
 
+  sendProactive(chatId: string, text: string): Promise<void> {
+    return this.send({ deliveryId: randomUUID(), chatType: 'dm', chatId, text })
+  }
+
   async send(message: ExternalOutgoingMessage, onProgress?: (remaining: string, sentAttachments: number, sentCards?: number) => Promise<void>): Promise<void> {
     const socket = this.socket
     const context = message.replyContext

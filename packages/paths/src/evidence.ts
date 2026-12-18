@@ -41,7 +41,11 @@ export function evidenceMime(path: string, kind: string) {
   return mime?.startsWith(kind === 'video' ? 'video/' : kind === 'text' ? 'text/' : 'image/') ? mime : undefined;
 }
 
-interface VerifiedMedia { path: string; mime: string; digest: string; bytes?: number; downloadName?: string; isCurrent(): boolean }
+type VerifiedMedia = { path: string; isCurrent(): boolean } & (
+  | { mime: string; digest: string; bytes?: number; downloadName?: string }
+  // A linked prototype is a live workspace file, without a stored content digest.
+  | { mime: 'text/html'; digest: null; bytes: number; downloadName: string }
+);
 
 // Chromium requests single byte ranges when probing metadata and seeking.
 function byteRange(header: string, size: number) {
@@ -69,7 +73,7 @@ export function createVerifiedEvidenceHandler(resolveMedia: (url: string) => Pro
         return new Response(null, { status: 404 });
       }
       const identity = `${info.dev}/${info.ino}/${info.size}/${info.ctimeNs}/${media.digest}`;
-      if (verified.get(media.path) !== identity) {
+      if (media.digest !== null && verified.get(media.path) !== identity) {
         const hash = createHash('sha256');
         request.signal.throwIfAborted();
         for await (const chunk of file.createReadStream({ autoClose: false, start: 0, signal: request.signal })) hash.update(chunk);
@@ -83,6 +87,7 @@ export function createVerifiedEvidenceHandler(resolveMedia: (url: string) => Pro
       const size = Number(info.size);
       const headers = new Headers({ 'Content-Type': media.mime, 'Accept-Ranges': 'bytes', 'Cache-Control': 'no-store',
         'Content-Security-Policy': "sandbox; default-src 'none'", 'X-Content-Type-Options': 'nosniff' });
+      if (media.mime === 'text/html') headers.set('Content-Disposition', 'attachment');
       if (media.downloadName) {
         const name = encodeURIComponent(media.downloadName).replace(/['()*]/g, char => `%${char.charCodeAt(0).toString(16)}`);
         headers.set('Content-Disposition', `attachment; filename*=UTF-8''${name}`);

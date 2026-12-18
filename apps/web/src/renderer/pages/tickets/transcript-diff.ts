@@ -7,7 +7,7 @@ interface FileChangePreview {
   truncation: string[];
 }
 
-export function fileDetail(step: TraceStep): string {
+export function fileDetail(step: TraceStep) {
   if (step.name === 'read') {
     const { offset, limit } = step.fileArgs ?? {};
     const start = typeof offset === 'number' && offset > 0 ? offset : 1;
@@ -21,7 +21,7 @@ export function fileDetail(step: TraceStep): string {
     if (line.kind === 'added') added++;
     if (line.kind === 'removed') removed++;
   }
-  return `+${added} -${removed}`;
+  return { added, removed };
 }
 
 function splitText(value: string) {

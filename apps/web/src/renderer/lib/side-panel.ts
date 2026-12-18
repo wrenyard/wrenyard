@@ -102,25 +102,25 @@ function change(action: DetailAction, next: DetailTrail): void {
   else restoreDetail(next);
 }
 
-function openEntry(input: DetailEntryInput, nested = false): void {
+function openEntry(input: DetailEntryInput, { nested = false, split = false } = {}): void {
   const entry = makeDetailEntry(input);
   if (nested && state.stack.at(-1)?.id === entry.id) return;
   change(nested && state.stack.length ? 'push' : 'open', {
     stack: nested ? [...state.stack, entry] : [entry],
-    fullscreen: state.fullscreen, standalone: state.standalone,
+    fullscreen: !split && state.fullscreen, standalone: !split && state.standalone,
   });
 }
 
 export function openChannelPanel(panel: ChannelPanel, nested = false): void {
-  openEntry({ channelPanel: panel }, nested);
+  openEntry({ channelPanel: panel }, { nested });
 }
 
-export function openSidePanel(target: SidePanelTarget): void {
-  openEntry({ target });
+export function openSidePanel(target: SidePanelTarget, { split = false } = {}): void {
+  openEntry({ target }, { split });
 }
 
 export function pushSidePanel(target: SidePanelTarget): void {
-  openEntry({ target }, true);
+  openEntry({ target }, { nested: true });
 }
 
 export function isSidePanelOpen(panel: SidePanelState): boolean {

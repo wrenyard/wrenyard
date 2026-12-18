@@ -33,35 +33,60 @@
 
 ## 快速开始
 
-安装 Git、Node.js ≥ 24.19、pnpm 11.19 和 [Pi](https://www.npmjs.com/package/@earendil-works/pi-coding-agent)。
-在 macOS 或 Linux 终端中运行以下命令。
+### 从源码安装
+
+准备好 Node.js ≥ 24.19（含 npm）、pnpm 11.19 和 Git，并配置 Git 提交身份。
+Windows 用户请安装 Git for Windows，在 PowerShell 中执行命令。
+存放 Wrenyard 运行数据的磁盘至少要有 **20 GB 可用空间**。
 
 ```sh
+npm install -g @earendil-works/pi-coding-agent
 git clone https://github.com/wrenyard/wrenyard.git
 cd wrenyard
 pnpm install --frozen-lockfile
-pnpm pack:rsi
-export PATH="$PWD/release/rsi/wrenyard:$PATH"
-wrenyard daemon run
+pnpm build
+npm link
 ```
 
-在 Windows 上安装 Git for Windows，使用 PowerShell 执行前四行，
-再运行 `.\release\rsi\wrenyard\wrenyard.cmd daemon run`。
+`pnpm build` 构建 Web App。`npm link` 将 `wrenyard` 链接到 npm 全局命令目录。
+请保留源码目录和已安装的依赖。
 
-打开 [127.0.0.1:47821](http://127.0.0.1:47821/)。
-按照[上手指南](docs/guides/getting-started.md)选择工作区、
-连接模型端点并交付第一张单据。
+### 5 分钟上手第一张单据
 
-如需常驻运行、远程访问或接入第二台设备，
-参阅[自部署指南](docs/guides/self-hosting.md)。
+1. **配置工作区和模型。** 运行 `wrenyard init`。接受默认工作区 `~/wrenyard-workspace`，
+   用它保存单据和指令，与代码仓库分开。选择[模型提供商](docs/model-providers.md)，按提示输入密钥，
+   再选择支持工具调用的对话模型。使用本机 Ollama 时，请先启动服务并拉取模型。
+2. **注册项目并启动常驻服务。** 用一个没有远端的本地仓库试跑。
+   在 Wrenyard 源码目录下确认 `../aurora` 尚不存在，再运行以下命令。
+
+   ```sh
+   git init -b main ../aurora
+   git -C ../aurora commit --allow-empty -m "Initial commit"
+   wrenyard project add ../aurora
+   wrenyard daemon install
+   wrenyard doctor
+   ```
+
+3. **提交任务单。** 等 `doctor` 确认服务、项目和模型就绪后，运行以下命令。
+
+   ```sh
+   wrenyard ticket create --project aurora --type task --title "创建项目说明" --description "新建 README.md，只写一行标题 # Aurora。"
+   wrenyard ticket board --project aurora
+   ```
+
+打开[工作](http://127.0.0.1:47821/)查看进度。单据到达「已完成」后，
+运行 `git -C ../aurora show main:README.md`，应看到 `# Aurora`。
+守护进程会在后台常驻，任务完成时间取决于模型。
+
+也可以在安装后直接按 [Web 三步引导](docs/guides/getting-started.md)完成配置。
+管理常驻服务、排查排队问题或接入其他设备，参阅[自部署指南](docs/guides/self-hosting.md)。
 
 ## CLI 速查
 
-在另一个终端中将启动器目录加入 `PATH`。
 把 `<KEY>` 替换为看板中的单据编号。
 
 ```text
-wrenyard doctor                # 检查安装和 Pi 运行环境
+wrenyard doctor                # 检查服务、磁盘、项目、Pi 和模型
 wrenyard daemon status         # 查看守护进程状态
 wrenyard project list          # 列出本机项目
 wrenyard ticket board          # 查看单据看板

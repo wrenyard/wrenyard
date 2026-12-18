@@ -55,13 +55,16 @@ export async function readDaemonSupervisorStatus(options: DaemonLifecycleOptions
  */
 export async function stopDaemonProcess(options: DaemonLifecycleOptions): Promise<DaemonLifecycleResult> {
   const ipcPath = resolveWrenyardIpcPath(process.env, { config: options.config })
-  const lockPath = resolveDaemonLockPath()
+  return stopDaemonAt(ipcPath, resolveDaemonLockPath(), options.shutdownForce)
+}
+
+export async function stopDaemonAt(ipcPath: string, lockPath: string, force = false): Promise<DaemonLifecycleResult> {
   const reachable = await isIpcReachable(ipcPath)
   if (reachable) {
     await ipcCall(ipcPath, 'daemon.shutdown', {
       reason: 'wrenyard daemon stop',
-      force: options.shutdownForce === true,
-    })
+      force,
+    }, 5_000)
   } else {
     const lock = readLiveInstanceLock(lockPath)
     if (lock) {
@@ -81,7 +84,7 @@ export async function stopDaemonProcess(options: DaemonLifecycleOptions): Promis
     reporter.stop()
   }
 
-  return { graceful: reachable, forced: options.shutdownForce === true }
+  return { graceful: reachable, forced: force }
 }
 
 /**

@@ -1,7 +1,11 @@
 import { ticketSessionMethods, type TicketSessionParams, type TicketSessionResults } from './methods/ticket-session.mts'
 import { ticketMethods, type TicketParams, type TicketResults } from './methods/ticket.mts'
-import type { ModelSettingsSetParams, ModelSettingsSnapshot } from '@wrenyard/protocol'
-import { modelSettingsGetSchema, modelSettingsResultSchema, modelSettingsSetSchema } from './methods/model-settings.mts'
+import type { BotAlertSettings, BotAlertUpdate } from '@wrenyard/protocol/agent'
+import type { AvailableModelOption, ModelEndpointInput, ModelEndpointSummary, ModelSettingsSetParams, ModelSettingsSnapshot } from '@wrenyard/protocol'
+import {
+  availableModelsSchema, modelEndpointInputSchema, modelEndpointSummarySchema,
+  modelSettingsGetSchema, modelSettingsResultSchema, modelSettingsSetSchema,
+} from './methods/model-settings.mts'
 import type { JsonSchema } from './jsonrpc.mts'
 import type {
   WorkspaceSwitchParams,
@@ -89,6 +93,7 @@ export type {
   GroupMessage,
 } from './methods/agent.mts'
 import {
+  barkTestSchema, botAlertSettingsSchema, botAlertUpdateSchema,
   connectorDeleteParamsSchema, connectorDeleteResultSchema,
   connectorListParamsSchema, connectorListResultSchema,
   connectorSaveParamsSchema, connectorSaveResultSchema,
@@ -201,6 +206,8 @@ import {
   projectPullResultSchema,
   projectPushParamsSchema,
   projectPushResultSchema,
+  projectProbeParamsSchema,
+  projectProbeResultSchema,
   projectRegisterParamsSchema,
   projectRegisterResultSchema,
   projectStatusParamsSchema,
@@ -228,6 +235,8 @@ import {
   type ProjectPullResult,
   type ProjectPushParams,
   type ProjectPushResult,
+  type ProjectProbeParams,
+  type ProjectProbeResult,
   type ProjectRegisterParams,
   type ProjectRegisterResult,
   type ProjectStatusParams,
@@ -416,6 +425,8 @@ export type {
   ProjectPullResult,
   ProjectPushParams,
   ProjectPushResult,
+  ProjectProbeParams,
+  ProjectProbeResult,
   ProjectRegisterParams,
   ProjectRegisterResult,
   ProjectStatusParams,
@@ -515,6 +526,9 @@ export interface WrenyardMethodParams extends TicketParams, TicketSessionParams 
   'health.ping': HealthPingParams
   'gateway.connection': GatewayConnectionParams
   'gateway.settings': GatewaySettingsParams
+  'config.models.endpoint.get': Record<string, never>
+  'config.models.endpoint.test': ModelEndpointInput
+  'config.models.endpoint.set': ModelEndpointInput
   'config.models.get': Record<string, never>
   'config.models.set': ModelSettingsSetParams
   'gateway.settings.save': GatewaySettingsSaveParams
@@ -542,6 +556,8 @@ export interface WrenyardMethodParams extends TicketParams, TicketSessionParams 
   'project.worktree.merge': ProjectWorktreeMergeParams
   'project.worktree.rebase': ProjectWorktreeRebaseParams
   'project.commitLog': ProjectCommitLogParams
+  'project.probe': ProjectProbeParams
+  'project.add': ProjectProbeResult
   'project.register': ProjectRegisterParams
   'workspace.doc.list': WorkspaceDocListParams
   'workspace.doc.read': WorkspaceDocReadParams
@@ -590,6 +606,9 @@ export interface WrenyardMethodParams extends TicketParams, TicketSessionParams 
   'channel.thread.list': ChannelThreadListParams
   'channel.card.action': ChannelCardActionParams
   'channel.card.post': ChannelCardPostParams
+  'agent.alerts.get': Record<string, never>
+  'agent.alerts.set': BotAlertUpdate
+  'agent.alerts.testBark': { url?: string }
   'connector.list': ConnectorListParams
   'connector.save': ConnectorSaveParams
   'connector.setEnabled': ConnectorSetEnabledParams
@@ -603,6 +622,9 @@ export interface WrenyardMethodResults extends TicketResults, TicketSessionResul
   'health.ping': HealthPingResult
   'gateway.connection': GatewayConnectionResult
   'gateway.settings': GatewaySettingsResult
+  'config.models.endpoint.get': ModelEndpointSummary
+  'config.models.endpoint.test': AvailableModelOption[]
+  'config.models.endpoint.set': ModelEndpointSummary
   'config.models.get': ModelSettingsSnapshot
   'config.models.set': ModelSettingsSnapshot
   'gateway.settings.save': GatewaySettingsSaveResult
@@ -630,6 +652,8 @@ export interface WrenyardMethodResults extends TicketResults, TicketSessionResul
   'project.worktree.merge': ProjectWorktreeMergeResult
   'project.worktree.rebase': ProjectWorktreeRebaseResult
   'project.commitLog': ProjectCommitLogResult
+  'project.probe': ProjectProbeResult
+  'project.add': ProjectRegisterResult
   'project.register': ProjectRegisterResult
   'workspace.doc.list': WorkspaceDocListResult
   'workspace.doc.read': WorkspaceDocReadResult
@@ -678,6 +702,9 @@ export interface WrenyardMethodResults extends TicketResults, TicketSessionResul
   'channel.thread.list': ChannelThreadListResult
   'channel.card.action': ChannelCardActionResult
   'channel.card.post': ChannelCardPostResult
+  'agent.alerts.get': BotAlertSettings
+  'agent.alerts.set': BotAlertSettings
+  'agent.alerts.testBark': { sent: true }
   'connector.list': ConnectorListResult
   'connector.save': ConnectorSaveResult
   'connector.setEnabled': ConnectorSetEnabledResult
@@ -710,6 +737,9 @@ export const methodRegistry: {
     params: gatewayConnectionParamsSchema,
     result: gatewayConnectionResultSchema,
   },
+  'config.models.endpoint.get': { params: modelSettingsGetSchema, result: modelEndpointSummarySchema },
+  'config.models.endpoint.test': { params: modelEndpointInputSchema, result: availableModelsSchema },
+  'config.models.endpoint.set': { params: modelEndpointInputSchema, result: modelEndpointSummarySchema },
   'config.models.get': {
     params: modelSettingsGetSchema,
     result: modelSettingsResultSchema,
@@ -839,6 +869,16 @@ export const methodRegistry: {
     params: projectCommitLogParamsSchema,
     result: projectCommitLogResultSchema,
   },
+  'project.probe': {
+    params: projectProbeParamsSchema,
+    result: projectProbeResultSchema,
+    description: 'Inspect a local Git root and suggest a project name, default branch and CI command without writing files.',
+  },
+  'project.add': {
+    params: projectProbeResultSchema,
+    result: projectRegisterResultSchema,
+    description: 'Verify the Git root and register the confirmed project settings.',
+  },
   'project.register': {
     params: projectRegisterParamsSchema,
     result: projectRegisterResultSchema,
@@ -960,6 +1000,9 @@ export const methodRegistry: {
   'channel.thread.list': { params: channelThreadListParamsSchema, result: channelThreadListResultSchema, description: 'Read one thread: its root message and every reply, oldest first. Read-only.' },
   'channel.card.action': { params: channelCardActionParamsSchema, result: channelCardActionResultSchema, description: 'Approve or reopen the ticket on a card, or select a decision option.' },
   'channel.card.post': { params: channelCardPostParamsSchema, result: channelCardPostResultSchema, description: channelCardPostParamsSchema.description },
+  'agent.alerts.get': { params: connectorListParamsSchema, result: botAlertSettingsSchema },
+  'agent.alerts.set': { params: botAlertUpdateSchema, result: botAlertSettingsSchema },
+  'agent.alerts.testBark': barkTestSchema,
   'connector.list': {
     params: connectorListParamsSchema,
     result: connectorListResultSchema,

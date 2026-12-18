@@ -5,8 +5,10 @@ import { join } from 'node:path'
 import { beforeEach, expect, it, vi } from 'vitest'
 import type { TicketChangesResult, TicketDiffParams, TicketDiffResult, TicketView } from '@wrenyard/protocol/workspace'
 import { normalizeWrenyardServiceConfig } from '../lib/config/normalize.mts'
+import { RouterStateStore } from '../lib/core/router/state-store.mts'
 import { WORKTREE_METADATA_DIR } from '../lib/core/storage/legacy-state.mts'
 import { TicketBoard } from '../lib/core/ticket/store.mts'
+import { CHANGE_LIMITS } from '../lib/core/vcs/change-set.mts'
 import { runGit, type GitRunResult } from '../lib/core/vcs/git.mts'
 import { PiRuntimeService } from '../lib/daemon/execution/pi-runtime-service.mts'
 import { TicketRouterService } from '../lib/daemon/services/ticket-router-service.mts'
@@ -111,7 +113,8 @@ beforeEach(async ({ onTestFinished }) => {
     }
     if (args[0] === 'branch') return success(branch)
     if (args[0] === 'merge-base') return success(base)
-    if (args[0] === 'status') return success('1 .M N... tracked.txt\0? notes.txt\0')
+    if (args.includes('status')) return success('1 .M N... tracked.txt\0? notes.txt\0')
+    if (args[0] === 'check-ignore') return missing
     if (args[0] === 'log') return success(record(head, 'feature.txt') + (args.includes('--max-count=1') ? '' : record(first, 'tracked.txt')))
     const paths = args.includes('show') ? ['feature.txt'] : args.includes(head) && !args.includes(base) ? ['tracked.txt'] : ['feature.txt', 'tracked.txt']
     if (args.includes('--name-status')) return success(paths.map(path => `M\0${path}\0`).join(''))
@@ -174,13 +177,69 @@ it('rejects foreign commits, paths and unknown scopes before reading patches', a
   expect(calls('--patch')).toHaveLength(0)
 })
 
+it('reuses worktree summaries for five seconds and refreshes after a project write', async ({ onTestFinished }) => {
+  await bound()
+  const now = vi.spyOn(Date, 'now').mockReturnValue(Date.now())
+  onTestFinished(() => { now.mockRestore() })
+  const before = await changes()
+  now.mockReturnValue(Date.now() + 4_999)
+  expect(await changes()).toEqual(before)
+  expect(calls('status')).toHaveLength(1)
+  now.mockReturnValue(Date.now() + 1)
+  await changes()
+  expect(calls('status')).toHaveLength(2)
+  const lock = await new RouterStateStore(workspace).acquireDeliveryLock(project)
+  try { await writeFile(join(tree, 'notes.txt'), 'updated') } finally { await lock.release() }
+  expect((await changes()).totals.additions).toBe(before.totals.additions - 1)
+  expect(calls('status')).toHaveLength(3)
+})
+
+it('lists and patches nested source files while excluding ignored paths and nested repositories', async () => {
+  await bound()
+  await mkdir(join(tree, 'new', 'src'), { recursive: true })
+  await mkdir(join(tree, 'new', 'vendor', '.git'), { recursive: true })
+  await writeFile(join(tree, 'new', 'vendor', 'private.ts'), 'private')
+  await writeFile(join(tree, 'new', 'ignored.txt'), 'ignored')
+  await writeFile(join(tree, 'new', 'main.ts'), 'export {}')
+  await writeFile(join(tree, 'new', 'src', 'view.tsx'), 'export const View = () => null\n')
+  intercept = args => {
+    if (args.includes('status')) return Promise.resolve(success('? new/\0? notes.txt\0'))
+    if (args[0] === 'check-ignore') return Promise.resolve(success('./new/ignored.txt\0'))
+  }
+  const summary = await changes()
+  expect(calls('status')).toEqual([['--no-optional-locks', 'status', '--porcelain=v2', '-z', '-unormal', '--ignore-submodules=none']])
+  expect(summary.worktree?.untracked).toBe(3)
+  expect(summary.uncommittedFiles?.map(file => file.path)).toEqual(['new/main.ts', 'new/src/view.tsx', 'notes.txt'])
+  const result = await diff({ scope: 'uncommitted', paths: ['new/src/view.tsx'] })
+  expect(result.files[0].patch).toContain('+export const View')
+  expect(result.fingerprint).toBe(summary.fingerprint)
+})
+
+it('stops expanding at the remaining file limit without opening later directories', async () => {
+  await bound()
+  const tracked = Array.from({ length: CHANGE_LIMITS.files - 2 }, (_, i) => `tracked-${i}.ts`)
+  await mkdir(join(tree, 'bulk'))
+  for (const name of ['a', 'b', 'c']) await writeFile(join(tree, 'bulk', name), 'draft')
+  intercept = args => {
+    if (args.includes('status')) return Promise.resolve(success('? bulk/\0? unopened/\0'))
+    if (args.includes('--name-status')) return Promise.resolve(success(tracked.map(path => `M\0${path}\0`).join('')))
+    if (args[0] === 'diff') return Promise.resolve(success(tracked.map(path => `1\t0\t${path}\0`).join('')))
+  }
+  const result = await changes()
+  expect(result.files).toHaveLength(CHANGE_LIMITS.files)
+  expect(result.files.slice(-2).every(file => file.path.startsWith('bulk/'))).toBe(true)
+  expect(result.filesTruncated).toBeGreaterThan(0)
+  const input = vi.mocked(runGit).mock.calls.find(([, args]) => args[0] === 'check-ignore')?.[2]?.input
+  expect(input?.split('\0').filter(Boolean)).toHaveLength(2)
+})
+
 it('limits untracked reads and supports an explicit path after the first 200 files', async () => {
   await bound()
   const files = Array.from({ length: 201 }, (_, i) => `note${i}`)
   await Promise.all(files.map(name => writeFile(join(tree, name), 'draft')))
   await writeFile(join(tree, files[0]), 'a'.repeat(512 * 1024 + 1))
   if (process.platform !== 'win32') await symlink(join(tree, 'notes.txt'), join(tree, 'link'))
-  intercept = args => args[0] === 'status' ? Promise.resolve(success([...files, ...(process.platform === 'win32' ? [] : ['link'])].map(name => `? ${name}\0`).join(''))) : undefined
+  intercept = args => args.includes('status') ? Promise.resolve(success([...files, ...(process.platform === 'win32' ? [] : ['link'])].map(name => `? ${name}\0`).join(''))) : undefined
   const result = await diff()
   expect(result.files.find(file => file.path === files[0])).toMatchObject({ omitted: 'too_large' })
   expect(result.files.find(file => file.path === files[200])).toMatchObject({ omitted: 'budget' })

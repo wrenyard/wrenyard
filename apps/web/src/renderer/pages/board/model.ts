@@ -86,6 +86,10 @@ export function isArchived(ticket: Pick<WorkTicket, 'status'>) {
   return ticket.status === 'done' || ticket.status === 'cancelled';
 }
 
+export function projectJumpForTicket(ticket: Pick<WorkTicket, 'key' | 'type' | 'status'>) {
+  if (canPlanTicket(ticket.type)) return { storyKey: ticket.key, archived: isArchived(ticket) };
+}
+
 export function isWorkDecision(ticket: WorkTicket) {
   if ('activeSessions' in ticket) return ticket.inboxVisible !== false && ticket.reviewNeeded === true;
   return ticket.inboxVisible !== false && (needsReview(ticket) || hasInboxDecision(ticket) ||
@@ -110,9 +114,7 @@ export function workStatus(item: WorkTicket | ChannelDecision, offline = false, 
   if (!offline) {
     if (item.upstream_paused) return 'paused';
     const row = 'activeSessions' in item ? item : ticketQueueRow(item);
-    if (row.activeKind) return row.activeKind;
-    // Older devices only reported counts and the automation flag.
-    if (row.automation) return 'ci';
+    if (row.activeKind) return row.activeStage ? { kind: row.activeKind, stage: row.activeStage } : row.activeKind;
     if (row.activeSessions) return 'agent';
   }
   if (item.status === 'in_progress' || item.status === 'in_review') return 'working';

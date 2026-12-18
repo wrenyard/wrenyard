@@ -17,6 +17,28 @@ export function checkTicketTitle(title: string): void {
   }
 }
 
+const SENTENCE_END = /[。！？；;!?\n]/
+/** The longest placeholder title a ticket keeps until a channel Bot writes a real one. */
+export const PLACEHOLDER_TITLE_MAX_LENGTH = 48
+
+/**
+ * The title a ticket shows until its details are completed: the first sentence of the person's own words.
+ * It is derived text, so the authoring rules that reject paths and numbered runs do not apply to it.
+ */
+export function placeholderTitle(humanInput: string): string {
+  const line = humanInput.split(/\r?\n/).map(part => part.trim()).find(Boolean) ?? ''
+  const end = line.search(SENTENCE_END)
+  const sentence = (end < 0 ? line : line.slice(0, end)).replace(/\s+/g, ' ').trim()
+  const clipped = Array.from(sentence).slice(0, PLACEHOLDER_TITLE_MAX_LENGTH).join('').trim()
+  return clipped || '待补充标题'
+}
+
+/** A person's own words are stored verbatim: plain text only, and never empty. */
+export function checkHumanInput(humanInput: string): string {
+  if (!humanInput.trim()) throw new TicketError('invalid_argument', '请填写人的原话。')
+  return humanInput
+}
+
 const specDirective = /^(?:按(?:照)?|根据|依照)\s*(?:规格(?:文档)?|spec)\s*[:：]?\s*|^implement\s+(?:according to|per)\s+(?:the\s+)?spec\s*[:：]?\s*/i
 const criteriaLabel = /^(?:验收(?:标准|条件|场景)?|完成(?:标准|条件)|预期结果|acceptance(?: criteria| tests?)?|definition of done|expected (?:results?|outcomes?))\s*(?:[:：]\s*|$)/i
 

@@ -36,8 +36,9 @@ export type RpcHandler<TParams = unknown, TResult = unknown, TContext = unknown>
 
 function bindAgentActor(method: string, input: unknown, context: unknown): unknown {
   let fields = (input ?? {}) as Record<string, unknown>
-  const caller = context as { actor?: string; wakeSource?: string } | undefined
-  if (caller?.actor && /^(worker|bot|planner|ticket-bot|story-bot)(:|$)/.test(caller.actor)) {
+  const actorId = (context as { actor?: string } | undefined)?.actor
+  // Internal callers can also use a registered Bot ID without a role prefix.
+  if (actorId && !['local', 'human', 'user'].includes(actorId)) {
     // Read cursors belong to the person at the browser; an agent never marks activity or a channel read.
     if (method === 'channel.card.action' || method === 'channel.read.mark' || method === 'ticket.activity.markRead' || method.startsWith('config.models.')) {
       throw new ProtocolError(INVALID_PARAMS, { code: 'forbidden_actor' })
@@ -46,27 +47,19 @@ function bindAgentActor(method: string, input: unknown, context: unknown): unkno
     const properties = typeof schema === 'object' ? schema.properties ?? {} : {}
     if (method.startsWith('ticket.')) {
       for (const field of ['actor', 'author', 'reporter'].filter(field => Object.hasOwn(properties, field))) {
-        if (fields[field] !== undefined && fields[field] !== caller.actor) throw new ProtocolError(INVALID_PARAMS, { code: 'forbidden_actor' })
-        fields = { ...fields, [field]: caller.actor }
+        if (fields[field] !== undefined && fields[field] !== actorId) throw new ProtocolError(INVALID_PARAMS, { code: 'forbidden_actor' })
+        fields = { ...fields, [field]: actorId }
       }
       input = fields
     }
   }
-  if (fields.intentAuthority === 'conversation') {
-    if (!caller || caller.wakeSource !== 'user' || caller.actor !== fields.actor) {
-      throw new ProtocolError({ ...INVALID_PARAMS, message: 'Conversation authority requires a user-woken tool call.' }, { code: 'forbidden_actor' })
-    }
-  }
-  const identities = [(context as { actor?: string } | undefined)?.actor, fields.actor, fields.reporter, fields.author, fields.authorId]
+  const identities = [actorId, fields.actor, fields.reporter, fields.author, fields.authorId]
     .map(id => typeof id === 'string' ? id.trim() : id)
   const actor = identities.find(id => typeof id === 'string' && id.startsWith('story-bot:'))
   if (!actor) return input
-  // The ticket store rejects lock operations on Epics before checking the bound actor.
   const allowed = method === 'ticket.create' ? ['actor', 'reporter', 'type', 'title', 'description', 'parent', 'status']
     : method === 'ticket.update' ? ['actor', 'key', 'title', 'description']
     : method === 'ticket.transition' ? ['actor', 'key', 'to']
-    : method === 'ticket.lock' ? ['actor', 'key', 'locked']
-    : method === 'ticket.proposal.resolve' && fields.decision === 'accept_and_lock' ? ['actor', 'key', 'proposalId', 'decision']
     : undefined
   if (!allowed || identities.some(id => id !== undefined && id !== actor) || Object.keys(fields).some(key => !allowed.includes(key) && key !== 'workspace')) {
     throw new ProtocolError({ ...INVALID_PARAMS, message: 'Operation outside Story Bot scope.' }, { code: 'forbidden_actor' })

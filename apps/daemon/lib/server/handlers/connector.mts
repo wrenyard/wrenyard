@@ -1,10 +1,29 @@
 import { INVALID_PARAMS, ProtocolError } from '@wrenyard/protocol/common'
+import type { BotAlertsConfig } from '../../config/types.mts'
+import { WrenyardConfigManager } from '../../config/manager.mts'
+import { parseBarkUrl, testBark } from '../../daemon/services/bot-agents/alerts.mts'
 import type { ConnectorManager } from '../../daemon/services/bot-agents/connectors/manager.mts'
 import { ConnectorSettingsError } from '../../daemon/services/bot-agents/connectors/settings.mts'
 import type { RpcRouter } from '../rpc-router.mts'
 
 export interface ConnectorRpcHandlerOptions {
   connectors: ConnectorManager
+  configPath: string
+  refreshConfig?: () => Promise<void>
+}
+
+function alertSettings(alerts: BotAlertsConfig = {}) {
+  return {
+    app: alerts.app !== false,
+    connectors: alerts.connectors ?? {},
+    barkConfigured: !!alerts.bark?.url,
+    barkEnabled: !!alerts.bark?.url && alerts.bark.enabled,
+  }
+}
+
+function barkAddress(value: string | undefined): string {
+  parseBarkUrl(value)
+  return value!.trim()
 }
 
 /** A refused change keeps its reason; the config loader already scrubbed it of credentials. */
@@ -16,9 +35,8 @@ function toProtocolError(error: ConnectorSettingsError): ProtocolError {
 }
 
 /**
- * Register the external connector settings methods over the owner IPC
- * transport. They manage the device-local `connectors.json` and are not Bot
- * tools; no result carries a credential value.
+ * Register the external connector and alert settings over the owner IPC
+ * transport. They are not Bot tools and never return credentials.
  */
 export function registerConnectorHandlers(router: RpcRouter, options: ConnectorRpcHandlerOptions): void {
   const connectors = options.connectors
@@ -42,6 +60,38 @@ export function registerConnectorHandlers(router: RpcRouter, options: ConnectorR
       })
     }
   }
+
+  const config = new WrenyardConfigManager()
+  const readAlerts = async () => (await config.loadServiceConfigAsync(options.configPath)).config.botAlerts
+  router.register('agent.alerts.get', (_params, _message, context) =>
+    call(context, 'agent.alerts.get', async () => alertSettings(await readAlerts())))
+  router.register('agent.alerts.set', (params, _message, context) =>
+    call(context, 'agent.alerts.set', async () => {
+      await config.updateUserDataAsync(options.configPath, data => {
+        const alerts = data.botAlerts ??= {}
+        if ('app' in params) {
+          alerts.app = params.app
+        } else if ('connectorId' in params) {
+          if (!connectors.list().some(entry => entry.id === params.connectorId)) throw new Error('Unknown connector')
+          alerts.connectors = { ...alerts.connectors, [params.connectorId]: params.enabled }
+        } else if ('barkUrl' in params) {
+          const url = params.barkUrl === '' ? '' : barkAddress(params.barkUrl)
+          alerts.bark = { ...alerts.bark, url, enabled: !!url }
+        } else {
+          if (!alerts.bark?.url) throw new Error('Missing Bark URL')
+          if (params.barkEnabled) barkAddress(alerts.bark.url)
+          alerts.bark.enabled = params.barkEnabled
+        }
+      })
+      await options.refreshConfig?.()
+      return alertSettings(await readAlerts())
+    }))
+  router.register('agent.alerts.testBark', (params, _message, context) =>
+    call(context, 'agent.alerts.testBark', async () => {
+      const url = barkAddress(params.url ?? (await readAlerts())?.bark?.url)
+      await testBark(url)
+      return { sent: true as const }
+    }))
 
   router.register('connector.list', (_params, _message, context) =>
     call(context, 'connector.list', () => ({ connectors: connectors.list() })))

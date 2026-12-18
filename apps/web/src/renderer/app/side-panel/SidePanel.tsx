@@ -1,47 +1,53 @@
-import { Activity, useRef, type ReactNode } from 'react';
-import { useQuery } from '@tanstack/react-query';
+import { Activity, useRef, useState, type ReactNode } from 'react';
+import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { GitCompareArrows, LocateFixed } from 'lucide-react';
-import type { TicketView } from '@wrenyard/protocol/workspace';
 import type { ChannelDecision } from '@wrenyard/protocol/channel';
 import { cn } from 'cn';
 import { MobileStackView } from '../mobile/MobileStackView';
 import { useShellLayout } from '../../lib/layout';
 import { ChannelDrawer } from '../../pages/channels/ChannelDrawer';
 import type { Workspace } from '../useWorkspace';
-import type { WorkspaceBridge } from '../../../workspace-bridge';
+import type { WorkspaceBridge, WorkspaceResult } from '../../../workspace-bridge';
 import { renderPanelContent, SIDE_PANEL_TITLES } from './views';
 import { DetailHeader, detailPresentation } from './SidePanelView';
 import { useSidePanelState, type DetailEntry } from '../../lib/side-panel';
 import { workspacePageUrl } from '../../lib/detail-route';
-import { workDecisionKey } from '../../pages/board/model';
+import { projectJumpForTicket, workDecisionKey, type ProjectJump } from '../../pages/board/model';
 import { ChannelReviewCard } from '../../pages/tickets/TicketReviewCard';
 import { TicketBreadcrumb } from '../../pages/tickets/TicketWorkbench';
 import { TranscriptHeading } from '../../pages/tickets/TicketSessionInspector';
-import { IntentIconButton } from '../../pages/tickets/IntentLock';
-import { ticketDetailQuery } from '../../lib/ticket-queries';
+import { IntentIconButton } from '../../pages/tickets/IntentControls';
+import { ticketDetailQuery, ticketSummaryKey } from '../../lib/ticket-queries';
 
-function LocateStory({ api, generation, ticketKey, onLocate }: {
-  api: WorkspaceBridge; generation: number; ticketKey: string; onLocate: (ticket: TicketView) => void;
+function LocateTicket({ api, generation, ticketKey, workspace, onLocate }: {
+  api: WorkspaceBridge; generation: number; ticketKey: string; workspace?: Workspace; onLocate: (jump: ProjectJump) => void;
 }) {
-  const { data: ticket } = useQuery(ticketDetailQuery(api.ticket, generation, ticketKey));
-  if (ticket?.type !== 'story') return null;
-  return <IntentIconButton label="在意图树中定位" description="在意图树中定位" onClick={() => onLocate(ticket)}>
+  const cache = useQueryClient();
+  const { data, isPending } = useQuery(ticketDetailQuery(api.ticket, generation, ticketKey));
+  // Exact-key jumps can resolve a summary outside the workspace list before the detail arrives.
+  const ticket = isPending ? workspace?.tickets.data?.find(row => row.key === ticketKey)
+    ?? cache.getQueryData<WorkspaceResult<'ticket.summaries'>>(ticketSummaryKey(generation, { keys: [ticketKey] }))?.[0] : data;
+  const jump = ticket && projectJumpForTicket(ticket);
+  if (!jump) return null;
+  return <IntentIconButton label="在项目页面中查看" description="在项目页面中查看" onClick={() => onLocate(jump)}>
     <LocateFixed aria-hidden="true" />
   </IntentIconButton>;
 }
 
-export function SidePanel({ api, workspace, overlay = false, workCanvas = false, actions, onLocateStory }: {
+export function SidePanel({ api, workspace, overlay = false, workCanvas = false, actions, onLocateTicket }: {
   api: WorkspaceBridge; workspace?: Workspace; overlay?: boolean; workCanvas?: boolean; actions?: ReactNode;
-  onLocateStory?: (ticket: TicketView) => void;
+  onLocateTicket?: (jump: ProjectJump) => void;
 }) {
   const panel = useSidePanelState();
   const compact = useShellLayout() === 'compact';
+  const top = panel.stack.at(-1);
+  const [fileActions, setFileActions] = useState<HTMLSpanElement | null>(null);
   function content(entry: DetailEntry) {
     const resource = entry.channelPanel ?? entry.target;
     if (workspace && 'generation' in resource && resource.generation !== workspace.generation) return null;
     if (entry.channelPanel) return workspace && <ChannelDrawer api={api} panel={entry.channelPanel} workspace={workspace} />;
     if (entry.target.view === 'work-decision') return workspace && <WorkDecision api={api} workspace={workspace} decisionKey={entry.target.decisionKey} />;
-    return renderPanelContent(entry.target, api);
+    return renderPanelContent(entry.target, api, entry === top ? fileActions : null);
   }
   /** The ticket an entry shows or belongs to: the ticket itself, a ticket card of a channel, or the diff of one. */
   function ticketKeyOf(entry: DetailEntry): string | undefined {
@@ -49,11 +55,12 @@ export function SidePanel({ api, workspace, overlay = false, workCanvas = false,
     if (target.view === 'ticket') return 'ticketKey' in target ? target.ticketKey : target.card.ticketKey;
     return target.view === 'ticket-diff' ? target.ticketKey : undefined;
   }
-  function locateAction(entry: DetailEntry) {
+  function headerAction(entry: DetailEntry) {
     const target = entry.target ?? entry.channelPanel;
+    if (target.view === 'ticket-file' && entry === top) return <span className="contents" ref={setFileActions} />;
     const key = ticketKeyOf(entry);
-    if (target.view === 'ticket' && key && onLocateStory) {
-      return <LocateStory api={api} generation={target.generation} ticketKey={key} onLocate={onLocateStory} />;
+    if (target.view === 'ticket' && key && onLocateTicket) {
+      return <LocateTicket api={api} generation={target.generation} ticketKey={key} workspace={workspace} onLocate={onLocateTicket} />;
     }
   }
   function breadcrumb(entry: DetailEntry) {
@@ -70,14 +77,13 @@ export function SidePanel({ api, workspace, overlay = false, workCanvas = false,
     const target = entry.channelPanel ?? entry.target;
     const channel = target.view === 'thread' && workspace?.channels.data?.channels.find(c => c.id === target.channelId);
     return channel ? `Thread · #${channel.name}` : detailPresentation(entry).title;
-  }} topBarTitleForEntry={breadcrumb} topBarActionForEntry={locateAction} />;
-  const top = panel.stack.at(-1);
+  }} topBarTitleForEntry={breadcrumb} topBarActionForEntry={headerAction} />;
   if (!top || panel.view === null) return null;
   return <aside aria-label={SIDE_PANEL_TITLES[panel.view]} data-side-panel={panel.view}
     data-panel-fullscreen={overlay || undefined}
     className="flex h-full min-h-0 min-w-0 flex-col overflow-clip bg-surface-canvas">
     <DetailHeader entry={top} fullscreen={panel.fullscreen} canBack={panel.stack.length > 1 || panel.fullscreen}
-      actions={<>{locateAction(top)}{actions}</>} label={breadcrumb(top)}
+      actions={<>{headerAction(top)}{actions}</>} label={breadcrumb(top)}
       workCanvas={workCanvas && (panel.stack[0].target?.view === 'ticket' || panel.stack[0].target?.view === 'work-decision')} />
     {/* The diff view is an editor layout and fills the panel; the other objects read as a centred column. */}
     <div className={cn('min-h-0 flex-1', overlay && panel.view !== 'ticket' && panel.view !== 'ticket-diff' && 'mx-auto w-full max-w-5xl')}>

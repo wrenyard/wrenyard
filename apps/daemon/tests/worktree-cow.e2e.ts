@@ -480,7 +480,7 @@ describe('Windows ReFS clone', () => {
     expect([...repair.args.slice(strictRepair.length)].sort()).toEqual(['new.txt', 'tracked.txt', 'vendor'])
     expect(inWorktree.map(call => call.args)).toContainEqual(['--literal-pathspecs', 'update-index', '--', 'big.bin'])
     expect(inWorktree.map(call => call.args)).toContainEqual(['clean', '-ffd'])
-    expect(inWorktree.filter(call => call.args[0] === 'status').map(call => call.args)).toEqual([['status', '--porcelain', '-uall']])
+    expect(inWorktree.filter(call => call.args.includes('status')).map(call => call.args)).toEqual([['--no-optional-locks', 'status', '--porcelain', '-unormal']])
     // Windows never asks git-lfs for the manifest; the one `pull` follows Git's own attribute listing (spec section 12.3).
     expect(runner.calls.filter(call => call.args[0] === 'lfs').map(call => call.args.slice(0, 2))).toEqual([['lfs', 'version'], ['lfs', 'pull']])
     expect(inWorktree.map(call => call.args)).toContainEqual(['ls-files', '-z', '--', ':(attr:filter=lfs)'])
@@ -622,7 +622,7 @@ describe('Windows ReFS clone', () => {
     const clone = robocopy.calls[0]!
     const excluded = clone.slice(clone.indexOf('/XD') + 1, clone.indexOf('/XF')).filter(path => path.startsWith(main))
     expect(excluded).toEqual([join(main, 'build/target'), join(main, 'scratch')])
-    const commands = runner.calls.map(call => call.args[0])
+    const commands = runner.calls.map(call => call.args[0] === '--no-optional-locks' ? call.args[1] : call.args[0])
     expect(commands.indexOf('status')).toBeGreaterThan(-1)
     expect(commands.indexOf('check-ignore')).toBeGreaterThan(commands.indexOf('status'))
     expect(result.prewarmed).toEqual(['build/target'])

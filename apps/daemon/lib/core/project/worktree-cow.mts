@@ -555,7 +555,7 @@ export async function finishCowCheckout(runtime: CowRuntime, plan: CowCheckoutPl
   else if (plan.mode === 'lfs') await runtime.git(target.worktreePath, ['lfs', 'checkout'])
   if (plan.mode === 'refs') await verifyLfsByAttributes(runtime, target.worktreePath)
   else if (plan.usesLfs) await verifyLfsCheckout(runtime, target.worktreePath)
-  if (plan.mode === 'refs' && (await must(runtime, target.worktreePath, ['status', '--porcelain', '-uall'])).trim()) {
+  if (plan.mode === 'refs' && (await must(runtime, target.worktreePath, ['--no-optional-locks', 'status', '--porcelain', '-unormal'])).trim()) {
     throw new TicketError('worktree_mismatch', 'The cloned worktree does not match its target commit.')
   }
 }

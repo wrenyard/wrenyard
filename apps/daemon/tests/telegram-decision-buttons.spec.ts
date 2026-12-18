@@ -215,6 +215,7 @@ function fakePlatform(buttons: boolean): FakePlatform {
       async start(next) { handlers = next; current = { status: 'connected' }; next.onStatusChange(current) },
       async stop() { current = { status: 'disconnected' } },
       async send(message) { platform.sent.push({ chatId: message.chatId, text: message.text }) },
+      async sendProactive(chatId, text) { platform.sent.push({ chatId, text }) },
       ...(buttons ? {
         async sendButtons(chatId: string, text: string, keyboard: readonly ExternalButton[]): Promise<string> {
           platform.sent.push({ chatId, text, buttons: keyboard })
@@ -515,14 +516,14 @@ describe('Telegram decision buttons', () => {
     await harness.call('ticket.proposal.create', { key, actor: `bot:${PROJECT_BOT}`,
       changes: { title: '导出带筛选的报表' }, summary: '导出报表增加日期筛选', impact: ['原：全部导出', '改：可按日期范围导出'], reason: '用户只需要某一段的报表。' })
     const proposed = await harness.call<{ decisionCard: { messageId: string; card: DecisionCardPayload } }>('ticket.get', { key })
-    expect(proposed.decisionCard.card.options.map(option => option.label)).toEqual(['同意修改', '同意并锁定', '保持原样'])
+    expect(proposed.decisionCard.card.options.map(option => option.label)).toEqual(['同意修改', '保持原样'])
     await until(() => peer.sent.length >= 2)
     expect(peer.sent[0]!.body.text).toBe(`待拍板 · #${PROJECT} · ${key}\n导出报表增加日期筛选\n原：全部导出；改：可按日期范围导出`)
-    expect(buttonsOf(peer.sent[0]!.body).map(button => button.text)).toEqual(['同意修改', '同意并锁定', '保持原样'])
+    expect(buttonsOf(peer.sent[0]!.body).map(button => button.text)).toEqual(['同意修改', '保持原样'])
 
     // Bob keeps the story as it is.
     const bobCopy = peer.sent.find(sent => sent.body.chat_id === bob.id)!
-    peer.click(bob, buttonsOf(bobCopy.body)[2]!.callback_data, bobCopy.messageId)
+    peer.click(bob, buttonsOf(bobCopy.body)[1]!.callback_data, bobCopy.messageId)
     await until(() => peer.edits.length === 1)
     expect(peer.answers[0]).toEqual({ callback_query_id: 'cb-1', text: '已提交', show_alert: false })
     expect(peer.edits[0]).toEqual({ chat_id: bob.id, message_id: bobCopy.messageId, text: `${bobCopy.body.text}\n\n✅ 已选择：保持原样`, reply_markup: { inline_keyboard: [] } })
@@ -619,19 +620,18 @@ describe('Telegram decision buttons', () => {
     expect(await harness.cardOf(decision)).not.toHaveProperty('resolvedOptionId')
   })
 
-  it('ST-1 (text-only platform): a connection whose platform carries no buttons, as WeCom does, is offered no decision', async ({ onTestFinished }) => {
+  it('delivers a decision as actionable text and proactive alerts to listed members without buttons', async ({ onTestFinished }) => {
     const plain = fakePlatform(false)
     const harness = await fixture(onTestFinished, { double: { platform: 'double', connector: plain.connector } })
     expect((await harness.status()).status).toBe('connected')
     await harness.postDecision('plain', { prompt: '只支持文字的平台', options: [{ id: 'a', label: 'A' }, { id: 'b', label: 'B' }] })
-    // The listener ran with the post: nothing was queued, so nothing can be sent now or after a restart.
-    for (let turn = 0; turn < 20; turn++) await setImmediate()
-    expect(plain.sent).toEqual([])
-    expect(await harness.pushes()).toEqual([])
+    await until(() => plain.sent.length === 2)
+    expect(plain.sent).toEqual(CONNECTOR.members!.map(member => ({ chatId: member.id, text: expect.stringMatching(/只支持文字的平台.*A \/ B.*待我拍板/s) })))
+    await harness.connectors.sendProactive(PROJECT_BOT, 'alert', 'Queue blocked')
+    expect(plain.sent.slice(2)).toEqual(CONNECTOR.members!.map(member => ({ chatId: member.id, text: 'Queue blocked' })))
     await harness.restart()
     expect((await harness.status()).status).toBe('connected')
-    expect(plain.sent).toEqual([])
-    expect(await harness.pushes()).toEqual([])
+    expect(plain.sent).toHaveLength(4)
   })
 
   it('ST-3 (expired proposal): a press on a card whose proposal expired is told the decision was handled', async ({ onTestFinished }) => {

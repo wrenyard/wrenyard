@@ -143,13 +143,13 @@ describe('Ticket first screen', () => {
       board.handoff(key, 'b'.repeat(40));
     });
     await act(() => cache.invalidateQueries({ queryKey: ['workspace', generation, 'ticket', key], exact: true }));
-    await act(async () => vi.waitFor(() => expect(properties.querySelector('[data-property="delivery"]')?.textContent).toBe('wrenyard/0123abcd→main')));
+    await act(async () => vi.waitFor(() => expect(properties.querySelector('[data-property="delivery"]')?.getAttribute('title')).toContain('工作分支 preview → main')));
+    expect(properties.querySelector('[data-property="delivery"]')?.textContent).toBe('交付到：main');
     expect(properties.textContent).not.toMatch(/第\s*\d+\s*轮/);
     expect(selected()).toMatch(/^讨论/);
     expect(panel.querySelector('[aria-label="描述"]')?.textContent).toContain('Readers can export the preview.');
     await act(() => panel.querySelector<HTMLButtonElement>('[role="tab"][id$="-verification"]')!.click());
-    const checks = panel.querySelector<HTMLDetailsElement>('[aria-label="自动化测试"]')!;
-    expect(checks.querySelector('summary')?.textContent).toContain('0/1');
+    expect(panel.querySelector('[aria-label="自动化测试"] h3')?.textContent).toContain('0/1');
     expect(panel.querySelector('[aria-label="单据进度"]')).toBeNull();
     expect(panel.querySelector('[aria-label="单据决策"], [aria-label="单据上下文"]')).toBeNull();
     expect(panel.textContent).not.toMatch(/单据上下文|验收证据 ·|技术细节|PNG downloads/);
@@ -175,8 +175,8 @@ describe('Ticket first screen', () => {
     const { key } = await api.ticket.create({ title: 'Inspect the preview', project: 'sample' });
     const panel = await openTicket(key);
     const delivery = panel.querySelector('[data-property="delivery"]')!;
-    expect(delivery.textContent).toBe(branch);
+    expect(delivery.textContent).toBe(`交付到：${branch}`);
     expect(delivery.querySelector('select, [aria-label="推送目标"]')).toBeNull();
-    expect(delivery.querySelector('button.font-mono')?.textContent).toBe(branch);
+    expect(delivery.querySelector('.font-mono')?.textContent).toBe(branch);
   });
 });

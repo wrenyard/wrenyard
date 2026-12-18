@@ -31,6 +31,7 @@ export type WrenyardConfigData = ConfigRecord & {
   envName?: string
   models?: ModelsConfigData
   bots?: { turnTimeoutMs?: number }
+  botAlerts?: WrenyardServiceConfig['botAlerts']
   workspace?: WorkspaceConfigData
   workspaceSync?: WorkspaceSyncConfig
   nodes?: NodeRegistryConfig

@@ -1,12 +1,12 @@
 import { hasInboxDecision } from '@wrenyard/protocol/channel'
-import type { ActivityItem, TicketActivityParams, TicketActivityResult } from '@wrenyard/protocol/daemon'
+import type { ActivityItem, BotAlertActivity, TicketActivityParams, TicketActivityResult } from '@wrenyard/protocol/daemon'
 import { TicketError, type Ticket, type TicketSummary } from './types.mts'
 
 export function ticketActivity(tickets: readonly { ticket: Ticket; review: TicketSummary }[],
-  { since, limit = 50 }: TicketActivityParams, now = Date.now()): TicketActivityResult {
+  { since, limit = 50 }: TicketActivityParams, now = Date.now(), alerts: readonly BotAlertActivity[] = []): TicketActivityResult {
   const cutoff = since === undefined ? now - 7 * 86_400_000 : Date.parse(since)
   if (!Number.isFinite(cutoff)) throw new TicketError('invalid_argument', 'Activity since must be an ISO timestamp.')
-  const items: ActivityItem[] = []
+  const items: ActivityItem[] = alerts.filter(alert => Date.parse(alert.at) >= cutoff)
   for (const { ticket, review } of tickets) {
     if (ticket.type === 'epic') continue
     const fields = { ticketKey: ticket.key, ticketType: ticket.type, title: ticket.title }

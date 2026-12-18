@@ -88,7 +88,7 @@ describe('Ticket first screen', () => {
     await api.ticket.transition({ key, to: 'in_review' });
     const panel = await openTicket(key);
     expect(panel.querySelector('select')).toBeNull();
-    expect(panel.querySelector('[data-property="delivery"]')?.textContent).toBe(project ? 'main' : '交付到无');
+    expect(panel.querySelector('[data-property="delivery"]')?.textContent).toBe(project ? '交付到：main' : '交付到：无');
     expect(panel.querySelector('[aria-label="单据决策"]')?.textContent).not.toContain('交付到');
     expect(panel.textContent).not.toMatch(/流转状态|批准 → Todo|通过 → Done|FF-Merge|Push|清理 Worktree/);
     await act(() => panel.querySelector<HTMLButtonElement>('[role="tab"][id$="-discussion"]')!.click());

@@ -7,6 +7,7 @@ import { createVerifiedEvidenceHandler } from '@wrenyard/paths/evidence'
 import type { CleanupPreviewResult, CleanupRunResult } from '@wrenyard/protocol/storage'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { normalizeWrenyardServiceConfig } from '../lib/config/normalize.mts'
+import { currentFactPack } from '../lib/core/router/ticket-fact-sources.mts'
 import { viewEvidenceUpload } from '../lib/core/router/evidence-view.mts'
 import { attachmentPrompt } from '../lib/core/ticket/attachments.mts'
 import { factTicketFiles, readTicketFile, ticketFiles } from '../lib/core/ticket/files.mts'
@@ -130,6 +131,57 @@ describe('Ticket attachments in the state root', () => {
     put(stored(ticket.key, fileOf(ticket.attachments![0].path)), '# State copy\nFull text')
     expect(await call('ticket.file.read', { key: ticket.key, id: text.id })).toMatchObject({ text: '# State copy\nFull text' })
     expect(attachmentPrompt(workspace, current)[1]).toBe(`text: ${stored(ticket.key, fileOf(ticket.attachments![0].path))}`)
+  })
+
+  it('validates HTML uploads, keeps prototypes out of prompts and forces sandboxed downloads', async () => {
+    for (const bytes of [Buffer.from([0xc3, 0x28]), Buffer.from('a\0b'), png]) {
+      await expect(upload('invalid.html', bytes)).rejects.toMatchObject({ data: { code: 'invalid_attachment' } })
+    }
+    const text = '<title>原型</title><script>void 0</script>'
+    const html = await upload('design.html', Buffer.from(text))
+    const htm = await upload(`${'原'.repeat(60)}.HTM`, Buffer.from(`${text} `))
+    const { key } = await call('ticket.create', { title: 'Explore the prototype', uploads: [html.token, htm.token] })
+    const ticket = view(key)
+    const paths = ticket.attachments!.map(item => fileOf(item.path))
+    expect(paths).toEqual([`${html.id.slice(0, 8)}-design.html`, `${htm.id.slice(0, 8)}-${'原'.repeat(51)}.HTM`])
+    expect(attachmentPrompt(workspace, ticket)).toEqual(['## Ticket attachments', ...paths.map(path => `html: ${stored(key, path)}`)])
+    const files = await factTicketFiles(workspace, ticket)
+    expect(files).toHaveLength(2)
+    for (const file of files) {
+      expect(file.mime).toBe('text/html')
+      expect(file).not.toHaveProperty('text')
+    }
+    expect(await call('ticket.file.read', { key, id: html.id })).toMatchObject({ mime: 'text/html', text })
+    const response = await serve(`/api/evidence/${key}/${html.id}`)
+    expect(response.headers.get('content-type')).toBe('text/html')
+    expect(response.headers.get('content-disposition')).toMatch(/^attachment\b/)
+    expect(response.headers.get('content-security-policy')).toMatch(/^sandbox(?:;|$)/)
+    expect(await response.text()).toBe(text)
+  })
+
+  it('shares the live spec, limits the preview at a UTF-8 boundary and downloads the full original', async () => {
+    const spec = 'docs/design.htm'
+    const path = put(join(workspace, spec), '<p>Shared prototype</p>')
+    const create = (title: string) => call('ticket.create', { title, type: 'story', spec_paths: [spec] })
+    const first = await create('Review the layout')
+    const second = await create('Review navigation')
+    const [file] = (await call('ticket.get', { key: first.key })).files
+    expect(file).toMatchObject({ kind: 'spec', uri: `workspace://${spec}`, mime: 'text/html' })
+    expect(JSON.stringify(await currentFactPack(workspace, view(first.key)))).not.toContain('Shared prototype')
+    const prefix = 'x'.repeat(2 * 1024 * 1024 - 1)
+    writeFileSync(path, `${prefix}界`)
+    for (const { key } of [first, second]) {
+      const preview = await call('ticket.file.read', { key, id: file.id })
+      expect(preview.truncated).toBe(true)
+      expect(preview.text).toBe(prefix)
+      expect(existsSync(stored(key))).toBe(false)
+    }
+    const response = await serve(`/api/evidence/${second.key}/${file.id}`)
+    expect(response.headers.get('content-disposition')).toMatch(/^attachment;/)
+    expect(response.headers.get('content-security-policy')).toMatch(/^sandbox(?:;|$)/)
+    expect(await response.text()).toBe(`${prefix}界`)
+    const other = await call('ticket.create', { title: 'Unrelated work' })
+    expect((await serve(`/api/evidence/${other.key}/${file.id}`)).status).toBe(404)
   })
 
   it('ST-3 retains attachments by ticket type, protects active and unproven ones, expires the archive and leaves the workspace untouched', async () => {

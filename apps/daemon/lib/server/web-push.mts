@@ -6,10 +6,17 @@ import { join } from 'node:path'
 import webpush from 'web-push'
 import { isSavedNotificationKinds, isTaskFlowKind, notificationFiltersVersion, taskFlowLabels, notificationTestBody, notificationTestTitle, upgradeNotificationFilters, type NotificationKind, type WebNotification, type WebPushDelivery, type WebPushStatus } from '@wrenyard/protocol/web-push'
 import type { WrenyardEvent } from '../events/event-types.mts'
+import { alertPreview } from '../daemon/services/bot-agents/alerts.mts'
 
 const labels = { ...taskFlowLabels, 'ticket.escalated': '需要处理', 'rsi_update.failed': '更新失败' }
 
 export function eventNotification({ kind, id, data = {} }: WrenyardEvent): WebNotification | undefined {
+  if (kind === 'bot.alert') {
+    const { botId, title, detail, app } = data
+    if (app === false || typeof botId !== 'string' || typeof title !== 'string' || typeof detail !== 'string') return
+    return { id, kind: 'bot.alert', title: alertPreview(title, 40, '工坊巡检提醒'),
+      body: alertPreview(detail, 120, '请打开工坊私聊查看详情。'), tag: id, url: `/dm?id=${encodeURIComponent(botId)}` }
+  }
   if (kind === 'channel.bot_message') {
     const { channelId, channelName, botName, threadRootId, summary, decision } = data
     if (typeof channelId !== 'string' || typeof channelName !== 'string' || typeof botName !== 'string' || typeof threadRootId !== 'string' || typeof summary !== 'string') return
@@ -230,7 +237,7 @@ export class WebPushStore {
   async dispatch(notification: WebNotification, online: ReadonlySet<string>) {
     if (this.closed || notification.kind === 'test') return
     const kind = notification.kind
-    const devices = this.devices.filter(device => device.filters.includes(kind))
+    const devices = this.devices.filter(device => kind === 'bot.alert' ? device.filters.length > 0 : device.filters.includes(kind))
     if (devices.length === 0) {
       this.log('info', 'Web Push delivery skipped', { id: notification.id, kind, reason: this.devices.length ? 'filtered' : 'no_subscribers' })
       return

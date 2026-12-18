@@ -3,6 +3,7 @@ import { readFile, readdir, rm } from 'node:fs/promises'
 import { join } from 'node:path'
 import { resolveWrenyardStateRoot, workspaceHash } from '@wrenyard/paths'
 import type { ProcessIdentity } from '@wrenyard/protocol/workspace'
+import { childHasExited } from '../../adapters/shell/process.mts'
 import { processGroupExists, recoverLegacyGroups, signalGroup, signalPid } from '../../core/resources/managed-bash/process-groups.mts'
 import { persistFile, underRuntimeLock } from '../../core/ticket/persistence.mts'
 
@@ -46,6 +47,7 @@ function errno(error: unknown, code: string): boolean {
 }
 
 const PROBE_TIMEOUT_MS = 3_000
+const GROUP_IDENTITY_ERROR = 'Could not identify the spawned process group.'
 
 function query(file: string, args: string[], options: ExecFileOptions = {}): Promise<string> {
   return new Promise((resolve, reject) => {
@@ -181,22 +183,25 @@ export class RunRegistry {
     }
   }
 
-  private async group(child: ChildProcess): Promise<RunGroup> {
+  private async group(child: ChildProcess): Promise<RunGroup | undefined> {
+    if (childHasExited(child)) return undefined
     const pgid = child.pid
     const started = pgid && await processStart(pgid)
-    if (!started || !pgid || child.exitCode !== null || child.signalCode !== null) {
-      throw new Error('Could not identify the spawned process group.')
-    }
+    if (childHasExited(child)) return undefined
+    if (!started || !pgid) throw new Error(GROUP_IDENTITY_ERROR)
     return { pgid, group_started_at: started }
   }
 
   async running(workspace: string, record: RunRecord, child: ChildProcess): Promise<void> {
     const group = await this.group(child)
+    if (!group) throw new Error(GROUP_IDENTITY_ERROR)
     await this.update(workspace, record, () => ({ ...group, state: 'running' }))
   }
 
   async attachBash(workspace: string, record: RunRecord, callId: string, child: ChildProcess): Promise<() => Promise<void>> {
-    const group = { ...await this.group(child), tool_call_id: callId }
+    const identity = await this.group(child)
+    if (!identity) return async () => {}
+    const group = { ...identity, tool_call_id: callId }
     await this.update(workspace, record, () => ({ bash_groups: [...record.bash_groups ?? [], group] }))
     return () => this.update(workspace, record, () => {
       const remaining = record.bash_groups?.filter(entry => entry !== group)

@@ -93,6 +93,7 @@ export function daemonStatusProjection(payload: unknown): Partial<WrenyardStatus
     web?.enabled === true && Number.isInteger(web.port) && web.url === `http://127.0.0.1:${web.port}`
   const workspaceSync = value.workspaceSync as WrenyardStatus['workspaceSync']
   return {
+    ...(value.admission ? { admission: value.admission as WrenyardStatus['admission'] } : {}),
     ...(validWeb ? { web: web as WrenyardStatus['web'] } : {}),
     ...(value.selfUpdate ? { selfUpdate: value.selfUpdate as WrenyardStatus['selfUpdate'] } : {}),
     ...(typeof workspaceSync?.enabled === 'boolean' && { workspaceSync }),
@@ -144,7 +145,8 @@ export function printWrenyardStatus(status: WrenyardStatus): void {
   if (status.daemon.mode) console.log(`  mode:   ${status.daemon.mode}`)
   if (status.daemon.startedAt) console.log(`  since:  ${status.daemon.startedAt}`)
   if (status.shutting_down !== undefined) {
-    console.log(`  admission: ${status.shutting_down ? 'shutting down' : 'accepting'}`)
+    const admission = status.admission?.zone === 'brake' ? `paused (${status.admission.reason ?? 'resource pressure'})` : 'accepting'
+    console.log(`  admission: ${status.shutting_down ? 'shutting down' : admission}`)
     console.log(`  active executions: ${status.active_execution_count ?? 0}`)
   }
   if (status.selfUpdate?.enabled) {

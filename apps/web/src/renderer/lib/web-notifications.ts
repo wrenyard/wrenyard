@@ -73,7 +73,8 @@ export async function requestPermission() {
 }
 
 export async function showOnline(notification: WebNotification) {
-  if (webPermission() !== 'granted' || notification.kind === 'test' || !notificationFilters().includes(notification.kind)) return;
+  const filters = notificationFilters();
+  if (webPermission() !== 'granted' || notification.kind === 'test' || (notification.kind === 'bot.alert' ? filters.length === 0 : !filters.includes(notification.kind))) return;
   if (document.visibilityState === 'visible' && document.hasFocus()) {
     emit('web-notification', { id: notification.id, level: 'info', title: notification.title, body: notification.body });
     return;

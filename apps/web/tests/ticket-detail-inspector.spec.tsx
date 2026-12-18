@@ -1,10 +1,11 @@
 // @vitest-environment happy-dom
 // @vitest-environment-options {"url":"app://localhost/index.html"}
-import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
+import { defaultScheduler, notifyManager, QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import type { TicketQueueRow } from '@wrenyard/protocol/workspace';
 import React, { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { TicketSubtitle } from '../src/renderer/pages/tickets/TicketSubtitle';
 import { TicketWorkbench } from '../src/renderer/pages/tickets/TicketWorkbench';
 import { createWorkspaceBridge, type WorkspaceResult } from '../src/workspace-bridge';
 import { getSidePanelState, closeSidePanel } from '../src/renderer/lib/side-panel';
@@ -97,7 +98,132 @@ afterEach(async () => {
   vi.unstubAllGlobals(); vi.restoreAllMocks();
 });
 
+describe('Ticket subtitle', () => {
+  it.each([false, true])('copies the full destination of a long branch with merged=%s', async merged => {
+    const target = `release/${'long-name-'.repeat(6)}stable`;
+    const record = ticket({
+      status: merged ? 'done' : 'in_progress',
+      delivery_target: { branch: merged ? 'main' : target, push: false, isDefault: false },
+      meta: { ...detail.meta!, branch: 'wrenyard/preview', merged_branch: merged ? target : null },
+    });
+    await act(() => root.render(<TicketSubtitle ticket={record} api={bridge()} generation={1} />));
+    const delivery = host.querySelector<HTMLButtonElement>('button[data-property="delivery"]')!;
+    expect(delivery.textContent).toBe(`${merged ? '已合入' : '交付到'}：${target}`);
+    expect(delivery.title).toContain(`工作分支 wrenyard/preview → ${target}`);
+    expect(delivery.querySelector(merged ? '.lucide-git-merge' : '.lucide-git-branch')).toBeTruthy();
+    expect(delivery.querySelector('.truncate')?.textContent).toBe(target);
+    const copy = vi.spyOn(navigator.clipboard, 'writeText');
+    await click(delivery);
+    await vi.waitFor(() => expect(copy).toHaveBeenCalledExactlyOnceWith(target));
+  });
+
+  it('shows a non-interactive badge without a delivery target', async () => {
+    await act(() => root.render(<TicketSubtitle ticket={ticket({ delivery_target: null })} api={bridge()} generation={1} />));
+    expect(host.querySelector('[data-property="delivery"]')?.textContent).toBe('交付到：无');
+    expect(host.querySelector('button')).toBeNull();
+  });
+});
+
 describe('Ticket detail canvas', () => {
+  it('opens the exact live CI command, follows its output and stops both polls on completion', async ({ onTestFinished }) => {
+    vi.useFakeTimers();
+    notifyManager.setScheduler(queueMicrotask);
+    onTestFinished(() => { vi.useRealTimers(); notifyManager.setScheduler(defaultScheduler); });
+    const api = bridge();
+    const get = vi.spyOn(api.ticket, 'get');
+    const log = vi.spyOn(api.ticket.ci, 'log');
+    const command = 'pnpm check';
+    const started_at = new Date(Date.now() - 5000).toISOString();
+    const log_uri = 'ci/current.log';
+    const items: Ticket['ci']['items'] = Array.from({ length: 6 }, () => ({ source: 'ticket', command, state: 'passed' }));
+    items.push({ source: 'project', state: 'running', command, started_at, log_uri });
+    detail = ticket({ live_stage: { kind: 'project_ci', label: '正在运行项目 CI', started_at, detail: command,
+      inspect: { kind: 'ci', index: 6, log_uri } }, ci: { items, passed: 6, total: 7 } });
+    const { article } = await render(390, api);
+    const event = article.querySelector('ol[aria-label="讨论串消息"] > li[data-event="live"]')!;
+    const tab = article.querySelector('[role="tab"][id$="-verification"]')!;
+    expect(article.querySelector('section[aria-label="当前活动"]')).toBeNull();
+    expect(event.previousElementSibling?.getAttribute('data-message-id')).toBe('round');
+    expect(event.querySelector('[data-live]')).toBeTruthy();
+    expect(event.textContent).toContain('正在运行项目 CI · pnpm check');
+    expect(event.textContent).toContain('5 秒');
+    expect(event.querySelector('button')?.textContent).toBe('查看日志');
+    expect(tab.querySelector('[data-live]')).toBeTruthy();
+    await click(event.querySelector('button')!);
+    expect(tab.getAttribute('aria-selected')).toBe('true');
+    const row = article.querySelector<HTMLDetailsElement>('[data-ci-index="6"]')!;
+    expect(row.open).toBe(true);
+    expect(row.textContent).toContain('等待命令输出');
+    expect(log).toHaveBeenCalledWith({ key: detail.key, uri: log_uri, cursor: 0 });
+    log.mockResolvedValue({ chunks: [{ s: 'out', t: 1, d: 'building' }, { s: 'err', t: 2, d: 'warning' }], expired: false, nextCursor: null });
+    const advance = (ms: number) => act(async () => { await vi.advanceTimersByTimeAsync(ms); });
+    await advance(2000);
+    expect(row.textContent).toContain('运行中 · 7 秒');
+    expect(row.querySelector('pre')?.textContent).toBe('buildingwarning');
+    expect(get).toHaveBeenCalledTimes(1);
+    const reads = log.mock.calls.length;
+    const visibility = vi.spyOn(document, 'visibilityState', 'get').mockReturnValue('hidden');
+    await advance(4000);
+    expect(get).toHaveBeenCalledTimes(1);
+    expect(log).toHaveBeenCalledTimes(reads);
+    visibility.mockRestore();
+    detail = ticket({ ci: { passed: 7, total: 7, items: [...items.slice(0, 6), { source: 'project', command, state: 'passed', duration_ms: 8100, log_uri }] } });
+    log.mockResolvedValue({ chunks: [{ s: 'out', t: 3, d: 'finished' }], expired: false, nextCursor: null });
+    await advance(2000);
+    expect(article.querySelector('[aria-label="当前活动"]')).toBeNull();
+    expect(tab.querySelector('[data-live]')).toBeNull();
+    expect(row.textContent).toContain('8.1s');
+    expect(row.querySelector('pre')?.textContent).toBe('finished');
+    get.mockClear(); log.mockClear();
+    await advance(6000);
+    expect(get).not.toHaveBeenCalled();
+    expect(log).not.toHaveBeenCalled();
+  });
+
+  it('counts down in the thread and opens the indicated transcript alongside running sessions', async ({ onTestFinished }) => {
+    vi.useFakeTimers();
+    onTestFinished(() => vi.useRealTimers());
+    detail = ticket({ live_stage: { kind: 'waiting_backoff', label: '等待重试', retry_at: new Date(Date.now() + 9000).toISOString(), inspect: { kind: 'discussion' } } });
+    const { article, api } = await render(1200);
+    const event = article.querySelector('ol > li[data-event="live"]')!;
+    expect(event.textContent).toContain('9 秒后重试');
+    await act(async () => { await vi.advanceTimersByTimeAsync(1000); });
+    expect(event.textContent).toContain('8 秒后重试');
+    const scroll = vi.spyOn(event.parentElement!, 'scrollIntoView');
+    await click(event.querySelector('button')!);
+    expect(scroll).toHaveBeenCalledWith({ block: 'start' });
+    detail = ticket({ live_stage: { kind: 'worker', label: 'Worker 正在执行', inspect: { kind: 'session', sessionId: session.sessionId } } });
+    await render(1200, api);
+    expect(event.textContent).toContain('Worker 正在执行');
+    expect(event.querySelector('button')?.textContent).toBe('查看会话');
+    expect(article.querySelector('[role="complementary"] [data-session-running]')).toBeTruthy();
+    await click(event.querySelector('button')!);
+    expect(getSidePanelState()).toMatchObject({ view: 'transcript', sessionId: session.sessionId });
+  });
+  it('keeps one Bot status above the sticky composer while other work stays in the thread', async () => {
+    detail = ticket({ live_stage: { kind: 'ticket_bot', label: '单据助手正在处理' } });
+    const { article, api } = await render(390);
+    const form = article.querySelector('[data-composer]')!;
+    expect(form.parentElement?.classList).toContain('sticky');
+    expect(form.previousElementSibling?.textContent).toBe('单据助手正在思考…');
+    expect(article.querySelector('[data-event="live"], [aria-label="Thread"] [data-bot-activity]')).toBeNull();
+    const chat = await api.ticket.chat.list({ key: detail.key });
+    const list = vi.spyOn(api.ticket.chat, 'list').mockResolvedValue({ ...chat, activeRuns: [
+      { botId: 'ticket-bot', status: 'typing', startedAt: at, updatedAt: at },
+    ] });
+    await render(390, api);
+    expect(article.querySelectorAll('[data-bot-activity]')).toHaveLength(1);
+    expect(form.previousElementSibling?.textContent).toBe('单据助手正在回复…');
+    expect(form.previousElementSibling?.querySelector('[data-live]')).toBeTruthy();
+    detail = ticket({ live_stage: { kind: 'preflight', label: '正在准备工作树', detail: 'main' } });
+    await render(1200, api);
+    expect(article.querySelector('ol > [data-event="live"]')?.textContent).toBe('正在准备工作树 · main');
+    expect(form.previousElementSibling?.textContent).toBe('单据助手正在回复…');
+    list.mockResolvedValue(chat);
+    await render(1200, api);
+    expect(article.querySelector('[data-bot-activity]')).toBeNull();
+  });
+
   it('shows a full description, stacked discussion, ordered sections and remembered disclosure state', async () => {
     const { article } = await render(1200);
     expect(article.querySelectorAll('[aria-label="描述"] p')).toHaveLength(20);
@@ -106,7 +232,7 @@ describe('Ticket detail canvas', () => {
     expect(message.className).toContain('flex-col');
     expect(message.querySelector('.channel-message-text')?.textContent).toBe('The body uses the full row.');
     await act(async () => vi.waitFor(() => expect(article.querySelector('[data-section="变更"] button[title="src/app.ts"]')?.textContent).toBe('app.ts+2−1')));
-    expect(Array.from(article.querySelectorAll('[role="complementary"] [data-section]'), row => row.getAttribute('aria-label'))).toEqual([
+    expect(Array.from(article.querySelectorAll('[role="complementary"] details[data-section]'), row => row.getAttribute('aria-label'))).toEqual([
       '变更', '自动化测试', '验收证据', '附件', '会话', '相关单据', '标签',
     ]);
     expect(article.querySelector('[role="complementary"]')?.className).not.toContain('border');
@@ -190,19 +316,118 @@ describe('Ticket detail canvas', () => {
     expect(article.querySelector('[data-section="附件"]')).toBeNull();
   });
 
+  it('keeps all four narrow tabs flat and only stretches the discussion column', async () => {
+    detail = ticket({ description: '' });
+    cache.setQueryData(['workspace', 1, 'ticket', detail.key, 'changes'], changes);
+    const { article } = await render(600);
+    const column = article.querySelector('[aria-label="单据详情分页"]')!.parentElement!;
+    expect(article.querySelector('[id$="-discussion-panel"] details')).toBeNull();
+    for (const tab of ['sessions', 'verification', 'relations']) {
+      await click(article.querySelector(`[role="tab"][id$="-${tab}"]`)!);
+      const panel = column.nextElementSibling!;
+      expect(panel.id).toBe(`ticket-${detail.key}-${tab}-panel`);
+      expect(panel.querySelector('details:not([data-ci-command])')).toBeNull();
+      expect(column.classList).not.toContain('flex-1');
+    }
+    const relations = article.querySelector('[id$="-relations-panel"]')!;
+    expect(relations.classList).toContain('divide-y');
+    expect(Array.from(relations.querySelectorAll('section[data-section] h3'), title => title.textContent)).toEqual([
+      '变更1', '附件1', '相关单据1', '标签1',
+    ]);
+    await click(article.querySelector('[role="tab"][id$="-discussion"]')!);
+    expect(column.classList).toContain('flex-1');
+  });
+
   it('uses four narrow tabs and reveals failed checks and sessions from the discussion', async () => {
     const { article } = await render(600);
-    expect(Array.from(article.querySelectorAll('[role="tab"]'), tab => tab.textContent)).toEqual(['讨论3', '会话1', '测试与证据1/3', '变更与关联']);
+    expect(Array.from(article.querySelectorAll('[role="tab"]'), tab => tab.textContent)).toEqual(['讨论3', '会话1', '测试与证据', '变更与关联']);
     expect(article.querySelector('[role="complementary"]')).toBeNull();
     const failed = Array.from(article.querySelectorAll('button')).find(button => button.textContent?.includes('CI failed'))!;
     await click(failed);
-    expect(article.querySelector('[role="tab"][aria-selected="true"]')?.textContent).toBe('测试与证据1/3');
+    expect(article.querySelector('[role="tab"][aria-selected="true"]')?.textContent).toBe('测试与证据');
     expect(document.activeElement?.getAttribute('title')).toBe('pnpm check');
     expect(document.activeElement?.closest('details')?.open).toBe(true);
     await click(article.querySelector('[role="tab"][id$="-discussion"]')!);
-    await click(article.querySelector('button[aria-label="Worker · 运行中"]')!);
+    await click(article.querySelector('button[aria-label="编码实施 · 运行中"]')!);
     expect(article.querySelector('[role="tab"][aria-selected="true"]')?.textContent).toBe('会话1');
+    const panel = article.querySelector('[role="tabpanel"][id$="-sessions-panel"]')!;
+    expect(panel.querySelector('[data-session-id="worker-1"]')).toBeTruthy();
+    expect(panel.querySelector('summary')).toBeNull();
     expect(getSidePanelState()).toMatchObject({ view: 'transcript', sessionId: 'worker-1' });
+  });
+
+  it('constrains long commands and wraps full evidence descriptions in the narrow verification tab', async () => {
+    const command = `node -e "console.log('${'x'.repeat(300)}')"`;
+    const description = `Check the screenshot at ${'a'.repeat(240)}.png and verify the right edge.`;
+    detail.ci.items[0].command = command;
+    detail.e2e![0].description = description;
+    const { article } = await render(320);
+    await click(article.querySelector('[role="tab"][id$="-verification"]')!);
+    const panel = article.querySelector('[id$="-verification-panel"]')!;
+    expect(panel.querySelector('details[data-section]')).toBeNull();
+    const sections = [...panel.querySelectorAll('section[data-section]')];
+    expect(sections.map(section => section.querySelector('h3')?.textContent)).toEqual(['自动化测试1/2', '验收证据0/1']);
+    for (const section of sections) expect(section.classList).toContain('contain-inline-size');
+    const row = panel.querySelector('[data-ci-index="0"]')!;
+    expect(row.classList).toContain('min-w-0');
+    expect(row.querySelector('summary')?.classList).toContain('w-full');
+    const code = row.querySelector('code')!;
+    expect(code.textContent).toBe(command);
+    expect(code.classList).toContain('truncate');
+    expect(code.classList).toContain('min-w-0');
+    const text = panel.querySelector('[aria-label="验收证据"] article header p')!;
+    expect(text.textContent).toBe(description);
+    expect(text.classList).toContain('wrap-anywhere');
+    expect(text.className).not.toMatch(/line-clamp|truncate/);
+  });
+
+  it('uses one unified page scroller across breakpoints and clears unread messages only after scrolling', async ({ onTestFinished }) => {
+    notifyManager.setScheduler(queueMicrotask);
+    onTestFinished(() => notifyManager.setScheduler(defaultScheduler));
+    cache.setDefaultOptions({ queries: { staleTime: Infinity } });
+    // happy-dom does not load utility styles or measure the overflowing discussion.
+    const style = document.head.appendChild(document.createElement('style'));
+    onTestFinished(() => style.remove());
+    style.textContent = '.overflow-y-auto { overflow-y: auto }';
+    vi.spyOn(HTMLElement.prototype, 'scrollHeight', 'get').mockImplementation(function (this: HTMLElement) {
+      return this.classList.contains('overflow-y-auto') ? 1200 : 0;
+    });
+    vi.spyOn(HTMLElement.prototype, 'clientHeight', 'get').mockReturnValue(400);
+    const { article } = await render(600);
+    const thread = article.querySelector<HTMLElement>('[aria-label="Thread"]')!;
+    const scroller = () => thread.closest<HTMLElement>('.overflow-y-auto')!;
+    const outer = scroller();
+    const chatKey = ['workspace', 1, 'ticket', detail.key, 'chat'];
+    const unread = () => [...thread.querySelectorAll('button')].find(button => button.textContent?.includes('条新消息'));
+    async function receive(id: string) {
+      const chat = cache.getQueryData<WorkspaceResult<'ticket.chat.list'>>(chatKey)!;
+      await act(async () => {
+        cache.setQueryData(chatKey, { ...chat, messages: [...chat.messages, { ...chat.messages[0], id }] });
+      });
+    }
+    await receive('m2');
+    expect(unread()?.textContent).toContain('1 条新消息');
+    await act(() => resize(1200));
+    expect(scroller()).toBe(outer);
+    expect(article.querySelectorAll('.overflow-y-auto')).toHaveLength(1);
+    const blocked = vi.spyOn(outer, 'scrollTop', 'set').mockImplementation(() => {});
+    await click(unread()!);
+    expect(blocked).toHaveBeenCalledWith(outer.scrollHeight);
+    expect(unread()).toBeTruthy();
+    blocked.mockRestore();
+    await click(unread()!);
+    expect(outer.scrollTop).toBeGreaterThanOrEqual(800);
+    expect(unread()).toBeUndefined();
+
+    await act(() => resize(600));
+    expect(scroller()).toBe(outer);
+    outer.scrollTop = 0;
+    await act(() => outer.dispatchEvent(new Event('scroll')));
+    await receive('m3');
+    expect(unread()?.textContent).toContain('1 条新消息');
+    outer.scrollTop = 800;
+    await act(() => outer.dispatchEvent(new Event('scroll')));
+    expect(unread()).toBeUndefined();
   });
 
   it('keeps the draft, selected tab and disclosure state across the breakpoint', async () => {
@@ -213,9 +438,10 @@ describe('Ticket detail canvas', () => {
       textarea.dispatchEvent(new Event('input', { bubbles: true }));
     });
     await click(article.querySelector('[role="tab"][id$="-verification"]')!);
-    const checks = article.querySelector<HTMLDetailsElement>('[aria-label="自动化测试"]')!;
-    await click(checks.querySelector('summary')!);
     await act(() => resize(880));
+    const checks = article.querySelector<HTMLDetailsElement>('details[aria-label="自动化测试"]')!;
+    await click(checks.querySelector('summary')!);
+    expect(article.querySelector('details[aria-label="验收证据"] > summary')).toBeTruthy();
     expect(host.querySelector('[role="complementary"]')).toBeTruthy();
     expect(host.querySelector('textarea')).toBe(textarea);
     expect(textarea.value).toBe('Unsent draft');
@@ -223,7 +449,10 @@ describe('Ticket detail canvas', () => {
     await act(() => resize(864));
     expect(host.querySelector('[role="tablist"]')).toBeNull();
     await act(() => resize(863));
-    expect(host.querySelector('[role="tab"][aria-selected="true"]')?.textContent).toBe('测试与证据1/3');
+    expect(host.querySelector('[role="tab"][aria-selected="true"]')?.textContent).toBe('测试与证据');
+    expect(host.querySelector('section[aria-label="自动化测试"] [data-ci-command]')).toBeTruthy();
+    await act(() => resize(880));
+    expect(host.querySelector<HTMLDetailsElement>('details[aria-label="自动化测试"]')?.open).toBe(false);
     expect(host.querySelector('textarea')?.value).toBe('Unsent draft');
   });
 
@@ -261,7 +490,8 @@ describe('Ticket detail canvas', () => {
   it('lists the running planner session of a Story with its tool calls and opens its transcript', async () => {
     const recorded = { sessionId: 'planner-1', kind: 'planner' as const, model: 'fixture/planner', status: 'running' as const,
       createdAt: new Date(Date.now() - 60_000).toISOString(), updatedAt: at };
-    detail = ticket({ type: 'story', status: 'in_progress', sessions: [recorded], comments: [], meta: null, story_key: null });
+    detail = ticket({ type: 'story', status: 'in_progress', sessions: [recorded], comments: [], meta: null, story_key: null,
+      live_stage: { kind: 'planner', label: '规划员正在同步', inspect: { kind: 'session', sessionId: recorded.sessionId } } });
     const invoke = vi.fn(async (method: string) => {
       if (method === 'ticket.session.list') return [{ ...recorded, toolCalls: 5 }];
       if (method === 'ticket.get') return detail;
@@ -278,6 +508,8 @@ describe('Ticket detail canvas', () => {
     expect(row.textContent).not.toContain('Worker');
     expect(row.textContent).toMatch(/1 分 \d+ 秒$/);
     expect(row.querySelector('[data-session-running]')).toBeTruthy();
+    expect(article.querySelector('ol > [data-event="live"]')?.textContent).toContain('规划员正在同步');
+    expect(article.querySelector('[data-composer]')).toBeNull();
     await click(row.querySelector('button')!);
     expect(getSidePanelState()).toMatchObject({ view: 'transcript', sessionId: 'planner-1' });
   });

@@ -37,7 +37,7 @@ function git(args, options = {}) {
 }
 
 function assertCleanTree() {
-  const status = git(['status', '--porcelain']).trim();
+  const status = git(['--no-optional-locks', 'status', '--porcelain', '-unormal']).trim();
   if (status !== '') {
     throw new Error(`refusing to release from a dirty working tree:\n${status}`);
   }

@@ -128,6 +128,12 @@ export function DayDivider({ label }: { label: string }) {
   </TimelineDivider>;
 }
 
+export function TimelineTime({ createdAt }: { createdAt: string }) {
+  const time = Date.parse(createdAt);
+  return Number.isFinite(time) ? <time dateTime={createdAt} title={new Date(time).toLocaleString()}
+    className="ml-auto shrink-0 text-[11px] tabular-nums text-muted-foreground">{clock.format(time)}</time> : null;
+}
+
 export type CapsuleTone = 'muted' | 'success' | 'destructive';
 
 /** A system fact uses a lighter version of the date capsule, with time on hover or focus. */
@@ -169,9 +175,9 @@ function ThreadRootText({ text, muted = false, ticketLinks }: { text: string; mu
     {long && <button type="button" className="min-h-11 text-primary" aria-expanded={expanded} onClick={() => setExpanded(!expanded)}>{expanded ? '收起全文' : '展开全文'}</button>}</>;
 }
 function ChannelImage({ label, source }: { label: string; source: string }) {
-  const { src, failed } = useVerifiedMedia(source);
+  const { src, localUrl, failed } = useVerifiedMedia(source);
   const [broken, setBroken] = useState(false);
-  const ref = useLightboxItem(src && !broken ? { src, name: label } : undefined);
+  const ref = useLightboxItem(src && !broken ? { src, localUrl, name: label } : undefined);
   if (broken || failed) return <p role="status" className="text-xs text-muted-foreground">图片无法读取 · {label}</p>;
   if (!src) return <span role="status" className="grid h-28 w-36 max-w-full place-items-center rounded-lg bg-surface-container text-xs text-muted-foreground">正在读取图片…</span>;
   return <button ref={ref} type="button" aria-label={`放大图片 · ${label}`} onClick={event => openLightbox(event.currentTarget)}
@@ -269,7 +275,7 @@ export function MessageRow({ message, author, continued, actions, children, onOp
           size={layout === 'stacked' ? 'sm' : 'md'} className={layout === 'stacked' ? 'size-[18px] rounded-sm text-[9px]' : undefined} />}
       {layout === 'stacked' && !continued && !system && <><strong className="truncate text-sm font-semibold text-foreground">{author}</strong>
         {message.authorKind === 'bot' && <span className="rounded-sm bg-surface-container px-1 text-[10px] text-muted-foreground">BOT</span>}
-        {valid && <time dateTime={message.createdAt} className="ml-auto text-[11px] tabular-nums text-muted-foreground">{stamp}</time>}</>}
+        <TimelineTime createdAt={message.createdAt} /></>}
     </div>
     <div className="min-w-0 flex-1">
       {!continued && !system && layout !== 'stacked' && <div className="flex items-baseline gap-2 leading-5">

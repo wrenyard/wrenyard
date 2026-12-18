@@ -162,7 +162,7 @@ it('starts the ticket Bot with business tools only', async () => {
     const argv = piArgs({ ...spec, model: 'bot-model', reasoningEffort: 'default' })
     expect(argv).toEqual(expect.arrayContaining(['--no-extensions', '--no-mcp', '--no-skills', '--no-context-files']))
     const names = argv[argv.indexOf('--tools') + 1].split(',').sort()
-    expect(names).toEqual(['evidence_view', 'instruction', 'message', 'pi_session', 'spec_read', 'ticket_approve_done', 'ticket_deliver', 'ticket_e2e_mark', 'ticket_inspect', 'ticket_rework'])
+    expect(names).toEqual(['evidence_view', 'instruction', 'message', 'pi_session', 'spec_read', 'ticket_approve_done', 'ticket_deliver', 'ticket_e2e_mark', 'ticket_inspect', 'ticket_retry_delivery', 'ticket_reverify', 'ticket_rework'])
     expect(spec.bot?.system).toContain('Use pi_session for the external Pi sessions of this ticket')
     expect(spec.prompt).toContain('"factPack":')
     // Source: Unified channel and named Bot addressing spec, section 1.3: the Worker is continued through pi_session, never by address.
@@ -254,14 +254,48 @@ describe('Legacy project Bot session state', () => {
     await kernel.wakeRoutine({ id: '01234567', botId, prompt: 'Check the queue', intervalMinutes: 60, state: 'active', createdAt, runCount: 0 })
     await idle()
     expect(launches).toHaveBeenCalledTimes(1)
-    expect(await messages()).toMatchObject([{ authorKind: 'bot', authorId: botId, text: 'Routine reply' }])
+    expect(await messages()).toEqual([])
+    expect(kernel.alerts()).toEqual([])
 
     await post('Check the export status')
     expect(launches).toHaveBeenCalledTimes(2)
-    expect((await messages()).slice(1)).toMatchObject([
+    expect(await messages()).toMatchObject([
       { authorKind: 'user', text: 'Check the export status' },
       { authorKind: 'bot', authorId: botId, text: 'Channel reply' },
     ])
+  })
+
+  it('keeps a routine invisible until its final alert, then records only that conclusion in the DM and activity feed', async () => {
+    const botId = 'peer'
+    tickets.botAlerts = kernel.alerts
+    const routine = { id: '01234567', botId, prompt: 'Check the queue', intervalMinutes: 60, state: 'active' as const, createdAt: new Date().toISOString(), runCount: 0 }
+    respond = () => 'NO_REPLY'
+    await kernel.wakeRoutine(routine)
+    await idle()
+    expect(await kernel.events(botId, 0)).toMatchObject({ events: [], activeRuns: [] })
+    await kernel.updatePermission({ id: botId, permission: 'agent', enabled: true })
+    respond = async spec => {
+      if (spec.owner?.kind === 'bot-task') return 'Stalled export in the queue'
+      if (!spec.prompt.includes('[wake:agent-task ')) {
+        await callTool(spec, 'load_tools', { groups: ['agent'] })
+        await callTool(spec, 'agent', { op: 'start', task: 'Check the queue' })
+        return 'Checking the queue'
+      }
+      await callTool(spec, 'notify_user', { title: 'Queue blocked', text: 'Check the stalled export.' })
+      expect(await kernel.events(botId, 0)).toMatchObject({ events: [], activeRuns: [] })
+      expect(kernel.alerts()).toEqual([])
+      expect(kernel.list().find(bot => bot.id === botId)).toMatchObject({ status: 'idle', queued: 0 })
+      return 'Internal check completed'
+    }
+    await kernel.wakeRoutine(routine)
+    await expect.poll(() => kernel.alerts()).toHaveLength(1)
+    await idle()
+    expect((await kernel.events(botId, 0)).events).toMatchObject([
+      { type: 'turn.started', text: '' }, { type: 'reply.sent', text: 'Queue blocked\nCheck the stalled export.' }, { type: 'turn.finished' },
+    ])
+    expect(await rpc.invoke('ticket.activity', {})).toMatchObject({ items: [
+      { kind: 'bot.alert', botId, title: 'Queue blocked', detail: 'Check the stalled export.', severity: 'warning' },
+    ] })
   })
 
   // Source: Concise Bot replies spec, section 5.3.
@@ -545,8 +579,7 @@ it('does not hand an automatic delivery verdict to the owner', async () => {
   expect(await tickets.operations['ticket.get']({ key: automatic.key })).toMatchObject({ meta: { review_summary: { decisionNeeded: false } } })
 })
 
-// Intent lock and change proposals, ILP_1c through ILP_1e.
-it('binds conversation authority to the user message and wakes the PM on a proposal receipt', async () => {
+it('requires a proposal even for a user message and wakes the PM on a proposal receipt', async () => {
   await registerProject('reports')
   await store.reconcileProjectChannels(['reports'])
   const projectChannel = (await store.getChannelByRootProject('reports'))!
@@ -556,11 +589,11 @@ it('binds conversation authority to the user message and wakes the PM on a propo
   const { key } = await rpc.invoke('ticket.create', { type: 'story', project: 'reports', status: 'todo', title: '导出报告' }) as TicketView
   respond = async spec => {
     await callTool(spec, 'load_tools', { groups: ['ticket_write'] })
-    await callTool(spec, 'ticket_update', { key, title: '导出月报' })
-    return 'Updated'
+    await expect(callTool(spec, 'ticket_update', { key, title: '导出月报' })).rejects.toThrow('提案')
+    return 'Requires approval'
   }
   await post('请把导出范围改为月报')
-  expect((await tickets.operations['ticket.get']({ key })).title).toBe('导出月报')
+  expect((await tickets.operations['ticket.get']({ key })).title).toBe('导出报告')
 
   respond = async spec => {
     await callTool(spec, 'load_tools', { groups: ['ticket_write'] })
@@ -572,7 +605,7 @@ it('binds conversation authority to the user message and wakes the PM on a propo
   await store.postMessage({ channelId: channel.id, authorKind: 'bot', authorId: 'peer', text: '@reports-bot [wake:user] 请改成周报' })
   await idle()
   const ticket = await tickets.operations['ticket.get']({ key })
-  expect(ticket.title).toBe('导出月报')
+  expect(ticket.title).toBe('导出报告')
   const receipt = ticket.decisionCard!
   respond = async spec => {
     await callTool(spec, 'load_tools', { groups: ['ticket_write'] })

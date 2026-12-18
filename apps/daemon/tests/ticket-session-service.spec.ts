@@ -103,7 +103,7 @@ describe('Ticket working sessions', () => {
       'workspace_doc_list', 'workspace_doc_read', 'workspace_doc_create', 'workspace_doc_update', 'intent_sync_plan', 'ticket_proposal_create', 'instruction'])
     expect(existsSync(join(root, 'state', 'worktrees'))).toBe(false)
     expect(await list(key)).toMatchObject([{ kind: 'planner', origin: { by: 'user' }, piSessionId: 'saved' }])
-    expect(await call('ticket.get', { key })).toMatchObject({ syncState: 'synced', comments: [{ author: `planner:${key}`, body: expect.stringContaining('同步超时') }] })
+    expect(await call('ticket.get', { key })).toMatchObject({ syncState: undefined, comments: [{ author: `planner:${key}`, body: expect.stringContaining('同步超时') }] })
     expect(await call('ticket.get', { key: child.key })).toMatchObject({ syncState: 'timed_out', sync_round: { failure: 'timed_out' } })
     await sessions.planners.pause()
     const retry = await sync()

@@ -1,4 +1,7 @@
-import { describe, expect, it } from 'vitest'
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import {
   buildPackageGraph,
   classifyRootChanges,
@@ -8,6 +11,7 @@ import {
   parseWorkspaceGlobs,
   planStages,
   resolveAffectedPackages,
+  runCi,
 } from './ci.mjs'
 
 // shared <- protocol <- daemon <- cli, with web on protocol and relay as a daemon devDependency.
@@ -121,6 +125,69 @@ describe('planStages', () => {
     expect(commands({ mode: 'all', packages: everyPackage }, { e2e: true })).toEqual(['lint', 'check', 'test', 'test:e2e'])
     expect(commands({ mode: 'docs', packages: [] })).toEqual(['lint', 'check'])
     expect(commands({ mode: 'docs', packages: [] }, { e2e: true })).toEqual(['lint', 'check'])
+  })
+})
+
+describe('CI with a synchronized lockfile', () => {
+  const stages = planStages({ mode: 'all', packages: [] })
+  const pinned = { status: 0, stdout: 'v24.0.1\n' }
+  const broken = { status: null, error: new Error('ENOENT') }
+  const wrong = { status: 0, stdout: 'v24.0.2\n' }
+  let root: string
+  let node: string
+
+  beforeEach(() => {
+    root = mkdtempSync(join(tmpdir(), 'ci-spec-'))
+    node = join(root, 'node_modules', '.bin', process.platform === 'win32' ? 'node.exe' : 'node')
+    mkdirSync(join(root, 'node_modules', '.pnpm'), { recursive: true })
+    writeFileSync(join(root, 'package.json'), JSON.stringify({ devDependencies: { node: '24.0.1' } }))
+    writeFileSync(join(root, 'pnpm-lock.yaml'), 'lockfileVersion: 9')
+    writeFileSync(join(root, 'node_modules', '.pnpm', 'lock.yaml'), 'lockfileVersion: 9')
+    vi.spyOn(console, 'log').mockImplementation(() => {})
+    vi.spyOn(console, 'error').mockImplementation(() => {})
+  })
+  afterEach(() => {
+    vi.restoreAllMocks()
+    rmSync(root, { recursive: true, force: true })
+  })
+
+  it('checks the local executable and reuses the exact version without rebuilding', () => {
+    const run = vi.fn().mockReturnValueOnce(pinned).mockReturnValue({ status: 0 })
+    expect(runCi(root, [], stages, run)).toBe(0)
+    expect(run.mock.calls.map(([command, args]) => [command, args])).toEqual([
+      [node, ['--version']], ['pnpm', ['lint']], ['pnpm', ['check']], ['pnpm', ['test']],
+    ])
+  })
+
+  it.each([
+    ['a broken link', broken],
+    ['an inaccessible executable', { status: null, error: new Error('EACCES') }],
+    ['a different patch version', wrong],
+  ])('rebuilds only Node offline for %s and verifies it before lint', (_, initial) => {
+    const run = vi.fn().mockReturnValueOnce(initial).mockReturnValueOnce({ status: 0 })
+      .mockReturnValueOnce(pinned).mockReturnValue({ status: 0 })
+    expect(runCi(root, [], stages, run)).toBe(0)
+    expect(run).toHaveBeenNthCalledWith(2, 'pnpm', ['rebuild', 'node'], expect.objectContaining({
+      cwd: root, env: expect.objectContaining({ npm_config_offline: 'true' }),
+    }))
+    expect(run.mock.calls.map(([command, args]) => [command, args])).toEqual([
+      [node, ['--version']], ['pnpm', ['rebuild', 'node']], [node, ['--version']],
+      ['pnpm', ['lint']], ['pnpm', ['check']], ['pnpm', ['test']],
+    ])
+  })
+
+  it('stops before any stage when the offline rebuild fails', () => {
+    const run = vi.fn().mockReturnValueOnce(broken).mockReturnValueOnce({ status: 1 })
+    expect(runCi(root, [], stages, run)).toBe(1)
+    expect(run).toHaveBeenCalledTimes(2)
+    expect(console.error).toHaveBeenCalledWith(expect.stringMatching(/exit 1.*v24\.0\.1.*ENOENT/))
+  })
+
+  it('reports both versions and stops if the rebuilt executable still differs', () => {
+    const run = vi.fn().mockReturnValueOnce(broken).mockReturnValueOnce({ status: 0 }).mockReturnValueOnce(wrong)
+    expect(runCi(root, [], stages, run)).toBe(1)
+    expect(run).toHaveBeenCalledTimes(3)
+    expect(console.error).toHaveBeenCalledWith(expect.stringMatching(/v24\.0\.1.*v24\.0\.2/))
   })
 })
 

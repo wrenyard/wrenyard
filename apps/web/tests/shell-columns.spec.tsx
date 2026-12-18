@@ -203,7 +203,7 @@ it('restores project and channel positions and closes detail and resets scroll o
     enabled: true, directory: 'bots/designer', queued: 0, tools: [] };
   cache.setQueryData(agentKeys.list, { bots: [bot] });
   await mount('/projects');
-  const tree = pane('projects').querySelector('ul[aria-label="意图树"]')!;
+  const tree = pane('projects').querySelector('ul[aria-label="项目页面"]')!;
   const list = tree.closest<HTMLElement>('[data-page-scroller]')!;
   await click(button(`打开 ${story.key}`));
   list.scrollTop = 160;

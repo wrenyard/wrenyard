@@ -180,6 +180,9 @@ describe('WeCom smart bot', () => {
   it('routes ordinary callbacks by req_id, deduplicates msgid and answers media without a model turn', async ({ onTestFinished }) => {
     const { peer, inputs, idle, channels, connectors } = await fixture(onTestFinished)
     expect(peer.subscriptions.map(frame => frame.body)).toEqual([{ bot_id: credentials.botId, secret: credentials.secret }])
+    await connectors.sendProactive('helper', 'monitor', 'Queue blocked')
+    expect(peer.replies.shift()?.frame).toMatchObject({ cmd: 'aibot_send_msg',
+      body: { chatid: member.id, chat_type: 1, markdown: { content: 'Queue blocked' } } })
     const direct = peer.push('one', text('单聊'))
     peer.push('one', text('重复'))
     const mention = peer.push('two', { ...group, ...text('@Helper\u2005群聊') })

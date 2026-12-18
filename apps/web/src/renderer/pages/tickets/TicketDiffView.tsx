@@ -1,11 +1,12 @@
 import { useQuery } from '@tanstack/react-query';
-import { ChevronDown, ChevronRight, ChevronsDownUp, ChevronsUpDown, RefreshCw } from 'lucide-react';
+import { ChevronDown, ChevronRight, RefreshCw } from 'lucide-react';
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties } from 'react';
 import { usePanelRef } from 'react-resizable-panels';
 import { cn } from 'cn';
 import type { TicketDiffOmission } from '@wrenyard/protocol/workspace';
 import type { WorkspaceBridge, WorkspaceResult } from '../../../workspace-bridge';
 import { TranscriptCopy } from '../../components/ai-elements/transcript';
+import { CollapseAllButton } from '../../components/CollapseAllButton';
 import { DiffLines, DiffStat } from '../../components/diff-lines';
 import { ResizableHandle, ResizablePanel, ResizablePanelGroup } from '../../components/ui/resizable';
 import { Button } from '../../components/ui/button';
@@ -367,8 +368,9 @@ export function TicketDiffView({ api, generation, ticketKey, scope, commit, file
     if (!offline) void changes.refetch();
     if (canShowDiff(data)) void diff.refetch();
   }
-  function showAll(open: boolean) {
-    for (const file of files) saved.open.set(keyOf(file.path), open);
+  const anyOpen = files.some(isOpen);
+  function toggleAll() {
+    for (const file of files) saved.open.set(keyOf(file.path), !anyOpen);
     revised(value => value + 1);
   }
 
@@ -412,8 +414,7 @@ export function TicketDiffView({ api, generation, ticketKey, scope, commit, file
           {stale && <p role="status" data-diff-stale="" className="text-xs text-muted-foreground">有新的改动 ·
             {' '}<button type="button" className="text-primary hover:underline" onClick={refresh}>刷新</button></p>}
           <div className="ml-auto flex shrink-0 items-center gap-0.5">
-            <Button variant="ghost" size="icon-sm" aria-label="全部展开" title="全部展开" disabled={!files.some(file => !isOpen(file))} className={tool} onClick={() => showAll(true)}><ChevronsUpDown /></Button>
-            <Button variant="ghost" size="icon-sm" aria-label="全部收起" title="全部收起" disabled={!files.some(isOpen)} className={tool} onClick={() => showAll(false)}><ChevronsDownUp /></Button>
+            <CollapseAllButton expanded={anyOpen} disabled={!files.length} onToggle={toggleAll} />
             <Button variant="ghost" size="icon-sm" aria-label="刷新 Diff" title="刷新" disabled={diff.isFetching} className={tool} onClick={refresh}><RefreshCw /></Button>
           </div>
         </header>

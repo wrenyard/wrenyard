@@ -1,4 +1,4 @@
-import { useQuery, useQueryClient } from '@tanstack/react-query';
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import type { ChannelCardActionParams } from '@wrenyard/protocol/channel';
 import { Activity, Fragment, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
 import { copyToClipboard } from '../channels/shell-actions';
@@ -8,48 +8,77 @@ import { cn } from 'cn';
 import { uploadTicketFiles } from './TicketFilePicker';
 import type { WorkspaceBridge, WorkspaceResult } from '../../../workspace-bridge';
 import { Button } from '../../components/ui/button';
+import { Popover, PopoverContent, PopoverTrigger } from '../../components/ui/popover';
+import { Textarea } from '../../components/ui/textarea';
 import { backSidePanel, pushSidePanel } from '../../lib/side-panel';
-import { IntentLock, useIntentMutation } from './IntentLock';
+import { useIntentMutation } from './IntentControls';
 import { OfflineOwnerNotice } from './OfflineOwnerNotice';
 import { TicketReviewCard } from './TicketReviewCard';
 import { ProposalDetails } from './ProposalReview';
 import { hasInboxDecision, needsReview } from '../board/model';
+import { DetailSyncButton } from './SyncDialog';
+import { AncestorPreview } from './AncestorPreview';
 import { TicketSubtitle } from './TicketSubtitle';
-import { TicketDetailTabs, TicketDescriptionSection, TicketInspector, type SessionReveal } from './TicketDetailTabs';
+import { ciRunning, TicketDetailTabs, TicketDescriptionSection, TicketInspector, type SessionReveal } from './TicketDetailTabs';
 import { TicketThread, type CiReveal } from './TicketThread';
 import { TicketThreadComposer } from './TicketThreadComposer';
 import { recordedComments, recordedThread } from './recorded-thread';
-import { useOfflineOwner, usePendingTicketPatch } from '../../lib/queries';
-import { isNodeOffline, requestFailure } from '../../lib/offline-owner';
+import { useDevices, useOfflineOwner, usePendingTicketPatch } from '../../lib/queries';
+import { isNodeOffline, offlineOwner, requestFailure } from '../../lib/offline-owner';
 import { workspaceChannelsKey } from '../../lib/channel-read';
 import { useShellLayout } from '../../lib/layout';
-import { isMissingTicket, ticketDetailQuery } from '../../lib/ticket-queries';
+import { isMissingTicket, ticketDetailQuery, useTicketSummaries } from '../../lib/ticket-queries';
 import { ticketViewState, type DetailTab } from './workbench-state';
 
 type Ticket = WorkspaceResult<'ticket.get'>;
 type Props = { api: WorkspaceBridge; generation: number; ticketKey: string; target?: object; children?: ReactNode };
 
 export function TicketBreadcrumb({ api, generation, ticketKey }: Props) {
+  const compact = useShellLayout() === 'compact';
+  const [open, setOpen] = useState(false);
   const { data: ticket } = useQuery(ticketDetailQuery(api.ticket, generation, ticketKey));
   if (!ticket) return <span className="font-mono text-xs">{ticketKey}</span>;
   const parent = ticket.parent ?? ticket.story_key;
   const ancestors = ticket.ancestors ?? (parent ? [parent] : []);
+  const buttonClass = cn('min-w-0 font-mono hover:text-primary active:text-primary',
+    compact ? 'inline-flex min-h-11 items-center' : 'pointer-coarse:min-h-11');
+  function openAncestor(key: string) {
+    setOpen(false);
+    pushSidePanel({ view: 'ticket', ticketKey: key, generation });
+  }
+  const prefix = ancestors.map(key => {
+    const button = <button key={key} type="button" data-property="parent" aria-label={`打开父单 ${key}`}
+      className={buttonClass} onClick={() => openAncestor(key)}><span className="block truncate">{key}</span></button>;
+    return compact ? button : <AncestorPreview key={key} api={api.ticket} generation={generation} ticketKey={key}>{button}</AncestorPreview>;
+  });
+  if (ticket.project) prefix.unshift(<span key="project" title={ticket.project}
+    className={compact && ancestors.length > 0 ? 'wrap-anywhere text-muted-foreground' : 'truncate'}>{ticket.project}</span>);
+  const hidden = compact ? prefix.slice(0, -1) : [];
+  const visible = compact ? prefix.slice(-1) : prefix;
   return <nav aria-label="单据路径" className="flex min-w-0 items-center gap-1.5 text-xs text-muted-foreground">
-    {(ticket.project || ancestors.length > 0) && <div className="flex min-w-0 items-center gap-1.5 overflow-hidden">
-      {ticket.project && <><span className="truncate" title={ticket.project}>{ticket.project}</span><span>/</span></>}
-      {ancestors.map(key => <Fragment key={key}>
-        <button type="button" data-property="parent" title={`打开父单 ${key}`} className="truncate font-mono hover:text-primary pointer-coarse:min-h-11"
-          onClick={() => pushSidePanel({ view: 'ticket', ticketKey: key, generation })}>{key}</button><span>/</span>
-      </Fragment>)}
+    {hidden.length > 0 && <>
+      <Popover open={open} onOpenChange={setOpen}>
+        <PopoverTrigger type="button" aria-label="查看上层路径" className="inline-flex size-11 shrink-0 items-center justify-center hover:text-primary active:text-primary">…</PopoverTrigger>
+        <PopoverContent align="start" aria-label="上层路径" className="max-h-(--available-height) w-fit min-w-32 max-w-(--available-width) gap-0 overflow-y-auto px-3 py-1 *:shrink-0">
+          {hidden}
+        </PopoverContent>
+      </Popover>
+      <span>/</span>
+    </>}
+    {visible.length > 0 && <div className="flex min-w-0 items-center gap-1.5 overflow-hidden">
+      {visible.map(item => <Fragment key={item.key}>{item}<span>/</span></Fragment>)}
     </div>}
-    <button type="button" aria-label="复制单号" title="复制单号" className="shrink-0 font-mono text-foreground hover:text-primary pointer-coarse:min-h-11"
-      onClick={() => void copyToClipboard(ticket.key, '已复制单号').catch(() => undefined)}>{ticket.key}</button>
+    <button type="button" aria-label="复制单号" title="复制单号" className={cn(buttonClass, 'text-foreground', !compact && 'shrink-0')}
+      onClick={() => void copyToClipboard(ticket.key, '已复制单号').catch(() => undefined)}><span className="truncate">{ticket.key}</span></button>
   </nav>;
 }
 
 export function TicketWorkbench({ api, generation, ticketKey, target, children }: Props) {
   const pendingPatch = usePendingTicketPatch();
-  const detail = useQuery(ticketDetailQuery(api.ticket, generation, ticketKey));
+  const devices = useDevices();
+  const detail = useQuery({ ...ticketDetailQuery(api.ticket, generation, ticketKey),
+    refetchInterval: ({ state: { data } }) => data && ciRunning(data) && !offlineOwner(data, devices) ? 2000 : false,
+  });
   return <>
     {!detail.data && children}
     {detail.isError && isMissingTicket(detail.error) ? <div className="space-y-3 px-5 py-5">
@@ -75,6 +104,32 @@ function TicketTitle({ api, generation, ticket }: Omit<Props, 'ticketKey'> & { t
     rename.mutate(() => api.ticket.update({ key: ticket.key, title }), { onSuccess: () => setDraft(null) });
   }}><input autoFocus aria-label="单据标题" value={draft} disabled={rename.isPending} onChange={event => setDraft(event.target.value)} className="h-9 min-w-0 flex-1 rounded-md border border-border bg-surface-canvas px-2 text-base" />
     <Button type="submit" size="sm" disabled={!title || title === ticket.title || rename.isPending}>保存</Button><Button type="button" size="sm" variant="ghost" onClick={() => setDraft(null)}>取消</Button></form>;
+}
+
+function TicketHumanInput({ api, generation, ticketKey, words, offline }: Props & { words: string; offline: boolean }) {
+  const [draft, setDraft] = useState<string | null>(null);
+  const update = useIntentMutation(generation, ticketKey);
+  const canSave = !offline && !update.isPending && !!draft?.trim() && draft !== words;
+  return <section aria-label="原话" className="mt-4 rounded-md border-l-2 border-primary/40 bg-surface-container-low px-3 py-2">
+    <div className="mb-1 flex items-center justify-between text-muted-foreground">
+      <h4 className="text-xs font-medium">原话</h4>
+      {draft === null && !offline && <Button type="button" variant="ghost" size="icon-sm" aria-label="编辑原话"
+        onClick={() => setDraft(words)}><Pencil /></Button>}
+    </div>
+    {draft === null ? <p className="select-text whitespace-pre-wrap leading-6">{words}</p> :
+      <form className="space-y-2" onSubmit={event => {
+        event.preventDefault();
+        if (!canSave) return;
+        update.mutate(() => api.ticket.update({ key: ticketKey, human_input: draft }), { onSuccess: () => setDraft(null) });
+      }}>
+        <Textarea autoFocus aria-label="原话" rows={2} className="max-h-64 bg-surface-canvas" value={draft}
+          disabled={update.isPending} onChange={event => setDraft(event.target.value)} />
+        <div className="flex justify-end gap-2">
+          <Button type="button" size="sm" variant="ghost" disabled={update.isPending} onClick={() => setDraft(null)}>取消</Button>
+          <Button type="submit" size="sm" disabled={!canSave}>保存</Button>
+        </div>
+      </form>}
+  </section>;
 }
 
 function WorkbenchContent({ api, ticket, generation, target, children }: Omit<Props, 'ticketKey'> & { ticket: Ticket }) {
@@ -121,8 +176,10 @@ function WorkbenchContent({ api, ticket, generation, target, children }: Omit<Pr
     refetchInterval: offline ? false : query => query.state.data?.activeRuns.some(run => run.status !== 'failed') ? 1000 : 2000 });
   const sessions = storyKey ? [] : list.data ?? ticket.sessions ?? [];
   const messages = planning ? recordedComments(ticket) : chat.data?.messages ?? (offline || isNodeOffline(chat.error) ? recordedThread(ticket) : []);
-  // The discussion of a Story or Epic appears once a comment is on its record.
-  const showDiscussion = !storyKey && (!planning || messages.length > 0);
+  const activity = offline ? undefined : chat.data?.activeRuns[0];
+  const stage = offline ? undefined : ticket.live_stage;
+  // A planner can be working before the first recorded comment.
+  const showDiscussion = !storyKey && (!planning || messages.length > 0 || (stage && stage.kind !== 'ticket_bot'));
   const pendingProposal = ticket.proposals?.find(proposal => proposal.status === 'pending');
   const manualReview = !storyKey && !planning && ticket.status === 'in_review' && !meta?.todo_id && !ticket.spec_summary.pending && !ticket.spec_summary.failed;
   const showDecision = !!pendingProposal || (!meta?.pending_instruction && !meta?.review_required && (needsReview(ticket) || hasInboxDecision(ticket) || manualReview));
@@ -131,6 +188,10 @@ function WorkbenchContent({ api, ticket, generation, target, children }: Omit<Pr
     cache.invalidateQueries({ queryKey: workspaceChannelsKey(generation) }), cache.invalidateQueries({ queryKey: chatKey, exact: true }),
     cache.invalidateQueries({ queryKey: listKey, exact: true }), cache.invalidateQueries({ queryKey: [...ticketQueryKey, 'file'] }),
   ]);
+  const canRetry = !planning && meta?.todo_id && meta.worktree_id && !meta.pending_cleanup &&
+    (ticket.status === 'in_review' || (meta.last_failure && ['blocked', 'in_progress'].includes(ticket.status))) &&
+    (meta.candidate_commit || meta.last_failure) && (!meta.pending_instruction || (meta.last_failure && meta.pending_instruction.kind === 'approve'));
+  const retryDelivery = useMutation({ mutationFn: () => api.ticket.retryDelivery({ key }), retry: false, onSettled: refresh });
   const act = async (params: ChannelCardActionParams) => { await api.channel.card.action(params); await refresh(); };
   useLayoutEffect(() => {
     if (offline || !sessionReveal || opened.current === sessionReveal.nonce || (!wide && current !== 'sessions')) return;
@@ -144,16 +205,20 @@ function WorkbenchContent({ api, ticket, generation, target, children }: Omit<Pr
     pushSidePanel({ view: 'transcript', ticketKey: key, sessionId: sessionReveal.sessionId, generation });
   }, [sessionReveal, sessions, list.isFetching, generation, key, wide, current, offline]);
   useEffect(() => { if (!highlighted) return; const timeout = setTimeout(() => setHighlighted(undefined), 1800); return () => clearTimeout(timeout); }, [highlighted]);
-  const discussion = showDiscussion && <TicketThread ticket={ticket} runtime={api.ticket.runtime} messages={messages} attachments={ticket.attachments} generation={generation}
-    activity={offline ? undefined : chat.data?.activeRuns[0]} pending={chatLive && chat.isPending} error={chatLive && chat.isError ? requestFailure(chat.error, '读取讨论串失败：') : undefined} offline={offline}
+  const hasComposer = showDiscussion && !planning;
+  const syncKeys = [...new Set(messages.flatMap(message => [...message.created_tasks ?? [], ...message.covered_tasks ?? []]))];
+  const syncTasks = useTicketSummaries(api.ticket, generation, { keys: syncKeys }, syncKeys.length > 0);
+  const discussion = showDiscussion && <TicketThread ticket={ticket} runtime={api.ticket.runtime} messages={messages} syncTasks={syncTasks.data} attachments={ticket.attachments} generation={generation}
+    activity={activity} pending={chatLive && chat.isPending} error={chatLive && chat.isError ? requestFailure(chat.error, '读取讨论串失败：') : undefined} offline={offline}
     onRevealCi={target => { if (!wide) setCurrent('verification'); setReveal({ ...target }); }}
     onRevealSession={sessionId => {
       if (!sessions.some(session => session.sessionId === sessionId)) void list.refetch();
       if (!wide) setCurrent('sessions');
       setSessionReveal(previous => ({ sessionId, nonce: (previous?.nonce ?? 0) + 1 }));
     }} onCardAction={act} />;
-  const composer = showDiscussion && !planning &&
-    <TicketThreadComposer initialDraft={view.draft} onDraft={draft => { view.draft = draft; }} disabled={!!offline} send={async (message, files) => {
+  const composer = hasComposer &&
+    <TicketThreadComposer activity={activity} botStage={stage?.kind === 'ticket_bot'} disabled={!!offline}
+      initialDraft={view.draft} onDraft={draft => { view.draft = draft; }} send={async (message, files) => {
       const uploads = await uploadTicketFiles(api.ticket, files);
       try {
         if (ticket.project) await api.ticket.comment({ key, body: message, ...(uploads && { uploads }) });
@@ -164,17 +229,25 @@ function WorkbenchContent({ api, ticket, generation, target, children }: Omit<Pr
     onClick={() => pushSidePanel({ view: 'ticket', ticketKey: storyKey, generation })}>打开执行父单 {storyKey}</button>;
   const tabs = !planning && !wide;
   const showDiscussionPanel = !tabs || current === 'discussion';
-  const columns = cn('mx-auto w-full max-w-[1236px]', wide ? 'grid grid-cols-[minmax(0,1fr)_312px] gap-x-10 px-8' : 'px-4');
+  const columns = cn('mx-auto w-full max-w-[1236px]', wide ? 'grid grid-cols-[minmax(0,1fr)_312px] gap-x-10 px-8' : 'flex flex-col px-4');
+  // Single page scroll: keep the composer sticky inside the left column so it never blocks the right inspector or creates a second scrollbar.
   const content =
-    <div className={cn(columns, 'pt-6')}>
-      <div className="flex min-w-0 flex-col">
-        <header className="flex items-start gap-2"><TicketTitle api={api} generation={generation} ticket={ticket} /><IntentLock api={api.ticket} generation={generation} node={ticket} /></header>
+    <div className={cn(columns, 'min-h-full pt-6')}>
+      <div className={cn('flex min-w-0 flex-col', !wide && showDiscussionPanel && 'flex-1')}>
+        <header className="flex flex-wrap items-start gap-2">
+          <TicketTitle api={api} generation={generation} ticket={ticket} />
+          {canRetry && <Button type="button" size="sm" variant="outline" disabled={!!offline || retryDelivery.isPending}
+            title="保留候选提交，重验门禁并交付，不启动 Worker" onClick={() => retryDelivery.mutate()}>重试交付</Button>}
+          {planning && ticket.status !== 'cancelled' && <DetailSyncButton api={api} generation={generation} ticket={ticket} />}
+        </header>
+        {retryDelivery.error && <p role="alert" className="text-sm text-destructive">{requestFailure(retryDelivery.error, '重试交付失败：')}</p>}
         <TicketSubtitle ticket={ticket} api={api} generation={generation} />
+        {ticket.human_input && <TicketHumanInput api={api} generation={generation} ticketKey={key} words={ticket.human_input} offline={!!offline} />}
         {offline && <div className="mt-4"><OfflineOwnerNotice owner={offline} /></div>}
         {showDecision && <div className="mt-4"><TicketReviewCard ticket={ticket} api={api} generation={generation} refresh={refresh} inWorkbench /></div>}
         {pendingProposal && <ProposalDetails key={pendingProposal.id} proposal={pendingProposal} />}
         <TicketDescriptionSection ticket={ticket} />
-        {tabs && <TicketDetailTabs ticket={ticket} current={current} setCurrent={setCurrent} discussionCount={messages.length} sessionCount={sessions.length} />}
+        {tabs && <TicketDetailTabs ticket={ticket} offline={!!offline} current={current} setCurrent={setCurrent} discussionCount={messages.length} sessionCount={sessions.length} />}
         {(!planning || showDiscussion) && <Activity mode={showDiscussionPanel ? 'visible' : 'hidden'}>
           <section aria-label={wide ? '讨论' : undefined} role={tabs ? 'tabpanel' : undefined} id={`ticket-${key}-discussion-panel`}
             aria-labelledby={tabs ? `ticket-${key}-discussion` : undefined} className={cn('flex min-w-0 flex-1 flex-col', wide ? 'mt-8' : 'pt-4')}>
@@ -182,11 +255,15 @@ function WorkbenchContent({ api, ticket, generation, target, children }: Omit<Pr
             {parentLink || discussion}
           </section>
         </Activity>}
+        {composer && <Activity mode={showDiscussionPanel ? 'visible' : 'hidden'}>
+          <div className="sticky bottom-0 z-10 mt-auto bg-surface-canvas pt-2 pb-[max(0.5rem,env(safe-area-inset-bottom))]">{composer}</div>
+        </Activity>}
       </div>
       {(!tabs || current !== 'discussion') && <div role={wide ? 'complementary' : tabs ? 'tabpanel' : undefined}
         aria-label={wide ? '单据分区' : undefined} id={tabs ? `ticket-${key}-${current}-panel` : undefined}
         aria-labelledby={tabs ? `ticket-${key}-${current}` : undefined}
-        className={cn('min-w-0 space-y-[18px] pb-6 empty:hidden', !wide && (planning ? 'mt-7' : 'pt-4'))}>
+        className={cn('min-w-0 pb-6 empty:hidden', !wide && (planning ? 'mt-7' : 'pt-4'),
+          tabs && current === 'relations' ? 'divide-y divide-border [&>section]:py-2' : 'space-y-[18px]')}>
         {tabs && current === 'sessions' && parentLink || <TicketInspector ticket={ticket} api={api} generation={generation} reveal={reveal} view={view}
           tab={tabs ? current : undefined} sessions={sessions} sessionsPending={live && list.isPending}
           sessionsError={live && list.isError ? requestFailure(list.error, '读取会话列表失败：') : undefined}
@@ -198,8 +275,5 @@ function WorkbenchContent({ api, ticket, generation, target, children }: Omit<Pr
       {children}
       {content}
     </div>
-    {composer && <Activity mode={showDiscussionPanel ? 'visible' : 'hidden'}>
-      <div className={cn(columns, 'shrink-0 pt-2 pb-[max(0.5rem,env(safe-area-inset-bottom))]')}>{composer}</div>
-    </Activity>}
   </article>;
 }

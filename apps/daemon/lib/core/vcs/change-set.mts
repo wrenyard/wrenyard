@@ -57,6 +57,7 @@ export interface ChangeRead extends PatchTable {
   worktree?: { state: 'clean' | 'dirty'; uncommitted: number; untracked: number }
   commits: ChangeCommit[]
   commitsTruncated?: number
+  untrackedTruncated?: number
   fingerprint: string
 }
 
@@ -197,10 +198,10 @@ export function parseLog(output: string): ChangeCommit[] {
   return commits
 }
 
-/** The uncommitted state of a worktree, from `git status --porcelain=v2 -z -uall`. */
+/** The uncommitted state of a worktree, including collapsed untracked directories. */
 export interface WorktreeStatus { state: 'clean' | 'dirty'; uncommitted: number; untracked: string[] }
 
-/** Parse `git status --porcelain=v2 -z -uall`: tracked changes are `1`, `2` and `u` records, untracked files `?` records. */
+/** Parse `git status --porcelain=v2 -z`: tracked changes are `1`, `2` and `u` records, untracked paths `?` records. */
 export function parseStatus(output: string): WorktreeStatus {
   const records = output.split('\0')
   let uncommitted = 0
@@ -433,6 +434,8 @@ export function assembleDiff(table: PatchTable, indexes: readonly number[], gitP
 /** The summary of `ticket.changes`: the whole read under the list limits of spec 5.3. */
 export function summarizeChanges(read: ChangeRead, uncommitted?: ScannedFile[]): TicketChangesResult {
   const files = read.files.slice(0, CHANGE_LIMITS.files).map(publicFile)
+  // A stopped directory scan only knows a lower bound for the number omitted.
+  const totalFiles = read.files.length + (read.untrackedTruncated ?? 0)
   const additions = read.files.reduce((sum, file) => sum + (file.binary ? 0 : file.additions ?? 0), 0)
   const deletions = read.files.reduce((sum, file) => sum + (file.binary ? 0 : file.deletions ?? 0), 0)
   return {
@@ -444,9 +447,9 @@ export function summarizeChanges(read: ChangeRead, uncommitted?: ScannedFile[]):
     ...(read.branch && { branch: read.branch }),
     ...(read.worktree && { worktree: read.worktree }),
     ...(uncommitted && { uncommittedFiles: uncommitted.slice(0, CHANGE_LIMITS.files).map(publicFile) }),
-    totals: { files: read.files.length, additions, deletions },
+    totals: { files: totalFiles, additions, deletions },
     files,
-    ...(read.files.length > files.length && { filesTruncated: read.files.length - files.length }),
+    ...(totalFiles > files.length && { filesTruncated: totalFiles - files.length }),
     commits: read.commits.slice(0, CHANGE_LIMITS.commits),
     ...(read.commitsTruncated !== undefined && { commitsTruncated: read.commitsTruncated }),
     fingerprint: read.fingerprint,

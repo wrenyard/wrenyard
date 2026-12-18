@@ -239,7 +239,7 @@ describe('Desktop centered settings modal', () => {
 
     await click(tocButtons()[1]!);
     expect(dialogHeading()).toBe('通知');
-    expect(visibleRows()).toEqual(['notifications.enabled']);
+    expect(visibleRows()).toEqual(['notifications.enabled', 'notifications.botAlerts']);
 
     await click(tocButtons().find(btn => btn.textContent?.includes('连接'))!);
     expect(dialogHeading()).toBe('连接');
@@ -256,7 +256,7 @@ describe('Desktop centered settings modal', () => {
       ['深色', '通用', ['颜色模式']],
       ['缩放', '通用', ['界面缩放']],
       ['动效', '通用', ['动效']],
-      ['通知', '通知', ['开启系统通知']],
+      ['通知', '通知', ['开启系统通知', 'Bot 主动提醒与巡检告警']],
     ] as const) {
       await searchSettings(input, term);
       const heading = [...dialog.querySelectorAll('section > h3')].find(node => node.textContent === category)!;
@@ -271,7 +271,7 @@ describe('Desktop centered settings modal', () => {
     const story = await api.ticket.create({ type: 'story', project: 'reports', title: 'Preserve workspace context' });
     await mount('/projects', 'regular');
 
-    const tree = host.querySelector<HTMLElement>('ul[aria-label="意图树"]')!;
+    const tree = host.querySelector<HTMLElement>('ul[aria-label="项目页面"]')!;
     const scroller = tree.closest<HTMLElement>('[data-page-scroller]')!;
     await click(host.querySelector<HTMLButtonElement>(`button[aria-label="打开 ${story.key}"]`)!);
     scroller.scrollTop = 180;
@@ -286,7 +286,7 @@ describe('Desktop centered settings modal', () => {
     await wait(() => expect(settingsDialog()).toBeNull());
     expect(location.pathname).toBe('/projects');
     expect(getSidePanelState()).toMatchObject({ view: 'ticket', ticketKey: story.key });
-    expect(host.querySelector('ul[aria-label="意图树"]')).toBe(tree);
+    expect(host.querySelector('ul[aria-label="项目页面"]')).toBe(tree);
     expect(scroller.scrollTop).toBe(180);
 
     // 2. Close via Escape (and verify Escape clears non-empty search first without closing the background side panel).

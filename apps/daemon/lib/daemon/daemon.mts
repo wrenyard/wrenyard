@@ -882,6 +882,8 @@ async function createWrenyardDaemonResources(
       ...(allowMockConnector ? { mockStateDir: join(sessionStateRoot, 'mock-connectors') } : {}),
       platforms: { wecom: createWeComConnectorFactory(), telegram: createTelegramConnectorFactory() },
       channels: channelStore,
+      proactiveEnabled: id => runtime.readConfig().botAlerts?.connectors?.[id] !== false,
+      alertEnabled: id => runtime.readConfig().botAlerts?.connectors?.[id] === true,
       wakeExternal: request => botAgents.wakeExternal(request),
       // A decision pressed in Telegram goes through the same channel as one clicked in the Web App.
       actOnCard: params => channelBridge.act(params),
@@ -890,6 +892,7 @@ async function createWrenyardDaemonResources(
     botAgents.attachConnectors(connectors)
     channelBridge.wakeEscalation = botAgents.wakeEscalation
     channelBridge.wakeOwner = botAgents.wakeOwner
+    channelBridge.wakeEnrichment = botAgents.wakeEnrichment
     channelBridge.botRunnable = id => botAgents.runnable(id)
     const stopWatchingProjects = watchProjectDefinitions(workspaceRoot, reconcileProjectChannels,
       error => writeDaemonLog('warn', 'project channel refresh failed', error))
@@ -898,6 +901,7 @@ async function createWrenyardDaemonResources(
       throw error
     }
     const ticketRouter = new TicketRouterService(workspaceRoot, runtime.readConfig, runtime.budget, runtime.piRuntime, channelBridge, ticketEvents, botAgents.hasBot, writeDaemonLog)
+    ticketRouter.botAlerts = botAgents.alerts
     ticketRouter.backgroundTasks = botAgents.backgroundTasks
     try {
       const release = await ticketRouter.engine.state.tryRouterLock()
@@ -934,6 +938,7 @@ async function createWrenyardDaemonResources(
   /** Point the core RPC options at one binding set, before re-registering routes. */
   const applyBindings = (bindings: WorkspaceScopedResources): void => {
     coreOptions.workspaceRoot = bindings.workspaceRoot
+    coreOptions.workspaceConfigured = true
     coreOptions.workspaceDocService = bindings.workspaceDocService
   }
 
@@ -954,7 +959,9 @@ async function createWrenyardDaemonResources(
     })
     registerRoutineHandlers(rpcRouter, { scheduler: bindings.scheduler })
     registerAgentHandlers(rpcRouter, { kernel: bindings.botAgents })
-    registerConnectorHandlers(rpcRouter, { connectors: bindings.connectors })
+    registerConnectorHandlers(rpcRouter, {
+      connectors: bindings.connectors, configPath: authoritativeConfigPath, refreshConfig: options.refreshConfig,
+    })
     registerTicketHandlers(rpcRouter, bindings.ticketRouter, runtime.piRuntime, runtime.readConfig, bindings.botAgents.deliverMessage, bindings.ticketSessions)
     registerChannelHandlers(rpcRouter, bindings.channelStore, bindings.ticketRouter.channelBridge, bindings.botAgents.channelActivity)
   }
@@ -986,10 +993,12 @@ async function createWrenyardDaemonResources(
     envName,
     startedAt,
     workspaceRoot: config.workspaceRoot,
+    workspaceConfigured: options.workspacePinned?.() || !config.workspaceFallback,
     configPath: authoritativeConfigPath,
     isShuttingDown: options.isShuttingDown,
     isSwitching: options.isSwitching,
     workspaceSwitch: options.workspaceSwitch,
+    resourceSnapshot: () => runtime.budget.snapshot(),
     daemonActiveWork: () => ({ activeExecutionCount: runtime.piRuntime.activeCount }),
     lowDiskState: options.lowDiskState,
     workspaceDocService: workspaceScoped.workspaceDocService,
@@ -1033,7 +1042,7 @@ async function createWrenyardDaemonResources(
   // During drain, preserve status/cancel/signals and the calls required by
   // admitted work. New top-level dispatch and long polling cannot hold the
   // daemon open or create more work after the shutdown request is accepted.
-  const ticketMutations = ['channel.card.action', 'channel.attachment.upload', 'ticket.attachment.upload', 'ticket.lock', 'ticket.proposal.create', 'ticket.proposal.resolve', 'ticket.create', 'ticket.startSync', 'ticket.syncPlanned', 'ticket.botReply', 'ticket.instruct', 'ticket.update', 'ticket.transition', 'ticket.reopen', 'ticket.deliver', 'ticket.comment', 'ticket.links', 'ticket.close', 'ticket.chat.send', 'ticket.link', 'ticket.unlink', 'ticket.spec', 'ticket.session.add', 'ticket.session.update', 'ticket.session.start', 'ticket.session.send', 'router.tick', 'router.drain', 'router.resume']
+  const ticketMutations = ['channel.card.action', 'channel.attachment.upload', 'ticket.attachment.upload', 'ticket.proposal.create', 'ticket.proposal.resolve', 'ticket.create', 'ticket.startSync', 'ticket.syncPlanned', 'ticket.botReply', 'ticket.instruct', 'ticket.update', 'ticket.transition', 'ticket.reopen', 'ticket.deliver', 'ticket.retryDelivery', 'ticket.comment', 'ticket.links', 'ticket.close', 'ticket.chat.send', 'ticket.link', 'ticket.unlink', 'ticket.spec', 'ticket.session.add', 'ticket.session.update', 'ticket.session.start', 'ticket.session.send', 'router.tick', 'router.drain', 'router.resume']
   const databaseCleanupMethods = ['storage.cleanup.preview', 'storage.cleanup.run']
   const blockedDuringShutdown = new Set([
     ...ticketMutations, ...databaseCleanupMethods,
@@ -1047,7 +1056,7 @@ async function createWrenyardDaemonResources(
   const blockedDuringSwitch = new Set([
     ...ticketMutations, ...databaseCleanupMethods, 'ticket.session.interrupt', 'event.list',
     'session.send', 'session.interrupt',
-    'project.register', 'project.pull', 'project.push', 'project.commit',
+    'project.add', 'project.register', 'project.pull', 'project.push', 'project.commit',
     'project.worktree.create', 'project.worktree.remove', 'project.worktree.merge', 'project.worktree.rebase',
     'workspace.vcs.commit', 'workspace.vcs.push', 'workspace.vcs.pull', 'workspace.sync',
     'workspace.doc.create', 'workspace.doc.update', 'workspace.doc.edit', 'workspace.doc.delete',
@@ -1063,7 +1072,7 @@ async function createWrenyardDaemonResources(
   const trackedWorkMethods = [
     ...ticketMutations, 'storage.cleanup.preview', 'ticket.session.interrupt',
     'session.send', 'session.interrupt',
-    'project.register', 'project.pull', 'project.push', 'project.commit',
+    'project.add', 'project.register', 'project.pull', 'project.push', 'project.commit',
     'project.worktree.create', 'project.worktree.remove', 'project.worktree.merge', 'project.worktree.rebase',
     'workspace.vcs.commit', 'workspace.vcs.push', 'workspace.vcs.pull', 'workspace.sync',
     'workspace.doc.create', 'workspace.doc.update', 'workspace.doc.edit', 'workspace.doc.delete',
@@ -1158,6 +1167,12 @@ async function createWrenyardDaemonResources(
     }
     const previous = workspaceScoped
     if (previous.workspaceRoot === targetRoot) {
+      if (!coreOptions.workspaceConfigured) {
+        await new WrenyardConfigManager().updateUserDataAsync(authoritativeConfigPath, data => {
+          data.workspace = { ...(data.workspace ?? {}), root: targetRoot }
+        })
+        coreOptions.workspaceConfigured = true
+      }
       return { ok: true, outcome: 'switched', workspace_root: targetRoot }
     }
     // Stage the new bindings without publishing them: routes and admission still

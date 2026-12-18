@@ -1,7 +1,7 @@
 import type { BotActivity } from '../common/bot-activity.ts'
 import type { RichCardPayload } from '../channel.ts'
 import type { TicketReviewFocus, TicketSessionLink, TicketThreadEvent } from '../common/index.ts'
-import type { AcceptanceArtifactMeta, ExternalSessionRole, TicketMessageAttachments, TicketSessionRef } from './ticket-types.ts'
+import type { AcceptanceArtifactMeta, ExternalSessionRole, SyncTaskLists, TicketMessageAttachments, TicketSessionRef } from './ticket-types.ts'
 
 interface TicketTarget { key: string; workspace?: string }
 interface SessionTarget extends TicketTarget { sessionId: string }
@@ -10,7 +10,7 @@ interface SessionTarget extends TicketTarget { sessionId: string }
  * One entry of the ticket thread, shaped like `ChannelMessage` so the channel
  * timeline renders it: speech, rich cards or one system capsule of the timeline.
  */
-export interface TicketThreadMessage {
+export interface TicketThreadMessage extends Partial<SyncTaskLists> {
   id: string
   /** `user`, `ticket-bot`, `system` or the sender of a bot message (`#root`, `chief`). */
   authorId: string

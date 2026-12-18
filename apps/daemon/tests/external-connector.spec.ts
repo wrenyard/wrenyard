@@ -625,7 +625,7 @@ describe('external connector contract', () => {
       const create = await callBotTool(spec, 'create', 'ticket_create', { title: 'Task filed from the external conversation', type: 'task', project: 'visible-proj' })
       const createText = await create.text()
       const ownKey = (JSON.parse(createText) as { key: string }).key
-      // A Story intent edit by a Bot needs conversation authority, which the sender's message carries as a user message does.
+      // External user messages still require the Bot to propose Story changes.
       const storyCreate = await callBotTool(spec, 'story', 'ticket_create', { title: 'Story filed from the external conversation', type: 'story', project: 'visible-proj',
         description: 'Export with a date filter.\n\n## 验收标准\n- [ ] The export can be limited to a date range' })
       const storyCreateText = await storyCreate.text()
@@ -669,7 +669,7 @@ describe('external connector contract', () => {
     expect(observed.foreignCreate).toBe("Project 'hidden-proj' is not registered")
     expect(observed.foreignUpdate).toBe('Ticket [hidden] does not exist.')
     expect((JSON.parse(observed.ownUpdate) as { title: string }).title).toBe('Renamed from the external conversation')
-    expect((JSON.parse(observed.storyUpdate) as { key: string; title: string }).title).toBe('Story renamed from the external conversation')
+    expect(observed.storyUpdate).toContain('提案')
     expect(await harness.rpc.invoke('ticket.get', { key: hidden.key })).toMatchObject({ title: 'Hidden project ticket' })
     expect(harness.connectors.getMock('mock-main')!.sent).toEqual([expect.objectContaining({
       chatId: 'dm-alice', replyToMessageId: 'project-1', text: '已建单并改好标题。',

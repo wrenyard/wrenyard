@@ -116,8 +116,7 @@ afterEach(async () => {
   vi.unstubAllGlobals();
 });
 
-// Source: Independent Bot Harness spec, section 9 & 13.4 E (2026-12-11): channels, threads, DMs and ticket
-// discussions share one typing display with no phases or elapsed time, and show a dismissible failure row on error.
+// Channels, threads and DMs share one typing display. Ticket discussions keep only the dismissible failure row.
 describe('Unified Bot typing indicator', () => {
   it.each([
     ['typing', {}],
@@ -269,7 +268,7 @@ describe('Unified Bot typing indicator', () => {
     expect(container.querySelector('[data-bot-activity]')).toBeNull();
   });
 
-  it('shows unified typing, clears on reply and allows dismissing failures in ticket discussions', async () => {
+  it('keeps typing out of the ticket timeline and allows dismissing failures', async () => {
     const ticket = makeTicket();
     const runtime = {} as WorkspaceBridge['ticket']['runtime'];
     const baseProps = {
@@ -281,19 +280,13 @@ describe('Unified Bot typing indicator', () => {
       onCardAction: async () => {},
     };
 
-    // Legacy status from another device still renders as typing only.
+    // Legacy activity from another device also stays out of the timeline.
     await act(() => root.render(
       <LayoutProvider value="regular">
         <TicketThread {...baseProps} messages={[]} activity={makeRun('ticket-bot', 'tool', { toolKind: 'read' })} />
       </LayoutProvider>,
     ));
-    const row = container.querySelector<HTMLElement>('ol > li[data-bot-activity="ticket-bot"]')!;
-    expect(row.textContent).toContain('单据助手');
-    expect(row.textContent).toContain('正在输入…');
-    expect(row.textContent).not.toMatch(PHASE_OR_ELAPSED);
-    expect(row.querySelector('[role="status"]')?.getAttribute('aria-label')).toBe('单据助手 正在输入…');
-
-    // Reply arrives: typing row disappears and reply shows.
+    expect(container.querySelector('[data-bot-activity]')).toBeNull();
     await act(() => root.render(
       <LayoutProvider value="regular">
         <TicketThread {...baseProps} messages={[{

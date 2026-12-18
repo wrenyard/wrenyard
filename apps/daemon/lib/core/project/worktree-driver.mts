@@ -1,7 +1,9 @@
+import { randomUUID } from 'node:crypto'
 import type { SpawnOptions } from 'node:child_process'
 import { once } from 'node:events'
 import { cp, lstat, mkdir, readFile, readdir, readlink, rename, rm, rmdir, stat, symlink } from 'node:fs/promises'
-import { nativeRealpathAsync } from '../../config/worktree-roots.mts'
+import { nativeRealpathAsync, sameResolvedPath } from '../../config/worktree-roots.mts'
+import type { RuntimeTodoRecord } from '../router/types.mts'
 import { hostname } from 'node:os'
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { ProjectManager, type PoolOccupant } from './manager.mts'
@@ -10,7 +12,7 @@ import { checkoutPoolSlot, prewarmCaches, probeCow } from './worktree-cow.mts'
 import { TicketError } from '../ticket/types.mts'
 import { runGit } from '../vcs/git.mts'
 import { readOptionalText } from '../workspace/file-io.mts'
-import { gitOperationInProgressAsync } from '../vcs/worktree-state.mts'
+import { checkGitLocks, gitOperationInProgressAsync, requireIdleGit } from '../vcs/worktree-state.mts'
 import { persistAsync } from '../ticket/persistence.mts'
 import { GitCommandError } from './git-failure.mts'
 import { localBranchAsync, requireLocalBranchAsync } from './local-branch.mts'
@@ -127,6 +129,7 @@ export async function bootstrapWorktree(checkout: string, path: string, bootstra
 
 async function resetPoolCheckout(path: string): Promise<void> {
   const gitDir = await git(path, 'rev-parse', '--absolute-git-dir')
+  await checkGitLocks(gitDir, true)
   const has = (name: string) => diskEntry(join(gitDir, name))
   if (await has('rebase-merge') || await has('rebase-apply')) await git(path, 'rebase', '--abort')
   else if (await has('MERGE_HEAD')) await git(path, 'merge', '--abort')
@@ -145,7 +148,7 @@ async function synchronizePoolCheckout(manager: ProjectManager, path: string, br
   await git(path, 'clean', '-ffd')
   const submodules = await git(path, 'submodule', 'status', '--recursive')
   if (await git(path, 'branch', '--show-current') !== branch || await git(path, 'rev-parse', 'HEAD') !== base ||
-      await git(path, 'status', '--porcelain', '-uall', '--ignore-submodules=none') ||
+      await dirty(path) ||
       submodules.split('\n').some(line => /^[-+U]/u.test(line))) {
     throw new TicketError('worktree_mismatch', 'The synchronized pool slot does not match its target.')
   }
@@ -177,6 +180,8 @@ export async function prepareWorktree(manager: ProjectManager, project: string, 
         await configureIdentity(checkout, path)
         return { path, branch, base_sha, created: false }
       } catch (error) {
+        if (error instanceof GitCommandError && error.transient && !error.message.includes('The Git index is corrupt.') ||
+            error instanceof TicketError && error.code === 'worktree_busy') throw error
         syncFailure = error
         await manager.destroyPoolSlot(slot, occupant)
       }
@@ -213,8 +218,85 @@ export async function prepareWorktree(manager: ProjectManager, project: string, 
   }
 }
 
+/** Called under the project delivery lock. Only a bound, damaged checkout may be replaced. */
+export async function preflightWorktree(manager: ProjectManager, todo: RuntimeTodoRecord, candidate?: string | null, beforeSync = false) {
+  const { project, branch, worktree_id: id } = todo
+  const path = manager.recordedWorktreePath(project, id)
+  const mismatch = () => new TicketError('worktree_mismatch', 'Worktree recovery requires the original managed binding.')
+  if (!path || !branch.startsWith('wrenyard/')) throw mismatch()
+  const slot = await manager.readPoolSlotAsync(id)
+  if (slot && (slot.occupied_by?.ticket !== todo.ticket_key || slot.occupied_by.todo_id !== todo.id || slot.occupied_by.branch !== branch)) throw mismatch()
+  const entry = await diskEntry(path)
+  if (entry && (!entry.isDirectory() || !sameResolvedPath(await nativeRealpathAsync(path), path))) throw mismatch()
+  const dotGit = join(path, '.git')
+  const pointer = entry && await diskEntry(dotGit)
+  if (pointer && !pointer.isFile()) throw mismatch()
+  const probe = pointer && await run(path, 'rev-parse', '--absolute-git-dir')
+  const dir = probe?.code === 0 ? probe.stdout.trimEnd() : undefined
+  if (dir) {
+    const back = await readOptionalText(join(dir, 'gitdir'))
+    if (!back || !sameResolvedPath(await nativeRealpathAsync(resolve(dir, back.trimEnd())), dotGit)) throw mismatch()
+    await checkGitLocks(dir, true)
+    const rebasing = await diskEntry(join(dir, 'rebase-merge')) || await diskEntry(join(dir, 'rebase-apply'))
+    const merging = await diskEntry(join(dir, 'MERGE_HEAD'))
+    const snapshot = await diskEntry(join(dir, 'wrenyard', SNAPSHOT, 'state.json'))
+    if (beforeSync && snapshot) return // autoRebaseWorktree restores both layers of saved changes.
+    let damaged = false
+    if (rebasing || merging) {
+      const current = await git(path, 'branch', '--show-current')
+      const start = rebasing && await rebaseStart(dir).catch(error => {
+        if (!(error instanceof TicketError) || error.code !== 'worktree_damaged') throw error
+      })
+      if (current && current !== branch || start && start.branch !== branch) throw mismatch()
+      if (beforeSync && start && !todo.infra_retry) return // The locked rebase emits the abort receipt.
+      if (start || current === branch) {
+        const abort = await run(path, rebasing ? 'rebase' : 'merge', '--abort')
+        if (abort.code !== 0) {
+          const error = new GitCommandError('abort', abort.stderr)
+          if (error.transient) throw error
+          damaged = true
+        }
+      } else damaged = true
+    }
+    if (!damaged && !candidate) return
+    if (!damaged) {
+      const status = await run(path, '--no-optional-locks', 'status', '--porcelain=v2', '--branch', '--no-ahead-behind', '-unormal')
+      if (!status.code && await diskEntry(join(dir, 'index'))) {
+        // Ordinary edits, including edits on a detached HEAD, belong to the Worker.
+        if (!status.stdout.includes('# branch.head (detached)') || /^[12u?] /m.test(status.stdout)) return
+      }
+      if (status.code && !/index file (?:corrupt|smaller)|bad index file|bad (?:object|revision) HEAD/i.test(status.stderr)) {
+        throw new GitCommandError('status', status.stderr)
+      }
+    }
+    if (snapshot) throw new TicketError('worktree_damaged', 'An interrupted rebase still holds a snapshot.')
+  } else if (probe && !/not a git repository|invalid gitfile|not a gitfile/i.test(probe.stderr)) {
+    throw new GitCommandError('rev-parse', probe.stderr)
+  }
+  const { checkout, bootstrap } = await resolveProjectAsync(manager.workspaceRoot, project)
+  if (!candidate || !/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(candidate) ||
+      await git(checkout, 'rev-parse', '--verify', `${candidate}^{commit}`) !== candidate) {
+    throw new TicketError('worktree_damaged', 'The managed checkout is damaged and has no valid recovery commit.')
+  }
+  const registrations = await manager.registeredWorktrees(checkout)
+  const registered = registrations.find(tree => sameResolvedPath(tree.path, path))
+  const tip = await localBranchAsync(checkout, branch)
+  if (entry && !registered) throw mismatch()
+  if (registered?.branch && registered.branch !== branch || tip && tip.head !== candidate ||
+      registrations.some(tree => tree.branch === branch && tree !== registered)) throw mismatch()
+  await requireIdleGit()
+  // Keep the old files for inspection. Never reset a changed branch or discard uncommitted work.
+  if (entry) await rename(path, `${path}.damaged-${randomUUID()}`)
+  await git(checkout, 'worktree', 'add', ...(registered ? ['--force'] : []), ...(tip ? [path, branch] : ['-b', branch, path, candidate]))
+  await manager.updateWorktreeSubmodules(path)
+  await bootstrapWorktree(checkout, path, bootstrap)
+  await configureIdentity(checkout, path)
+  await assertCandidate(path, candidate, branch)
+  console.info('Rebuilt the managed worktree at its recovery commit', { id, candidate })
+}
+
 export async function repairWorktreeStatus(worktree: string) {
-  try { return (await git(worktree, 'status', '--short', '--branch', '--untracked-files=all')).slice(0, 4000) }
+  try { return (await git(worktree, '--no-optional-locks', 'status', '--short', '--branch', '--untracked-files=all')).slice(0, 4000) }
   catch { return undefined } // The assistant can still diagnose a broken git checkout.
 }
 
@@ -237,7 +319,7 @@ export async function inspectHandoff(worktree: string, baseSha: string, targetBr
 }
 
 function dirty(worktree: string): Promise<string> {
-  return git(worktree, '--no-optional-locks', 'status', '--porcelain', '-uall', '--ignore-submodules=none')
+  return git(worktree, '--no-optional-locks', 'status', '--porcelain', '-unormal', '--ignore-submodules=none')
 }
 
 export async function assertCandidate(worktree: string, candidate: string, branch?: string): Promise<void> {
@@ -260,7 +342,8 @@ async function rebaseStart(gitDir: string): Promise<{ branch: string; head: stri
   for (const state of ['rebase-merge', 'rebase-apply']) {
     const ref = (await readOptionalText(join(gitDir, state, 'head-name')))?.trim()
     if (!ref?.startsWith('refs/heads/wrenyard/')) continue
-    const head = (await readFile(join(gitDir, state, 'orig-head'), 'utf8')).trim()
+    const head = (await readOptionalText(join(gitDir, state, 'orig-head')))?.trim()
+    if (!head) throw new TicketError('worktree_damaged', 'The interrupted rebase has no original commit.')
     return { branch: ref.slice('refs/heads/'.length), head }
   }
 }
@@ -381,7 +464,7 @@ async function removeFile(worktree: string, path: string): Promise<void> {
 }
 
 async function uncommittedPaths(worktree: string): Promise<UncommittedPath[]> {
-  const { stdout, code, stderr } = await run(worktree, 'status', '--porcelain=v1', '-z', '-uall', '--no-renames', '--')
+  const { stdout, code, stderr } = await run(worktree, '--no-optional-locks', 'status', '--porcelain=v1', '-z', '-uall', '--no-renames', '--')
   if (code !== 0) throw new GitCommandError('status', stderr)
   const records = splitZ(stdout).flatMap(record => {
     const match = /^([ A-Z?])([ A-Z?]) (.+)$/s.exec(record)
@@ -658,6 +741,12 @@ export function worktreeRebaseAbortEvent(rebase: WorktreeRebaseOutcome): string 
 export async function autoRebaseWorktree(worktree: string, targetBranch: string, validate?: () => Promise<void>,
   holdProcess?: (pid: number) => void | Promise<void>, expectedBranch?: string): Promise<WorktreeRebaseOutcome> {
   const gitDir = await git(worktree, 'rev-parse', '--absolute-git-dir')
+  await checkGitLocks(gitDir, true)
+  if (await diskEntry(join(gitDir, 'MERGE_HEAD')) && !await rebaseInProgress(worktree)) {
+    if (expectedBranch && await managedBranch(worktree) !== expectedBranch) throw new TicketError('worktree_mismatch', 'The interrupted merge belongs to another branch.')
+    await validate?.()
+    await git(worktree, 'merge', '--abort')
+  }
   const root = join(gitDir, 'wrenyard')
   const dir = join(root, SNAPSHOT)
   const copies = join(root, COPIES)
@@ -683,7 +772,8 @@ export async function autoRebaseWorktree(worktree: string, targetBranch: string,
       throw new TicketError('worktree_mismatch', 'The interrupted worktree is on a different branch.')
     }
     await validate?.()
-    await git(worktree, 'rebase', '--abort')
+    const abort = await run(worktree, 'rebase', '--abort')
+    if (abort.code) throw new TicketError('worktree_damaged', new GitCommandError('rebase --abort', abort.stderr).message)
   }
   const branch = await managedBranch(worktree)
   if (expectedBranch && branch !== expectedBranch) throw new TicketError('worktree_mismatch', 'The worktree is on a different branch.')
@@ -700,8 +790,9 @@ export async function autoRebaseWorktree(worktree: string, targetBranch: string,
   let snapshot: Snapshot
   try {
     snapshot = { phase: 'snapshotted', head: base, entries: await takeSnapshot(worktree, dir, changes), savedIndex: true }
-  } catch {
+  } catch (error) {
     await discard()
+    if (error instanceof GitCommandError && error.transient || !(error instanceof TicketError)) throw error
     return { ...outcome, status: 'conflict', behind, detail: 'Could not safely snapshot the uncommitted changes.' }
   }
   try {
@@ -729,7 +820,7 @@ export async function autoRebaseWorktree(worktree: string, targetBranch: string,
       if (holdProcess) await runLockedGit(worktree, args, holdProcess)
       else await git(worktree, ...args)
     } catch (error) {
-      if (!(error instanceof GitCommandError)) throw error
+      if (!(error instanceof GitCommandError) || error.transient) throw error
       const stopped = await unmergedPaths(worktree)
       return conflict([...await mergeConflicts(worktree, target, base), ...stopped, ...await untrackedCollisions(worktree, untracked, target)])
     }
@@ -762,7 +853,12 @@ export async function autoRebaseWorktree(worktree: string, targetBranch: string,
     await discard()
     return { ...outcome, status: 'rebased', behind, head, conflicts: marked.sort(), ...(marked.length && { binary, copies }) }
   } catch (error) {
-    return conflict(await mergeConflicts(worktree, target, base), error instanceof TicketError ? error.message : undefined)
+    if (error instanceof GitCommandError && error.transient || !(error instanceof TicketError) || error.code === 'delivery_deferred') {
+      await restoreSnapshot(worktree, dir, snapshot)
+      await discard()
+      throw error
+    }
+    return conflict(await mergeConflicts(worktree, target, base), error.message)
   }
 }
 
@@ -819,12 +915,12 @@ export async function openIntegration(ws: string, project: string, worktree: str
     const occupied = (await requireLocalBranchAsync(checkout, targetBranch, signal)).worktree
     const path = onDefault ? checkout : occupied && await diskEntry(occupied) ? occupied : null
     if (path) {
-      // A busy Git lock is a transient Git failure, not an unready checkout; the delivery reports it as such.
+      // The shared checkout may belong to a person. Never abort their merge or rebase.
+      await checkGitLocks(await git(path, 'rev-parse', '--absolute-git-dir'))
       const [operating, branch, status] = await Promise.all([gitOperationInProgressAsync(path), git(path, 'branch', '--show-current'), dirty(path)])
-      if (operating && !status) throw new GitCommandError('merge', 'unable to create .lock: file exists')
-      if (branch !== targetBranch || status) {
-        throw new TicketError('checkout_not_ready', `Integration requires a clean checkout on '${targetBranch}'.`)
-      }
+      if (operating) throw new TicketError('checkout_not_ready', `A Git operation is still in progress on the checkout for '${targetBranch}'.`)
+      if (branch !== targetBranch) throw new TicketError('checkout_not_ready', `The shared checkout is not on '${targetBranch}'.`)
+      if (status) throw new TicketError('checkout_not_ready', `The shared checkout on '${targetBranch}' has uncommitted changes.`)
     }
     return path
   }
@@ -873,7 +969,7 @@ export async function openIntegration(ws: string, project: string, worktree: str
     },
     // Returns the managed worktree to the candidate's tracked content after a failed gate. Files written by
     // the failed command are discarded; ignored dependency and runtime data stay. The result must satisfy:
-    // managed branch, HEAD === candidate and an empty `git status --porcelain -uall`.
+    // managed branch, HEAD === candidate and an empty `git status --porcelain -unormal`.
     async restore(candidate: string, branch: string, gateFailed = false, expectedHead?: string | null) {
       await checkRepository()
       const current = await git(worktree, 'branch', '--show-current')

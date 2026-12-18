@@ -77,7 +77,7 @@ const rows = (): Row[] => [
   ticket('DEM-7', { title: 'Export the caption', status: 'in_progress', sessions: [session], meta: { todo_id: '0123abcd', candidate_commit: null } }),
   ticket('DEM-8', { title: 'Verify the caption', status: 'in_review', meta: { todo_id: null, candidate_commit: null, acceptance_evidence: [evidence] } }),
 ];
-const story = (): Row => ticket('DEM-1', { type: 'story', env: undefined, title: 'Export as CSV', syncState: 'synced' });
+const story = (): Row => ticket('DEM-1', { type: 'story', env: undefined, title: 'Export as CSV' });
 
 /** What the workspace Git copy of each ticket holds, as any reachable node answers `ticket.get`. */
 function detail(row: Row): Detail {
@@ -98,7 +98,7 @@ const thread = () => ({ messages: [
 ], activeRuns: [] });
 /** Epics and Stories of the board; DEM-7 hangs under its Epic, the Story has no running work. */
 const tree = () => ({ roots: [
-  { key: 'DEM-0', type: 'epic', title: 'Report export', status: 'in_progress', children: [{ key: 'DEM-1', type: 'story', title: 'Export as CSV', status: 'todo', syncState: 'synced', children: [] }] },
+  { key: 'DEM-0', type: 'epic', title: 'Report export', status: 'in_progress', children: [{ key: 'DEM-1', type: 'story', title: 'Export as CSV', status: 'todo', children: [] }] },
   { key: 'DEM-2', type: 'epic', title: 'Billing', status: 'in_progress', children: [{ key: 'DEM-7', type: 'task', title: 'Export the caption', status: 'in_progress', children: [] }] },
 ] });
 
@@ -132,7 +132,9 @@ async function setup(bOnline: boolean, hold = false, own: Record<string, Handler
     'project.catalog': () => [],
     ...own,
   }, {
-    'ticket.list': () => [], 'ticket.get': ({ key }) => detail(rows().find(row => row.key === key)!), 'project.catalog': () => [],
+    'ticket.list': () => [], 'ticket.get': ({ key }) => ({ ...detail(rows().find(row => row.key === key)!),
+      live_stage: { kind: 'spec_tests', label: '正在运行自动化测试', detail: 'pnpm check', inspect: { kind: 'ci', index: 1, log_uri: 'ci/2.log' } } }),
+    'project.catalog': () => [],
     'ticket.session.list': () => [session], 'ticket.chat.list': () => thread(),
     'ticket.ci.log': () => ({ expired: false, chunks: [{ s: 'out', d: 'checked\n' }], nextCursor: null }),
   });
@@ -313,7 +315,7 @@ it('rolls the offline device of a task up into its Epic on the intent tree and l
   const page = (tickets: WorkspaceResult<'ticket.list'>) => <titlebar.ColumnPageProvider page="projects"><main>
     <boardPage.BoardPage tickets={tickets} generation={generation} api={api} /></main></titlebar.ColumnPageProvider>;
   await mount(<><header ref={element => { if (element) titlebar.registerColumnHeaderSlot('projects', 'actions', element); }} />{page(tickets)}</>);
-  const row = (title: string) => byText<HTMLElement>(host, 'ul[aria-label="意图树"] li > div', title)!;
+  const row = (title: string) => byText<HTMLElement>(host, 'ul[aria-label="项目页面"] li > div', title)!;
   await settle(() => expect(row('Billing')).toBeTruthy());
   expect(badges(row('Billing')).map(badge => badge.getAttribute('aria-label'))).toEqual([OFFLINE_LABEL]);
   expect(liveDots(row('Billing'))).toHaveLength(0);
@@ -401,10 +403,9 @@ it('greys out the live session, CI log, evidence, files and controls of a ticket
   expect(worker.title).toBe(NOTICE);
   // The CI summary stays; a running command does not spin and its live log waits for the device.
   await click(tab(panel, 'verification'));
-  const checks = panel.querySelector<HTMLDetailsElement>('[aria-label="自动化测试"]')!;
-  expect(checks.querySelector('summary')?.textContent).toContain('1/2');
+  const checks = panel.querySelector('section[aria-label="自动化测试"]')!;
+  expect(checks.querySelector('h3')?.textContent).toContain('1/2');
   expect(liveDots(checks)).toHaveLength(0);
-  await click(checks.querySelector('summary')!);
   const ci = checks.querySelector<HTMLDetailsElement>('details:nth-of-type(2)')!;
   expect(ci.querySelector('summary code')?.textContent).toBe('pnpm check');
   expect(liveDots(ci)).toHaveLength(0);
@@ -462,15 +463,18 @@ it('shows the running indicator and the live controls while the device is online
   await setup(true);
   const panel = await openTicket('DEM-7');
   /** The chip of the running Worker in the thread of the given panel. */
-  const chip = (scope: ParentNode) => scope.querySelector<HTMLButtonElement>('button[aria-label="Worker · 运行中"]')!;
+  const chip = (scope: ParentNode) => scope.querySelector<HTMLButtonElement>('button[aria-label="编码实施 · 运行中"]')!;
   await settle(() => expect(chip(panel)).toBeTruthy());
   expect(chip(panel).disabled).toBe(false);
   expect(liveDots(chip(panel))).toHaveLength(1);
   expect(panel.querySelector('textarea[aria-label="发送给单据助手"]')!.disabled).toBe(false);
   expect(badges(panel)).toHaveLength(0);
   expect(panel.textContent).toContain('Caption export please.');
-  await click(tab(panel, 'verification'));
-  expect(liveDots(panel.querySelector('[aria-label="自动化测试"] > summary')!)).toHaveLength(1);
+  expect(panel.querySelector('[aria-label="当前活动"]')?.textContent).toContain('正在运行自动化测试');
+  await click(panel.querySelector<HTMLButtonElement>('[aria-label="当前活动"] button')!);
+  await settle(() => expect(panel.querySelector('[data-ci-index="1"] pre')?.textContent).toContain('checked'));
+  expect(net.callsToB()).toContain('ticket.ci.log');
+  expect(liveDots(panel.querySelector('[aria-label="自动化测试"] h3')!)).toHaveLength(1);
   const review = await openTicket('DEM-8');
   await settle(() => expect(review.querySelector('figure img')).toBeTruthy());
   expect([...review.querySelectorAll<HTMLButtonElement>('[aria-label="Bot 选项"] button')].every(button => !button.disabled)).toBe(true);
@@ -483,6 +487,7 @@ it('shows the running indicator and the live controls while the device is online
   await settle(() => expect(chip(open).disabled).toBe(true));
   expect(chip(open).title).toBe(NOTICE);
   expect(liveDots(chip(open))).toHaveLength(0);
+  expect(open.querySelector('[aria-label="当前活动"]')).toBeNull();
   expect(open.textContent).toContain('Caption export please.');
   expect(open.textContent).toContain(OFFLINE_LABEL);
   expect(open.querySelector<HTMLTextAreaElement>('textarea[aria-label="发送给单据助手"]')!.disabled).toBe(true);

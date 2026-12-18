@@ -3,7 +3,7 @@ import { readFile, realpath, stat } from 'node:fs/promises'
 import { join, resolve, sep } from 'node:path'
 import { resolveWrenyardAttachmentsDir } from '@wrenyard/paths'
 import { rootProjectOf } from '@wrenyard/protocol/channel'
-import type { PreparedTicketUpload } from './attachments.mts'
+import { htmlFile, type PreparedTicketUpload } from './attachments.mts'
 import { TicketError, type SyncWorkInput, type Ticket } from './types.mts'
 
 function invalid(detail: string): never { throw new TicketError('invalid_sync_plan', detail) }
@@ -13,7 +13,8 @@ export async function prepareSyncFiles(workspace: string, story: Ticket, tasks: 
   const uploads = new Map<string, PreparedTicketUpload>()
   for (const path of new Set(tasks.flatMap(task => task.spec_paths ?? []))) {
     const file = resolve(await realpath(workspace), path)
-    if (!/^docs\/specs\/[^\\]+\.md$/.test(path) || path.split('/').some(part => !part || part === '.' || part === '..') ||
+    const allowed = htmlFile.test(path) ? path.startsWith('docs/') && !path.includes('\\') : /^docs\/specs\/[^\\]+\.md$/.test(path)
+    if (!allowed || path.split('/').some(part => !part || part === '.' || part === '..') ||
         await realpath(file).catch(() => '') !== file || !(await stat(file).catch(() => undefined))?.isFile()) invalid(`Invalid Spec: ${path}`)
   }
   for (const id of new Set(tasks.flatMap(task => task.attachments ?? []))) {

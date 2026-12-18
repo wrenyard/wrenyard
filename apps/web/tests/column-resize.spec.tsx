@@ -79,13 +79,13 @@ it('keeps explicit page restoration after removing back and forward actions', as
 });
 
 // Source: three-column workbench spec §4.5.
-it('places filtering, creation and collapse in the work queue header', async () => {
+it('places creation and collapse in the work queue header', async () => {
   await act(() => root.render(<QueryClientProvider client={cache}>
     <WorkQueue tickets={[ticket]} work={groupWork([ticket])} generation={1} onCollapse={() => {}} />
   </QueryClientProvider>));
   const controls = [...host.querySelectorAll('[data-page="work"] header button')];
-  expect(controls.map(el => el.getAttribute('aria-label'))).toEqual(['筛选单据', '新建单据', '收起工作队列']);
-  await act(() => (controls[1] as HTMLButtonElement).click());
+  expect(controls.map(el => el.getAttribute('aria-label'))).toEqual(['新建单据', '收起工作队列']);
+  await act(() => (controls[0] as HTMLButtonElement).click());
   expect(document.querySelector('[role="dialog"]')?.textContent).toContain('新建单据');
 });
 

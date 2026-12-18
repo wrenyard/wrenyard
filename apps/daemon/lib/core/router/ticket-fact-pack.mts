@@ -49,7 +49,7 @@ function section<T>(content: T) {
   return { hash: sha256(canonicalJson(content)), content }
 }
 
-type RelatedTicket = Pick<Ticket, 'key' | 'type' | 'title' | 'description' | 'spec_tests' | 'lock'>
+type RelatedTicket = Pick<Ticket, 'key' | 'type' | 'title' | 'description' | 'spec_tests'>
 export type MergePreview = { target: string | null; status: 'clean' | 'conflicts' | 'unavailable'; conflicts?: string[] }
 export type PrivacyScan = { status: 'passed' | 'findings' | 'unavailable'; paths?: number; ticketKeys?: number; usernames?: number }
 export type AcceptanceFact = { status: 'passed' | 'failed' | 'not-run'; detail?: string }
@@ -92,7 +92,7 @@ function threadContent(ticket: Ticket) {
 }
 
 function relatedTicket(ticket: RelatedTicket) {
-  return { key: ticket.key, type: ticket.type, ...(ticket.type === 'story' && { locked: Boolean(ticket.lock) }),
+  return { key: ticket.key, type: ticket.type,
     ...excerpt(`${ticket.title}\n\n${ticket.description}\n\nSpec tests\n${canonicalJson(ticket.spec_tests)}`, limits.relatedTicket) }
 }
 

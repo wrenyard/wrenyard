@@ -5,7 +5,8 @@ import { join } from 'node:path'
 import { bootstrapWorktree, resolveProjectAsync } from '../project/worktree-driver.mts'
 import { runGit } from '../vcs/git.mts'
 import type { Lease } from '../resources/budget-manager.mts'
-import { TicketError } from '../ticket/types.mts'
+import { TicketError, type CiItem } from '../ticket/types.mts'
+import { observeBaselineCi } from './ci.mts'
 import { CI_COMMAND_TIMEOUT_MS, runCommand, type AcceptanceRun } from './acceptance.mts'
 
 /** Require matching diagnostics. Exit status alone also covers missing dependencies and unrelated failures. */
@@ -18,7 +19,7 @@ export function diagnosticFingerprint(output: string | undefined): string | unde
 
 /** A bounded control run, on the exact integration base and with the project's normal bootstrap. */
 export async function probeBaseline(project: string, commit: string, command: string, exit: number, fingerprint: string,
-  run: AcceptanceRun, lease?: Lease) {
+  run: AcceptanceRun & { key: string; item: CiItem; index: number; target: string }, lease?: Lease) {
   const { checkout, bootstrap } = await resolveProjectAsync(run.workspace, project)
   const root = await mkdtemp(join(tmpdir(), 'ci-control-'))
   const tree = join(root, 'target')
@@ -26,7 +27,8 @@ export async function probeBaseline(project: string, commit: string, command: st
     const added = await runGit(checkout, ['worktree', 'add', '--detach', tree, commit], { work: 'git', signal: run.signal })
     if (added.code !== 0) return
     await bootstrapWorktree(checkout, tree, bootstrap)
-    const result = await runCommand(tree, command, [], process.env, CI_COMMAND_TIMEOUT_MS, lease, run)
+    using live = observeBaselineCi(run.workspace, run.key, run.item, run.index, run.target)
+    const result = await runCommand(tree, command, [], process.env, CI_COMMAND_TIMEOUT_MS, lease, run, live.output)
     if (!result.passed && result.exit === String(exit) && diagnosticFingerprint(result.output.replaceAll(tree, '.')) === fingerprint) {
       return { commit, fingerprint }
     }

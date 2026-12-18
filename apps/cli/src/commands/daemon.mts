@@ -9,9 +9,12 @@ import {
   compareVersions, PREVIOUS_SUITE_VERSION_ENV, readCurrentVersion, REJECTED_SUITE_VERSION_ENV,
   resolveManagedInstall, SELF_UPDATE_EXIT_CODE, writeCurrentVersion,
 } from '@wrenyard/daemon/layout/managed-install'
+import { resolveWrenyardIpcPath } from '@wrenyard/control'
 import { requireNoPositionals } from '../helpers.mts'
-import { loadServiceConfigForCli, servicePayload, writeServicePayload } from '../shared.mts'
-import { stopDaemonProcess } from '../daemon-supervisor.mts'
+import { isHelpRequest, loadServiceConfigForCli, servicePayload, waitForIpcReachable, writeServicePayload } from '../shared.mts'
+import { readDaemonSupervisorStatus, stopDaemonProcess } from '../daemon-supervisor.mts'
+import { daemonService, serviceLaunch } from '../daemon-service.mts'
+import { handleStatus } from './status.mts'
 
 /**
  * The foreground owner entrypoint. From source the daemon runs in this process
@@ -79,6 +82,43 @@ function runDaemonChild(launch: ReturnType<typeof packagedDaemonLaunch>, env: No
     })
     child.once('exit', (code, signal) => resolveExit(code ?? (signal ? 1 : 0)))
   })
+}
+
+export async function handleDaemonService(action: 'install' | 'uninstall', args: string[]): Promise<number> {
+  const usage = `wrenyard daemon ${action}${action === 'install' ? ' [--config path]' : ''} [--json]`
+  if (isHelpRequest(args)) {
+    console.log(`Usage: ${usage}`)
+    return 0
+  }
+  const { values } = parseArgs({ args, options: {
+    ...(action === 'install' && { config: { type: 'string' as const } }),
+    json: { type: 'boolean' },
+  } })
+  const service = daemonService()
+  if (action === 'uninstall') {
+    await service.uninstall()
+    if (values.json) writeServicePayload(servicePayload({ installed: false }))
+    else console.log('Wrenyard daemon service uninstalled')
+    return 0
+  }
+
+  const options = loadServiceConfigForCli(values.config)
+  if (!options.config.service.enabled) throw new Error('Wrenyard daemon service is disabled by config')
+  if ((await readDaemonSupervisorStatus(options)).running) {
+    throw new Error('A Wrenyard daemon is already running. Stop it before installing the service.')
+  }
+  const launch = await serviceLaunch(options.resolvedConfigPath)
+  const ipcPath = resolveWrenyardIpcPath(process.env, options)
+  service.install(launch, ipcPath)
+  let ready = false
+  try {
+    await waitForIpcReachable(ipcPath, 30_000)
+    const code = await handleStatus(args)
+    ready = code === 0
+    return code
+  } finally {
+    if (!ready) await service.uninstall()
+  }
 }
 
 export async function handleDaemonStop(args: string[]): Promise<number> {

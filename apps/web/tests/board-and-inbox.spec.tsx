@@ -142,7 +142,7 @@ function selectValue(field: HTMLSelectElement, value: string) {
 defineSpecSuite({ name: 'Active workers on tickets', requireItemIds: true, features: [feature('Ticket board and list', [
   rule('WKC_1', 'Show the number of running worker sessions on each ticket', [
     example('WKC_1a', 'Count every running external Pi session: router-worker, worker and reviewer'),
-    example('WKC_1b', 'Queue rows distinguish active workers, automated checks and idle review'),
+    example('WKC_1b', 'Queue rows distinguish active workers from automation without a live stage'),
   ]),
 ])] }, {
   verify_WKC_1a() {
@@ -188,7 +188,7 @@ defineSpecSuite({ name: 'Active workers on tickets', requireItemIds: true, featu
     checkRows('Agent 正在干活');
     TicketBoard.run(dir, false, board => board.updateSession(active.key, { sessionId: 'worker', status: 'failed' }, 'router'));
     await renderList(await ticket.list());
-    checkRows('CI / 门禁执行中');
+    checkRows('工作中');
     await ticket.transition({ key: active.key, to: 'in_review' });
     await renderList(await ticket.list());
     checkRows('工作中');
@@ -283,7 +283,7 @@ describe('Work queue decisions', () => {
     });
 
     function Queue() {
-      const workspace = useWorkspace(false, 'work');
+      const workspace = useWorkspace(false);
       return <>
         <IconRail page="work" workspace={workspace} unreadChannels={0} onSelect={() => {}} onSettings={() => {}} activity={null} />
         <WorkQueue work={workspace.work} tickets={workspace.tickets.data ?? []} generation={workspace.generation} />
@@ -299,8 +299,13 @@ describe('Work queue decisions', () => {
       const view = document.createElement('div');
       view.innerHTML = renderToStaticMarkup(<QueryClientProvider client={cache}><Queue /></QueryClientProvider>);
       const work = view.querySelector('button[aria-label="工作"]');
-      expect(work?.hasAttribute('aria-description')).toBe(count > 0);
-      expect(Boolean(work?.querySelector('[data-entry-dot="work"]'))).toBe(count > 0);
+      const unfinished = (await ticket.summaries()).filter(row => !['done', 'cancelled'].includes(row.status) && !['epic', 'story'].includes(row.type)).length;
+      // The badge counts every unfinished execution task and names the ones that need attention.
+      expect(work?.getAttribute('aria-description')).toBe(unfinished ? `${unfinished} 项未完成${count ? `，含 ${count} 项需关注` : ''}` : null);
+      const badge = work?.querySelector('[data-entry-badge="work"]');
+      expect(Boolean(badge)).toBe(unfinished > 0);
+      expect(badge?.textContent).toBe(unfinished > 0 ? String(unfinished) : undefined);
+      expect(Boolean(badge?.classList.contains('bg-warning'))).toBe(count > 0);
       const rows = view.querySelectorAll('ul[aria-label="需要关注"] > li');
       expect(rows).toHaveLength(count);
       if (content) {
@@ -353,7 +358,7 @@ describe('Work queue decisions', () => {
   });
 
   // Source: Branch delivery spec A2, BDC_2a.
-  it('creates a ticket for a project without a local checkout and clears stale targets', async () => {
+  it('leaves the default delivery target to the project even without a local checkout', async () => {
     for (const [name, branch, auto_push] of [['demo', 'release/stable', true], ['preview', 'trunk', false]] as const) {
       const directory = join(dir, 'projects', name);
       await mkdir(directory, { recursive: true });
@@ -366,39 +371,23 @@ describe('Work queue decisions', () => {
     await mountList([]);
     await React.act(() => document.querySelector<HTMLButtonElement>('button[aria-label="新建单据"]')!.click());
     const dialog = document.querySelector<HTMLElement>('[role="dialog"]')!;
-    const delivery = () => dialog.querySelector('[aria-label="交付到"]');
-    const type = dialog.querySelector<HTMLSelectElement>('label select')!;
+    const type = dialog.querySelector<HTMLSelectElement>('select[aria-label="类型"]')!;
     const project = dialog.querySelector<HTMLInputElement>('input[name="project"]')!;
     const setProject = (value: string) => React.act(() => {
       Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(project, value);
       project.dispatchEvent(new Event('input', { bubbles: true }));
     });
-    expect(dialog.textContent).toContain('交付到 · 无');
-    expect(delivery()).toBeNull();
-    await setProject('demo');
-    await vi.waitFor(async () => {
-      await React.act(() => new Promise<void>(done => setTimeout(done, 1)));
-      expect(delivery()).toBeTruthy();
-    });
-    expect(delivery()!.textContent).toBe('release/stable');
-    expect(dialog.textContent).not.toMatch(/自动推送|origin\//);
-    await setProject('');
-    expect(dialog.textContent).toContain('交付到 · 无');
-    expect(delivery()).toBeNull();
+    expect(type.value).toBe('task');
     await setProject('preview');
-    expect(delivery()!.textContent).toBe('trunk');
-    await setProject('demo');
-    expect(delivery()!.textContent).toBe('release/stable');
-    for (const value of ['story', 'epic']) {
-      await selectValue(type, value);
-      expect(dialog.textContent).not.toContain('交付到');
-    }
     await selectValue(type, 'bug');
-    expect(delivery()!.textContent).toBe('release/stable');
+    expect(dialog.textContent).not.toMatch(/交付到|自动推送|origin\//);
     const submit = dialog.querySelector<HTMLButtonElement>('button[type="submit"]')!;
-    dialog.querySelector<HTMLInputElement>('input[name="title"]')!.value = 'Verify a branch delivery';
+    const words = dialog.querySelector<HTMLTextAreaElement>('textarea[name="human_input"]')!;
+    await React.act(() => {
+      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(words, 'Verify a branch delivery');
+      words.dispatchEvent(new Event('input', { bubbles: true }));
+    });
     await setProject('unknown');
-    expect(delivery()).toBeNull();
     await React.act(async () => { submit.click(); });
     await vi.waitFor(async () => {
       await React.act(() => new Promise<void>(done => setTimeout(done, 1)));
@@ -407,15 +396,15 @@ describe('Work queue decisions', () => {
     expect(await ticket.list()).toEqual([]);
     expect(invoke.mock.calls.find(([method]) => method === 'ticket.create')?.[1]).not.toHaveProperty('deliver_to');
     await setProject('demo');
-    expect(delivery()!.textContent).toBe('release/stable');
+    expect(words.value).toBe('Verify a branch delivery');
     await React.act(async () => { submit.click(); });
     await vi.waitFor(async () => {
       await React.act(() => new Promise<void>(done => setTimeout(done, 1)));
       expect(getSidePanelState().view).toBe('ticket');
     });
-    expect(invoke.mock.calls).toContainEqual(['ticket.create', expect.objectContaining({
-      type: 'bug', project: 'demo', deliver_to: 'release/stable',
-    })]);
+    expect(invoke.mock.calls).toContainEqual(['ticket.create', {
+      type: 'bug', project: 'demo', human_input: 'Verify a branch delivery',
+    }]);
     const panel = getSidePanelState();
     if (panel.view !== 'ticket') throw new Error('Expected the created ticket panel');
     expect(await ticket.get({ key: panel.ticketKey })).toMatchObject({ type: 'bug', project: 'demo',
@@ -591,9 +580,9 @@ describe('Work queue decisions', () => {
     });
     await ticket.transition({ key: task.key, to: 'in_progress' });
     await ticket.transition({ key: task.key, to: 'in_review' });
-    expect(await ticket.get({ key })).toMatchObject({ status: 'in_progress', syncState: 'synced' });
+    expect(await ticket.get({ key })).toMatchObject({ status: 'in_progress', syncState: undefined });
     TicketBoard.run(dir, false, board => board.move(task.key, 'done', 'router'));
-    expect(await ticket.get({ key })).toMatchObject({ status: 'in_progress', syncState: 'synced' });
+    expect(await ticket.get({ key })).toMatchObject({ status: 'in_progress', syncState: undefined });
     expect(await attentionCards()).toBe('');
   });
 

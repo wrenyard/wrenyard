@@ -251,21 +251,21 @@ describe('Human instructions and ticket delivery', () => {
     expect((await thread(key)).filter(message => message.authorKind === 'user')).toHaveLength(1)
   }, 30_000)
 
-  // Source: Ticket delivery diagnostics acceptance criterion.
-  it('records a busy Git lock in history and sends the same sanitized detail to the ticket Bot', async () => {
+  it('keeps approval and the candidate while the Router backs off on a busy Git lock', async () => {
     const { key, todo } = await awaitingReview()
     const before = main()
     const lock = join(checkout, '.git', 'index.lock')
     writeFileSync(lock, '')
     await approve(key)
 
-    const failure = { code: 'git_failed', detail: 'Git merge failed. A Git lock is already held.' }
-    await expect.poll(() => ticket(key), poll).toMatchObject({ status: 'in_progress', meta: { last_failure: failure } })
-    const failed = await ticket(key)
-    expect(failed.history).toContainEqual(expect.objectContaining({ field: 'delivery_failure', summary: `${failure.code}: ${failure.detail}` }))
-    const gateFailure = join(root, 'gate-failure.json')
-    await expect.poll(() => existsSync(gateFailure), poll).toBe(true)
-    expect(JSON.parse(readFileSync(gateFailure, 'utf8'))).toEqual(failure)
+    const failure = { code: 'git_failed', detail: 'Git preflight failed. A Git lock is already held.' }
+    await expect.poll(() => call('ticket.runtime.get', { id: todo.id }), poll).toMatchObject({ infra_retry: { ...failure, attempts: 1 } })
+    const waiting = await ticket(key)
+    expect(waiting).toMatchObject({ status: 'in_progress', meta: { candidate_commit: todo.candidate_commit, pending_instruction: { kind: 'approve' } } })
+    expect(waiting.meta?.last_failure).toBeUndefined()
+    expect(waiting.meta?.worker_rounds ?? 0).toBe(0)
+    expect(waiting.history).toContainEqual(expect.objectContaining({ field: 'delivery_failure', summary: `${failure.code}: ${failure.detail}` }))
+    expect(existsSync(join(root, 'gate-failure.json'))).toBe(false)
     expect(main()).toBe(before)
     expect(git(todo.worktree_path!, 'rev-parse', 'HEAD')).toBe(todo.candidate_commit)
     expect(existsSync(lock)).toBe(true)

@@ -54,15 +54,25 @@ interface PendingRequest {
 
 const DEFAULT_TIMEOUT_MS = 30_000
 
+export function managedAgentActor(): string | undefined {
+  if (typeof process === 'undefined') return
+  return process.env.WRENYARD_AGENT_ACTOR ?? (process.env.WRENYARD_SCOPE !== undefined ? 'agent:managed' : undefined)
+}
+
+export function validAgentActor(actor: string): boolean {
+  return /^(?:worker|bot|story-bot|ticket-bot|planner|reviewer|agent|session):\S+$/.test(actor)
+}
+
 export function assertChannelScope(method: string, params?: unknown): void {
   if (typeof process === 'undefined') return
-  const actor = process.env.WRENYARD_AGENT_ACTOR
+  // Ticket scope already restricts callers without an assigned identity to read-only requests.
+  const actor = process.env.WRENYARD_SCOPE === 'ticket' ? process.env.WRENYARD_AGENT_ACTOR : managedAgentActor()
   if (actor !== undefined) {
     const fields = isRecord(params) ? params : {}
-    const actorMethods = ['ticket.lock', 'ticket.startSync', 'ticket.syncPlanned', 'ticket.botReply', 'ticket.proposal.create', 'ticket.proposal.resolve', 'ticket.update', 'ticket.spec', 'ticket.links', 'ticket.link', 'ticket.unlink']
+    const actorMethods = ['ticket.startSync', 'ticket.syncPlanned', 'ticket.botReply', 'ticket.proposal.create', 'ticket.proposal.resolve', 'ticket.update', 'ticket.spec', 'ticket.links', 'ticket.link', 'ticket.unlink']
     const humanMethods = ['channel.card.action', 'channel.read.mark', 'channel.update', 'agent.wake', 'agent.group.send']
     const post = ['channel.message.post', 'channel.thread.reply', 'channel.card.post'].includes(method)
-    if (!/^(worker|bot|story-bot):\S+$/.test(actor) || humanMethods.includes(method) ||
+    if (!validAgentActor(actor) || humanMethods.includes(method) ||
         (actorMethods.includes(method) && fields.actor !== actor && !(method === 'ticket.spec' && fields.specs === undefined)) ||
         (post && (!actor.startsWith('bot:') || fields.authorKind !== 'bot' || fields.authorId !== actor.slice(4)))) {
       throw new ProtocolError({ ...INVALID_PARAMS, message: 'Agent requests must use their assigned identity.' }, { code: 'forbidden_actor' })
@@ -74,7 +84,7 @@ export function assertChannelScope(method: string, params?: unknown): void {
   }
   // Human-only ticket operations reach the daemon with the bound worker identity.
   if (actor?.startsWith('worker:') && isRecord(params)) {
-    if (params.actor === actor && ['ticket.lock', 'ticket.startSync', 'ticket.proposal.resolve'].includes(method)) return
+    if (params.actor === actor && ['ticket.startSync', 'ticket.proposal.resolve'].includes(method)) return
     if (method === 'ticket.comment' && params.author === actor && typeof params.key === 'string' &&
       params.key.trim().toUpperCase() === process.env.WRENYARD_TICKET_KEY?.trim().toUpperCase()) return
   }

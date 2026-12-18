@@ -25,6 +25,7 @@
     "./control/ipc-server": "./lib/control/ipc-server.mts",
     "./db/connection": "./lib/db/connection.mts",
     "./daemon/instance-lock": "./lib/daemon/instance-lock.mts",
+    "./daemon/services/endpoint-models": "./lib/daemon/services/endpoint-models.mts",
     "./daemon/launch": "./lib/daemon/launch.mts",
     "./core/ticket/store": "./lib/core/ticket/store.mts",
     "./core/ticket/types": "./lib/core/ticket/types.mts",
@@ -35,6 +36,7 @@
     "./core/router/offline-worker": "./lib/core/router/offline-worker.mts",
     "./protocol/methods/ticket": "./lib/protocol/methods/ticket.mts",
     "./ticket-router-service": "./lib/daemon/services/ticket-router-service.mts",
+    "./core/project/add": "./lib/core/project/add.mts",
     "./core/project/loader": "./lib/core/project/loader.mts",
     "./core/vcs/git": "./lib/core/vcs/git.mts"
   },

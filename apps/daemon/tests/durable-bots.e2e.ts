@@ -344,7 +344,7 @@ describe.skipIf(process.platform === 'win32')('Durable channel bot wakes', () =>
     expect(calls()[2]).toMatchObject({ id: calls()[0].id, file: calls()[0].file, prompt: expect.stringContaining('[wake:routine') })
     expect(calls()).toHaveLength(3)
     const { events } = await rpc<{ events: LedgerEvent[] }>('agent.events', { id: botId, afterSeq: 0 })
-    expect(events.filter(event => event.type === 'reply.sent')).toMatchObject([{ text: 'The request was processed.' }])
+    expect(events).toEqual([])
     expect(await rpc<TicketSessionRef[]>('ticket.session.list', { key: ticket.key })).toMatchObject([{ kind: 'manual', status: 'interrupted' }])
   }, 30_000)
 })

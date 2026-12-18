@@ -10,7 +10,7 @@ function commentAuthor(author: string): { authorId: string; authorName: string }
   return { authorId: 'user', authorName: '你' };
 }
 
-/** A comment of the ticket record as the thread shows it: a person's or a Bot's message, or one capsule per system fact. */
+/** A comment of the ticket record as the thread shows it. */
 function commentMessage(comment: TicketComment): TicketThreadMessage {
   if (comment.author === 'system' || comment.author === 'router') {
     return { id: `comment:${comment.id}`, authorId: 'system', authorKind: 'system', text: comment.body, event: { kind: 'notice', summary: comment.body },
@@ -18,6 +18,7 @@ function commentMessage(comment: TicketComment): TicketThreadMessage {
   }
   const { authorId, authorName } = commentAuthor(comment.author);
   return { id: `comment:${comment.id}`, authorId, authorName, authorKind: authorId === 'user' ? 'user' : 'bot', text: comment.body, createdAt: comment.created_at,
+    created_tasks: comment.created_tasks, covered_tasks: comment.covered_tasks,
     ...(comment.attachments?.length && { attachments: comment.attachments }) };
 }
 

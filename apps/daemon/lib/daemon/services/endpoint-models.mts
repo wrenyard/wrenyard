@@ -187,10 +187,15 @@ export async function fetchEndpointModels(
   const baseUrl = endpoint.url.replace(/\/+$/, '')
   const response = await fetch(`${baseUrl}/models`, {
     signal: AbortSignal.timeout(5_000),
+    redirect: 'error',
     headers: { Authorization: `Bearer ${endpoint.token}` },
   })
   if (!response.ok) {
     throw new Error(`endpoint models request failed with status ${response.status}`)
   }
-  return parseModelList(await response.json())
+  const body: unknown = await response.json()
+  if (!isRecord(body) || (!Array.isArray(body.data) && !Array.isArray(body.models))) {
+    throw new Error('Invalid endpoint model list')
+  }
+  return parseModelList(body)
 }

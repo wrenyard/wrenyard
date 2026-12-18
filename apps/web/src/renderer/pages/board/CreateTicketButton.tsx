@@ -1,26 +1,28 @@
 import { createContext, useContext, useEffect, useId, useRef, useState, type FormEvent, type ReactNode, type RefObject } from 'react';
 import { Dialog as DialogPrimitive } from '@base-ui/react/dialog';
-import { Plus, X } from 'lucide-react';
+import { Plus } from 'lucide-react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { canPlanTicket, defaultTicketStatus, deliveryTargetLabel, TICKET_TYPES, type TicketE2EInput, type TicketType } from '@wrenyard/protocol/common';
+import { TICKET_TYPES, type TicketType } from '@wrenyard/protocol/common';
 import type { WorkspaceBridge } from '../../../workspace-bridge';
 import { Button } from '../../components/ui/button';
 import { Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle, DialogTrigger } from '../../components/ui/dialog';
 import { NativeSelect } from '../../components/ui/native-select';
+import { Textarea } from '../../components/ui/textarea';
 import { CREATE_TICKET } from '../../lib/commands';
 import { requestFailure } from '../../lib/offline-owner';
 import { projectCatalogQuery } from '../../lib/queries';
 import { openSidePanel } from '../../lib/side-panel';
+import { useTicketSummaries } from '../../lib/ticket-queries';
 import { useShellLayout } from '../../lib/layout';
 import { transport } from '../../lib/node-transport';
 import { listen } from '../../lib/window-events';
 import { ticketField } from './TicketFilters';
-import { columnLabels, ticketTypeLabels } from './model';
+import { ticketTypeLabels } from './model';
 import { TicketFilePicker, uploadTicketFiles, useTicketFiles } from '../tickets/TicketFilePicker';
 
-type CreateDefaults = { defaultType: TicketType; project?: string | null; projects: readonly string[] };
+type CreateDefaults = { defaultType: TicketType; projects: readonly string[]; parent?: string; defaultProject?: string };
 type Scope = { api: WorkspaceBridge; generation: number };
-type Props = Scope & CreateDefaults & { labeled?: boolean };
+type Props = Scope & CreateDefaults & { label?: string };
 const taskDefaults: CreateDefaults = { defaultType: 'task', projects: [] };
 const CreateTicketHandle = createContext<DialogPrimitive.Handle<CreateDefaults> | null>(null);
 
@@ -35,16 +37,19 @@ export function CreateTicketHost({ api, generation, children }: Scope & { childr
   </CreateTicketHandle.Provider>;
 }
 
-export function CreateTicketButton({ api, generation, defaultType, project, projects, labeled }: Props) {
+export function CreateTicketButton({ api, generation, defaultType, projects, parent, defaultProject, label }: Props) {
   const compact = useShellLayout() === 'compact';
   const handle = useContext(CreateTicketHandle);
-  const defaults = { defaultType, project, projects };
-  const trigger = compact
+  const defaults = { defaultType, projects, parent, defaultProject };
+  const trigger = compact && !label
     ? <DialogTrigger handle={handle ?? undefined} payload={defaults}
-      render={<Button variant="ghost" size="sm" className="min-h-11 shrink-0 border-0" />}><Plus aria-hidden="true" />新建单据</DialogTrigger>
-    : labeled
+      render={<Button size="icon" aria-label="新建单据"
+        className="fixed right-[calc(1rem+var(--safe-right))] bottom-[calc(var(--mobile-tabbar-height)+var(--safe-bottom)+1rem)] z-30 size-13 rounded-full shadow-lg transition-transform hover:bg-primary/90 active:scale-95" />}>
+      <Plus className="size-6" aria-hidden="true" />
+    </DialogTrigger>
+    : label
       ? <DialogTrigger handle={handle ?? undefined} payload={defaults}
-        render={<Button variant="outline" size="sm" className="shrink-0" />}>新建单据</DialogTrigger>
+        render={<Button variant="outline" size="sm" className="shrink-0" />}>{label}</DialogTrigger>
       : <DialogTrigger handle={handle ?? undefined} payload={defaults}
         render={<Button variant="ghost" size="icon-sm" className="border-0 text-muted-foreground" aria-label="新建单据" title="新建单据" />}><Plus /></DialogTrigger>;
   return handle ? trigger : <CreateTicketDialog api={api} generation={generation} trigger={trigger} />;
@@ -59,7 +64,7 @@ function CreateTicketDialog({ api, generation, handle, trigger }: Scope & { hand
   }}>
     {({ payload }) => <>
       {trigger}
-      <DialogContent showCloseButton={false} className="max-h-[calc(100dvh-2rem)] overflow-y-auto">
+      <DialogContent showCloseButton={false} className="max-h-[calc(100dvh-2rem)] gap-4 overflow-y-auto p-4">
         <DialogHeader><DialogTitle>新建单据</DialogTitle></DialogHeader>
         {open && <CreateTicketForm api={api} generation={generation} {...payload ?? taskDefaults}
           submitting={submitting} onClose={() => setOpen(false)} />}
@@ -68,23 +73,19 @@ function CreateTicketDialog({ api, generation, handle, trigger }: Scope & { hand
   </Dialog>;
 }
 
-function CreateTicketForm({ api, generation, defaultType, project, projects, submitting, onClose }: Scope & CreateDefaults & {
+function CreateTicketForm({ api, generation, defaultType, projects, parent, defaultProject, submitting, onClose }: Scope & CreateDefaults & {
   submitting: RefObject<boolean>; onClose: () => void;
 }) {
   const cache = useQueryClient();
   const projectList = useId();
+  const parentList = useId();
   const [type, setType] = useState(defaultType);
-  const status = defaultTicketStatus(type);
-  const [projectInput, setProjectInput] = useState(project ?? '');
-  const [e2e, setE2e] = useState<TicketE2EInput[]>([]);
-  const projectId = projectInput.trim();
-  const executionTicket = !canPlanTicket(type);
-  const projectQuery = useQuery({ queryKey: ['workspace', generation, 'delivery-projects'], queryFn: () => api.project.deliverySettings() });
-  const branch = projectQuery.data?.find(entry => entry.name === projectId)?.defaultBranch;
-  const loadingTarget = executionTicket && Boolean(projectId) && projectQuery.isPending;
+  const [words, setWords] = useState('');
+  const [parentInput, setParentInput] = useState('');
+  const parentKey = type === 'epic' ? undefined : parent ?? (type === 'subtask' ? parentInput.trim() : undefined);
+  const parents = useTicketSummaries(api.ticket, generation, {}, type === 'subtask' && !parent);
   const catalog = useQuery(projectCatalogQuery(api.project, generation));
   const projectOptions = new Set([...projects, ...catalog.data?.map(entry => entry.name) ?? []]);
-  const descriptionRef = useRef<HTMLTextAreaElement>(null);
   const create = useMutation({
     mutationFn: async ({ input, files }: { input: Parameters<typeof api.ticket.create>[0]; files: File[] }) => {
       transport.checkWorkspace(generation);
@@ -98,74 +99,50 @@ function CreateTicketForm({ api, generation, defaultType, project, projects, sub
       const current = transport.workspaceGeneration();
       if (current && current !== generation) return;
       openSidePanel({ view: 'ticket', ticketKey: ticket.key, generation });
-      void cache.invalidateQueries({ queryKey: ['workspace', generation, 'tickets'] });
+      void cache.invalidateQueries({ queryKey: ['workspace', generation, 'ticket-summaries'] });
       void cache.invalidateQueries({ queryKey: ['workspace', generation, 'intent-tree'] });
     },
     onSettled: () => { submitting.current = false; },
   });
   const selection = useTicketFiles(create.isPending);
+  const ready = !!words.trim() && (type !== 'subtask' || !!parentKey);
   function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    const fields = new FormData(event.currentTarget);
-    const value = (name: string) => String(fields.get(name) ?? '').trim();
-    const title = value('title');
-    if (!title || submitting.current || loadingTarget) return;
+    if (!ready || submitting.current) return;
+    const projectId = String(new FormData(event.currentTarget).get('project') ?? '').trim();
     submitting.current = true;
     create.mutate({ files: selection.files, input: {
-      type, status, title, description: value('description'), project: projectId || null, parent: value('parent') || undefined,
-      ...(executionTicket && branch && { deliver_to: branch }), e2e: executionTicket ? e2e.filter(item => item.title.trim()) : undefined,
+      type, human_input: words, project: projectId || null, ...(parentKey && { parent: parentKey }),
     } });
   }
-  return <form className="space-y-3" onSubmit={submit} {...selection.inputEvents}>
-    <fieldset disabled={create.isPending} className="space-y-3 [&_label]:grid [&_label]:gap-1">
-      <label>标题<input name="title" required className={ticketField} /></label>
-      <div className="grid grid-cols-2 gap-3">
-        <label>类型<NativeSelect value={type} className={ticketField} onChange={event => {
-          const next = event.target.value as TicketType;
-          if (canPlanTicket(next)) setE2e([]);
-          setType(next);
-        }}>
+  return <form className="min-w-0 space-y-3" onSubmit={submit} {...selection.inputEvents}>
+    <fieldset disabled={create.isPending} className="min-w-0 space-y-3">
+      <Textarea autoFocus required name="human_input" aria-label="原话" rows={2} placeholder="说一句你想做的事或发现的问题…"
+        className={`min-h-[calc(2lh+1rem+2px)] max-h-[calc(4lh+1rem+2px)] leading-6${selection.over ? ' ring-2 ring-primary' : ''}`}
+        value={words} onChange={event => setWords(event.target.value)} onKeyDown={event => {
+          if (event.key !== 'Enter' || !(event.metaKey || event.ctrlKey) || event.nativeEvent.isComposing || event.keyCode === 229) return;
+          event.preventDefault();
+          event.currentTarget.form?.requestSubmit();
+        }} />
+      <div className="flex flex-wrap items-center gap-2">
+        <input name="project" aria-label="项目" defaultValue={defaultProject} className={`${ticketField} flex-1 basis-28`} list={projectList} placeholder="项目（选填）" />
+        <datalist id={projectList}>{Array.from(projectOptions, id => <option key={id} value={id} />)}</datalist>
+        <NativeSelect aria-label="类型" value={type} className={ticketField} onChange={event => setType(event.target.value as TicketType)}>
           {TICKET_TYPES.map(value => <option key={value} value={value}>{ticketTypeLabels[value]}</option>)}
-        </NativeSelect></label>
-        <label>初始状态<NativeSelect value={status} className={ticketField} disabled>
-          <option value={status}>{columnLabels[status]}</option>
-        </NativeSelect></label>
+        </NativeSelect>
+        {type === 'subtask' && !parent ? <>
+          <input required name="parent" aria-label="父单" placeholder="父单号" className={`${ticketField} w-28 rounded-full`} list={parentList}
+            value={parentInput} onChange={event => setParentInput(event.target.value)} />
+          <datalist id={parentList}>{parents.data?.map(row => row.type !== 'subtask' && <option key={row.key} value={row.key}>{row.title}</option>)}</datalist>
+        </> : parentKey && <span className="rounded-full bg-surface-container px-2 py-1 text-xs">父单 {parentKey}</span>}
+        <TicketFilePicker selection={selection} disabled={create.isPending} />
       </div>
-      <label>项目<input name="project" className={ticketField} value={projectInput} list={projectList} placeholder="填写项目 ID（选填）"
-        onChange={event => setProjectInput(event.target.value)} /></label>
-      <datalist id={projectList}>{Array.from(projectOptions, id => <option key={id} value={id} />)}</datalist>
-      {executionTicket && <div className="text-muted-foreground">交付到 · {branch
-        ? <span className="font-mono" aria-label="交付到">{branch}</span>
-        : loadingTarget ? '正在读取…' : projectId ? '项目默认分支' : deliveryTargetLabel(null)}</div>}
-      {type !== 'epic' && <label>上级单据<input name="parent" required={type === 'subtask'} className={ticketField} /></label>}
-      {executionTicket && <fieldset className="space-y-2">
-        <legend className="mb-2 text-sm font-medium">E2E 验收</legend>
-        {e2e.map((item, index) => <div key={index} className="space-y-2 rounded-lg border border-border/60 p-3">
-          <div className="flex items-start gap-2">
-            <label className="min-w-0 flex-1 grid gap-1">验收标题<input name="e2e-title" required maxLength={40} value={item.title} className={ticketField}
-              onChange={event => setE2e(current => current.map((entry, i) => i === index ? { ...entry, title: event.target.value } : entry))} /></label>
-            <button type="button" aria-label={`移除验收 ${index + 1}`} className="mt-6 text-muted-foreground hover:text-destructive" disabled={create.isPending}
-              onClick={() => setE2e(current => current.filter((_, i) => i !== index))}><X size={16} /></button>
-          </div>
-          <label className="grid gap-1">画面描述（选填）<textarea name="e2e-description" maxLength={200} rows={2} value={item.description ?? ''} className={`${ticketField} h-auto py-1.5`}
-            onChange={event => setE2e(current => current.map((entry, i) => i === index ? { ...entry, description: event.target.value } : entry))} /></label>
-        </div>)}
-        <Button type="button" variant="outline" size="sm" disabled={create.isPending} onClick={() => setE2e(current => [...current, { title: '' }])}>
-          <Plus /> 添加 E2E 条目
-        </Button>
-      </fieldset>}
-      <label>描述<textarea ref={descriptionRef} name="description" rows={3} className={`${ticketField} h-auto py-1.5${selection.over ? ' ring-2 ring-primary' : ''}`} /></label>
-      <TicketFilePicker selection={selection} disabled={create.isPending} insert={markdown => {
-        const field = descriptionRef.current;
-        if (!field || create.isPending) return;
-        field.setRangeText(markdown, field.selectionStart, field.selectionEnd, 'end');
-        field.focus();
-      }} />
     </fieldset>
     {create.error && <p role="alert" className="text-destructive">{requestFailure(create.error, '创建失败：')}</p>}
-    <DialogFooter>
-      <Button type="button" variant="outline" disabled={create.isPending} onClick={onClose}>取消</Button>
-      <Button type="submit" disabled={create.isPending || loadingTarget}>{create.isPending ? '创建中…' : '创建'}</Button>
+    <DialogFooter className="flex-row items-center">
+      <p className="mr-auto text-xs text-muted-foreground">{type === 'story' ? '频道 Bot 将提交补全提案，待你确认' : type === 'epic' ? '提交后可手动编辑标题与细节' : '提交后由频道 Bot 自动补全标题与细节'}</p>
+      <Button type="button" size="sm" variant="ghost" disabled={create.isPending} onClick={onClose}>取消</Button>
+      <Button type="submit" size="sm" disabled={create.isPending || !ready}>{create.isPending ? '创建中…' : '提交'}</Button>
     </DialogFooter>
   </form>;
 }

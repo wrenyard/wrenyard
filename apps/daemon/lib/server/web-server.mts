@@ -16,6 +16,7 @@ import type { DaemonStatusResult } from '../protocol/methods/daemon.mts'
 import type { TicketResults } from '../protocol/methods/ticket.mts'
 import { getWrenyardEventBus } from '../events/event-bus.mts'
 import type { NodeRegistryConfig, WebConfig } from '../config/types.mts'
+import { assertRealInside } from '../daemon/services/bot-agents/config.mts'
 import { parseChannelAttachmentUrl } from '../daemon/services/channel-attachments.mts'
 import type { ChannelStore } from '../daemon/services/channel-store.mts'
 import { MESH_CALL_MAX_BYTES, MESH_CALL_VERSION, MESH_CALL_VERSION_HEADER, type MeshCalls } from '../mesh/call.mts'
@@ -92,6 +93,7 @@ async function serveStatic(dir: string, pathname: string, req: IncomingMessage, 
     try {
       const info = await handle.stat()
       if (!info.isFile()) { res.writeHead(404).end(); return }
+      if (pathname === '/prototype.html') res.setHeader('Content-Security-Policy', "frame-ancestors 'self'; base-uri 'none'; object-src 'none'")
       res.writeHead(200, { 'Content-Type': mime[extname(file)] ?? 'application/octet-stream', 'Content-Length': info.size })
       if (req.method === 'HEAD') res.end()
       else await pipeline(handle.createReadStream(), res)
@@ -123,13 +125,20 @@ async function jsonBody(req: IncomingMessage, res: ServerResponse, limit: number
 }
 
 export async function resolveWebEvidence(url: string, currentWorkspace: () => string, request: <T>(method: string, params: unknown) => Promise<T>) {
-  const match = /^\/api\/evidence\/([A-Z][A-Z0-9]+-\d+)\/([a-f0-9]{64})$/.exec(new URL(url, 'http://localhost').pathname)
+  const match = /^\/api\/evidence\/([A-Z][A-Z0-9]+-\d+)\/([a-f0-9]{64}|spec:[a-f0-9]{8})$/.exec(new URL(url, 'http://localhost').pathname)
   if (!match) return null
   const [, key, digest] = match
   const workspace = currentWorkspace()
   if (!workspace) return null
   const isCurrent = () => currentWorkspace() === workspace
   const ticket = await request<TicketResults['ticket.get']>('ticket.get', { key, workspace })
+  if (digest.startsWith('spec:')) {
+    const spec = ticket.files.find(file => file.id === digest && file.kind === 'spec' && file.mime === 'text/html')
+    if (spec?.bytes === undefined) return null
+    const path = await realpath(resolve(workspace, spec.uri.slice('workspace://'.length)))
+    await assertRealInside(workspace, path)
+    return { path, mime: 'text/html' as const, digest: null, bytes: spec.bytes, downloadName: spec.name, isCurrent }
+  }
   const attachment = ticket.attachments?.find(entry => entry.sha256 === digest)
   if (attachment) {
     const path = ticketAttachmentPath(workspace, key, attachment.path)
@@ -332,6 +341,10 @@ export async function startWebServer(options: { web?: WebConfig; nodes?: NodeReg
       const body = await jsonBody(req, res, 16 * 1024 * 1024, true)
       if (res.writableEnded) return
       if (typeof body?.method !== 'string') { json(res, 400, { error: INVALID_REQUEST }); return }
+      // These legacy IPC replies include the runtime credential. Web settings only use the endpoint summary.
+      if (body.method === 'gateway.connection' || body.method === 'gateway.settings') {
+        json(res, 403, { error: 'ipc_only' }); return
+      }
       try { json(res, 200, { result: await request(res, body.method, body.params ?? {}) }) }
       catch (error) { json(res, 200, { error: error instanceof WrenyardRpcError ? { code: error.code, message: error.message, data: error.data } : INTERNAL_ERROR }) }
       return

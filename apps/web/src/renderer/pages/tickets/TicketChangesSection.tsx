@@ -72,14 +72,15 @@ export function ReadError({ error, fallback, onRetry }: { error: unknown; fallba
 }
 
 /** Each group opens its own diff. File links keep the full path even when two names look alike. */
-export function TicketChangesSection({ ticket, api, generation, offline }: {
-  ticket: Ticket; api: WorkspaceBridge; generation: number; offline?: OfflineOwner;
+export function TicketChangesSection({ tabbed, ticket, api, generation, offline }: {
+  tabbed: boolean; ticket: Ticket; api: WorkspaceBridge; generation: number; offline?: OfflineOwner;
 }) {
+  const section = { name: '变更', collapsible: !tabbed };
   const parent = ticket.story_key;
   const changes = useTicketChanges(api, generation, ticket, !offline && !parent);
   const data = changes.data;
   // A subtask that runs with its parent has no changes of its own.
-  if (parent) return <InspectorSection name="变更" count="">
+  if (parent) return <InspectorSection {...section} count="">
     <p className="text-xs text-muted-foreground">随父单执行</p>
     <button type="button" className="min-h-11 text-primary hover:underline" onClick={() => pushSidePanel({ view: 'ticket', ticketKey: parent, generation })}>
       打开执行父单 {parent}
@@ -90,7 +91,7 @@ export function TicketChangesSection({ ticket, api, generation, offline }: {
   if (offline || changes.isError || !data) {
     // The ticket record still names the branch and the final commit it was left with.
     const recorded = [ticket.meta?.branch, ticket.meta?.commit?.slice(0, 7)].filter(Boolean).join(' · ');
-    return <InspectorSection name="变更" count="">
+    return <InspectorSection {...section} count="">
       {offline && <p className="text-xs text-muted-foreground">{DEVICE_OFFLINE_NOTICE}</p>}
       {changes.isError && <ReadError error={changes.error} fallback="无法读取变更：" onRetry={() => void changes.refetch()} />}
       {recorded && <p className="wrap-anywhere font-mono text-[11px] text-muted-foreground">{recorded}</p>}
@@ -100,7 +101,7 @@ export function TicketChangesSection({ ticket, api, generation, offline }: {
   const notice = changeSourceNotice(data);
   if (data.source === 'none' || empty) return null;
   if (notice || !canShowDiff(data)) {
-    return <InspectorSection name="变更" count={data.commits.length}><p role="status" className="text-xs text-muted-foreground">{notice}</p></InspectorSection>;
+    return <InspectorSection {...section} count={data.commits.length}><p role="status" className="text-xs text-muted-foreground">{notice}</p></InspectorSection>;
   }
   const dirty = data.worktree?.state === 'dirty';
   const fallback = (dirty && !data.uncommittedFiles) || data.commits.some(commit => !commit.changedFiles) || (!dirty && !data.commits.length);
@@ -126,7 +127,7 @@ export function TicketChangesSection({ ticket, api, generation, offline }: {
       </button>}
     </li>;
   }
-  return <InspectorSection name="变更" count={data.commits.length + Number(dirty)}>
+  return <InspectorSection {...section} count={data.commits.length + Number(dirty)}>
     {data.notice === 'legacy_delivery' && <p className="pt-1 text-xs text-muted-foreground">此单据合入时没有记录基准，只显示最后一个提交。</p>}
     {!dirty && !data.commits.length && !data.files.length && <p className="text-xs text-muted-foreground">工作树干净</p>}
     <InspectorRows label="变更分组">

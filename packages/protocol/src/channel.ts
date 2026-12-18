@@ -142,9 +142,9 @@ export interface LiveRunCardPayload {
   readonly elapsedMs?: number
 }
 
-export const PROPOSAL_DECISIONS = ['accept', 'accept_and_lock', 'reject'] as const
+export const PROPOSAL_DECISIONS = ['accept', 'reject'] as const
 export type ProposalDecision = typeof PROPOSAL_DECISIONS[number]
-export const PROPOSAL_LABELS: Record<ProposalDecision, string> = { accept: '同意修改', accept_and_lock: '同意并锁定', reject: '保持原样' }
+export const PROPOSAL_LABELS: Record<ProposalDecision, string> = { accept: '同意修改', reject: '保持原样' }
 
 export function proposalSummary(proposal: { summary?: string; reason: string; original: { title?: string }; base_type: string }, title: string): string {
   if (proposal.summary?.trim()) return proposal.summary.trim()
@@ -212,7 +212,7 @@ export const TICKET_BOT_AUTHOR_PREFIX = 'ticket-bot:'
 export const MAX_CHANNEL_ATTACHMENT_BYTES = 20 * 1024 * 1024
 export const MAX_CHANNEL_VIDEO_BYTES = 50 * 1024 * 1024
 export const CHANNEL_ATTACHMENT_TYPES = [
-  ...TICKET_ATTACHMENT_TYPES, 'application/json', 'text/csv', 'text/html', 'image/svg+xml', 'application/zip',
+  ...TICKET_ATTACHMENT_TYPES, 'application/json', 'text/csv', 'image/svg+xml', 'application/zip',
 ] as const
 
 export interface ChannelAttachment {
