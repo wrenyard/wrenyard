@@ -1,3 +1,4 @@
+export const MIN_ADMISSION_DISK_GB = 20
 export const ADMISSION_ZONES = ['green', 'hold', 'brake'] as const
 export const PRESSURE_REASONS = ['memory', 'cpu', 'swap', 'disk', 'sampler'] as const
 
@@ -24,6 +25,16 @@ export interface MachineResources {
   diskFreeGB: number | null
   stale: boolean
   consecutiveFailures: number
+}
+
+export interface AdmissionStatus extends Pick<MachineResources, 'diskFreeGB' | 'memUsedPct' | 'cpuBusyPct'> {
+  zone: AdmissionView['zone']
+  reason: NonNullable<AdmissionView['reason']> | null
+}
+
+export function admissionStatus({ controller, machine }: Pick<ResourceSnapshot, 'controller' | 'machine'>): AdmissionStatus {
+  const { diskFreeGB, memUsedPct, cpuBusyPct } = machine
+  return { zone: controller.zone, reason: controller.reason ?? null, diskFreeGB, memUsedPct, cpuBusyPct }
 }
 
 export interface Weight { memMB: number; cores: number }

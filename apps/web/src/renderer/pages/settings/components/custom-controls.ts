@@ -3,6 +3,7 @@ import {
   AboutDiagnosticsControl,
   AboutWrenyardVersionControl,
 } from './AboutSettings.js';
+import { BotAlertSettings } from './BotAlertSettings.js';
 import { ConnectionCustomNodesControl, ConnectionNodesControl } from './ConnectionSettings.js';
 import {
   DaemonControl,
@@ -20,6 +21,7 @@ import type { CustomControlKey } from '../model/registry.js';
 export const CUSTOM_CONTROLS: Readonly<Record<CustomControlKey, ComponentType>> = {
   aboutDiagnostics: AboutDiagnosticsControl,
   aboutWrenyardVersion: AboutWrenyardVersionControl,
+  botAlerts: BotAlertSettings,
   connectionNodes: ConnectionNodesControl,
   connectionCustom: ConnectionCustomNodesControl,
   daemon: DaemonControl,

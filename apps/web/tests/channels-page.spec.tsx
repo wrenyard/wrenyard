@@ -216,7 +216,8 @@ describe('Channel timeline and drawer', () => {
     expect(message.text).toBe(text);
     expect(message.attachments?.map(image => image.name)).toEqual(['capture.png']);
     await React.act(() => thumbnail()!.click());
-    expect(lightboxState()?.items).toEqual([{ name: 'capture.png', src: channelAttachmentUrl(channel.id, message.id, message.attachments![0].sha256) }]);
+    const src = channelAttachmentUrl(channel.id, message.id, message.attachments![0].sha256);
+    expect(lightboxState()?.items).toEqual([{ name: 'capture.png', src, localUrl: src }]);
   });
 
   // Source: Channel image uploads, desktop paste and drop acceptance.

@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { sessionTitle } from '../src/renderer/pages/tickets/session-title';
-import { transcriptBlocks, unitTitle, workLabel } from '../src/renderer/pages/tickets/transcript-blocks';
+import { toolTitle, transcriptBlocks, unitTitle, workLabel } from '../src/renderer/pages/tickets/transcript-blocks';
 import { fileDetail } from '../src/renderer/pages/tickets/transcript-diff';
 import { firstUserMessage, normalizeTranscript } from '../src/renderer/pages/tickets/transcript-model';
 
@@ -24,12 +24,23 @@ describe('Transcript summaries', () => {
     expect(workLabel(second, true)).toBe('正在工作…');
     expect(first.units).toHaveLength(1);
     const { steps } = first.units[0];
-    expect(unitTitle(steps)).toBe('查阅 2 个文件、执行 1 条命令、编辑 1 个文件');
-    expect(steps.map(step => [step.summary, fileDetail(step)])).toEqual([
-      ['a.ts', '#L1-120'], ['b.ts', '#L12-15'], ['查看 git 状态', ''], ['a.ts', '+2 -1'],
+    expect(unitTitle(steps)).toBe('查看 2 个文件、运行 1 条命令、编辑 1 个文件');
+    expect(steps.map(step => [toolTitle(step), fileDetail(step)])).toEqual([
+      ['查看 a.ts', '#L1-120'], ['查看 b.ts', '#L12-15'], ['查看 git 状态', ''], ['编辑 a.ts', { added: 2, removed: 1 }],
     ]);
     expect(unitTitle(second.units[0].steps)).toBe('新建 1 个文件');
-    expect(fileDetail(second.units[0].steps[0])).toBe('+2 -0');
+    expect(fileDetail(second.units[0].steps[0])).toEqual({ added: 2, removed: 0 });
+  });
+
+  it('uses search targets and the returned evidence filename for a short id', () => {
+    const uri = 'state://evidence/TKT-1/run/sample.png';
+    const [message] = normalizeTranscript([
+      call('grep', { pattern: 'title', path: 'src' }), call('find', { pattern: '*.ts', path: 'src' }), call('ls', { path: 'src' }),
+      { ...call('evidence_view', { id: 'ev:12345678' }), toolCallId: 'preview' },
+      { type: 'tool_execution_end', toolCallId: 'preview', result: { content: [{ type: 'text', text: JSON.stringify({ id: uri }) }, { type: 'image' }] } },
+    ]);
+    expect(message.steps.map(toolTitle)).toEqual(['搜索 title', '查找 *.ts', '列出 src', '查看证据 sample.png']);
+    expect(message.steps.at(-1)).toMatchObject({ resultOffset: 4, hasImage: true, mediaRefs: [uri] });
   });
 
   it.each([
@@ -38,10 +49,10 @@ describe('Transcript summaries', () => {
     ['cd demo && pnpm --filter web run build', undefined, '运行构建'],
     ['cd demo; npm test', ' ', '运行测试'],
     ['cd demo && git status --short', undefined, '查看 git 状态'],
-    ['cd demo && node inspect.mjs', undefined, 'node inspect.mjs'],
+    ['cd demo && node inspect.mjs', undefined, '运行 node inspect.mjs'],
   ])('summarizes %s without losing the original command', (command, summary, expected) => {
     const [step] = normalizeTranscript([call('bash', { command, summary })])[0].steps;
-    expect(step.summary).toBe(expected);
+    expect(toolTitle(step)).toBe(expected);
     expect(JSON.parse(step.input).command).toBe(command);
   });
 });

@@ -43,10 +43,14 @@ function mergedLegacyBotSlot(previous: Record<string, unknown>): Record<string, 
   return legacy ? replaceSlot(previous[legacy.role], legacy.slot) : undefined
 }
 
+function document(models: Record<string, unknown>, rawEndpoint: unknown): ModelSettingsDocument {
+  const endpoint = normalizeWrenyardEndpointConfig(rawEndpoint)
+  return { snapshot: { ...snapshot(models), endpointConfigured: endpoint !== undefined }, endpoint: effectiveEndpoint({ endpoint }) }
+}
+
 export async function readModelSettings(configPath: string): Promise<ModelSettingsDocument> {
   const { data } = await new WrenyardConfigManager().loadUserDataAsync(configPath)
-  const endpoint = effectiveEndpoint({ endpoint: normalizeWrenyardEndpointConfig(data.endpoint) })
-  return { snapshot: snapshot(object(data.models)), endpoint }
+  return document(object(data.models), data.endpoint)
 }
 
 /**
@@ -56,7 +60,7 @@ export async function readModelSettings(configPath: string): Promise<ModelSettin
  */
 export async function writeModelSettings(configPath: string, { models }: ModelSettingsSetParams): Promise<ModelSettingsDocument> {
   let saved: Record<string, unknown> = {}
-  let endpoint: WrenyardEndpointConfig = effectiveEndpoint({})
+  let endpoint: unknown
   await new WrenyardConfigManager().updateUserDataAsync(configPath, data => {
     const previous = object(data.models)
     saved = { ...previous }
@@ -69,7 +73,7 @@ export async function writeModelSettings(configPath: string, { models }: ModelSe
     if (merged) saved.bots = merged
     for (const slot of LEGACY_BOT_SLOTS) delete saved[slot]
     data.models = saved
-    endpoint = effectiveEndpoint({ endpoint: normalizeWrenyardEndpointConfig(data.endpoint) })
+    endpoint = data.endpoint
   })
-  return { snapshot: snapshot(saved), endpoint }
+  return document(saved, endpoint)
 }

@@ -1,25 +1,32 @@
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { EventEmitter } from 'node:events'
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync, type WatchListener, type WatchOptions } from 'node:fs'
 import { hostname, tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { stringify } from 'yaml'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { discoverProjects, discoverProjectsAsync, invalidateProjectCache, isProjectDefinitionFile } from '../lib/core/project/loader.mts'
+import { runGit } from '../lib/core/vcs/git.mts'
 import { ProjectManager } from '../lib/core/project/manager.mts'
 import { watchProjectDefinitions } from '../lib/daemon/services/watch-project-definitions.mts'
 import type { MethodParams, MethodResult, WrenyardMethod } from '../lib/protocol/registry.mts'
 import { registerProjectHandlers } from '../lib/server/handlers/project.mts'
 import { RpcRouter } from '../lib/server/rpc-router.mts'
 
+vi.mock('../lib/core/vcs/git.mts', () => ({ runGit: vi.fn(), runGitSync: vi.fn() }))
+
+const listeners = new Map<string, WatchListener<string>>()
+vi.mock('node:fs', async importOriginal => ({
+  ...await importOriginal<typeof import('node:fs')>(),
+  watch(path: string, _options: WatchOptions, listener: WatchListener<string>) {
+    listeners.set(path, listener)
+    return Object.assign(new EventEmitter(), { close: () => listeners.delete(path) })
+  },
+}))
+
 let root: string
 let workspace: string
 let rpc: RpcRouter
 const call = <M extends WrenyardMethod>(method: M, params: MethodParams<M>) => rpc.invoke(method, params) as Promise<MethodResult<M>>
-/** Resolves with `promise`, or `false` after `ms`: an upper bound while waiting for a file event, never a fixed wait. */
-function bounded<T>(promise: Promise<T>, ms: number): Promise<T | false> {
-  let timer: ReturnType<typeof setTimeout> | undefined
-  const expired = new Promise<false>(resolve => { timer = setTimeout(() => resolve(false), ms) })
-  return Promise.race([promise, expired]).finally(() => clearTimeout(timer))
-}
 const manager = () => new ProjectManager({ workspaceRoot: workspace, stateRoot: join(root, 'state') })
 
 function write(relativePath: string, content: string): void {
@@ -47,6 +54,70 @@ afterEach(() => {
   vi.unstubAllEnvs()
   invalidateProjectCache()
   rmSync(root, { recursive: true, force: true })
+})
+
+describe('Git project onboarding', () => {
+  const failure = { code: 1, stdout: '', stderr: '' }
+  const output = (value: string) => ({ code: 0, stdout: `${value}\n`, stderr: '' })
+  let checkout: string
+  beforeEach(() => {
+    checkout = join(root, 'example repo')
+    mkdirSync(checkout)
+    vi.mocked(runGit).mockReset().mockImplementation(async (cwd, args) => {
+      switch (args.join(' ')) {
+        case 'rev-parse --show-toplevel': return output(cwd)
+        case 'for-each-ref --format=%(refname:strip=2) refs/heads': return output('trunk')
+        case 'symbolic-ref --short refs/remotes/origin/HEAD': return failure
+        case 'branch --show-current': return output('trunk')
+        default: return failure
+      }
+    })
+  })
+
+  it('previews a local-only checkout without writes and immediately publishes the confirmed settings', async () => {
+    writeFileSync(join(checkout, 'package.json'), JSON.stringify({ packageManager: 'pnpm@10', scripts: { ci: 'test' } }))
+    const draft = await call('project.probe', { checkout_path: checkout })
+    expect(draft).toEqual({ checkout_path: checkout, project: 'example-repo', default_branch: 'trunk', ci: ['pnpm run ci'] })
+    expect(readdirSync(workspace)).toEqual([])
+    expect(await call('project.catalog', {})).toEqual([])
+    const confirmed = { ...draft, project: 'example', ci: ['pnpm test'] }
+    expect(await call('project.add', confirmed)).toMatchObject({ file: 'projects/example/example.wyproj', registered: true })
+    expect(await call('project.catalog', {})).toEqual([{ name: 'example' }])
+    expect(discoverProjects(workspace).get('example')?.config).toMatchObject({
+      hosts: { [hostname()]: checkout }, git: { default_branch: 'trunk' }, automation: { ci: [{ command: 'pnpm test' }] },
+    })
+    await expect(call('project.add', confirmed)).rejects.toMatchObject({ data: { code: 'project_exists' } })
+  })
+
+  it.each([['go.mod', 'go test ./...'], ['Cargo.toml', 'cargo test'], ['pyproject.toml', 'python -m pytest']])(
+    'suggests CI from %s and prefers the remote default', async (file, ci) => {
+      writeFileSync(join(checkout, file), '')
+      vi.mocked(runGit).mockResolvedValueOnce(output(checkout)).mockResolvedValueOnce(output('main\nrelease')).mockResolvedValueOnce(output('origin/release'))
+      expect(await call('project.probe', { checkout_path: checkout })).toMatchObject({ default_branch: 'release', ci: [ci] })
+    })
+
+  it('refuses traversal, non-repositories and nested directories on both calls, including a changed checkout', async () => {
+    const draft = await call('project.probe', { checkout_path: checkout })
+    for (const checkout_path of ['../repo', `${checkout}/../repo`, `${checkout}\\..\\repo`]) {
+      await expect(call('project.probe', { checkout_path })).rejects.toMatchObject({ data: { code: 'invalid_checkout' } })
+      await expect(call('project.add', { ...draft, checkout_path })).rejects.toMatchObject({ data: { code: 'invalid_checkout' } })
+    }
+    for (const result of [failure, output(root)]) {
+      vi.mocked(runGit).mockResolvedValue(result)
+      await expect(call('project.probe', { checkout_path: checkout })).rejects.toMatchObject({ data: { code: 'not_git_root' } })
+      await expect(call('project.add', draft)).rejects.toMatchObject({ data: { code: 'not_git_root' } })
+    }
+    expect(readdirSync(workspace)).toEqual([])
+  })
+
+  it('refuses unsafe names, branch overrides and redirected registration paths', async () => {
+    const draft = await call('project.probe', { checkout_path: checkout })
+    await expect(call('project.add', { ...draft, project: '../escape' })).rejects.toMatchObject({ data: { code: 'invalid_project_id' } })
+    await expect(call('project.add', { ...draft, default_branch: '-bad' })).rejects.toMatchObject({ data: { code: 'invalid_branch' } })
+    symlinkSync(checkout, join(workspace, 'projects'), 'junction')
+    await expect(call('project.add', draft)).rejects.toMatchObject({ data: { code: 'invalid_project_id' } })
+    expect(readdirSync(checkout)).toEqual([])
+  })
 })
 
 describe('Project registration files', () => {
@@ -143,44 +214,74 @@ describe('Project registration files', () => {
     expect(isProjectDefinitionFile('a.md')).toBe(false)
   })
 
-  // Workspace 2.0 spec, section D (watch): content changes to either extension refresh and invalidate the
-  // cached definitions. Which events count is decided by the pure predicate tested above.
-  it('refreshes the cached definitions when a .wyproj or a legacy .fmproj changes', async () => {
-    let wake: (() => void) | undefined
-    const refresh = vi.fn(async () => { invalidateProjectCache(); wake?.() })
+  describe('project definition watcher', () => {
+    const refresh = vi.fn(async () => invalidateProjectCache())
     const onError = vi.fn()
-    const count = () => refresh.mock.calls.length
-    /** Runs `trigger` and resolves on the refresh it causes. The watcher attaches asynchronously, so a trigger
-     *  it has not reported shortly after its debounce is repeated a bounded number of times instead of
-     *  waiting a fixed delay. */
-    const reported = async (trigger: () => void) => {
-      for (let attempt = 1; ; attempt++) {
-        const before = count()
-        const next = new Promise<true>(resolve => { wake = () => { if (count() > before) resolve(true) } })
-        trigger()
-        const outcome = await bounded(next, 500)
-        wake = undefined
-        if (outcome) return
-        expect(attempt, 'the watcher did not report the change').toBeLessThan(3)
-      }
-    }
-    mkdirSync(join(workspace, 'projects'))
-    const stop = watchProjectDefinitions(workspace, refresh, onError)
-    try {
-      await reported(() => write('projects/a/a.wyproj', definition('a')))
-      await reported(() => write('projects/b/b.fmproj', definition('b')))
-      expect(discoverProjects(workspace).get('a')?.config.description).toBe('a fixture')
-      await reported(() => writeFileSync(join(workspace, 'projects/a/a.wyproj'), definition('a', { description: 'Edited fixture' })))
-      expect(discoverProjects(workspace).get('a')?.config.description).toBe('Edited fixture')
-      await reported(() => writeFileSync(join(workspace, 'projects/b/b.fmproj'), definition('b', { description: 'Edited legacy' })))
-      expect(discoverProjects(workspace).get('b')?.config.description).toBe('Edited legacy')
-      expect(discoverProjects(workspace).has('c')).toBe(false)
-      await reported(() => write('projects/c/c.wyproj', definition('c')))
-      expect(discoverProjects(workspace).has('c')).toBe(true)
-      expect(onError).not.toHaveBeenCalled()
-    } finally {
+    let projects: string
+    let stop: () => Promise<void>
+
+    beforeEach(() => {
+      vi.useFakeTimers()
+      refresh.mockClear()
+      onError.mockClear()
+      projects = join(workspace, 'projects')
+      mkdirSync(projects)
+      stop = watchProjectDefinitions(workspace, refresh, onError)
+    })
+
+    afterEach(async () => {
       await stop()
-    }
+      vi.useRealTimers()
+      expect(onError).not.toHaveBeenCalled()
+    })
+
+    it.each(['wyproj', 'fmproj'])('refreshes the cache on .%s creation and debounces edits', async extension => {
+      const notify = listeners.get(projects)!
+      const file = join('app', `app.${extension}`)
+      const initial = discoverProjects(workspace)
+      write(join('projects', file), definition('app'))
+      notify('rename', file)
+      expect(discoverProjects(workspace)).toBe(initial)
+      await vi.advanceTimersByTimeAsync(100)
+      expect(discoverProjects(workspace).get('app')?.config.description).toBe('app fixture')
+
+      write(join('projects', file), definition('app', { description: 'Edited fixture' }))
+      notify('change', file)
+      await vi.advanceTimersByTimeAsync(99)
+      notify('change', file)
+      await vi.advanceTimersByTimeAsync(99)
+      expect(refresh).toHaveBeenCalledTimes(1)
+      expect(discoverProjects(workspace).get('app')?.config.description).toBe('app fixture')
+      await vi.advanceTimersByTimeAsync(1)
+      expect(refresh).toHaveBeenCalledTimes(2)
+      expect(discoverProjects(workspace).get('app')?.config.description).toBe('Edited fixture')
+    })
+
+    it('reattaches after projects is replaced and refreshes on a directory rename', async () => {
+      const original = listeners.get(projects)
+      expect(discoverProjects(workspace).size).toBe(0)
+      renameSync(projects, join(workspace, 'old'))
+      write('projects/a/a.wyproj', definition('a'))
+      listeners.get(workspace)!('rename', 'projects')
+      await vi.advanceTimersByTimeAsync(100)
+      expect(discoverProjects(workspace).has('a')).toBe(true)
+      expect(listeners.get(projects)).not.toBe(original)
+
+      write('incoming/b.fmproj', definition('b'))
+      renameSync(join(workspace, 'incoming'), join(projects, 'b'))
+      listeners.get(projects)!('rename', 'b')
+      await vi.advanceTimersByTimeAsync(100)
+      expect(discoverProjects(workspace).has('b')).toBe(true)
+    })
+
+    it('ignores unrelated workspace entries and non-definition edits', async () => {
+      const initial = discoverProjects(workspace)
+      listeners.get(workspace)!('rename', 'docs')
+      listeners.get(projects)!('change', 'README.md')
+      await vi.advanceTimersByTimeAsync(100)
+      expect(refresh).not.toHaveBeenCalled()
+      expect(discoverProjects(workspace)).toBe(initial)
+    })
   })
 
   // Workspace 2.0 spec, section D (CI): automation.ci in a .wyproj parses as it does in a legacy .fmproj.

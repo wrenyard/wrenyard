@@ -25,6 +25,10 @@ const RETENTION_MS = 7 * 86_400_000
 export type { CiLogPage } from '@wrenyard/protocol/workspace'
 type CiChunk = CiLogPage['chunks'][number]
 
+// Only the owning workspace and ticket may read output before the run is recorded.
+const activeCommands = new Map<string, { progress: Omit<CiProgress, 'owner'>; log: CiLog }>()
+const commandKey = (workspace: string, key: string) => `${workspace}\0${key}`
+
 class CiLog {
   private head: Buffer[] = []
   private tail: Buffer[] = []
@@ -59,9 +63,43 @@ class CiLog {
     }
   }
 
+  /** A rolling snapshot fits one RPC page even after the retained log starts truncating. */
+  livePage(): CiLogPage {
+    const chunks: CiChunk[] = []
+    let remaining = PAGE_LIMIT - 128
+    for (const [lines, start] of [[this.tail, this.tailStart], [this.head, 0]] as const) {
+      for (let i = lines.length - 1; i >= start; i--) {
+        remaining -= lines[i].length
+        if (remaining < 0) {
+          chunks.push({ t: chunks.at(-1)!.t, s: 'err', d: '[CI log: latest output only]\n' })
+          return { chunks: chunks.reverse(), nextCursor: null, expired: false }
+        }
+        chunks.push(JSON.parse(lines[i].toString()))
+      }
+    }
+    return { chunks: chunks.reverse(), nextCursor: null, expired: false }
+  }
+
   save(directory: string, file: string) {
     const marker = this.truncated ? [Buffer.from(`${JSON.stringify({ t: Date.now(), s: 'err', d: '[CI log truncated]' })}\n`)] : []
     return atomicWriteAsync(join(directory, file), Buffer.concat([...this.head, ...marker, ...this.tail.slice(this.tailStart)]), 0o600)
+  }
+}
+
+/** A control run has no receipt of its own. Keep the candidate's failed log intact. */
+export function observeBaselineCi(workspace: string, key: string, item: CiItem, index: number, target: string) {
+  const activeKey = commandKey(workspace, key)
+  const log = new CiLog()
+  const started_at = new Date().toISOString()
+  activeCommands.set(activeKey, { log, progress: { item, index, phase: 'integration', started_at, target,
+    log_uri: `live://ci/${key}/baseline/${started_at}` } })
+  void publishTicketBoardChanged(workspace, key)
+  return {
+    output: log.append.bind(log),
+    [Symbol.dispose]() {
+      activeCommands.delete(activeKey)
+      void publishTicketBoardChanged(workspace, key)
+    },
   }
 }
 
@@ -72,8 +110,15 @@ export function projectCi(workspace: string, project: string | null) {
 const summarize = (item: CiItem): CiItem => ({ source: item.source, command: portableTicketText(item.command),
   ...(item.name !== undefined && { name: portableTicketText(item.name) }) })
 
+// Only fold argument separators in simple commands. Spaces in shell syntax can be significant.
+export function ciCommandKey(command: string) {
+  return /^[\w./:@=+, \t-]+$/.test(command) ? command.trim().replace(/[ \t]+/g, ' ') : command
+}
+
 export class CiExecution {
   readonly run: TicketCiRun
+  // Each execution belongs to one post-rebase commit. Never match on redacted display text or earlier runs.
+  private readonly passedSpecs = new Map<string, { result: TicketCiRun['items'][number]; outcome: Awaited<ReturnType<typeof runCommand>> }>()
   /** Bounded output tail captured for each executed item, keyed by its `log_uri`. */
   readonly outputs = new Map<string, string>()
   private readonly directory: string
@@ -90,15 +135,44 @@ export class CiExecution {
       started_at: new Date().toISOString(), items: [] }
   }
 
-  async execute(input: CiItem, timeout: number, lease?: Lease) {
+  /** Carry the original receipt forward in spec order, including repeated commands. */
+  reuseSpec(command: string) {
+    const previous = this.ticket.meta?.ci_runs?.at(-1)
+    if (previous?.commit !== this.run.commit || command !== portableTicketText(command)) return
+    const matches = (item: CiItem) => item.source === 'ticket' && item.command === command
+    const receipt = previous.items.filter(matches)[this.run.items.filter(matches).length]
+    if (receipt?.status !== 'passed') return
+    this.run.items.push(receipt)
+    return receipt.log_uri
+  }
+
+  async execute(input: CiItem, timeout: number, lease?: Lease, matchesCandidate?: (commit: string) => Promise<boolean>) {
     const item = summarize(input)
+    const log = new CiLog()
+    const key = ciCommandKey(input.command)
+    const spec = input.source === 'project' ? this.passedSpecs.get(key) : undefined
+    let cacheable = false
+    if (matchesCandidate && (input.source === 'ticket' || spec)) {
+      this.context.signal?.throwIfAborted()
+      // Earlier commands can modify the checkout. Verify it both before the spec and at reuse.
+      cacheable = await matchesCandidate(this.run.commit)
+      if (!cacheable) this.passedSpecs.clear()
+      else if (spec) {
+        log.append('out', `[CI] Reused passing spec test from this run on commit ${this.run.commit} (${spec.result.log_uri}).\n`)
+        await this.record(item, log, spec.result.status, 0, spec.result.exit)
+        return spec.outcome
+      }
+    }
     const index = this.run.items.filter(entry => entry.source === item.source).length
     const { phase, started_at, target } = this.run
-    const log = new CiLog()
     const started = Date.now()
     this.owner ??= processIdentity(process.pid)
-    await this.report({ owner: await this.owner, phase, item, index, started_at, target, completed: this.run.items })
+    const progress = { owner: await this.owner, phase, item, index, started_at, target, completed: this.run.items,
+      command_started_at: new Date(started).toISOString(), log_uri: this.logFile().uri }
+    const activeKey = commandKey(this.context.workspace, this.ticket.key)
+    activeCommands.set(activeKey, { progress, log })
     try {
+      await this.report(progress)
       let outcome: Awaited<ReturnType<typeof runCommand>>
       try {
         outcome = await runCommand(this.worktree, input.command, [], process.env, timeout, lease, this.context,
@@ -113,9 +187,20 @@ export class CiExecution {
       await this.record(item, log, outcome.passed ? 'passed' : outcome.exit === 'timeout' ? 'timeout' : 'failed',
         Date.now() - started, /^\d+$/.test(outcome.exit) ? Number(outcome.exit) : undefined)
       const recorded = this.run.items.at(-1)
-      if (recorded) this.outputs.set(recorded.log_uri, outcome.output)
+      if (recorded) {
+        this.outputs.set(recorded.log_uri, outcome.output)
+        if (input.source === 'ticket' && cacheable && outcome.passed) this.passedSpecs.set(key, { result: recorded, outcome })
+      }
       return outcome
-    } finally { await this.report() }
+    } finally {
+      activeCommands.delete(activeKey)
+      await this.report()
+    }
+  }
+
+  private logFile() {
+    const file = `${this.run.seq}-${this.run.items.length}.jsonl`
+    return { file, uri: `state://evidence/${this.ticket.key}/${this.id}/ci/${file}` }
   }
 
   /** Progress writes are serialized so a later clear never lands before the update it follows. */
@@ -138,16 +223,21 @@ export class CiExecution {
     if (directory !== join(await realpath(root), this.ticket.key, this.id, 'ci')) {
       throw new TicketError('invalid_ci_log', 'CI evidence directory must not be a symbolic link.')
     }
-    const file = `${this.run.seq}-${this.run.items.length}.jsonl`
+    const { file, uri } = this.logFile()
     await log.save(directory, file)
-    this.run.items.push({ ...item, status, exit, duration_ms, log_uri: `state://evidence/${this.ticket.key}/${this.id}/ci/${file}` })
+    this.run.items.push({ ...item, status, exit, duration_ms, log_uri: uri })
   }
+}
+
+export function hasActiveCi(workspace: string, key: string) {
+  return activeCommands.has(commandKey(workspace, key))
 }
 
 export async function ticketCiView(workspace: string, ticket: TicketView, current?: CiProgress): Promise<TicketCiView> {
   if (!ticket.project || canPlanTicket(ticket.type)) return { items: [], passed: 0, total: 0 }
   const runs = ticket.meta?.ci_runs ?? []
-  const running = current && await ownerAlive({ daemon: current.owner }) ? current : undefined
+  const running = activeCommands.get(commandKey(workspace, ticket.key))?.progress ??
+    (current && await ownerAlive({ daemon: current.owner }) ? current : undefined)
   const definitions: CiItem[] = [
     ...ticket.spec_tests.filter(test => test.command?.trim()).map(test => ({ source: 'ticket' as const, command: test.command! })),
     ...projectCi(workspace, ticket.project).map(({ command, name }) => ({ source: 'project' as const, command, name })),
@@ -161,7 +251,8 @@ export async function ticketCiView(workspace: string, ticket: TicketView, curren
     const occurrence = seen.get(key) ?? 0
     seen.set(key, occurrence + 1)
     const indexInSource = sourceIndex[item.source]++
-    if (running && running.index === indexInSource && matches(running.item)) return { ...definition, state: 'running' as const, phase: running.phase }
+    if (running && running.index === indexInSource && matches(running.item)) return { ...definition, state: 'running' as const,
+      phase: running.phase, started_at: running.command_started_at ?? running.started_at, log_uri: running.log_uri }
     const completed = running?.completed?.filter(matches)[occurrence]
     if (completed) return { ...definition, state: completed.status, phase: running.phase, exit: completed.exit,
       duration_ms: completed.duration_ms, log_uri: completed.log_uri }
@@ -229,10 +320,16 @@ export async function readCiLogTail(key: string, uri: string): Promise<string | 
   } catch { return undefined }
 }
 
-export async function readCiLog(ticket: TicketView, uri: string, cursor = 0): Promise<CiLogPage> {
+export async function readCiLog(ticket: TicketView, uri: string, cursor = 0, workspace?: string): Promise<CiLogPage> {
+  const active = workspace ? activeCommands.get(commandKey(workspace, ticket.key)) : undefined
+  if (active && active.progress.log_uri === uri) {
+    if (cursor !== 0) throw new TicketError('invalid_argument', 'Live CI output is a single page.')
+    return active.log.livePage()
+  }
   const prefix = `state://evidence/${ticket.key}/`
   const relative = uri.startsWith(prefix) ? uri.slice(prefix.length) : ''
   if (!/^[0-9a-f]{8}\/ci\/\d+-\d+\.jsonl$/.test(relative) ||
+      !active?.progress.completed?.some(item => item.log_uri === uri) &&
       !ticket.meta?.ci_runs?.some(run => run.items.some(item => item.log_uri === uri))) {
     throw new TicketError('invalid_ci_log', 'This CI log is not referenced by the ticket.')
   }

@@ -31,6 +31,7 @@ it('SOB_1j redirects subtask session commands to their task and lists planned ta
   vi.stubGlobal('window', browser);
   vi.stubGlobal('document', browser.document);
   vi.stubGlobal('HTMLElement', browser.HTMLElement);
+  vi.stubGlobal('Element', browser.Element);
   const client = new WrenyardIpcClient({ path: socket });
   const methods: string[] = [];
   const api = createWorkspaceBridge((method, params) => {

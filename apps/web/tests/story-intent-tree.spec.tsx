@@ -84,7 +84,7 @@ async function wait(check: () => void) {
 
 async function mount(layout: ShellLayout = 'regular') {
   await React.act(() => root.render(<QueryClientProvider client={cache}><Views layout={layout} /></QueryClientProvider>));
-  await wait(() => expect(main().querySelector('[aria-label="意图树"]')).toBeTruthy());
+  await wait(() => expect(main().querySelector('[aria-label="项目页面"]')).toBeTruthy());
 }
 
 async function openDetail(ticket: Ticket) {
@@ -104,11 +104,11 @@ function expectProgress(scope: ParentNode, completed: number, total: number, awa
   expect(bar.getAttribute('aria-valuetext')).toBe(text);
   expect(bar.parentElement?.title).toBe(text);
   expect([...bar.firstElementChild!.classList]).toContain(total > 0 && completed === total ? 'bg-success' : 'bg-foreground');
-  if (bar.closest('ul[aria-label="意图树"]')) expect(bar.closest('li')!.textContent).not.toContain('待确认关闭');
+  if (bar.closest('ul[aria-label="项目页面"]')) expect(bar.closest('li')!.textContent).not.toContain('待确认关闭');
   else expect(bar.parentElement?.textContent?.includes('待确认关闭')).toBe(awaitingClose);
 }
 
-/** The fixed progress, Sync and lock columns at the right edge of a row, inside its auxiliary row. */
+/** The fixed progress and Sync columns at the right edge of a row, inside its auxiliary row. */
 const columns = (ticket: Ticket) => row(ticket)!.lastElementChild!.lastElementChild!.lastElementChild!;
 
 async function action(scope: ParentNode, ticket: Ticket, label: string, command: string) {
@@ -195,13 +195,12 @@ describe('Story and Epic planning lifecycle', () => {
     const story = await api.ticket.create({ title: 'Optional export', type: 'story' });
     await mount();
     expect(button(document, '显示已归档')?.getAttribute('aria-pressed')).toBe('false');
-    // A Story without effective children shows no bar or 0/0 and keeps its Sync and lock columns.
+    // A Story without effective children shows no bar or 0/0 and keeps its Sync button.
     expect(row(story)!.querySelector('[role="progressbar"]')).toBeNull();
     expect(row(story)!.textContent).not.toContain('0/0');
     expect(button(row(story)!, `同步 ${story.key}`)).toBeTruthy();
-    expect(button(row(story)!, `锁定 ${story.key}`)).toBeTruthy();
     await openDetail(story);
-    expect(panel().querySelector('[data-property="status"]')?.textContent).toContain('未同步');
+    expect(panel().querySelector('[data-property="status"]')?.textContent).not.toMatch(/未同步|已同步/);
     await action(panel(), story, '未启动', '开始进行');
     await wait(() => expect(status(panel(), story, '进行中')).toBeTruthy());
     await action(panel(), story, '进行中', '取消…');
@@ -217,12 +216,12 @@ describe('Story and Epic planning lifecycle', () => {
     expect(panel().querySelector('[data-property="cancelled"]')?.textContent).toBe('超出本期范围');
     await click(button(document, '显示已归档')!);
     await wait(() => expect(row(story)?.textContent).toContain('超出本期范围'));
-    // A cancelled row has no Sync control and keeps an empty column so its lock stays aligned.
+    // A cancelled row reserves the Sync column to keep progress aligned.
     expect(status(panel(), story, '已取消')).toBeTruthy();
-    const [, sync, lock] = Array.from(columns(story).children);
+    expect(columns(story).children).toHaveLength(2);
+    const [, sync] = Array.from(columns(story).children);
     expect(sync?.getAttribute('aria-hidden')).toBe('true');
     expect(button(row(story)!, `同步 ${story.key}`)).toBeUndefined();
-    expect(lock?.getAttribute('aria-label')).toBe(`锁定 ${story.key}`);
     await action(panel(), story, '已取消', '重新打开');
     await wait(() => expect(status(panel(), story, '进行中')).toBeTruthy());
     await click(button(document, '显示已归档')!);

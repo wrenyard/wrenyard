@@ -179,7 +179,7 @@ function detectChanges(root, override) {
   const { ref, base } = detectBase(tryGit, override);
   // Without rename detection, a moved file counts for its old and its new package.
   const committed = base ? run(['diff', '--name-only', '--no-renames', '-z', `${base}...HEAD`]).split('\0').filter(Boolean) : [];
-  const dirty = parseStatus(run(['status', '--porcelain', '-z', '--no-renames', '--untracked-files=all']));
+  const dirty = parseStatus(run(['--no-optional-locks', 'status', '--porcelain', '-z', '--no-renames', '--untracked-files=all']));
   // A symlinked node_modules does not match the `node_modules/` ignore rule.
   const files = [...new Set([...committed, ...dirty])].filter((file) => !/(^|\/)node_modules(\/|$)/.test(file)).sort();
   return { ref, base, files };
@@ -201,23 +201,79 @@ function printPlan({ dryRun, e2e, changes, plan, graph, stages }) {
   }
 }
 
-function runStages(root, stages) {
+function dependenciesSynced(root, packages) {
+  const lockfile = join(root, 'pnpm-lock.yaml');
+  const installed = join(root, 'node_modules', '.pnpm', 'lock.yaml');
+  if (!existsSync(lockfile) || !existsSync(installed)) return false;
+  if (!readFileSync(lockfile).equals(readFileSync(installed))) return false;
+  for (const { dir, manifest } of packages) {
+    const hasDeps = Object.keys(manifest.dependencies ?? {}).length > 0 || Object.keys(manifest.devDependencies ?? {}).length > 0;
+    if (hasDeps && !existsSync(join(root, dir, 'node_modules'))) return false;
+  }
+  return true;
+}
+
+function failure(result) {
+  return result.error?.message ?? result.signal ?? `exit ${result.status}`;
+}
+
+function ensurePinnedNode(root, run, pnpm) {
+  const { devDependencies } = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8'));
+  const expected = `v${devDependencies.node}`;
+  // Probe the executable used by the Vitest shim. PATH can hide a broken local link.
+  const node = join(root, 'node_modules', '.bin', process.platform === 'win32' ? 'node.exe' : 'node');
+  function probe() {
+    const result = run(node, ['--version'], { cwd: root, encoding: 'utf8', windowsHide: true });
+    if (result.error || result.status !== 0) return failure(result);
+    return result.stdout.trim() || 'no version reported';
+  }
+
+  const actual = probe();
+  if (actual === expected) return true;
+  console.log(`[ci] expected local Node ${expected}, got ${actual}. Rebuilding Node offline.`);
+  const result = pnpm(['rebuild', 'node'], { env: { ...process.env, npm_config_offline: 'true' } });
+  if (result.error || result.status !== 0) {
+    console.error(`[ci] offline rebuild failed (${failure(result)}). Expected local Node ${expected}, got ${actual}`);
+    return false;
+  }
+  const restored = probe();
+  if (restored === expected) return true;
+  console.error(`[ci] expected local Node ${expected} after offline rebuild, got ${restored}`);
+  return false;
+}
+
+export function runCi(root, packages, stages, run = spawnSync) {
+  // pnpm is a .cmd shim on Windows, which only a shell can start.
+  const pnpm = (args, options) => run('pnpm', args, {
+    cwd: root,
+    stdio: 'inherit',
+    shell: process.platform === 'win32',
+    windowsHide: true,
+    ...options,
+  });
+  if (!dependenciesSynced(root, packages)) {
+    console.log('\n[ci] node_modules out of sync with pnpm-lock.yaml; running pnpm install --frozen-lockfile --prefer-offline');
+    const result = pnpm(['install', '--frozen-lockfile', '--prefer-offline']);
+    if (result.error || result.status !== 0) {
+      console.error(`[ci] install failed: ${failure(result)}`);
+      return 1;
+    }
+  }
+  if (!ensurePinnedNode(root, run, pnpm)) return 1;
+  return runStages(pnpm, stages);
+}
+
+function runStages(pnpm, stages) {
   const timings = [];
   let exitCode = 0;
   for (const { name, args } of stages) {
     console.log(`\n[ci] > pnpm ${args.join(' ')}`);
     const started = performance.now();
-    const result = spawnSync('pnpm', args, {
-      cwd: root,
-      stdio: 'inherit',
-      // pnpm is a .cmd shim on Windows, which only a shell can start.
-      shell: process.platform === 'win32',
-      windowsHide: true,
-    });
+    const result = pnpm(args);
     const passed = !result.error && result.status === 0;
     timings.push({ name, passed, seconds: (performance.now() - started) / 1000 });
     if (!passed) {
-      console.error(`[ci] ${name} failed: ${result.error?.message ?? result.signal ?? `exit ${result.status}`}`);
+      console.error(`[ci] ${name} failed: ${failure(result)}`);
       exitCode = result.status || 1;
       break;
     }
@@ -255,12 +311,14 @@ function main(argv) {
   }
 
   const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
-  const graph = buildPackageGraph(discoverPackages(root));
+  const packages = discoverPackages(root);
+  const graph = buildPackageGraph(packages);
   const changes = detectChanges(root, options.base);
   const plan = resolveAffectedPackages(graph, changes.files, { all: options.all });
   const stages = planStages(plan, { e2e: options.e2e });
   printPlan({ dryRun: options['dry-run'], e2e: options.e2e, changes, plan, graph, stages });
-  return options['dry-run'] ? 0 : runStages(root, stages);
+  if (options['dry-run']) return 0;
+  return runCi(root, packages, stages);
 }
 
 // Compare real paths: on macOS, /tmp is a symlink to /private/tmp.

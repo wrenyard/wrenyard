@@ -69,6 +69,7 @@ export const daemonStatusResultSchema = {
     selfUpdate: sharedDaemonStatusSchema.properties.selfUpdate,
     envName: { type: 'string' },
     version: { type: 'string' },
+    admission: sharedDaemonStatusSchema.properties.admission,
     workspaceSync: sharedDaemonStatusSchema.properties.workspaceSync,
     // Optional (not in `required`) so a response from an older daemon that
     // predates this field still validates; the daemon always emits it.

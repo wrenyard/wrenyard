@@ -1,5 +1,6 @@
 import { execFileSync } from 'node:child_process'
 import { createHash, randomUUID } from 'node:crypto'
+import { rmSync } from 'node:fs'
 import { copyFile, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises'
 import { hostname, tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -11,6 +12,7 @@ import { normalizeWrenyardServiceConfig } from '../lib/config/normalize.mts'
 import { PiRuntimeService } from '../lib/daemon/execution/pi-runtime-service.mts'
 import { ChannelStore } from '../lib/daemon/services/channel-store.mts'
 import { messageScope, messageTrigger } from '../lib/daemon/services/bot-agents/message-trigger.mts'
+import { WORKTREE_METADATA_DIR } from '../lib/core/storage/legacy-state.mts'
 import { TicketBoard } from '../lib/core/ticket/store.mts'
 import { ticketChannelKernel } from './ticket-pi-sandbox.ts'
 import { fixedBudget } from './resource-fixtures.ts'
@@ -260,6 +262,7 @@ describe('Project rulings to rerun a failed spec gate', () => {
         git(todo.worktree_path!, 'commit', '--allow-empty', '-qm', 'chore: move fixture candidate')
       } else {
         git(checkout, 'worktree', 'remove', todo.worktree_path!)
+        rmSync(join(state, 'worktrees', WORKTREE_METADATA_DIR, `${todo.worktree_id}.json`), { force: true })
       }
     }
     if (timing === 'before admission') {

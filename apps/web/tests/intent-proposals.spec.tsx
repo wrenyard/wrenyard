@@ -1,7 +1,6 @@
 // @vitest-environment happy-dom
 // @vitest-environment-options {"url":"app://localhost/index.html"}
-// Source: Story/Epic intent lock and change proposals specification. Tasks hang under a Story or Epic and are
-// reached from the detail page, never from the primary intent list; child tickets carry no intent lock.
+// Tasks under a Story or Epic are reached from the detail page.
 import * as React from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { QueryClient, QueryClientProvider, useQuery } from '@tanstack/react-query';
@@ -29,7 +28,6 @@ import { groupWork } from '../src/renderer/pages/board/model';
 import { renderPanelContent } from '../src/renderer/app/side-panel/views';
 import { closeSidePanel, useSidePanelState } from '../src/renderer/lib/side-panel';
 import { LayoutProvider, type ShellLayout } from '../src/renderer/lib/layout';
-import { ConfirmHost } from '../src/renderer/components/confirm-host';
 
 let rpc: RpcRouter, service: TicketRouterService, dir: string, cache: QueryClient, root: Root;
 const api = createWorkspaceBridge((method, params) => rpc.invoke(method, params ?? {}) as Promise<WorkspaceResult<typeof method>>);
@@ -60,7 +58,7 @@ async function propose(title: string, conclusion = summary) {
 function WorkspaceViews() {
   const tickets = useQuery({ queryKey: ['workspace', generation, 'tickets'], queryFn: () => api.ticket.list() });
   const target = useSidePanelState();
-  return <><ConfirmHost /><Toaster />
+  return <><Toaster />
     <main>{tickets.data && <BoardPage tickets={tickets.data} generation={generation} />}</main>
     <aside>{target.view === 'ticket' && !target.channelPanel && renderPanelContent(target, api, null)}</aside>
     <WorkQueue work={groupWork(tickets.data ?? [])} tickets={tickets.data ?? []} generation={generation} />
@@ -83,16 +81,10 @@ async function mount(layout: ShellLayout = 'regular') {
   await React.act(() => root.render(<QueryClientProvider client={cache}>
     <LayoutProvider value={layout}><WorkspaceViews /></LayoutProvider>
   </QueryClientProvider>));
-  const entry = () => button(board(), `打开 ${key}`);
+  const entry = () => board().querySelector<HTMLButtonElement>(`[data-intent-row] button[title="${original}"]`);
   await wait(() => expect(entry(), board().textContent ?? '').toBeTruthy());
   await click(entry()!);
   await wait(() => expect(panel().querySelector('h3')?.textContent).toBe(original));
-}
-async function confirmLock(scope: ParentNode, action: string, target = key, cancel = false) {
-  await click(button(scope, `${action} ${target}`)!);
-  const dialog = document.querySelector('[role="alertdialog"]')!;
-  expect(dialog.textContent).toContain(`${action} ${target}？`);
-  await click(button(dialog, cancel ? '取消' : `确认${action}`)!);
 }
 
 beforeEach(async () => {
@@ -121,28 +113,13 @@ afterEach(async () => {
   await service.stop(); vi.unstubAllGlobals(); vi.unstubAllEnvs(); rmSync(dir, { recursive: true, force: true });
 });
 
-it('confirms Story toggles and synchronizes lock markers and expired proposals', async () => {
+it('opens each child ticket from the Story detail', async () => {
   const children = [];
   for (const type of ['task', 'subtask', 'bug'] as const) children.push(await api.ticket.create({ title: type, type, parent: key }));
-  await propose('导出选中的列');
   await mount();
-  await confirmLock(board(), '锁定', key, true);
-  expect((await api.ticket.get({ key })).lock).toBeFalsy();
-  await confirmLock(board(), '锁定');
-  await wait(() => {
-    expect(button(board(), `解锁 ${key}`)?.getAttribute('aria-pressed')).toBe('true');
-    expect(button(panel(), `解锁 ${key}`)?.textContent).toBe('🔒');
-    expect(attention()).toBeNull();
-  });
-  expect((await api.ticket.get({ key })).proposals).toMatchObject([{ status: 'stale' }]);
-  await confirmLock(panel(), '解锁');
-  await wait(() => expect(button(board(), `锁定 ${key}`)).toBeTruthy());
-  expect(button(board(), `锁定 ${epicKey}`)).toBeUndefined();
-  expect(button(board(), `解锁 ${epicKey}`)).toBeUndefined();
   // Reopen the Story detail for each of its work items.
   const storyEntry = () => button(board(), `打开 ${key}`)!;
   for (const child of children) {
-    expect(button(board(), `锁定 ${child.key}`)).toBeUndefined();
     await click(storyEntry());
     const entry = () => {
       return Array.from(panel().querySelectorAll<HTMLButtonElement>('button')).find(el => el.textContent?.includes(child.key) && el.textContent.includes(child.title));
@@ -150,7 +127,6 @@ it('confirms Story toggles and synchronizes lock markers and expired proposals',
     await wait(() => expect(entry()).toBeTruthy());
     await click(entry()!);
     await wait(() => expect(panel().querySelector('h3')?.textContent).toBe(child.title));
-    expect(button(panel(), `锁定 ${child.key}`)).toBeUndefined();
   }
 });
 
@@ -175,7 +151,7 @@ it('shows one full title and explanation with original quotes before the actions
   expect(review.querySelector('header button')).toBeNull();
   expect(review.querySelector('ul, table, details, img, .truncate, [class*="line-clamp"]')).toBeNull();
   expect(title.compareDocumentPosition(description) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
-  const actions = ['同意修改', '保持原样', '同意并锁定'].map(label => button(review, label)!);
+  const actions = ['同意修改', '保持原样'].map(label => button(review, label)!);
   for (const action of actions) expect(description.compareDocumentPosition(action) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
   expect(review.querySelector<HTMLInputElement>('form input[type="text"]')?.placeholder).toBe('回复项目 Bot…');
   expect(review.textContent).not.toMatch(/查看修改前后原文|diff --git|@@/);
@@ -217,8 +193,8 @@ it('opens the full original text from the ticket workbench outside the decision 
 });
 
 it.each([
-  ['同意修改', 'accepted', false], ['同意并锁定', 'accepted', true], ['保持原样', 'rejected', false],
-] as const)('PDC_1f resolves a proposal using %s', async (label, status, locked) => {
+  ['同意修改', 'accepted'], ['保持原样', 'rejected'],
+] as const)('PDC_1f resolves a proposal using %s', async (label, status) => {
   await propose('选列导出');
   await mount();
   const pending = panel().querySelector('section[aria-label="待处理"]')!;
@@ -226,12 +202,11 @@ it.each([
   await wait(() => {
     expect(attention()).toBeNull();
     expect(panel().querySelector('section[aria-label="待处理"]')).toBeNull();
-    expect(Boolean(button(board(), `解锁 ${key}`))).toBe(locked);
   });
   const ticket = await api.ticket.get({ key });
   expect(ticket.title).toBe(status === 'accepted' ? '选列导出' : original);
   expect(ticket.description).toBe(status === 'accepted' ? afterDescription : beforeDescription);
-  expect(ticket.proposals?.[0]).toMatchObject({ status, resolution: label === '保持原样' ? 'reject' : locked ? 'accept_and_lock' : 'accept' });
+  expect(ticket.proposals?.[0]).toMatchObject({ status, resolution: label === '保持原样' ? 'reject' : 'accept' });
 });
 
 it('PDC_1f sends the reply to the project Bot and clears the input', async () => {
@@ -295,19 +270,16 @@ it('PDC_1h shows the pending proposal in the Story sidebar until it is resolved'
   expect((await api.ticket.get({ key })).proposals).toMatchObject([{ status: 'stale' }, { status: 'accepted' }]);
 });
 
-it('PDC_1i gives both main actions half-width touch targets and keeps the lock action on its own row', async () => {
+it('PDC_1i gives both main actions half-width touch targets', async () => {
   await propose('选列导出');
   await mount('compact');
   const review = card();
   const accept = button(review, '同意修改')!;
   const reject = button(review, '保持原样')!;
-  const lock = button(review, '同意并锁定')!;
   const actions = accept.parentElement!;
   expect(Array.from(actions.children)).toEqual([accept, reject]);
   expect(actions.classList.contains('grid-cols-2')).toBe(true);
   expect([accept, reject].every(action => action.classList.contains('min-h-11'))).toBe(true);
-  expect(actions.nextElementSibling).toBe(lock);
-  expect(lock.classList.contains('ml-auto')).toBe(true);
   expect(review.classList.contains('min-w-0')).toBe(true);
   expect(review.querySelector('input')?.classList.contains('min-w-0')).toBe(true);
   expect(review.querySelector('table, [data-scroll-x], .overflow-x-auto')).toBeNull();

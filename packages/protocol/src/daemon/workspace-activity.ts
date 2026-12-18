@@ -22,7 +22,19 @@ export interface TicketActivityMarkReadParams {
   readIds?: string[]
 }
 
-export interface ActivityItem {
+export interface BotAlertActivity {
+  id: string
+  kind: 'bot.alert'
+  botId: string
+  title: string
+  detail: string
+  severity: 'info' | 'warning' | 'critical'
+  at: string
+  ticketKey?: string
+  ticketType?: never
+}
+
+export type ActivityItem = BotAlertActivity | {
   id: string
   kind: 'review' | 'done'
   ticketKey: string

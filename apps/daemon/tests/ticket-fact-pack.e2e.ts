@@ -65,7 +65,7 @@ function limitInput(): FactPackInput {
     e2e: [{ title: 'Caption', description: 'The caption is readable' }, { title: 'Second view' }] }))
   ticket.comments = [{ id: 'comment', author: 'editor', created_at: '2025-01-01T00:00:00.000Z', body: '新'.repeat(9_000) }]
   const largePatch = Array.from({ length: 4 }, (_, index) => `diff --git a/src/file${index} b/src/file${index}\n${(`+${'文'.repeat(60)}\n`).repeat(500)}`).join('')
-  return { ticket, parent: { ...ticket, type: 'story', lock: { locked_at: '2025-01-01T00:00:00.000Z', locked_by: 'editor' } },
+  return { ticket, parent: { ...ticket, type: 'story' },
     children: [{ ...ticket, key: 'DEMO-2' }, { ...ticket, key: 'DEMO-1' }],
     specs: [{ path: 'small.md', text: '# Small\n\nFull text.' }, { path: 'large.md', text: '# Large\n```md\n# In a code block\n```\n## Criteria\n' + '正文'.repeat(20_000) }],
     git: { base: 'base', candidate: 'candidate', commits: [{ sha: 'candidate', subject: 'a'.repeat(4_100) }],
@@ -97,7 +97,7 @@ describe('Deterministic ticket fact packs', () => {
     checkCap(sections.thread.content, 8_000)
     expect(sections.thread.content.text).toContain('Latest instructions')
     checkCap(sections.parent.content, 8_000)
-    expect(sections.parent.content).toMatchObject({ type: 'story', locked: true })
+    expect(sections.parent.content).toMatchObject({ type: 'story' })
     expect(sections.children.content.map(child => child.key)).toEqual(['DEMO-1', 'DEMO-2'])
     for (const child of sections.children.content) checkCap(child, 8_000)
     expect(sections.specs.content[0]).toEqual(input.specs[0])
@@ -308,9 +308,8 @@ emit({ type: 'agent_end', messages: [] })
     const target = git(checkout, 'rev-parse', 'HEAD')
     const spec = outcome === 'passes' ? gate : { ...gate, command: `grep -qx expected preview.txt || { sed 's/^/Unexpected value: /' preview.txt; exit 1; }` }
     const { ticket, parent, child } = board(store => {
-      const story = store.create({ type: 'story', project: 'sample', title: 'Preview story',
+      const parent = store.create({ type: 'story', project: 'sample', title: 'Preview story',
         description: 'The complete story.\n\n## 验收标准\n- The preview shows a caption.', spec_tests: [gate] })
-      const parent = store.lock(story.key, true, 'local')
       const ticket = store.create({ project: 'sample', parent: parent.key, title: 'Add caption', status: 'todo', labels: ['preview'],
         spec_paths: [specPath], spec_tests: [spec] })
       const child = store.create({ project: 'sample', parent: ticket.key, type: 'subtask', title: 'Preview child', description: 'The complete subtask.', spec_tests: [gate] })
@@ -343,7 +342,7 @@ emit({ type: 'agent_end', messages: [] })
     const { sections } = JSON.parse(await readFile(path, 'utf8')) as FactPack
     expect(sections.ticket.content).toMatchObject({ key: ticket.key, delivery_target: { branch: defaultBranch, push: false, isDefault: true }, labels: ['preview'], spec_tests: [{ id: gate.id, status: 'pending' }] })
     expect(sections.thread.content.text).toContain('Keep the caption visible.')
-    expect(sections.parent.content).toMatchObject({ key: parent.key, locked: true, text: expect.stringContaining('The complete story.') })
+    expect(sections.parent.content).toMatchObject({ key: parent.key, text: expect.stringContaining('The complete story.') })
     expect(sections.parent.content?.text).toContain(gate.example)
     expect(sections.children.content).toMatchObject([{ key: child.key, text: expect.stringContaining('The complete subtask.') }])
     expect(sections.children.content[0].text).toContain(gate.example)

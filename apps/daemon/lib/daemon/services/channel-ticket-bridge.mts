@@ -28,6 +28,7 @@ export class ChannelTicketBridge {
 
   /** Wakes the owner in the discussion containing a durable channel message. */
   wakeOwner?: BotAgentKernel['wakeOwner']
+  wakeEnrichment?: BotAgentKernel['wakeEnrichment']
   /** Whether a bot is registered, enabled and runnable on this device. */
   botRunnable?: (botId: string) => boolean
 

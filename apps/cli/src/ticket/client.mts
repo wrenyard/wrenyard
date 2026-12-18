@@ -1,4 +1,5 @@
 import { resolve } from 'node:path'
+import { managedAgentActor, validAgentActor } from '@wrenyard/control/transport'
 import { resolveWrenyardIpcPath } from '@wrenyard/control'
 import { connectIpcWrenyardClient } from '@wrenyard/daemon/control/ipc-client'
 import { ticketMethods, type TicketMethod, type TicketParams, type TicketResults } from '@wrenyard/daemon/protocol/methods/ticket'
@@ -8,9 +9,9 @@ import { TicketError } from './types.mts'
 export async function ticketRequest<M extends TicketMethod>(flags: { workspace?: string; config?: string }, method: M, params: TicketParams[M]): Promise<TicketResults[M]> {
   if (flags.workspace !== undefined && !flags.workspace.trim()) throw new TicketError('invalid_argument', 'Supply a directory for --workspace.')
   if (flags.config !== undefined && !flags.config.trim()) throw new TicketError('invalid_argument', 'Supply a path for --config.')
-  const actor = process.env.WRENYARD_AGENT_ACTOR
+  const actor = managedAgentActor()
   if (actor !== undefined) {
-    if (!/^(worker|bot|story-bot):\S+$/.test(actor)) throw new TicketError('forbidden_actor', 'Invalid agent identity.')
+    if (!validAgentActor(actor)) throw new TicketError('forbidden_actor', 'Invalid agent identity.')
     const properties = ticketMethods[method].params.properties
     const identity = Object.fromEntries(['actor', 'author', 'reporter'].filter(field => field in properties).map(field => [field, actor]))
     params = { ...params, ...identity }

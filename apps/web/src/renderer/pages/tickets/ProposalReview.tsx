@@ -7,7 +7,7 @@ import { useShellLayout } from '../../lib/layout';
 import { DEVICE_OFFLINE_NOTICE, type OfflineOwner } from '../../lib/offline-owner';
 import { BotReply } from './BotReply';
 import { OfflineOwnerNotice } from './OfflineOwnerNotice';
-import { useIntentMutation } from './IntentLock';
+import { useIntentMutation } from './IntentControls';
 
 type Ticket = WorkspaceResult<'ticket.get'>;
 type Proposal = NonNullable<Ticket['proposals']>[number];
@@ -74,10 +74,10 @@ function SpecGroup({ label, children }: { label: string; children: ReactNode }) 
   return <div><p className="text-muted-foreground">{label}</p><ul className="space-y-1">{children}</ul></div>;
 }
 
-function proposalStatus({ status, resolution }: Proposal) {
+function proposalStatus({ status }: Proposal) {
   if (status === 'stale') return '已过期：需求已被修改';
   if (status === 'rejected') return `已${PROPOSAL_LABELS.reject}`;
-  if (status === 'accepted') return `已${PROPOSAL_LABELS[resolution ?? 'accept']}`;
+  if (status === 'accepted') return `已${PROPOSAL_LABELS.accept}`;
   return '待处理';
 }
 
@@ -102,15 +102,11 @@ export function ProposalReview({ proposal, generation, ticket, resolve, sendRepl
       <h3 className="min-w-0 font-semibold wrap-anywhere">{proposalSummary(proposal, ticket.title)}</h3>
     </header>
     {explanation && <p aria-label="提案说明" className="select-text break-words">{explanation}</p>}
-    {proposal.status === 'pending' && resolve ? <div className={compact ? 'space-y-1' : 'flex flex-wrap items-center gap-2'}>
-      <div className={compact ? 'grid grid-cols-2 gap-2' : 'flex flex-wrap gap-2'}>
-        <button type="button" className={`${actionClass} bg-primary text-primary-foreground hover:bg-primary/92`}
-          disabled={waiting} title={hint} onClick={() => run('accept')}>{PROPOSAL_LABELS.accept}</button>
-        <button type="button" className={`${actionClass} bg-surface-container hover:bg-surface-container-high`}
-          disabled={waiting} title={hint} onClick={() => run('reject')}>{PROPOSAL_LABELS.reject}</button>
-      </div>
-      <button type="button" className={`${actionClass} ml-auto block text-xs text-muted-foreground hover:bg-surface-container hover:text-foreground`}
-        disabled={waiting} title={hint} onClick={() => run('accept_and_lock')}>{PROPOSAL_LABELS.accept_and_lock}</button>
+    {proposal.status === 'pending' && resolve ? <div className={compact ? 'grid grid-cols-2 gap-2' : 'flex flex-wrap gap-2'}>
+      <button type="button" className={`${actionClass} bg-primary text-primary-foreground hover:bg-primary/92`}
+        disabled={waiting} title={hint} onClick={() => run('accept')}>{PROPOSAL_LABELS.accept}</button>
+      <button type="button" className={`${actionClass} bg-surface-container hover:bg-surface-container-high`}
+        disabled={waiting} title={hint} onClick={() => run('reject')}>{PROPOSAL_LABELS.reject}</button>
     </div> : <p className="text-xs text-muted-foreground">{proposalStatus(proposal)}</p>}
     {sendReply && <BotReply singleLine send={sendReply} refresh={refresh} offline={offline} />}
   </article>;

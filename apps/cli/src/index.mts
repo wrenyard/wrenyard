@@ -5,10 +5,12 @@ import { fileURLToPath } from 'node:url'
 import { bundledSuiteRoot, readSuiteVersion, runningFromBundle } from '@wrenyard/daemon/layout/suite-root'
 import suitePackage from '../../../package.json' with { type: 'json' }
 import componentVersions from '../../../contracts/versions.json' with { type: 'json' }
-import { handleDaemonRun, handleDaemonStop } from './commands/daemon.mts'
+import { handleDaemonRun, handleDaemonService, handleDaemonStop } from './commands/daemon.mts'
 import { handleAgent } from './commands/agent.mts'
 import { handleDoctor } from './commands/doctor.mts'
+import { handleInit, INIT_USAGE } from './commands/init.mts'
 import { handleProject } from './commands/project.mts'
+import { PROJECT_ADD_USAGE } from './commands/project-add.mts'
 import { handleWorkspace } from './commands/workspace.mts'
 import { handleTicket } from './commands/ticket.mts'
 import { handleRouter } from './commands/router.mts'
@@ -36,6 +38,8 @@ export async function runWrenyardCli(argv = process.argv.slice(2)): Promise<numb
     }
 
     switch (command) {
+      case 'init':
+        return await handleInit(args.slice(1))
       case 'daemon':
         if (!subcommand || subcommand === '--help' || subcommand === '-h') {
           console.error(DAEMON_USAGE)
@@ -51,6 +55,7 @@ export async function runWrenyardCli(argv = process.argv.slice(2)): Promise<numb
           }
           return handleDaemonRun(runArgs.filter((arg) => arg !== '--json'))
         }
+        if (subcommand === 'install' || subcommand === 'uninstall') return await handleDaemonService(subcommand, args.slice(2))
         if (subcommand === 'stop') return handleDaemonStop(args.slice(2))
         if (subcommand === 'status') return handleStatus(args.slice(2))
         console.error(DAEMON_USAGE)
@@ -81,7 +86,9 @@ export async function runWrenyardCli(argv = process.argv.slice(2)): Promise<numb
   }
 }
 
-const DAEMON_USAGE = `Usage: wrenyard daemon <run|stop|status>
+const DAEMON_USAGE = `Usage: wrenyard daemon <run|stop|status|install|uninstall>
+  install   [--config path] [--json]   Register and start the current user's service
+  uninstall [--json]                   Stop and remove the service, keeping user data
   run     [--config path] [--work-dir path]   (foreground log stream; --json does not apply)
   stop    [--config path] [--force] [--json]
   status  [--config path] [--json]`
@@ -90,7 +97,9 @@ export function printUsage(): void {
   console.log(`Wrenyard v2
 
 Usage:
-  wrenyard daemon <run|stop|status> [--config path] [--force] [--json]
+  ${INIT_USAGE}
+  ${PROJECT_ADD_USAGE}
+  wrenyard daemon <run|stop|status|install|uninstall> [--config path] [--force] [--json]
   wrenyard -v | --version
   wrenyard status [--config path] [--json]
   wrenyard storage [preview] [--category <id>] [--json] / wrenyard storage run --apply [--category <id>] [--json]
@@ -120,7 +129,7 @@ Usage:
   wrenyard workspace doc update <project> <kind> <name> --file <f> --base <version> [--config path] [--json]
   wrenyard workspace doc edit <project> <kind> <name> --old <text> --new <text> [--base <version>] [--config path] [--json]
   wrenyard workspace doc delete <project> <kind> <name> --base <version> [--config path] [--json]
-  wrenyard ticket <create|list|tree|board|show|update|lock|unlock|proposal|sync|comment|link|unlink|spec|session|transition|close|reopen|deliver|runtime> [--workspace dir] [--config path] [--json]
+  wrenyard ticket <create|list|tree|board|show|update|proposal|sync|comment|link|unlink|spec|session|transition|close|reopen|deliver|runtime> [--workspace dir] [--config path] [--json]
   wrenyard ticket <command> --help
   wrenyard router <status|drain|resume|tick> [--workspace dir] [--config path] [--json]
   wrenyard router todo list [--project p] [--status status] [--workspace dir] [--config path] [--json]
@@ -128,7 +137,7 @@ Usage:
 Notes:
   Every business command accepts --json; those that already emit JSON keep the
   same result shape.
-The daemon is owner-managed: run it in the foreground with 'wrenyard daemon run'.
+Run 'wrenyard daemon run' in the foreground or 'wrenyard daemon install' for a background service.
 Host: ${hostname()}`)
 }
 

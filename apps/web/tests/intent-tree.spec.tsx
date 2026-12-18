@@ -1,6 +1,6 @@
 // @vitest-environment happy-dom
 // @vitest-environment-options {"url":"app://localhost/index.html"}
-// Intent tree hierarchy, filtering, collapse state and sync handoff.
+// Intent tree hierarchy, collapse state and sync handoff.
 import * as React from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { QueryClient, QueryClientProvider, useQuery } from '@tanstack/react-query';
@@ -33,9 +33,11 @@ import { setAllNodes } from '../src/renderer/pages/board/intent-tree-collapse';
 import { LayoutProvider, type ShellLayout } from '../src/renderer/lib/layout';
 import { backSidePanel, closeSidePanel, getSidePanelState, useSidePanelState } from '../src/renderer/lib/side-panel';
 import { Toaster } from '../src/renderer/components/ui/sonner';
+import { installTicketRefresh } from '../src/renderer/lib/ticket-queries';
 import { webRpc } from '../src/renderer/lib/web-transport';
 
 const generation = 1;
+let rpc: RpcRouter;
 let dir: string, service: TicketRouterService, channels: ChannelStore, bridge: ChannelTicketBridge, cache: QueryClient, root: Root, api: WorkspaceBridge;
 
 function Views({ layout }: { layout: ShellLayout }) {
@@ -90,7 +92,7 @@ async function seedProjects() {
 
 const board = () => document.querySelector('main')!;
 const panel = () => document.querySelector('aside')!;
-const tree = () => board().querySelector<HTMLElement>('ul[aria-label="意图树"]')!;
+const tree = () => board().querySelector<HTMLElement>('ul[aria-label="项目页面"]')!;
 const groupHeaders = () => Array.from(tree().querySelectorAll<HTMLButtonElement>('button[aria-label$=" 项目"]'));
 const projectGroup = (name: string) => tree().querySelector(`ul[aria-label="${name} 项目意图"]`);
 const toolbarCount = () => document.querySelector('header .tabular-nums')?.textContent;
@@ -99,7 +101,7 @@ const row = (title: string) => Array.from(board().querySelectorAll('li > div')).
 const titleButton = (title: string) => row(title)!.querySelector<HTMLButtonElement>('button.text-left')!;
 const progress = (title: string) => row(title)!.querySelector<HTMLElement>('[role="progressbar"]')!;
 const keyLink = (key: string) => button(board(), `打开 ${key}`)!;
-// The fixed progress, Sync and lock columns at the right edge of a row, inside its auxiliary row.
+// The fixed progress and Sync columns at the right edge of a row, inside its auxiliary row.
 const columns = (title: string) => row(title)!.lastElementChild!.lastElementChild!.lastElementChild!;
 // The type icon contributes its title to textContent, so match the key anywhere in the row.
 const detailRow = (key: string) => Array.from(panel().querySelectorAll<HTMLButtonElement>('li > button')).find(el => el.textContent?.includes(key))!;
@@ -108,18 +110,15 @@ const click = (el: HTMLElement) => React.act(() => el.click());
 async function wait(check: () => void | Promise<void>) {
   await vi.waitFor(async () => { await React.act(() => new Promise<void>(done => setTimeout(done, 1))); await check(); }, { timeout: 2000 });
 }
+async function startSync(trigger: HTMLElement) {
+  await click(trigger);
+  await click(button(document.querySelector('[role="dialog"]')!, '开始同步')!);
+}
 async function mount(layout: ShellLayout = 'regular') {
   await React.act(() => root.render(<QueryClientProvider client={cache}><Views layout={layout} /><Toaster /></QueryClientProvider>));
 }
 // Without the daemon event stream of the shell, a test refetches what the stream would.
 const refresh = () => React.act(() => cache.invalidateQueries({ queryKey: ['workspace', generation] }));
-function enterSearch(text: string) {
-  const input = document.querySelector<HTMLInputElement>('header input[aria-label="搜索单据"]')!;
-  return React.act(() => {
-    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(input, text);
-    input.dispatchEvent(new Event('input', { bubbles: true }));
-  });
-}
 
 beforeEach(async () => {
   setAllNodes(false);
@@ -132,7 +131,7 @@ beforeEach(async () => {
   channels = new ChannelStore({ workspaceRoot: dir, stateRoot: dir });
   bridge = new ChannelTicketBridge(dir, channels, error => { throw error; });
   service = new TicketRouterService(dir, config, await fixedBudget(), runtime, bridge);
-  const rpc = new RpcRouter();
+  rpc = new RpcRouter();
   registerChannelHandlers(rpc, channels, bridge);
   registerProjectHandlers(rpc, { workspaceRoot: dir });
   registerTicketHandlers(rpc, service, runtime, config);
@@ -151,13 +150,12 @@ afterEach(async () => {
 
 // Sources: Web single-surface spec WAS_4a and Story lifecycle spec §4.2.
 defineSpecSuite({ name: 'Intent tree row metadata', features: [feature('Intent tree', [
-  rule('WAS_4', 'Keep objective progress and Story lock in row metadata', [
+  rule('WAS_4', 'Keep objective progress in row metadata', [
     example('WAS_4a', 'Show execution progress beside independent Story controls'),
   ]),
 ])] }, {
   async verify_WAS_4a() {
     const { epic, csv } = await seed();
-    await api.ticket.lock({ key: csv.key, locked: true });
     await mount();
     await wait(() => expect(row(csv.title)).toBeTruthy());
     for (const [ticket, count] of [[epic, 3], [csv, 2]] as const) {
@@ -167,7 +165,6 @@ defineSpecSuite({ name: 'Intent tree row metadata', features: [feature('Intent t
       expect(bar.parentElement?.textContent).toBe(`0/${count}`);
       expect(bar.parentElement?.title).toBe(`执行单已完成 0/${count}`);
     }
-    expect(button(row(csv.title)!, `解锁 ${csv.key}`)?.getAttribute('aria-pressed')).toBe('true');
     await click(progress(epic.title));
     expect(chevron(epic.key).getAttribute('aria-expanded')).toBe('true');
     expect(getSidePanelState().view).toBeNull();
@@ -175,33 +172,32 @@ defineSpecSuite({ name: 'Intent tree row metadata', features: [feature('Intent t
 });
 
 describe('Intent tree', () => {
-  // Source: Branch delivery spec A2.
-  it('displays the default target for execution tickets and omits delivery for plans', async () => {
+  it('uses one plain text input for all ticket types and shows delivery only in execution details', async () => {
     const epic = await api.ticket.create({ title: 'Reporting plan', type: 'epic' });
     const story = await api.ticket.create({ title: 'Export scope', type: 'story', parent: epic.key });
     await mount();
     await wait(() => expect(button(document, '新建单据')).toBeTruthy());
     await click(button(document, '新建单据')!);
     const dialog = document.querySelector('[role="dialog"]')!;
-    const select = (scope: ParentNode, label: string) => Array.from(scope.querySelectorAll('label'))
-      .find(el => el.firstChild?.textContent === label)?.querySelector('select');
+    const type = dialog.querySelector<HTMLSelectElement>('select[aria-label="类型"]')!;
+    expect(type.value).toBe('story');
     const change = (element: HTMLSelectElement, value: string) => React.act(() => {
       element.value = value;
       element.dispatchEvent(new Event('change', { bubbles: true }));
     });
-    const type = select(dialog, '类型')!;
+    const words = dialog.querySelector<HTMLTextAreaElement>('textarea[name="human_input"]')!;
+    expect(words.placeholder).toBe('说一句你想做的事或发现的问题…');
     for (const value of ['story', 'epic', 'task', 'subtask', 'bug']) {
       await change(type, value);
-      const initial = select(dialog, '初始状态')!;
-      const expected = ['story', 'epic'].includes(value) ? 'backlog' : 'todo';
-      expect(Array.from(initial.options, option => option.value)).toEqual([expected]);
-      expect(initial.value).toBe(expected);
-      expect(select(dialog, '交付到')).toBeUndefined();
-      expect(dialog.textContent?.includes('交付到 · 无')).toBe(!['story', 'epic'].includes(value));
+      expect(type.value).toBe(value);
+      expect(dialog.querySelectorAll('textarea')).toHaveLength(1);
+      expect(dialog.querySelector('input[name="title"]')).toBeNull();
+      expect(dialog.textContent).not.toMatch(/初始状态|交付到|E2E 验收|描述/);
+      expect(!!dialog.querySelector('[aria-label="父单"]')).toBe(value === 'subtask');
     }
     await React.act(async () => {
-      const title = dialog.querySelector<HTMLInputElement>('input[name="title"]')!;
-      title.value = 'Fix export totals';
+      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(words, 'Fix export totals');
+      words.dispatchEvent(new Event('input', { bubbles: true }));
       const project = dialog.querySelector<HTMLInputElement>('input[name="project"]')!;
       Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(project, 'demo');
       project.dispatchEvent(new Event('input', { bubbles: true }));
@@ -210,7 +206,7 @@ describe('Intent tree', () => {
     await React.act(async () => {
       dialog.querySelector('form')!.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
     });
-    await wait(() => expect(panel().querySelector('[data-property="delivery"] button.font-mono')?.textContent).toBe('main'));
+    await wait(() => expect(panel().querySelector('button[data-property="delivery"]')?.textContent).toBe('交付到：main'));
     const bug = (await api.ticket.list({ type: ['bug'] }))[0];
     expect(bug.delivery_target).toEqual({ branch: 'main', push: false, isDefault: true });
     expect(bug).not.toHaveProperty('deliver_to');
@@ -221,6 +217,47 @@ describe('Intent tree', () => {
     await click(detailRow(story.key));
     await wait(() => expect(panel().querySelector('h3')?.textContent).toBe(story.title));
     expect(panel().textContent).not.toContain('交付到');
+  });
+
+  it('keeps original words editable above enriched Markdown and refreshes the tree and detail together', async ({ onTestFinished }) => {
+    await channels.reconcileProjectChannels(['demo']);
+    const requests: string[] = [];
+    bridge.wakeEnrichment = async (_, request) => { requests.push(request.key); return true; };
+    const words = 'Export **everything**\n  Include totals';
+    const { key } = await api.ticket.create({ type: 'story', project: 'demo', human_input: words });
+    await mount();
+    await wait(() => expect(row('Export **everything**')).toBeTruthy());
+    await click(keyLink(key));
+    const original = () => panel().querySelector('section[aria-label="原话"]')!;
+    const details = () => panel().querySelector('section[aria-label="补充细节"]')!;
+    await wait(() => expect(original()?.querySelector('p')?.textContent).toBe(words));
+    expect(original().querySelector('.channel-markdown')).toBeNull();
+    expect(original().compareDocumentPosition(details()) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(details().textContent).toContain('频道 Bot 正在补全细节…');
+    onTestFinished(installTicketRefresh(cache, () => true));
+    const completed = await api.ticket.update({ key, title: 'Export report', description: 'Acceptance criteria: **Include totals**' });
+    expect(completed.meta?.enrichment?.status).toBe('done');
+    vi.useFakeTimers();
+    window.dispatchEvent(new CustomEvent('ticket-data-changed', { detail: key }));
+    await React.act(() => vi.advanceTimersByTimeAsync(100));
+    vi.useRealTimers();
+    await wait(() => {
+      expect(row('Export report')).toBeTruthy();
+      expect(panel().querySelector('h3')?.textContent).toBe('Export report');
+      expect(details().querySelector('.channel-markdown p')?.textContent).toBe('Acceptance criteria: Include totals');
+    });
+    await click(button(original(), '编辑原话')!);
+    const editor = original().querySelector('textarea')!;
+    expect(editor.value).toBe(words);
+    const revised = 'Export only **totals**';
+    await React.act(() => {
+      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(editor, revised);
+      editor.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    await click(button(original(), '保存')!);
+    await wait(() => expect(original().querySelector('p')?.textContent).toBe(revised));
+    expect(details().textContent).toContain('频道 Bot 正在补全细节…');
+    expect(requests).toEqual([key, key]);
   });
 
   // Source: intent tree project grouping specification (IPG_1a).
@@ -240,25 +277,6 @@ describe('Intent tree', () => {
     expect(Array.from(tree().querySelectorAll('button.text-left')).filter(el => el.textContent?.endsWith(story.title))).toHaveLength(1);
     expect(projectGroup('wrenyard')?.contains(row(wrenyard.title))).toBe(true);
     expect(projectGroup('无项目')?.contains(row(unassigned.title))).toBe(true);
-  });
-
-  // Source: three-column workbench spec §5.
-  it.each(['project:wrenyard', 'none'])('keeps the project heading for project selection %s', async selection => {
-    const { wrenyard, project, arts, story, nested, unassigned } = await seedProjects();
-    await mount();
-    await wait(() => expect(row(nested.title)).toBeTruthy());
-    const select = document.querySelector<HTMLSelectElement>('header select[aria-label="项目"]')!;
-    await React.act(() => {
-      select.value = selection;
-      select.dispatchEvent(new Event('change', { bubbles: true }));
-    });
-    expect(groupHeaders().map(el => el.getAttribute('aria-label'))).toEqual(selection === 'none' ? ['折叠 无项目 项目'] : ['折叠 gol 项目', '折叠 wrenyard 项目']);
-    const titles = selection === 'none' ? [unassigned.title] : [wrenyard.title, project.title, story.title];
-    for (const title of titles) expect(row(title)).toBeTruthy();
-    for (const ticket of [wrenyard, project, arts, story, nested, unassigned]) {
-      if (!titles.includes(ticket.title)) expect(row(ticket.title)).toBeUndefined();
-    }
-    expect(toolbarCount()).toBe(`${titles.length} 张单据`);
   });
 
   // Source: intent tree project grouping specification (IPG_1c).
@@ -302,27 +320,6 @@ describe('Intent tree', () => {
     await click(button(header, '全部展开')!);
     expect(groupHeaders().map(el => el.getAttribute('aria-expanded'))).toEqual(['true', 'true', 'true']);
     for (const ticket of [wrenyard, project, arts, story, nested, unassigned]) expect(row(ticket.title)).toBeTruthy();
-  });
-
-  // Source: intent tree project grouping specification, search and empty states.
-  it('reveals a search hit in a collapsed group and restores the group after clearing the search', async () => {
-    const { project, nested } = await seedProjects();
-    await mount();
-    await wait(() => expect(row(nested.title)).toBeTruthy());
-    await click(button(tree(), '折叠 gol 项目')!);
-    expect(row(project.title)).toBeUndefined();
-    await enterSearch(nested.title);
-    await wait(() => expect(projectGroup('gol')?.contains(row(nested.title))).toBe(true));
-    expect(groupHeaders().map(el => el.getAttribute('aria-label'))).toEqual(['折叠 gol 项目']);
-    expect(groupHeaders()[0].lastElementChild?.textContent).toBe('3');
-    expect(toolbarCount()).toBe('3 张单据');
-    await enterSearch('draft with no matching ticket');
-    expect(groupHeaders()).toEqual([]);
-    expect(board().textContent).toContain('没有匹配的意图');
-    expect(toolbarCount()).toBe('0 张单据');
-    await enterSearch('');
-    expect(button(tree(), '展开 gol 项目')?.getAttribute('aria-expanded')).toBe('false');
-    expect(row(project.title)).toBeUndefined();
   });
 
   it('lists Epics with their indented Stories and leaves tasks to the detail page', async () => {
@@ -381,43 +378,56 @@ describe('Intent tree', () => {
       expect(tree().querySelector('input')).toBeNull();
       expect(getSidePanelState()).toMatchObject({ view: 'ticket', ticketKey: ticket.key });
       await wait(() => expect(panel().querySelector('h3')?.textContent).toBe(ticket.title));
+      expect(button(panel(), `同步 ${ticket.key}`)).toBeTruthy();
+      expect(panel().querySelector('[role="progressbar"]')).toBeTruthy();
     }
   });
 
-  // Source: Story lifecycle spec §3.2, row layout decisions of 2026-12-10 and item 2.1. Progress, Sync and lock are
-  // fixed columns at the right edge of a row that line up down the tree, stay visible without a hover and hold no
-  // status picker.
-  it.each(['compact', 'regular'] as const)('ends every row with aligned progress, Sync and lock columns in %s layout', async layout => {
+  it('ends every regular row with aligned progress and Sync columns', async () => {
     const { epic, csv, totals, billing, invoice } = await seed();
-    await mount(layout);
+    await mount('regular');
     await wait(() => expect(row(csv.title)).toBeTruthy());
-    // [intent, has a lock, execution tickets]
-    const intents = [[epic, false, 3], [csv, true, 2], [totals, true, 0], [billing, false, 0], [invoice, true, 0]] as const;
-    // A finger needs 44px buttons, so the compact layout trades the 4px gaps and part of the progress column for them.
-    const progressWidth = layout === 'compact' ? 'w-20' : 'w-24';
-    const buttonSize = layout === 'compact' ? 'size-11' : 'size-7';
-    const columnGap = layout === 'compact' ? 'gap-0' : 'gap-1';
-    for (const [ticket, story, total] of intents) {
+    const intents = [[epic, 3], [csv, 2], [totals, 0], [billing, 0], [invoice, 0]] as const;
+    for (const [ticket, total] of intents) {
       const target = row(ticket.title)!;
       const group = columns(ticket.title);
-      expect([...group.classList]).toEqual(expect.arrayContaining(['ml-auto', 'shrink-0', columnGap]));
-      const [bar, sync, lock] = Array.from(group.children);
+      expect([...group.classList]).toEqual(expect.arrayContaining(['ml-auto', 'shrink-0', 'gap-1']));
+      expect(group.children).toHaveLength(2);
+      const [bar, sync] = Array.from(group.children);
       // Every row keeps one fixed width per column, also when the column is empty.
-      expect(bar?.className).toContain(progressWidth);
+      expect(bar?.classList).toContain('w-24');
       // Rows without execution tickets keep an empty progress column.
       expect(Boolean(bar?.querySelector('[role="progressbar"]'))).toBe(total > 0);
       expect(bar?.getAttribute('aria-hidden')).toBe(total ? null : 'true');
       expect(target.textContent?.includes('0/0')).toBe(false);
       expect(target.textContent?.includes(`0/${total}`)).toBe(total > 0);
       expect(sync?.getAttribute('aria-label')).toBe(`同步 ${ticket.key}`);
-      expect(sync?.className).toContain(buttonSize);
+      expect(sync?.classList).toContain('size-7');
       expect(sync?.className).not.toMatch(/opacity-0/);
       expect(sync?.textContent).toBe('');
-      expect([...lock!.classList]).toContain(buttonSize);
-      expect(lock?.getAttribute('aria-label')).toBe(story ? `锁定 ${ticket.key}` : null);
-      expect(lock?.className).not.toMatch(/opacity-0/);
       expect(target.querySelector('[aria-label^="状态 "]')).toBeNull();
     }
+  });
+
+  it('shows a hidden task moving from a system wait to rebase on both ancestors', async () => {
+    const { epic, csv, header } = await seed();
+    TicketBoard.run(dir, false, board => board.move(header.key, 'in_progress', 'local'));
+    await mount();
+    await wait(() => expect(row(csv.title)).toBeTruthy());
+    const check = async (icon: string, label: string) => {
+      const summaries = await api.ticket.summaries();
+      await React.act(() => { cache.setQueryData(['workspace', generation, 'tickets'], summaries); });
+      await wait(() => {
+        for (const { title } of [epic, csv]) {
+          expect(row(title)?.querySelector(`[aria-label="${label}"] .lucide-${icon}.animate-pulse`)).toBeTruthy();
+          expect(row(title)?.querySelector('.lucide-flask-conical')).toBeNull();
+        }
+      });
+    };
+    using stage = service.engine.state.enterStage(header.key, 'waiting_lock', 'Waiting');
+    await check('hourglass', '等待系统资源 / 目标分支空闲');
+    stage.move('rebase', 'Rebasing');
+    await check('git-branch', '正在变基');
   });
 
   // Source: two-line task rows and working agent indicators specification (WAI_1a).
@@ -475,61 +485,23 @@ describe('Intent tree', () => {
     await mount();
     await wait(() => expect(row(csv.title)).toBeTruthy());
     const titlebar = document.querySelector('header')!;
-    const collapse = button(titlebar, '全部收起')!;
-    const expand = button(titlebar, '全部展开')!;
-    for (const control of [collapse, expand]) {
-      expect(control.textContent).toBe('');
-      expect(control.querySelector('svg')).not.toBeNull();
-      expect(control.classList).toContain('size-7');
-      expect(control.classList).toContain('rounded-md');
-      expect(control.classList).not.toContain('border-border/80');
-      expect(control.classList).not.toContain('bg-surface-canvas');
-    }
-    await click(collapse);
+    expect(titlebar.querySelector('input, select, [aria-label="筛选单据"]')).toBeNull();
+    const toggle = button(titlebar, '全部收起')!;
+    expect(button(titlebar, '全部展开')).toBeUndefined();
+    expect(toggle.querySelector('.lucide-chevrons-down-up')).not.toBeNull();
+    expect(toggle.classList).toContain('size-7');
+    await click(toggle);
     for (const title of [csv.title, totals.title, invoice.title]) expect(tree()!.textContent).not.toContain(title);
     expect(chevron(epic.key).getAttribute('aria-expanded')).toBe('false');
+    expect(button(titlebar, '全部收起')).toBeUndefined();
+    expect(button(titlebar, '全部展开')?.querySelector('.lucide-chevrons-up-down')).not.toBeNull();
     await click(chevron(epic.key));
     expect(row(csv.title)).toBeTruthy();
-    await click(collapse);
+    await click(button(titlebar, '全部收起')!);
     expect(row(csv.title)).toBeUndefined();
-    await click(expand);
+    await click(button(titlebar, '全部展开')!);
     for (const title of [csv.title, totals.title, invoice.title]) expect(row(title), title).toBeTruthy();
   });
-
-  it('reveals a collapsed Story while a search matches it and collapses it again once the search clears', async () => {
-    const { epic, csv, totals } = await seed();
-    await mount();
-    await wait(() => expect(row(csv.title)).toBeTruthy());
-    await click(chevron(epic.key));
-    expect(row(totals.title)).toBeUndefined();
-    await enterSearch(totals.title);
-    await wait(() => expect(row(totals.title)).toBeTruthy());
-    expect(row(csv.title)).toBeUndefined();
-    await enterSearch('');
-    await wait(() => expect(row(totals.title)).toBeUndefined());
-    expect(chevron(epic.key).getAttribute('aria-expanded')).toBe('false');
-  });
-
-  // Source: intent tree hierarchy and collapse specification. A search that matches an Epic but none of its
-  // Stories leaves that Epic nothing to expand: it offers no toggle, so the stored collapse choice stays as it was.
-  it.each([['an expanded', true], ['a collapsed', false]] as const)(
-    'offers no toggle on %s Epic whose Stories a search filters out and keeps its collapse choice', async (_, expanded) => {
-      const { epic, csv, totals, billing } = await seed();
-      await mount();
-      await wait(() => expect(row(csv.title)).toBeTruthy());
-      if (!expanded) await click(chevron(epic.key));
-      expect(chevron(epic.key).getAttribute('aria-expanded')).toBe(String(expanded));
-      await enterSearch(epic.title);
-      await wait(() => expect(row(billing.title)).toBeUndefined());
-      for (const title of [csv.title, totals.title]) expect(row(title)).toBeUndefined();
-      const epicRow = row(epic.title)!;
-      for (const label of [`折叠 ${epic.key}`, `展开 ${epic.key}`]) expect(button(board(), label)).toBeUndefined();
-      expect(epicRow.firstElementChild?.getAttribute('aria-hidden')).toBe('true');
-      await enterSearch('');
-      await wait(() => expect(chevron(epic.key)).toBeTruthy());
-      expect(chevron(epic.key).getAttribute('aria-expanded')).toBe(String(expanded));
-      expect(Boolean(row(csv.title))).toBe(expanded);
-    });
 
   // Source: intent tree project grouping specification (IPG_1e), intent tree hierarchy specification, and
   // 2026-12-12-wrenyard-v2-mobile-projects-tree-layout.md (§4.4, §4.5).
@@ -558,17 +530,21 @@ describe('Intent tree', () => {
     expect(roundingList.parentElement?.firstElementChild).toBe(row(currency.title));
     expect(roundingList.classList.contains('ml-[15px]')).toBe(false);
     expect(roundingList.classList.contains('border-l')).toBe(false);
-    const filters = button(document.querySelector('header')!, '筛选单据')!;
-    expect(filters.classList.contains('min-h-11')).toBe(true);
-    await click(filters);
-    await wait(() => expect(button(document, '全部展开')).toBeTruthy());
+    const header = document.querySelector('header')!;
+    expect(button(header, '筛选单据')).toBeUndefined();
+    expect(button(header, '新建单据')).toBeUndefined();
+    expect(button(header, '全部收起')).toBeTruthy();
     await click(toggle);
     expect(row(csv.title)).toBeUndefined();
+    expect(getSidePanelState().view).toBeNull();
+    await click(chevron(epic.key));
+    expect(row(rounding.title)).toBeTruthy();
+    expect(getSidePanelState().view).toBeNull();
   });
 
-  it('reveals a matching task through multiple collapsed Stories and restores each override', async () => {
+  it('toggles nested Stories together after manual branch changes', async () => {
     setAllNodes(true);
-    const { epic, csv } = await seed();
+    const { epic, csv, billing } = await seed();
     const sub = await api.ticket.create({ type: 'story', title: 'Column formats', parent: csv.key });
     const leaf = await api.ticket.create({ type: 'story', title: 'Currency format', parent: sub.key });
     await api.ticket.create({ type: 'task', title: 'Handle negative amounts', parent: leaf.key });
@@ -577,29 +553,76 @@ describe('Intent tree', () => {
     expect(row(csv.title)).toBeUndefined();
     await click(chevron(epic.key));
     expect(row(sub.title)).toBeUndefined();
-    await enterSearch('negative amounts');
+    const header = document.querySelector('header')!;
+    await click(button(header, '全部收起')!);
+    await click(button(header, '全部展开')!);
     await wait(() => expect(row(leaf.title)).toBeTruthy());
     expect(row(leaf.title)!.closest('ul')!.parentElement!.firstElementChild).toBe(row(sub.title));
     for (const [ticket, total] of [[epic, 4], [csv, 3], [sub, 1], [leaf, 1]] as const) {
       expect(progress(ticket.title).getAttribute('aria-valuemax')).toBe(String(total));
     }
     expect(button(row(leaf.title)!, `同步 ${leaf.key}`)).toBeTruthy();
-    expect(button(row(leaf.title)!, `锁定 ${leaf.key}`)).toBeTruthy();
     await click(chevron(sub.key));
     expect(row(leaf.title)).toBeUndefined();
-    await click(button(document.querySelector('header')!, '全部展开')!);
+    await click(chevron(epic.key));
+    expect(row(csv.title)).toBeUndefined();
+    expect(button(header, '全部收起')).toBeTruthy();
+    await click(chevron(billing.key));
+    await click(button(header, '全部展开')!);
     expect(row(leaf.title)).toBeTruthy();
-    expect(board().querySelector('input')).toBeNull();
-    await enterSearch('');
-    expect(row(csv.title)).toBeTruthy();
-    expect(row(sub.title)).toBeUndefined();
-    await click(chevron(csv.key));
-    expect(row(sub.title)).toBeTruthy();
-    expect(row(leaf.title)).toBeUndefined();
+  });
+
+  it('sends a sync instruction, selected document ID and local files from the Story detail only on confirmation', async () => {
+    const { csv } = await seed();
+    const doc = { project: 'demo', kind: 'spec' as const, name: '2026-02-01-export-fields', path: 'docs/specs/2026-02-01/export-fields.md', title: 'Export fields' };
+    rpc.register('workspace.doc.list', async ({ project }) => ({ documents: project === doc.project ? [
+      { ...doc, name: '2026-01-01-export-layout', title: 'Export layout', path: 'docs/specs/2026-01-01/export-layout.md' }, doc,
+    ] : [] }));
+    const dispatch = vi.spyOn(api.ticket, 'startSync');
+    await mount();
+    await wait(() => expect(row(csv.title)).toBeTruthy());
+    await click(keyLink(csv.key));
+    await wait(() => expect(button(panel(), `同步 ${csv.key}`)).toBeTruthy());
+    await click(button(panel(), `同步 ${csv.key}`)!);
+    const dialog = document.querySelector('[role="dialog"]')!;
+    const field = dialog.querySelector('textarea')!;
+    await React.act(() => {
+      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(field, 'Include totals @xpt');
+      field.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    await wait(() => expect(dialog.querySelectorAll('[role="option"]')).toHaveLength(2));
+    expect(dialog.querySelector('[role="option"]')?.textContent).toContain(doc.title);
+    await React.act(() => { field.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true })); });
+    expect(dialog.querySelector('[aria-label="已引用文档"]')?.textContent).toContain(doc.title);
+    const picked = new DataTransfer();
+    picked.items.add(new File(['Plan'], 'plan.md', { type: 'text/markdown' }));
+    const input = dialog.querySelector<HTMLInputElement>('input[type="file"]')!;
+    await React.act(() => {
+      Object.defineProperty(input, 'files', { value: picked.files });
+      input.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+    const dropped = new DataTransfer();
+    dropped.items.add(new File(['Draft'], 'draft.txt', { type: 'text/plain' }));
+    const drop = new DragEvent('drop', { bubbles: true, cancelable: true });
+    Object.defineProperty(drop, 'dataTransfer', { value: dropped });
+    await React.act(() => { dialog.dispatchEvent(drop); });
+    await click(button(dialog, '移除 draft.txt')!);
+    const clipboardData = new DataTransfer();
+    clipboardData.items.add(new File(['Notes'], 'notes.txt', { type: 'text/plain' }));
+    await React.act(() => { field.dispatchEvent(new ClipboardEvent('paste', { bubbles: true, clipboardData })); });
+    expect(dialog.textContent).toContain('notes.txt');
+    expect(dispatch).not.toHaveBeenCalled();
+    await React.act(() => { field.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', ctrlKey: true, bubbles: true })); });
+    await wait(() => expect(document.querySelector('[role="dialog"]')).toBeNull());
+    expect(dispatch).toHaveBeenCalledExactlyOnceWith({ key: csv.key, instruction: 'Include totals', doc_ids: [doc.name], uploads: [expect.any(String), expect.any(String)] });
+    const ticket = await api.ticket.get({ key: csv.key });
+    expect(ticket.attachments?.map(file => file.name)).toEqual(['plan.md', 'notes.txt']);
+    expect(ticket.sessions![0].planner?.request).toMatchObject({ instruction: 'Include totals',
+      documents: [{ id: doc.name, path: doc.path, title: doc.title }], attachments: ticket.attachments!.map(file => file.id) });
   });
 
   // Story rows use sync state and the detail panel leaves review to execution tickets.
-  it('shows Story sync in the tree, filters and sidebar and dispatches from each right-aligned Sync button', async () => {
+  it('shows Story sync in the tree and sidebar and dispatches from each right-aligned Sync button', async () => {
     const { ticket } = api;
     await channels.reconcileProjectChannels(['demo']);
     const prompts: string[] = [];
@@ -623,15 +646,9 @@ describe('Intent tree', () => {
     const bug = await ticket.create({ title: 'Truncated totals', type: 'bug', parent: delivered.key });
     await mount();
     await wait(() => expect(row(ready.title)).toBeTruthy());
-    const filter = document.querySelector<HTMLSelectElement>('header select[aria-label="同步状态"]')!;
-    expect(Array.from(filter.options, option => option.value)).toEqual(['all', 'unsynced', 'syncing', 'synced', 'failed', 'timed_out']);
-    await React.act(() => { filter.value = 'synced'; filter.dispatchEvent(new Event('change', { bubbles: true })); });
-    expect(row(ready.title)).toBeUndefined();
-    expect(row(delivered.title)).toBeTruthy();
-    await React.act(() => { filter.value = 'all'; filter.dispatchEvent(new Event('change', { bubbles: true })); });
     await click(keyLink(delivered.key));
-    await wait(() => expect(panel().textContent).toContain('已同步'));
-    expect(panel().textContent).not.toMatch(/待审核|批准交付/);
+    await wait(() => expect(panel().querySelector('h3')?.textContent).toBe(delivered.title));
+    expect(panel().textContent).not.toMatch(/未同步|已同步|待审核|批准交付/);
     expect(tree()!.textContent).not.toContain(task.title);
     expect(tree()!.textContent).not.toContain(bug.title);
     // Every Epic and Story row ends with its own Sync button in the fixed columns pushed to the right edge. The button
@@ -639,22 +656,34 @@ describe('Intent tree', () => {
     for (const item of [epic, ready, delivered]) {
       const sync = button(row(item.title)!, `同步 ${item.key}`)!;
       expect(sync.textContent).toBe('');
-      expect(sync.getAttribute('data-sync-state')).toBe(item.key === delivered.key ? 'synced' : 'idle');
+      expect(sync.getAttribute('data-sync-state')).toBe('idle');
+      expect(sync.querySelector('.bg-success')).toBeNull();
       expect([...columns(item.title).classList]).toEqual(expect.arrayContaining(['ml-auto', 'shrink-0']));
       expect(sync.parentElement).toBe(columns(item.title));
       expect(sync.previousElementSibling?.querySelector('[role="progressbar"]')).toBe(progress(item.title));
       expect(sync.className).not.toMatch(/opacity-0/);
     }
     expect(board().querySelector('section[aria-label="缺陷偏差"]')).toBeNull();
-    await click(button(row(ready.title)!, `同步 ${ready.key}`)!);
+    await startSync(button(row(ready.title)!, `同步 ${ready.key}`)!);
     await wait(() => expect(board().textContent).toContain(`规划员已开始同步 ${ready.key}`));
     await wait(() => expect(button(row(ready.title)!, `同步 ${ready.key}`)!.getAttribute('data-sync-state')).toBe('syncing'));
+    expect(button(row(ready.title)!, `同步 ${ready.key}`)!.querySelector('.animate-spin')).toBeTruthy();
+    expect(row(delivered.title)).toBeTruthy();
     const id = (await ticket.get({ key: ready.key })).sessions![0].sessionId;
-    await click(button(row(ready.title)!, `同步 ${ready.key}`)!);
+    await startSync(button(row(ready.title)!, `同步 ${ready.key}`)!);
     await wait(() => expect(board().textContent).toContain(id));
     expect((await ticket.get({ key: ready.key })).sessions).toHaveLength(1);
-    await service.ticketSessions!.interrupt(ready.key, id);
-    await click(button(row(epic.title)!, `同步 ${epic.key}`)!);
+    TicketBoard.run(dir, false, board => {
+      board.updateSession(ready.key, { sessionId: id, status: 'running' }, 'session');
+      board.syncPlanned(ready.key, '导出已对齐。', `planner:${ready.key}`);
+      board.updateSession(ready.key, { sessionId: id, status: 'completed' }, 'session');
+    });
+    await refresh();
+    const sync = button(row(ready.title)!, `同步 ${ready.key}`)!;
+    await wait(() => expect(sync.getAttribute('data-sync-state')).toBe('idle'));
+    expect(sync.getAttribute('aria-description')).toBe('交给规划员核查实现与描述的差距并安排任务');
+    expect(sync.querySelector('.bg-success, .animate-spin')).toBeNull();
+    await startSync(button(row(epic.title)!, `同步 ${epic.key}`)!);
     await wait(() => expect(board().textContent).toContain(`规划员已开始同步 ${epic.key}`));
     expect((await ticket.get({ key: epic.key })).sessions![0].planner?.stories).toEqual([ready.key, delivered.key]);
     expect(prompts).toEqual([]);
@@ -668,7 +697,7 @@ describe('Intent tree', () => {
     const csv = await ticket.create({ title: 'Export as CSV', type: 'story', project: 'demo', parent: epic.key });
     await mount();
     await wait(() => expect(row(csv.title)).toBeTruthy());
-    await click(button(row(csv.title)!, `同步 ${csv.key}`)!);
+    await startSync(button(row(csv.title)!, `同步 ${csv.key}`)!);
     await wait(() => expect(board().textContent).toContain(`规划员已开始同步 ${csv.key}`));
     const { sessionId } = (await ticket.get({ key: csv.key })).sessions![0];
     plannerAtWork(csv.key, sessionId);
@@ -684,10 +713,11 @@ describe('Intent tree', () => {
     backSidePanel();
     await wait(() => expect(panel().querySelector('h3')?.textContent).toBe(csv.title));
     // A sync that overlaps the running planner is refused, and the tree says so.
-    await click(button(row(epic.title)!, `同步 ${epic.key}`)!);
+    await startSync(button(row(epic.title)!, `同步 ${epic.key}`)!);
     await wait(() => expect(board().textContent).toContain('规划员正在同步'));
     // The planner files its plan: its session ends and the summary lands in the discussion.
-    TicketBoard.run(dir, false, board => board.syncPlanned(csv.key, '导出已对齐。', `planner:${csv.key}`, [{ title: '补齐合计行' }]));
+    const covered = await ticket.create({ title: 'Check column order', type: 'task', project: 'demo', parent: csv.key });
+    TicketBoard.run(dir, false, board => board.syncPlanned(csv.key, `导出已对齐。${covered.key}`, `planner:${csv.key}`, [{ title: '补齐合计行' }]));
     service.ticketSessions!.planners.resume();
     await service.ticketSessions!.reconcileAll();
     await expect.poll(async () => (await ticket.get({ key: csv.key })).comments.at(-1)?.body, { timeout: 4000 }).toContain('同步完成');
@@ -700,6 +730,18 @@ describe('Intent tree', () => {
     expect(panel().querySelector('textarea')).toBeNull();
     await wait(() => expect(session().querySelector('[data-session-running]')).toBeNull());
     expect(session().querySelector('[aria-label="已完成"]')).toBeTruthy();
+    const results = () => thread().querySelector('[aria-label="同步任务"]')!;
+    await wait(() => expect(results().querySelectorAll('[aria-label="排队中"]')).toHaveLength(2));
+    expect(results().textContent).toContain('新建 1 个任务');
+    expect(results().textContent).toContain('关联 1 个任务');
+    expect(results().querySelector('li')?.textContent).toContain('补齐合计行');
+    const linked = () => results().querySelector<HTMLButtonElement>('li:last-child button')!;
+    expect(linked().textContent).toContain(covered.title);
+    await ticket.transition({ key: covered.key, to: 'in_progress' });
+    await refresh();
+    await wait(() => expect(linked().querySelector('[aria-label="工作中"]')).toBeTruthy());
+    await click(linked());
+    expect(getSidePanelState()).toMatchObject({ view: 'ticket', ticketKey: covered.key });
   });
 
   // Source: planner slot and durable Story sync spec, part 3. A planner that stops early leaves a failed round: the tree
@@ -709,7 +751,7 @@ describe('Intent tree', () => {
     const csv = await ticket.create({ title: 'Export as CSV', type: 'story', project: 'demo' });
     await mount();
     await wait(() => expect(row(csv.title)).toBeTruthy());
-    await click(button(row(csv.title)!, `同步 ${csv.key}`)!);
+    await startSync(button(row(csv.title)!, `同步 ${csv.key}`)!);
     await wait(() => expect(board().textContent).toContain(`规划员已开始同步 ${csv.key}`));
     const first = (await ticket.get({ key: csv.key })).sessions![0];
     TicketBoard.run(dir, false, board => board.updateSession(csv.key, { sessionId: first.sessionId, status: 'running' }, 'session'));
@@ -719,7 +761,7 @@ describe('Intent tree', () => {
     await click(keyLink(csv.key));
     await wait(() => expect(panel().querySelector('[aria-label="Thread"]')?.textContent).toContain('同步中断'));
     expect(panel().querySelector('[aria-label="Thread"]')?.textContent).toContain('可再次点击同步重试');
-    await click(button(row(csv.title)!, `同步失败，重新同步 ${csv.key}`)!);
+    await startSync(button(row(csv.title)!, `同步失败，重新同步 ${csv.key}`)!);
     await wait(async () => expect((await ticket.get({ key: csv.key })).sessions).toHaveLength(2));
     await refresh();
     await wait(() => expect(panel().querySelectorAll('[data-session-id]')).toHaveLength(2));
@@ -741,7 +783,7 @@ describe('Intent tree', () => {
     await mount();
     const retry = () => button(row(csv.title)!, `同步超时，重新同步 ${csv.key}`);
     await wait(() => expect(retry()?.getAttribute('data-sync-state')).toBe('timed_out'));
-    await click(retry()!);
+    await startSync(retry()!);
     await wait(() => expect(button(row(csv.title)!, `同步 ${csv.key}`)?.getAttribute('data-sync-state')).toBe('syncing'));
     expect((await api.ticket.get({ key: csv.key })).sync_thread?.thread_root_id).not.toBe(first.threadRootId);
   });
@@ -755,7 +797,7 @@ describe('Intent tree', () => {
     styles.textContent = readFileSync(join(import.meta.dirname, '../src/renderer/tokens.css'), 'utf8');
     document.documentElement.classList.toggle('dark', mode === 'dark');
     await wait(() => expect(row(csv.title)).toBeTruthy());
-    await click(button(row(csv.title)!, `同步 ${csv.key}`)!);
+    await startSync(button(row(csv.title)!, `同步 ${csv.key}`)!);
     await wait(() => expect(board().querySelector('[role="alert"]')?.textContent).toMatch(/^同步失败：连接已关闭/));
     // Story lifecycle spec §3.2 item 2.1 (e): the row whose dispatch was refused keeps its icon in the error
     // colour, and its hover tip repeats the summary of that refusal.
@@ -794,7 +836,7 @@ describe('Intent tree', () => {
     const sync = button(row(csv.title)!, `同步 ${csv.key}`)!;
     for (const [index, { response, summary }] of cases.entries()) {
       fetchSync.mockResolvedValueOnce(response);
-      await click(sync);
+      await startSync(sync);
       await wait(() => {
         expect(fetchSync).toHaveBeenCalledTimes(index + 1);
         expect(sync.disabled).toBe(false);

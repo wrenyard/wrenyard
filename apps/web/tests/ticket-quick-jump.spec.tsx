@@ -15,6 +15,7 @@ import { closeSidePanel, getSidePanelState, openSidePanel, toggleSidePanelFullsc
 import { closeTicketQuickJump, parseCandidateTicketKey, rankQuickJumpTickets, readRecentTicketKeys, recordRecentTicketKey } from '../src/renderer/lib/ticket-quick-jump';
 import { webPreferencesKey } from '../src/renderer/lib/web-notifications';
 import { agentKeys } from '../src/renderer/pages/agents/queries';
+import { setAllNodes } from '../src/renderer/pages/board/intent-tree-collapse';
 import type { BoardTicket } from '../src/renderer/pages/board/model';
 import type { WorkspaceResult } from '../src/workspace-bridge';
 
@@ -89,13 +90,15 @@ describe('Quick jump search ranking', () => {
   });
 
   it('matches natural terms across fields and applies explicit filters to their own dimensions', () => {
-    const story = ticket('TKT-4', 'Status reference', { type: 'story', syncState: 'synced' });
+    const story = ticket('TKT-4', 'Status reference', { type: 'story', syncState: 'syncing' });
     const blocked = ticket('TKT-6', 'Old export', { project: null, type: 'subtask', status: 'blocked' });
-    const rows = [csv, preview, story, blocked, ticket('TKT-7', 'status:blocked')];
+    const rows = [csv, preview, story, blocked, ticket('TKT-7', 'status:blocked'), ticket('TKT-8', 'Idle', { type: 'story' })];
     const rank = (query: string) => rankQuickJumpTickets(rows, query, []).matches?.map(row => row.key);
     expect(rank('reports 进行中')).toEqual([csv.key]);
     expect(rank('待审核 preview')).toEqual([preview.key]);
-    expect(rank('project:reports 状态:已同步 类型:故事')).toEqual([story.key]);
+    expect(rank('project:reports 状态:同步中 类型:故事')).toEqual([story.key]);
+    expect(rank('状态:已同步')).toEqual([]);
+    expect(rank('状态:未同步')).toEqual([]);
     expect(rank('p:none status:blocked')).toEqual([blocked.key]);
     expect(rank('status:blocked')).toEqual([blocked.key]);
     expect(rank('type:task')).not.toContain(blocked.key);
@@ -163,6 +166,7 @@ describe('Quick jump in the Web shell', () => {
 
   afterEach(async () => {
     await act(() => root.unmount());
+    setAllNodes(true);
     closeTicketQuickJump();
     closeSidePanel();
     cache.clear();
@@ -329,7 +333,57 @@ describe('Quick jump in the Web shell', () => {
     expect(selected()?.dataset.value).toBe(csv.key);
   });
 
-  it('expands and scrolls to the root group for a subproject while retaining project filters', async () => {
+  it.each([false, true])('reveals a Story once on quick jump and again on request, starting fullscreen: %s', async fullscreen => {
+    const epic = ticket('TKT-3', 'Planning', { type: 'epic', status: 'backlog' });
+    const story = ticket('TKT-4', 'Report planning', { type: 'story', parent: epic.key, status: 'backlog' });
+    const response = Promise.withResolvers<WorkspaceResult<'ticket.get'>>();
+    getTicket.mockReturnValue(response.promise);
+    cache.setQueryData(ticketSummaryKey(generation), [summary(epic), summary(story)]);
+    cache.setQueryData(['workspace', generation, 'intent-tree', { includeArchived: false }], {
+      roots: [{ ...epic, children: [{ ...story, children: [] }] }], bugs: [],
+    });
+    cache.setQueryData(['workspace', generation, 'ticket', epic.key], detail(epic));
+    const scroll = vi.spyOn(HTMLElement.prototype, 'scrollIntoView');
+    try {
+      await renderShell();
+      if (fullscreen) {
+        await act(() => openSidePanel({ view: 'ticket', generation, ticketKey: epic.key }));
+        await act(() => toggleSidePanelFullscreen());
+      }
+      const row = () => host.querySelector(`[data-intent-row] [title="${story.title}"]`)?.closest('[data-intent-row]');
+      expect(row()).toBeUndefined();
+      await choose(story.key, story.key);
+      expect(getSidePanelState()).toMatchObject({ ticketKey: story.key, fullscreen: false });
+      const panel = host.querySelector('aside[data-side-panel]')!;
+      const locate = () => panel.querySelector<HTMLButtonElement>('header button[aria-label="在项目页面中查看"]')!;
+      expect(locate()?.querySelector('svg')).toBeTruthy();
+      expect(row()?.getAttribute('data-highlighted')).toBe('true');
+      await act(() => response.resolve(detail(story)));
+      expect(scroll.mock.contexts.filter(el => el === row())).toHaveLength(1);
+      await act(() => locate().click());
+      expect(scroll.mock.contexts.filter(el => el === row())).toHaveLength(2);
+      expect(panel.isConnected).toBe(true);
+      expect(location.pathname + location.search).toBe(`/projects?ticket=${story.key}`);
+    } finally {
+      scroll.mockRestore();
+    }
+  });
+
+  it('keeps a quick jump on the work page until the Epic header action is clicked', async () => {
+    const pendingDetail = Promise.withResolvers<WorkspaceResult<'ticket.get'>>();
+    getTicket.mockReturnValue(pendingDetail.promise);
+    await navigate('work');
+    await renderShell();
+    await choose(archived.key, archived.key);
+    expect(location.pathname).toBe('/work');
+    const locate = host.querySelector<HTMLButtonElement>('aside header button[aria-label="在项目页面中查看"]');
+    expect(locate).toBeTruthy();
+    await act(() => locate!.click());
+    expect(location.pathname).toBe('/projects');
+    expect(host.querySelector('[aria-label="显示已归档"]')?.getAttribute('aria-pressed')).toBe('true');
+  });
+
+  it('expands and scrolls to the root group for a subproject', async () => {
     const story = ticket('TKT-4', 'Report planning', { type: 'story', project: 'reports/ingest', status: 'backlog' });
     cache.setQueryData(ticketSummaryKey(generation), [summary(csv), summary(story)]);
     cache.setQueryData(['workspace', generation, 'intent-tree', { includeArchived: false }], {
@@ -338,8 +392,6 @@ describe('Quick jump in the Web shell', () => {
     const scrolled = vi.spyOn(HTMLElement.prototype, 'scrollIntoView');
     try {
       await renderShell();
-      const filter = () => host.querySelector<HTMLInputElement>('input[aria-label="搜索单据"]')!;
-      await type(filter(), 'planning');
       const group = () => host.querySelector<HTMLButtonElement>('button[aria-label$=" reports 项目"]')!;
       await act(() => group().click());
       expect(group().getAttribute('aria-expanded')).toBe('false');
@@ -347,17 +399,9 @@ describe('Quick jump in the Web shell', () => {
       expect(location.pathname).toBe('/work');
       await choose('data intake', 'project:reports/ingest');
       expect(location.pathname).toBe('/projects');
-      expect(filter().value).toBe('planning');
       expect(group().getAttribute('aria-expanded')).toBe('true');
       expect(group().parentElement?.textContent).toContain(story.title);
       expect(scrolled.mock.contexts).toContain(group().parentElement);
-
-      await type(filter(), 'excluded');
-      await choose('data intake', 'project:reports/ingest');
-      expect(filter().value).toBe('excluded');
-      expect(group().getAttribute('aria-expanded')).toBe('true');
-      expect(group().parentElement?.textContent).toContain('没有匹配的意图');
-      expect(group().parentElement?.textContent).not.toContain(story.title);
     } finally {
       scrolled.mockRestore();
     }
@@ -380,15 +424,11 @@ describe('Quick jump in the Web shell', () => {
   it('opens the settings dialog, toggles theme and the left column, and opens creation globally', async () => {
     await shell.setPreference('appearance.colorMode', 'light');
     await renderShell();
-    const project = host.querySelector<HTMLSelectElement>('select[aria-label="项目"]')!;
-    await act(() => {
-      project.value = 'project:reports';
-      project.dispatchEvent(new Event('change', { bubbles: true }));
-    });
     const createButton = host.querySelector<HTMLButtonElement>('button[aria-label="新建单据"]')!;
     await act(() => createButton.click());
     expect(popup()?.querySelector<HTMLSelectElement>('select')?.value).toBe('story');
-    expect(popup()?.querySelector<HTMLInputElement>('input[name="project"]')?.value).toBe('reports');
+    expect(popup()?.querySelector<HTMLInputElement>('input[name="project"]')?.value).toBe('');
+    expect(popup()?.querySelector('datalist option[value="reports"]')).not.toBeNull();
     const cancel = () => act(() => [...popup()!.querySelectorAll('button')].find(button => button.textContent === '取消')!.click());
     await cancel();
     await expectClosed();
@@ -410,9 +450,9 @@ describe('Quick jump in the Web shell', () => {
     await choose('切换浅色', 'view.toggleColorMode');
     expect((await shell.getPreferences()).appearance.colorMode).toBe('light');
     await choose('新建单据', 'ticket.create');
-    const title = popup()?.querySelector('input[name="title"]');
-    expect(title).toBeTruthy();
-    await vi.waitFor(() => expect(document.activeElement).toBe(title));
+    const words = popup()?.querySelector('textarea[name="human_input"]');
+    expect(words).toBeTruthy();
+    await vi.waitFor(() => expect(document.activeElement).toBe(words));
     expect(popup()?.querySelector<HTMLSelectElement>('select')?.value).toBe('task');
     expect(popup()?.querySelector<HTMLInputElement>('input[name="project"]')?.value).toBe('');
     expect(location.pathname).toBe('/work');
@@ -489,6 +529,9 @@ describe('Quick jump in the Web shell', () => {
   it.each([false, true])('opens an exact result outside the list when Enter is pressed before the response: %s', async early => {
     const response = Promise.withResolvers<WorkspaceResult<'ticket.summaries'>>();
     getSummaries.mockReturnValue(response.promise);
+    cache.setQueryData(['workspace', generation, 'intent-tree', { includeArchived: true }], {
+      roots: [{ ...archived, children: [] }], bugs: [],
+    });
     await renderShell();
     await shortcut();
     await expectOpen();
@@ -510,6 +553,8 @@ describe('Quick jump in the Web shell', () => {
     await expectClosed();
     expect(getSidePanelState()).toMatchObject({ view: 'ticket', ticketKey: archived.key });
     expect(readRecentTicketKeys()).toEqual([archived.key]);
+    expect(host.querySelector('[aria-label="显示已归档"]')?.getAttribute('aria-pressed')).toBe('true');
+    expect(host.querySelector('[data-highlighted="true"]')?.textContent).toContain(archived.title);
     expect(getTicket).toHaveBeenCalledExactlyOnceWith({ key: archived.key });
     expect(cache.getQueryData(['workspace', generation, 'ticket', archived.key])).toMatchObject({ title: archived.title });
     await vi.waitFor(() => expect(host.querySelector('aside[data-side-panel] h3')?.textContent).toBe(archived.title));

@@ -1,6 +1,7 @@
 // @vitest-environment happy-dom
 // @vitest-environment-options {"url":"https://app.wrenyard.com/tasks"}
 // Source: on-demand ticket loading spec, idle refresh, multi-device reconciliation and selected details.
+import type { WatchListener, WatchOptionsWithStringEncoding } from 'node:fs';
 import { copyFile, mkdtemp, rm, unlink } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -22,10 +23,27 @@ const generation = 1;
 const local = 'http://127.0.0.1:47821';
 const tunnel = 'https://beta.example';
 const specClock = new Date('2026-01-03T00:00:00.000Z');
+const watchedTicketDirs = new Set<string>();
+
+// macOS can batch directory events for seconds. Watch existing ticket files via
+// kqueue too, so listeners fire immediately under heavy FSEvents load.
+vi.mock('node:fs', async importOriginal => {
+  const fs = await importOriginal<typeof import('node:fs')>();
+  if (process.platform !== 'darwin') return fs;
+  const watch = ((path: string, options: WatchOptionsWithStringEncoding, listener: WatchListener<string>) => {
+    const directory = fs.watch(path, options, listener);
+    if (!watchedTicketDirs.has(path)) return directory;
+    const files = fs.readdirSync(path).filter(name => name.endsWith('.json')).map(name => fs.watch(join(path, name), options, listener));
+    if (files.length) directory.once('close', () => { for (const file of files) file.close(); });
+    return directory;
+  }) as typeof fs.watch;
+  return { ...fs, default: { ...fs.default, watch }, watch };
+});
 
 it('opens details on selection and reconciles only changed summaries across the two devices', async () => {
   const base = await mkdtemp(join(tmpdir(), 'ticket-demand-'));
   const roots = [join(base, 'alpha'), join(base, 'beta')];
+  for (const dir of roots) watchedTicketDirs.add(join(dir, 'tickets'));
   vi.stubEnv('WRENYARD_STATE_HOME', join(base, 'state'));
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
   vi.useFakeTimers({ now: specClock, toFake: ['Date', 'setTimeout', 'clearTimeout', 'setInterval', 'clearInterval'] });
@@ -65,8 +83,8 @@ it('opens details on selection and reconciles only changed summaries across the 
   }
   const completedCount = () => group(recent).querySelectorAll('li').length;
   async function click(label: string, within?: ParentNode) { await act(() => { button(label, within).click(); }); }
-  async function flush() { await act(async () => { await vi.advanceTimersByTimeAsync(1); }); }
-  async function until(check: () => void) { await vi.waitFor(async () => { await flush(); check(); }, { timeout: 3000 }); }
+  async function flush() { await act(async () => { await vi.advanceTimersByTimeAsync(50); }); }
+  async function until(check: () => void) { await vi.waitFor(async () => { await flush(); check(); }, { timeout: 10_000 }); }
   try {
     const seed = TicketBoard.run(alpha.workspace, false, board => {
       const archived = Array.from({ length: 45 }, (_, index) => {
@@ -242,6 +260,7 @@ it('opens details on selection and reconciles only changed summaries across the 
     unsubscribe();
     for (const node of services) for (const stream of node.streams) stream.close();
     await Promise.all(services.map(node => node.service.stop()));
+    watchedTicketDirs.clear();
     host.remove();
     notifyManager.setScheduler(callback => setTimeout(callback, 0));
     vi.useRealTimers();
@@ -249,4 +268,4 @@ it('opens details on selection and reconciles only changed summaries across the 
     vi.unstubAllEnvs();
     await rm(base, { recursive: true, force: true });
   }
-});
+}, 20_000);

@@ -13,12 +13,12 @@ export const SIDE_PANEL_TITLES = {
   transcript: 'Pi Transcript', thread: '讨论串', ticket: '单据工作台', evidence: '验收证据', 'ticket-diff': '单据变更', 'ticket-file': '单据附件', 'ticket-record': '讨论串记录', 'work-decision': '频道决策',
 } satisfies Record<SidePanelViewId, string>;
 
-export function renderPanelContent(target: SidePanelTarget, api: WorkspaceBridge) {
+export function renderPanelContent(target: SidePanelTarget, api: WorkspaceBridge, fileActions?: HTMLElement | null) {
   switch (target.view) {
     case 'transcript': return createElement(TicketSessionInspector, { ...target, api });
     case 'thread': return createElement(ThreadView, { ...target, api });
     case 'ticket': return createElement(TicketWorkbench, { ...target, api, target });
-    case 'ticket-file': return createElement(TicketFilePreview, { ...target, api });
+    case 'ticket-file': return createElement(TicketFilePreview, { ...target, api, fileActions });
     case 'ticket-diff': return createElement(TicketDiffView, { ...target, api, target });
     case 'ticket-record': return createElement(TicketRecordPreview, { ...target, api });
     case 'evidence': return createElement(EvidencePreview, { ...target, api });

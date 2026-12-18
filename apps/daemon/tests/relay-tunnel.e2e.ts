@@ -262,9 +262,6 @@ describe('Requests through the relay', () => {
     expect(await access({ ...headers, 'cf-access-jwt-assertion': `${jwt}x` }, local.port, false)).toEqual({ status: 401 })
     // ...and with one, an allowed Origin gets the CORS headers the Web App needs.
     expect(await access(headers, local.port, false)).toEqual({ status: 200, corsOrigin: appOrigin })
-    // Trusting a relay origin does not enable cross-origin loopback access.
-    const { 'cf-access-jwt-assertion': _identity, ...unidentified } = headers
-    expect(await access({ ...unidentified, host: `127.0.0.1:${local.port}` }, local.port, false)).toEqual({ status: 403 })
   })
 
   it('delivers the first event of a stream before the local answer ends, and the later ones as they come', async () => {

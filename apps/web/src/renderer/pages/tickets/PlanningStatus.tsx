@@ -1,16 +1,14 @@
-import { useState } from 'react';
-import { ChevronDown } from 'lucide-react';
+import { useState, type ReactNode } from 'react';
 import { cn } from 'cn';
 import type { WorkspaceBridge, WorkspaceResult } from '../../../workspace-bridge';
 import { Button } from '../../components/ui/button';
 import { Popover, PopoverContent, PopoverTrigger } from '../../components/ui/popover';
 import { useShellLayout } from '../../lib/layout';
 import { columnLabels } from '../board/model';
-import { StatusLabel } from '../../components/status-label';
-import { statusTone } from '../board/status';
 import { usePlanningMutation } from './planning-queries';
 
-export function PlanningStatus({ api, generation, node }: {
+export function PlanningStatus({ api, generation, node, children }: {
+  children: ReactNode;
   api: WorkspaceBridge['ticket']; generation: number;
   node: Pick<WorkspaceResult<'ticket.get'>, 'key' | 'status'>;
 }) {
@@ -22,7 +20,6 @@ export function PlanningStatus({ api, generation, node }: {
   const transition = usePlanningMutation(generation, ({ to, reason }: { to: 'in_progress' | 'done' | 'cancelled'; reason?: string }) =>
     api.transition({ key: node.key, to, reason }));
   const archived = node.status === 'done' || node.status === 'cancelled';
-  const tone = statusTone(node.status);
   const label = columnLabels[node.status];
   const touch = compact ? 'min-h-11 min-w-11' : undefined;
 
@@ -40,9 +37,8 @@ export function PlanningStatus({ api, generation, node }: {
     setOpen(next);
   }}>
     <PopoverTrigger aria-label={`状态 ${node.key}：${label}`}
-      className={cn('inline-flex h-7 shrink-0 items-center gap-1.5 rounded-md px-2 hover:bg-surface-container', touch)}>
-      <StatusLabel tone={tone} label={label} />
-      <ChevronDown size={13} aria-hidden="true" />
+      className={cn('inline-flex shrink-0 items-center rounded-md hover:brightness-95', touch)}>
+      {children}
     </PopoverTrigger>
     <PopoverContent aria-label="流转状态" align="start" className="w-fit max-w-[calc(100vw-2rem)] gap-2">
       {cancelling ? <form className="grid w-64 max-w-full gap-2" onSubmit={event => {

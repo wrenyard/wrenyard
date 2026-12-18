@@ -12,7 +12,7 @@ export const attachmentDigest = /^[a-f0-9]{64}$/
 const imageTypes = new Set<string>(TICKET_IMAGE_TYPES)
 const textTypes = new Map<string, ChannelAttachment['mime']>([
   ['.json', 'application/json'], ['.csv', 'text/csv'], ['.log', 'text/plain'],
-  ['.html', 'text/html'], ['.htm', 'text/html'], ['.svg', 'image/svg+xml'],
+  ['.svg', 'image/svg+xml'],
 ])
 
 export function parseChannelAttachmentUrl(path: string) {

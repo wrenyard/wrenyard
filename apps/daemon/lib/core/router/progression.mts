@@ -21,7 +21,7 @@ export type Step =
   | { kind: 'terminal'; receipt: string }
 
 /** One decision per snapshot. The Router lock serializes its application. A timer only requests another observation. */
-export function nextStep(ticket: TicketSummary, todo: RuntimeTodoRecord | undefined, observed: {
+export function nextStep(ticket: Issue & Pick<TicketSummary, 'spec_summary'>, todo: RuntimeTodoRecord | undefined, observed: {
   assigned: boolean; run?: string; bot: boolean; dependencies: string[]; now: number
 }): Step {
   const { meta, status } = ticket
@@ -31,6 +31,7 @@ export function nextStep(ticket: TicketSummary, todo: RuntimeTodoRecord | undefi
     ? run('cleanup') : { kind: 'terminal', receipt: meta?.commit ?? status }
   if (!observed.assigned) return wait('assignment', 'device')
   if (observed.run) return { kind: 'running', owner: observed.run }
+  if (todo?.infra_retry && ownsAttempt(ticket, todo) && todo.infra_retry.retry_at > observed.now && status !== 'blocked') return wait('infrastructure_backoff', 'router')
   if (meta?.pending_cleanup) return run('cleanup')
   if (meta?.pending_instruction) return run('instruction')
   if (meta?.escalation || isRequestedTicketReview(ticket)) return wait('decision', 'project')
@@ -38,6 +39,7 @@ export function nextStep(ticket: TicketSummary, todo: RuntimeTodoRecord | undefi
   if (canPlanTicket(ticket.type)) return ticket.sessions?.some(ref => ref.kind === 'planner' && ['queued', 'running'].includes(ref.status))
     ? run('planner') : wait('planning', 'project')
   if (status === 'todo') {
+    if (meta?.enrichment?.status === 'pending') return wait('enrichment', 'project')
     if (observed.dependencies.length) return wait(observed.dependencies.join(','), 'router')
     return ticket.project && !meta?.awaiting_rework_details ? run('dispatch') : wait('scope', 'user')
   }

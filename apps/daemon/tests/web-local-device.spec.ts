@@ -52,8 +52,6 @@ it('falls back to the host name when no device name is configured', async () => 
 })
 
 describe('Loopback cross-origin access for the hosted Web App', () => {
-  const loopbackToken = 'synthetic-loopback-token-for-web-tests'
-  const enabled = { allowedOrigins: [hostedOrigin], loopbackToken }
   let root: string
   let server: Awaited<ReturnType<typeof startWebServer>>
   afterEach(async () => { await server?.close(); if (root) await rm(root, { recursive: true, force: true }) })
@@ -65,10 +63,10 @@ describe('Loopback cross-origin access for the hosted Web App', () => {
     return { url: new URL(server.status.url!), host: server.status.url!.slice('http://'.length) }
   }
 
-  it('answers a credential-free preflight only after loopback access is enabled', async () => {
-    const { url, host } = await start(enabled)
+  it('answers the hosted Web App preflight by default including the Private Network Access grant', async () => {
+    const { url, host } = await start()
     const { status, headers } = await send(new URL('/api/rpc', url), { host, origin: hostedOrigin, 'access-control-request-method': 'POST',
-      'access-control-request-headers': 'content-type, authorization', 'access-control-request-private-network': 'true', 'sec-fetch-site': 'cross-site' }, 'OPTIONS')
+      'access-control-request-headers': 'content-type', 'access-control-request-private-network': 'true', 'sec-fetch-site': 'cross-site' }, 'OPTIONS')
     expect(status).toBe(204)
     expect(headers['access-control-allow-origin']).toBe(hostedOrigin)
     expect(headers.vary).toBe('Origin')
@@ -79,15 +77,11 @@ describe('Loopback cross-origin access for the hosted Web App', () => {
     expect(headers['access-control-allow-credentials']).toBe('true')
   })
 
-  it.each<[string, Parameters<typeof start>[0], string]>([
-    ['default settings', undefined, hostedOrigin],
-    ['only an origin', { allowedOrigins: [hostedOrigin] }, hostedOrigin],
-    ['only a token', { loopbackToken }, hostedOrigin],
-    ['an unlisted origin', enabled, 'https://other.example.org'],
-  ])('denies preflight and API access without CORS headers for %s', async (_, web, origin) => {
-    const { url, host } = await start(web)
+  it('denies preflight and API access without CORS headers for an unlisted origin', async () => {
+    const { url, host } = await start()
+    const origin = 'https://other.example.org'
     const preflight = await send(new URL('/api/rpc', url), { host, origin, 'access-control-request-method': 'POST' }, 'OPTIONS')
-    const request = await send(new URL('/api/health', url), { host, origin, authorization: `Bearer ${loopbackToken}` })
+    const request = await send(new URL('/api/health', url), { host, origin })
     for (const response of [preflight, request]) {
       expect(response.status).toBe(403)
       expect(corsHeaders(response.headers)).toEqual([])
@@ -95,10 +89,10 @@ describe('Loopback cross-origin access for the hosted Web App', () => {
   })
 
   it('rejects loopback requests that carry forwarding headers even from the hosted origin', async () => {
-    const { url, host } = await start(enabled)
+    const { url, host } = await start()
     for (const forwarded of [{ 'x-forwarded-for': '203.0.113.7' }, { 'cf-ray': 'tunnel' }] as Record<string, string>[]) {
       for (const method of ['GET', 'OPTIONS']) {
-        const { status, headers } = await send(new URL('/api/health', url), { host, origin: hostedOrigin, authorization: `Bearer ${loopbackToken}`, ...forwarded,
+        const { status, headers } = await send(new URL('/api/health', url), { host, origin: hostedOrigin, ...forwarded,
           ...(method === 'OPTIONS' ? { 'access-control-request-method': 'POST' } : {}) }, method)
         expect(status).toBe(403)
         expect(corsHeaders(headers)).toEqual([])
@@ -106,15 +100,9 @@ describe('Loopback cross-origin access for the hosted Web App', () => {
     }
   })
 
-  it('requires the correct bearer token for cross-origin API calls and leaves same-origin responses bare', async () => {
-    const { url, host } = await start(enabled)
-    const headers = { host, origin: hostedOrigin, 'sec-fetch-site': 'cross-site' }
-    for (const authorization of ['', `Bearer ${loopbackToken.toUpperCase()}`]) {
-      const denied = await send(new URL('/api/rpc', url), { ...headers, authorization, 'access-control-request-method': 'POST' }, 'POST')
-      expect(denied.status).toBe(401)
-      expect(corsHeaders(denied.headers)).toEqual([])
-    }
-    const cross = await send(new URL('/api/health', url), { ...headers, authorization: `Bearer ${loopbackToken}` })
+  it('adds the CORS grant to loopback API responses for the hosted origin and leaves same-origin responses bare', async () => {
+    const { url, host } = await start()
+    const cross = await send(new URL('/api/health', url), { host, origin: hostedOrigin, 'sec-fetch-site': 'cross-site' })
     expect(cross.status).toBe(200)
     expect(cross.headers['access-control-allow-origin']).toBe(hostedOrigin)
     expect(cross.headers.vary).toBe('Origin')

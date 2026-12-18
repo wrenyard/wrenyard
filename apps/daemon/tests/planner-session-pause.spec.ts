@@ -55,7 +55,7 @@ function harness(failures = 1) {
     },
   }
   function schedule() {
-    const planners = new PlannerSessions(root, new ProjectManager(), runtime as unknown as PiRuntimeService,
+    const planners = new PlannerSessions(root, new ProjectManager({ workspaceRoot: root }), runtime as unknown as PiRuntimeService,
       () => ({ dir: root, runId: `planner-${sessionId}`, piDir: join(root, 'pi'), result }), hostname)
     planners.bind({ invoke: async () => { throw new Error('Unexpected RPC') } })
     planners.schedule(key, sessionId)
@@ -93,7 +93,7 @@ it('keeps both deadlines open across repeated waits longer than the entire Story
   expect(launches.map(run => run.timeoutMs)).toEqual([30_000, 30_000, 30_000])
   expect((await session()).status).toBe('completed')
   const done = await story()
-  expect(done.syncState).toBe('synced')
+  expect(done.syncState).toBeUndefined()
   expect(done.history).toContainEqual(expect.objectContaining({ summary: 'Sync round completed', reason: 'Plan accepted' }))
 })
 
@@ -115,5 +115,5 @@ it.each(['result', 'checkpoint'])('recovers the %s after restart and extends the
   const completed = await session()
   expect(completed.status).toBe('completed')
   expect(completed.planner!.pause).toBeUndefined()
-  expect((await story()).syncState).toBe('synced')
+  expect((await story()).syncState).toBeUndefined()
 })

@@ -33,6 +33,19 @@ const availableModelSchema = {
   },
 }
 
+export const modelEndpointInputSchema = {
+  type: 'object', required: ['url'], additionalProperties: false,
+  properties: {
+    url: { type: 'string', minLength: 1, maxLength: 4096 },
+    token: { type: 'string', maxLength: 4096, pattern: '^[\\x21-\\x7e]*$' },
+  },
+}
+export const modelEndpointSummarySchema = {
+  type: 'object', required: ['url', 'tokenConfigured'], additionalProperties: false,
+  properties: { url: { type: 'string' }, tokenConfigured: { type: 'boolean' } },
+}
+export const availableModelsSchema = { type: 'array', items: availableModelSchema }
+
 export const modelSettingsResultSchema = {
   type: 'object', required: ['slots', 'effective', 'availableModels'], additionalProperties: false,
   properties: {
@@ -41,6 +54,7 @@ export const modelSettingsResultSchema = {
       type: 'object', additionalProperties: false,
       properties: Object.fromEntries(MODEL_CONFIG_SLOTS.map(slot => [slot, effectiveSlotSchema])),
     },
-    availableModels: { type: 'array', items: availableModelSchema },
+    endpointConfigured: { type: 'boolean' },
+    availableModels: availableModelsSchema,
   },
 }

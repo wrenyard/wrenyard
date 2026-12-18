@@ -56,6 +56,7 @@ export function installTicketRefresh(client: QueryClient, streamsReady: () => bo
     keys.clear();
     all = false;
     const filter = { predicate: ({ queryKey }: { queryKey: QueryKey }) => {
+      if (queryKey[0] === 'workspace' && queryKey[2] === 'intent-tree') return true;
       if (!isOnDemandTicketQuery(queryKey)) return false;
       if (everyTicket) return true;
       if (queryKey[2] !== 'ticket-summaries') return changed.has(String(queryKey[3]));

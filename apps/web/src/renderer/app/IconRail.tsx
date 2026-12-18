@@ -8,6 +8,7 @@ import type { ShellPage } from '../../shell-contract';
 import { ActivityBell } from './ActivityBell';
 import { ConnectionMenu } from './ConnectionMenu';
 import { PRIMARY_NAV, primaryPage, type PrimaryPage } from './nav';
+import { WorkCountBadge, workCountDescription } from './WorkCountBadge';
 import type { Workspace } from './useWorkspace';
 
 const iconButton = 'relative grid size-8 shrink-0 place-items-center rounded-lg hover:bg-sidebar-accent aria-[current=page]:bg-secondary-container [&_svg]:size-[15px]';
@@ -38,12 +39,13 @@ export function IconRail({ page, settingsOpen, workspace, unreadChannels, onSele
     <RailButton aria-label="啾啾工坊" title="啾啾工坊 · 工作" onClick={() => onSelect('work')}><Diamond /></RailButton>
     <div className="my-1 h-px w-5 bg-border" aria-hidden="true" />
     {PRIMARY_NAV.map(({ id, label, icon: Icon }) => {
-      const count = id === 'work' ? workspace.reviewCount : id === 'channel' ? unreadChannels : 0;
-      const description = count ? `${count} ${id === 'work' ? '项需要关注' : '个未读频道'}` : undefined;
+      const description = id === 'work' ? workCountDescription(workspace.unfinishedWorkCount, workspace.reviewCount)
+        : id === 'channel' && unreadChannels ? `${unreadChannels} 个未读频道` : undefined;
       return <RailButton key={id} aria-label={label} title={description ? `${label} · ${description}` : label} aria-description={description}
         aria-current={primaryPage(page) === id ? 'page' : undefined} onClick={() => onSelect(id)}>
         <Icon aria-hidden="true" />
-        {count > 0 && <span aria-hidden="true" data-entry-dot={id} className={cn('absolute right-1 top-1 size-1.5 rounded-full', id === 'work' ? 'bg-warning' : 'bg-destructive')} />}
+        {id === 'work' ? <WorkCountBadge unfinishedCount={workspace.unfinishedWorkCount} reviewCount={workspace.reviewCount} />
+          : id === 'channel' && unreadChannels > 0 && <span aria-hidden="true" data-entry-dot="channel" className="absolute right-1 top-1 size-1.5 rounded-full bg-destructive" />}
       </RailButton>;
     })}
     <RailButton aria-label="搜索与跳转" aria-haspopup="dialog" title={`搜索与跳转 (${searchShortcut})`} onClick={openTicketQuickJump}><Search /></RailButton>

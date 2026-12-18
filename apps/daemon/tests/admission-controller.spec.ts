@@ -5,10 +5,27 @@ import { describe, expect, it, vi } from 'vitest'
 import { advanceAdmission, initialAdmission } from '../lib/core/resources/admission-controller.mts'
 import { ResourceBudgetManager } from '../lib/core/resources/budget-manager.mts'
 import type { MachineResources } from '../lib/core/resources/sampler.mts'
+import { registerCoreHandlers } from '../lib/server/handlers/core.mts'
+import { RpcRouter } from '../lib/server/rpc-router.mts'
 import { fixedMachine } from './resource-fixtures.ts'
 
 const green = fixedMachine({ diskFreeGB: 20, loadPerCore: 100 })
 const full = { backlog: true, running: 10 }
+
+it('reports the current brake and clears its reason at the disk threshold in daemon.status', async () => {
+  const machine = fixedMachine({ diskFreeGB: 19.3 })
+  const budget = new ResourceBudgetManager({ sample: async () => ({ machine, processes: [], stateDiskMB: 0 }) })
+  const router = new RpcRouter()
+  registerCoreHandlers(router, { startedAt: Date.now(), workspaceRoot: '.', resourceSnapshot: () => budget.snapshot() })
+  await budget.sample()
+  expect(await router.invoke('daemon.status', {})).toMatchObject({ admission: {
+    zone: 'brake', reason: 'disk', diskFreeGB: 19.3, memUsedPct: 30, cpuBusyPct: 10,
+  } })
+  machine.diskFreeGB = 20
+  await budget.sample()
+  expect(await router.invoke('daemon.status', {})).toMatchObject({ admission: { zone: 'hold', reason: null, diskFreeGB: 20 } })
+  await budget.close()
+})
 
 // Dynamic compute resource control spec, §5.5 and DRC_3a–DRC_3d.
 describe('AIMD admission', () => {

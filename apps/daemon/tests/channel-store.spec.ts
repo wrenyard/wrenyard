@@ -70,6 +70,24 @@ it('restores a thread image and serves its verified bytes after reopening the st
   expect(Buffer.from(await result.arrayBuffer())).toEqual(image)
 })
 
+it('serves channel HTML only as a sandboxed download, including byte ranges', async () => {
+  const { id: channelId } = await store.createChannel({ name: 'design', ownerBotId: 'owner' })
+  const data = Buffer.from('<script>void 0</script>').toString('base64')
+  const { token } = await store.stageAttachment({ channelId, name: 'preview.htm', data })
+  const message = await store.postMessage({ ...user, channelId, text: 'Prototype', uploads: [token] })
+  const { sha256 } = message.attachments![0]
+  const serve = createVerifiedEvidenceHandler(async () => {
+    const media = await store.resolveAttachment(channelId, message.id, sha256)
+    return media && { ...media, isCurrent: () => true }
+  })
+  const response = await serve(new Request(`http://localhost${channelAttachmentUrl(channelId, message.id, sha256)}`, { headers: { Range: 'bytes=0-7' } }))
+  expect(response.status).toBe(206)
+  expect(response.headers.get('content-type')).toBe('text/html')
+  expect(response.headers.get('content-disposition')).toMatch(/^attachment;/)
+  expect(response.headers.get('content-security-policy')).toMatch(/^sandbox(?:;|$)/)
+  expect(await response.text()).toBe('<script>')
+})
+
 describe('channel CRUD', () => {
   it('creates a channel that persists under the workspace-hashed channels directory', async () => {
     const channel = await store.createChannel({ name: 'general', topic: 'Everything', ownerBotId: 'coordinator', memberBotIds: ['worker'] })

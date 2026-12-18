@@ -19,6 +19,7 @@ import {
 } from '../../../tests/spec/_web-daemon';
 import { createWorkspaceBridge, type WorkspaceResult } from '../src/workspace-bridge';
 import { renderPanelContent } from '../src/renderer/app/side-panel/views';
+import { transport } from '../src/renderer/lib/web-transport';
 import { closeSidePanel, getSidePanelState } from '../src/renderer/lib/side-panel';
 import { lightboxState, setLightboxState } from '../src/renderer/components/lightbox-store';
 import { CreateTicketButton } from '../src/renderer/pages/board/CreateTicketButton';
@@ -118,66 +119,103 @@ describe('Ticket screenshots in the workbench', () => {
     expect(preview).toContain('alt="agents.png"');
   });
 
-  it('ATT_4a submits two completed E2E declarations from the create dialog', async () => {
-    await React.act(() => root.render(<QueryClientProvider client={cache}>
-      <CreateTicketButton api={api} generation={generation} defaultType="task" projects={[]} />
-    </QueryClientProvider>))
-    await React.act(() => element.querySelector<HTMLButtonElement>('button')!.click())
-    const dialog = document.querySelector('[role="dialog"]')!
-    const form = dialog.querySelector('form')!
-    const add = [...dialog.querySelectorAll('button')].find(button => button.textContent?.includes('添加 E2E 条目'))!
-    await React.act(() => add.click())
-    await React.act(() => add.click())
-    const titles = dialog.querySelectorAll<HTMLInputElement>('input[name="e2e-title"]')
-    const descriptions = dialog.querySelectorAll<HTMLTextAreaElement>('textarea[name="e2e-description"]')
-    for (const [index, title] of ['Caption is readable', 'Mobile view is not clipped'].entries()) {
-      await React.act(() => {
-        Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(titles[index], title)
-        titles[index].dispatchEvent(new Event('input', { bubbles: true }))
-        Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(descriptions[index], `Description ${index + 1}`)
-        descriptions[index].dispatchEvent(new Event('input', { bubbles: true }))
-      })
+  it('opens an interactive HTML sandbox, resizes its viewport and shows the unmodified source', async () => {
+    const text = '<!doctype html><button onclick="this.textContent=1">原型</button>';
+    const name = 'prototype.htm';
+    const { token } = await api.ticket.attachment.upload({ name, data: Buffer.from(text).toString('base64') });
+    const { key } = await api.ticket.create({ title: 'Inspect the prototype', uploads: [token] });
+    await warm(key);
+    await React.act(() => root.render(workbench(key)));
+    await React.act(() => element.querySelector<HTMLButtonElement>('[role="tab"][id$="-relations"]')!.click());
+    await React.act(() => element.querySelector<HTMLButtonElement>('[aria-label="附件文件"] button')!.click());
+    const target = getSidePanelState();
+    if (target.view !== 'ticket-file') throw new Error('Expected the attachment detail');
+    const { fileId } = target;
+    await cache.fetchQuery({ queryKey: ['workspace', generation, 'ticket', key, 'file', fileId],
+      queryFn: () => api.ticket.file.read({ key, id: fileId }) });
+    const actions = document.createElement('div');
+    const originalUrl = location.href;
+    window.happyDOM.setURL('https://preview.test/');
+    const settings = window.happyDOM.settings;
+    const shell = await readFile(join(import.meta.dirname, '../web-public/prototype.html'), 'utf8');
+    settings.fetch.interceptor = { beforeAsyncRequest: async ({ request, window }) => {
+      if (new URL(request.url).pathname !== '/prototype.html') throw new Error(`Unexpected request: ${request.url}`);
+      return new window.Response(shell, { headers: { 'Content-Type': 'text/html' } });
+    } };
+    settings.enableIframePageLoading = true;
+    const click = (label: string) => React.act(() => Array.from(element.querySelectorAll('button')).find(button => button.textContent === label)!.click());
+    try {
+      await React.act(() => root.render(<QueryClientProvider client={cache}>{renderPanelContent(target, api, actions)}</QueryClientProvider>));
+      await React.act(async () => window.happyDOM.waitUntilComplete());
+      const viewport = element.querySelector('iframe')!;
+      const frame = viewport.contentDocument!.querySelector('iframe')!;
+      expect(frame.getAttribute('sandbox')).toBe('allow-scripts');
+      expect(frame.getAttribute('src')).toBeNull();
+      expect(frame.srcdoc.endsWith(text)).toBe(true);
+      expect(frame.srcdoc.slice(0, -text.length)).toContain(`http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data: blob:; font-src data:`);
+      expect(viewport.style.width).toBe('100%');
+      await click('手机');
+      expect(viewport.style.width).toBe('390px');
+      await click('桌面');
+      expect(viewport.style.width).toBe('1280px');
+      await click('自适应');
+      expect(viewport.style.width).toBe('100%');
+      await click('源码');
+      expect(element.querySelector('iframe')).toBeNull();
+      expect(element.querySelector('pre code')?.textContent).toBe(text);
+      expect(actions.querySelector('a')).toBeNull();
+      expect(element.querySelector('a')).toBeNull();
+      const fetch = vi.spyOn(transport, 'fetch').mockResolvedValue(new Response(text, { headers: { 'Content-Type': 'text/html' } }));
+      const save = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => {});
+      await click('下载原文件');
+      expect(fetch.mock.calls[0][0]).toBe(`/api/evidence/${key}/${fileId}`);
+      expect(save.mock.instances[0]).toMatchObject({ download: name, href: expect.stringMatching(/^blob:/) });
+      await click('交互预览');
+      await React.act(async () => window.happyDOM.waitUntilComplete());
+      expect(element.querySelector('iframe')?.contentDocument?.querySelector('iframe')?.getAttribute('sandbox')).toBe('allow-scripts');
+    } finally {
+      settings.enableIframePageLoading = false;
+      settings.fetch.interceptor = null;
+      window.happyDOM.setURL(originalUrl);
+      vi.restoreAllMocks();
     }
-    const title = dialog.querySelector<HTMLInputElement>('input[name="title"]')!
-    title.value = 'Declare two visual checks'
-    await React.act(async () => {
-      form.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }))
-      await expect.poll(() => api.ticket.list({})).toMatchObject([{ e2e: [
-        { title: 'Caption is readable', description: 'Description 1' },
-        { title: 'Mobile view is not clipped', description: 'Description 2' },
-      ] }])
-    })
-  })
+  });
 
-  it.each(['story', 'epic'] as const)('ATT_4b drops E2E declarations when the create type changes to %s', async type => {
+  function enterWords(field: HTMLTextAreaElement, value: string) {
+    return React.act(() => {
+      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(field, value);
+      field.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+  }
+
+  it.each(['story', 'epic', 'subtask'] as const)('submits the original words for %s with a shortcut outside IME composition', async type => {
+    const parent = type === 'subtask' ? (await api.ticket.create({ type: 'task', title: 'Reports' })).key : undefined;
     await React.act(() => root.render(<QueryClientProvider client={cache}>
-      <CreateTicketButton api={api} generation={generation} defaultType="task" projects={[]} />
-    </QueryClientProvider>))
-    await React.act(() => element.querySelector<HTMLButtonElement>('button')!.click())
-    const dialog = document.querySelector('[role="dialog"]')!
-    const form = dialog.querySelector('form')!
-    const add = [...dialog.querySelectorAll('button')].find(button => button.textContent?.includes('添加 E2E 条目'))!
-    await React.act(() => add.click())
-    const e2eTitle = dialog.querySelector<HTMLInputElement>('input[name="e2e-title"]')!
-    await React.act(() => {
-      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(e2eTitle, 'Not a planning item')
-      e2eTitle.dispatchEvent(new Event('input', { bubbles: true }))
-    })
-    const select = dialog.querySelector<HTMLSelectElement>('select')!
-    await React.act(() => {
-      Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value')!.set!.call(select, type)
-      select.dispatchEvent(new Event('change', { bubbles: true }))
-    })
-    expect(dialog.textContent).not.toContain('E2E 验收')
-    const title = dialog.querySelector<HTMLInputElement>('input[name="title"]')!
-    title.value = `Planning ${type}`
+      <CreateTicketButton api={api} generation={generation} defaultType={type} parent={parent} projects={[]} />
+    </QueryClientProvider>));
+    await React.act(() => element.querySelector<HTMLButtonElement>('button')!.click());
+    const dialog = document.querySelector('[role="dialog"]')!;
+    const field = dialog.querySelector<HTMLTextAreaElement>('textarea[name="human_input"]')!;
+    if (parent) expect(dialog.textContent).toContain(`父单 ${parent}`);
+    const shortcut = type === 'story' ? { ctrlKey: true } : { metaKey: true };
+    const enter = (options: KeyboardEventInit) => field.dispatchEvent(new KeyboardEvent('keydown', {
+      key: 'Enter', bubbles: true, cancelable: true, ...options,
+    }));
+    await enterWords(field, '  ');
+    expect(dialog.querySelector<HTMLButtonElement>('button[type="submit"]')?.disabled).toBe(true);
+    const human_input = '  Export totals\nKeep **all** columns  ';
+    await enterWords(field, human_input);
+    expect(enter({})).toBe(true);
+    expect(enter({ ...shortcut, isComposing: true })).toBe(true);
     await React.act(async () => {
-      form.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }))
-      await expect.poll(() => api.ticket.list({})).toMatchObject([{ type, e2e: [] }])
-    })
-  })
+      expect(enter(shortcut)).toBe(false);
+      await expect.poll(() => api.ticket.list({ type: [type] })).toMatchObject([{
+        type, title: 'Export totals', status: parent ? 'todo' : 'backlog', parent: parent ?? null, human_input, e2e: [],
+      }]);
+    });
+  });
 
-  it('ATT_3b creates a ticket with images added through the picker and drag and drop', async () => {
+  it('ATT_3b keeps picked, dropped and pasted files separate from the original words', async () => {
     await React.act(() => root.render(<QueryClientProvider client={cache}>
       <CreateTicketButton api={api} generation={generation} defaultType="task" projects={[]} />
     </QueryClientProvider>));
@@ -185,6 +223,7 @@ describe('Ticket screenshots in the workbench', () => {
     const dialog = document.querySelector('[role="dialog"]')!;
     const form = dialog.querySelector('form')!;
     const field = dialog.querySelector<HTMLInputElement>('input[type="file"]')!;
+    expect(field.accept.split(',')).toEqual(expect.arrayContaining(['text/html', '.html', '.htm']));
     const picked = await imageFile('agents');
     const dragged = await imageFile('mobile/390x844-light');
     await React.act(() => {
@@ -196,20 +235,25 @@ describe('Ticket screenshots in the workbench', () => {
     await React.act(() => form.dispatchEvent(drop));
     expect(dialog.querySelector('[aria-label="待上传图片"]')?.textContent).toContain(picked.name);
     expect(dialog.querySelector('[aria-label="待上传图片"]')?.textContent).toContain(dragged.name);
-    const description = dialog.querySelector<HTMLTextAreaElement>('textarea[name="description"]')!;
-    const insert = [...dialog.querySelectorAll('button')].find(button => button.textContent === '插入描述')!;
-    await React.act(async () => {
-      insert.click();
-      await expect.poll(() => description.value).toContain('![agents.png](attachment:');
-    });
-    const title = dialog.querySelector<HTMLInputElement>('input[name="title"]')!;
-    title.value = 'Report spacing with screenshots';
+    const words = dialog.querySelector<HTMLTextAreaElement>('textarea[name="human_input"]')!;
+    const human_input = 'Report spacing with screenshots';
+    await enterWords(words, human_input);
+    const prototype = new File(['<p>Layout</p>'], 'layout.html', { type: 'text/html' });
+    const htmlDrop = new DragEvent('drop', { bubbles: true, cancelable: true });
+    Object.defineProperty(htmlDrop, 'dataTransfer', { value: transfer(prototype) });
+    await React.act(() => form.dispatchEvent(htmlDrop));
+    const pasted = new File(['Spacing notes'], 'notes.txt', { type: 'text/plain' });
+    const paste = new ClipboardEvent('paste', { bubbles: true, cancelable: true });
+    Object.defineProperty(paste, 'clipboardData', { value: transfer(pasted) });
+    await React.act(() => words.dispatchEvent(paste));
+    expect(dialog.textContent).not.toContain('插入描述');
+    expect(words.value).toBe(human_input);
     await React.act(async () => {
       form.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
-      await expect.poll(() => api.ticket.list({})).toMatchObject([{ title: title.value,
-        attachments: [{ name: picked.name }, { name: dragged.name }] }]);
+      await expect.poll(() => api.ticket.list({})).toMatchObject([{ title: human_input, human_input,
+        attachments: [{ name: picked.name }, { name: dragged.name }, { name: prototype.name, mime: 'text/html' }, { name: pasted.name }] }]);
     });
-    const [{ key, attachments }] = await api.ticket.list({});
-    expect((await api.ticket.get({ key })).description).toBe(`![agents.png](attachment:${attachments![0].id})`);
+    const [{ key }] = await api.ticket.list({});
+    expect((await api.ticket.get({ key })).description).toBe('');
   });
 });

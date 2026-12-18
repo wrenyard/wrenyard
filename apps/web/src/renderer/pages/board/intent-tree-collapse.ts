@@ -36,14 +36,13 @@ function collapseStore(collapsedByDefault: boolean) {
   };
 }
 
-// Unfiltered choices survive page switches, polling and workspace-generation remounts.
+// Regular choices survive page switches, polling and workspace-generation remounts.
 const session = collapseStore(true);
 export const { toggleNode, setAllNodes } = session;
 
-export function useIntentTreeCollapse(filter?: string) {
-  // Each new filter starts expanded so matches are visible. Collapsing a filtered
-  // branch leaves the original choices intact when the filter is cleared.
-  const store = useMemo(() => filter === undefined ? session : collapseStore(false), [filter]);
+export function useIntentTreeCollapse(includeArchived: boolean) {
+  // Show archived branches expanded without changing the regular tree's choices.
+  const store = useMemo(() => includeArchived ? collapseStore(false) : session, [includeArchived]);
   const state = useSyncExternalStore(store.subscribe, store.snapshot, store.snapshot);
   return { ...state, toggleNode: store.toggleNode, expandPath: store.expandPath, setAllNodes: store.setAllNodes };
 }

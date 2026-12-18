@@ -113,7 +113,7 @@ it('counts effective work consistently before archiving Stories and allows only 
   expect(readdirSync(join(workspace, 'tickets')).sort()).toEqual(run(b => b.list()).map(ticket => `${ticket.key}.json`).sort())
 })
 
-it('skips cancelled child Stories and keeps the Story synced when a planned task is cancelled', () => {
+it('skips cancelled child Stories and keeps sync idle when a planned task is cancelled', () => {
   const epic = create('epic')
   const story = create('story', { parent: epic })
   const child = create('story', { parent: story })
@@ -121,14 +121,13 @@ it('skips cancelled child Stories and keeps the Story synced when a planned task
   const { actor, stories } = run(b => openPlanner(b, epic))
   expect(stories).toEqual([story])
   const plan = run(b => b.syncPlanned(story, '补齐导出。', actor, [{ title: 'Add export' }]))
-  expect(plan).toMatchObject({ syncState: 'synced', status: 'in_progress', progress: { completed: 0, total: 1 } })
+  expect(plan).toMatchObject({ syncState: undefined, status: 'in_progress', progress: { completed: 0, total: 1 } })
   expect(plan).not.toHaveProperty('sync_round')
   const task = plan.story_tasks![0].key
   run(b => b.move(task, 'blocked', 'local', 'Waiting for access'))
-  expect(view(story).syncState).toBe('synced')
+  expect(view(story).syncState).toBeUndefined()
   run(b => b.move(task, 'cancelled', 'local'))
-  expect(view(story)).toMatchObject({ syncState: 'synced', status: 'in_progress', progress: { completed: 0, total: 0 },
-    sync_snapshot: plan.sync_snapshot, history: plan.history })
+  expect(view(story)).toMatchObject({ syncState: undefined, status: 'in_progress', progress: { completed: 0, total: 0 }, history: plan.history })
   expect(view(story)).not.toHaveProperty('sync_round')
 })
 
@@ -137,7 +136,9 @@ it('normalizes legacy planning statuses on read without rewriting the ticket fil
   const story = create('story', { parent: epic })
   run(b => b.sync(story, 'local'))
   const legacyEpic = JSON.stringify({ ...stored(epic), status: 'todo' })
-  const legacyStory = JSON.stringify({ ...stored(story), status: 'blocked', iteration: 42 })
+  const record = stored(story)
+  const legacyStory = JSON.stringify({ ...record, status: 'blocked', iteration: 42,
+    sync_snapshot: { source: 'sync', intent_hash: 'old' }, sync_round: { ...record.sync_round, intent_hash: 'old' } })
   writeFileSync(pathOf(epic), legacyEpic)
   writeFileSync(pathOf(story), legacyStory)
   expect(view(epic).status).toBe('backlog')
@@ -145,6 +146,10 @@ it('normalizes legacy planning statuses on read without rewriting the ticket fil
   expect(readFileSync(pathOf(epic), 'utf8')).toBe(legacyEpic)
   expect(readFileSync(pathOf(story), 'utf8')).toBe(legacyStory)
   expect(view(story)).not.toHaveProperty('iteration')
+  expect(view(story)).not.toHaveProperty('sync_snapshot')
+  expect(view(story).sync_round).not.toHaveProperty('intent_hash')
   run(b => b.update(story, { priority: 'high' }, 'local'))
   expect(stored(story)).not.toHaveProperty('iteration')
+  expect(stored(story)).not.toHaveProperty('sync_snapshot')
+  expect(stored(story).sync_round).not.toHaveProperty('intent_hash')
 })

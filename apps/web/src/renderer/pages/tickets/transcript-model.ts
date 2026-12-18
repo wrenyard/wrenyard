@@ -10,6 +10,9 @@ export interface TraceStep {
   patch?: string;
   summary: string;
   output: string;
+  resultOffset?: number;
+  hasImage?: boolean;
+  mediaRefs?: string[];
   startedAt?: number;
   endedAt?: number;
   status: 'running' | 'done' | 'error';
@@ -21,6 +24,7 @@ export interface TranscriptThought {
   startedAt?: number;
   endedAt?: number;
   thinking?: boolean;
+  afterText?: boolean;
 }
 
 export interface TranscriptMessage {
@@ -45,9 +49,32 @@ function blocks(value: unknown): Event[] {
   return Array.isArray(value) ? value.map(record).filter((block): block is Event => !!block) : [];
 }
 
-function content(value: unknown): string {
+function content(value: unknown, imageLabel = '[图片]'): string {
   if (!Array.isArray(value)) return text(value);
-  return blocks(value).map(block => block.type === 'image' ? '[图片]' : text(block.text)).filter(Boolean).join('\n');
+  return blocks(value).map(block => block.type === 'image' ? imageLabel : text(block.text)).filter(Boolean).join('\n');
+}
+
+function toolContent(data: Event) {
+  const result = data.result ?? data.partialResult;
+  return record(result)?.content ?? result ?? data.content ?? data.output;
+}
+
+export function originalToolImages(event: Event, id: string): string[] {
+  const data = record(event.message) ?? event;
+  if (data.toolCallId && data.toolCallId !== id) return [];
+  return blocks(toolContent(data)).flatMap(block => {
+    const mime = text(block.mimeType);
+    if (block.type !== 'image' || !text(block.data) || !/^image\/[\w.+-]+$/i.test(mime)) return [];
+    return [`data:${mime};base64,${block.data}`];
+  });
+}
+
+function evidenceRefs(step: TraceStep) {
+  const pattern = /state:\/\/evidence\/[A-Z][A-Z0-9]+-\d+\/[^\r\n"'`<>]*?\.(?:png|jpe?g|webp|gif|mp4|webm|mov)\b/gi;
+  const input = step.input.match(pattern);
+  const output = step.output.match(pattern);
+  if (input || output) return [...new Set([...(input ?? []), ...(output ?? [])])];
+  if (step.name === 'evidence_view' && step.summary) return [step.summary];
 }
 
 export function firstUserMessage(events: readonly Event[]) {
@@ -83,17 +110,20 @@ function commandSummary(command: string): string {
   if (script === 'test' || script === 'vitest' || /^(?:vitest|pytest|cargo test|go test)\b/.test(clean)) return '运行测试';
   if (script === 'build' || /^(?:cargo build|go build)\b/.test(clean)) return '运行构建';
   const search = /^(?:rg|grep)\s+(?:-\S+\s+)*(?:"([^"]+)"|'([^']+)'|(\S+))/.exec(clean);
-  const intent = search ? `搜索 ${search[1] ?? search[2] ?? search[3]}` : clean.split(/\n|&&|;/)[0];
-  return intent.trim().slice(0, 80);
+  if (search) return `搜索 ${search[1] ?? search[2] ?? search[3]}`.slice(0, 80);
+  return `运行 ${clean.split(/\n|&&|\|\||;/)[0].trim().slice(0, 80)}`.trim();
 }
 
 function summarize(name: string, args: unknown, input: string): string {
   const fields = record(args);
   if (name === 'bash') return text(fields?.summary).trim() || commandSummary(text(fields?.command) || input);
-  if (name === 'read' || name === 'edit' || name === 'write') {
-    return text(fields?.path ?? fields?.file_path).split(/[\\/]/).at(-1) ?? '';
+  if (name === 'read' || name === 'edit' || name === 'write' || name === 'evidence_view') {
+    const target = name === 'evidence_view' ? fields?.id ?? fields?.uri ?? fields?.path : fields?.path ?? fields?.file_path;
+    return text(target).split(/[\\/]/).at(-1) ?? '';
   }
-  for (const key of ['command', 'path', 'pattern', 'url', 'query']) {
+  if (name === 'grep' || name === 'find') return text(fields?.pattern);
+  if (name === 'ls') return text(fields?.path);
+  for (const key of ['summary', 'command', 'path', 'pattern', 'url', 'query']) {
     const value = fields?.[key];
     if (typeof value === 'string' && value) return value;
   }
@@ -120,9 +150,9 @@ export function normalizeTranscript(events: readonly Event[], offsets?: readonly
   function tool(key: number, data: Event, phase: 'call' | 'update' | 'result', declaration?: TranscriptMessage) {
     const id = text(data.toolCallId ?? data.id);
     const name = text(data.toolName ?? data.name);
-    const result = data.result ?? data.partialResult;
-    const resultFields = record(result);
-    const output = content(resultFields?.content ?? result ?? data.content ?? data.output);
+    const resultFields = record(data.result ?? data.partialResult);
+    const resultContent = toolContent(data);
+    const output = content(resultContent, '');
     const known = id ? calls.get(id) : undefined;
     let step = known?.step;
     if (known && declaration && known.owner !== declaration) {
@@ -157,6 +187,11 @@ export function normalizeTranscript(events: readonly Event[], offsets?: readonly
     if (phase === 'update' && step.status !== 'running') return;
     if (output) step.output = output;
     if (phase === 'result') {
+      step.resultOffset ??= key;
+      if (!step.hasImage && blocks(resultContent).some(block => block.type === 'image')) {
+        step.hasImage = true;
+        step.resultOffset = key;
+      }
       step.endedAt ??= timestamp(data.timestamp);
       if (step.status !== 'error') step.status = data.isError === true || resultFields?.isError === true ? 'error' : 'done';
       if (step.name === 'edit') {
@@ -182,10 +217,18 @@ export function normalizeTranscript(events: readonly Event[], offsets?: readonly
     if (body) item.text = body;
     else if (delta?.type === 'text_delta') item.text += text(delta.delta);
     item.timestamp = timestamp(data.timestamp) ?? timestamp(event.timestamp) ?? item.timestamp;
-    const thoughts = parts.filter(part => part.type === 'thinking');
+    const thoughts: TranscriptThought[] = [];
+    let afterText = false;
+    for (const part of parts) {
+      if (part.type === 'thinking') {
+        const value = text(part.thinking);
+        thoughts.push({ text: value, offset: key, afterText,
+          startedAt: timestamp(part.startedAt), endedAt: timestamp(part.endedAt) });
+        if (afterText && value.trim()) afterText = false;
+      } else if (text(part.text).trim()) afterText = true;
+    }
     if (thoughts.length) {
-      item.thoughts = thoughts.map(part => ({ text: text(part.thinking), offset: key,
-        startedAt: timestamp(part.startedAt), endedAt: timestamp(part.endedAt) }));
+      item.thoughts = thoughts;
     } else if (delta?.type === 'thinking_delta') {
       if (!item.thoughts.length) item.thoughts.push({ text: '', offset: key });
       item.thoughts.at(-1)!.text += text(delta.delta);
@@ -261,8 +304,12 @@ export function normalizeTranscript(events: readonly Event[], offsets?: readonly
   for (const [index, item] of messages.entries()) {
     // An update can lead its call across a poll. Wait for the arguments before showing an unnamed action.
     item.steps = item.steps.filter(step => step.input || step.status !== 'running' || (step.name !== 'bash' && step.name !== 'read'));
-    if (index < settledBefore) {
-      for (const step of item.steps) if (step.status === 'running') step.status = 'done';
+    for (const step of item.steps) {
+      step.mediaRefs = evidenceRefs(step);
+      if (step.name === 'evidence_view' && step.mediaRefs?.[0].startsWith('state://')) {
+        step.summary = step.mediaRefs[0].split('/').at(-1)!;
+      }
+      if (index < settledBefore && step.status === 'running') step.status = 'done';
     }
   }
   return messages.filter(item => item.text.trim() || item.thoughts.some(thought => thought.text.trim() || thought.thinking) || item.error || item.steps.length);

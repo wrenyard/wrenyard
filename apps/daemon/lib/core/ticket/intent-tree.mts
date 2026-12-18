@@ -31,22 +31,6 @@ export function testsPassed(ticket: Ticket): boolean {
   return ticket.spec_tests.length > 0 && ticket.spec_tests.every(test => test.status === 'passed')
 }
 
-// Older deliveries have verified artifact receipts but no digest. Trust the current intent
-// only if the audit trail has no subsequent edit that could have changed it.
-export function legacySnapshot(ticket: Ticket): Ticket['sync_snapshot'] {
-  if (ticket.type !== 'story' || ticket.status !== 'done' || ticket.resolution !== 'done') return
-  const review = ticket.meta?.review_summary
-  if (review?.candidate_commit === '') return { intent_hash: review.intent_hash, source: 'sync' }
-  if (ticket.sync_snapshot === null) return
-  const receipt = ticket.meta?.acceptance_evidence?.some(artifact => ['screenshot', 'video'].includes(artifact.kind)
-    && artifact.uri?.startsWith(`state://evidence/${ticket.key}/`) && /^[a-f0-9]{64}$/.test(artifact.sha256) && artifact.bytes >= 1024)
-  if (!receipt) return
-  const done = ticket.history.map(entry => entry.to_status).lastIndexOf('done')
-  if (done < 0) return
-  const edited = ticket.history.slice(done + 1).some(entry => ['title', 'description', 'acceptance', 'spec_tests', 'spec_paths', 'type'].includes(entry.field ?? ''))
-  return { source: 'delivery', intent_hash: edited ? 'unknown' : intentHash(ticket) }
-}
-
 export function syncRoundDeadline(round: NonNullable<Ticket['sync_round']>): number {
   return round.deadline_at ? Date.parse(round.deadline_at) : Date.parse(round.requested_at) + DEFAULT_BOT_TURN_TIMEOUT_MS
 }
@@ -55,10 +39,9 @@ export function syncIssue(round: NonNullable<Ticket['sync_round']>, now: number)
   if (round.planned_at) return
   return round.failure ?? (now >= syncRoundDeadline(round) ? 'timed_out' : undefined)
 }
-export function storySyncState(ticket: Ticket, now: number): StorySyncState {
-  const round = ticket.status === 'in_progress' ? ticket.sync_round : undefined
-  if (round) return syncIssue(round, now) ?? 'syncing'
-  return ticket.sync_snapshot?.intent_hash === intentHash(ticket) ? 'synced' : 'unsynced'
+
+export function storySyncState(ticket: Ticket, now: number): StorySyncState | undefined {
+  if (ticket.status === 'in_progress' && ticket.sync_round) return syncIssue(ticket.sync_round, now) ?? 'syncing'
 }
 
 /** A cancelled ticket, or one closed as wontfix or duplicate before the cancelled state existed. */
@@ -133,7 +116,6 @@ export function buildIntentTree(tickets: ReadonlyMap<string, Ticket>, project?: 
   for (const ticket of ordered) {
     if (ticket.type === 'bug' || !visible(ticket)) continue
     const node: IntentNode = { key: ticket.key, title: ticket.title, type: ticket.type, status: ticket.status, children: [] }
-    if (ticket.lock) node.lock = ticket.lock
     if (ticket.cancelled_reason !== undefined) node.cancelled_reason = ticket.cancelled_reason
     if (canPlanTicket(ticket.type)) node.progress = progress.get(ticket.key)
     if (ticket.type === 'story') {

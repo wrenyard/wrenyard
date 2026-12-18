@@ -186,45 +186,42 @@ describe('Ticket thread', () => {
     const thread = panel.querySelector('[aria-label="Thread"]')!;
     expect(thread.closest('[role="tabpanel"]')).toBeTruthy();
     // Same author within the grouping window continues without a header; a new day gets a divider.
-    const rows = Array.from(thread.querySelectorAll('[data-message-id]:not([data-capsule])'));
+    const rows = Array.from(thread.querySelectorAll('[data-message-id]:not([data-event])'));
     expect(rows.map(row => row.getAttribute('data-message-id'))).toEqual(['ask', 'thanks', 'next-day', 'comment:c1', 'approve',
       `decision:${(await store.listMessages({ channelId: channel.id })).messages.at(-1)!.id}:0`]);
     expect(thread.querySelector('[data-message-id="thanks"]')?.getAttribute('data-continued')).toBe('true');
     expect(thread.querySelector('[data-message-id="ask"] strong')?.textContent).toBe('你');
     expect(thread.querySelector('[data-message-id="ask"]')?.textContent).toContain('测试');
-    expect(Array.from(thread.querySelectorAll('[role="separator"]'), node => node.getAttribute('aria-label'))).toEqual([
-      '昨天', '系统开工，第 1 轮，Worker 运行中，状态：待处理 → 进行中', '今天',
-    ]);
+    expect(Array.from(thread.querySelectorAll('[role="separator"]'), node => node.getAttribute('aria-label'))).toEqual(['昨天', '今天']);
     expect(thread.querySelector('[data-message-id="comment:c1"] strong')?.textContent).toBe('单据助手');
     expect(thread.querySelector('[data-message-id="comment:c1"]')?.textContent).toContain('BOT');
     expect(thread.querySelector('[data-card-kind="live-run"]')).toBeNull();
     expect(thread.querySelector('[data-card-kind="evidence"]')?.textContent).toContain('1 个附件');
     expect(thread.querySelector('[data-message-id="next-day"]')?.textContent).toContain('新的一天');
-    // System facts are capsules of the timeline in the day divider's family: centered, with no sender and no log,
-    // the full text only in the title and the time shown on hover.
     // Midnight separates consecutive events. Four later events fold to the last two.
-    const capsules = () => Array.from(thread.querySelectorAll<HTMLElement>('[data-capsule]'));
-    const titles = () => capsules().map(node => node.getAttribute('title'));
-    expect(capsules().map(node => node.getAttribute('data-capsule'))).toEqual(['notice', 'archived', 'status', 'e2e', 'ci']);
-    expect(titles()).toEqual(['已更新资料', '历史自动修复记录（已折叠）', '状态：进行中 → 待审核', 'E2E「Caption is visible」未通过', '合入前 CI 未通过：`pnpm test` 退出 1']);
-    expect(capsules().every(node => node.className.includes('justify-center') && node.querySelector('pre') === null)).toBe(true);
+    const events = () => Array.from(thread.querySelectorAll<HTMLElement>('[data-event][data-message-id]'));
+    const titles = () => events().map(node => node.title);
+    expect(events().map(node => node.dataset.event)).toEqual(['round', 'notice', 'archived', 'status', 'e2e', 'ci']);
+    expect(titles()).toEqual([expect.stringContaining('状态：待处理 → 进行中'), '已更新资料', '历史自动修复记录（已折叠）', '状态：进行中 → 待审核', 'E2E「Caption is visible」未通过', '合入前 CI 未通过：`pnpm test` 退出 1']);
+    expect(events().every(node => node.firstElementChild?.classList.contains('size-5') && node.querySelector('time') && !node.querySelector('pre'))).toBe(true);
+    expect(events().filter(node => node.querySelector('button')).map(node => node.dataset.event)).toEqual(['round', 'archived', 'ci']);
     expect(thread.textContent).not.toMatch(/system/);
-    const failed = capsules().find(node => node.getAttribute('data-capsule') === 'ci')!;
+    const failed = thread.querySelector('[data-event="ci"]')!;
     expect(failed.textContent).toContain('合入前 CI 未通过：`pnpm test` 退出 1');
     expect(failed.querySelector('time')?.textContent).toBe(time(6 * 60_000));
-    expect(failed.querySelector('time')?.className).toContain('opacity-0');
+    expect(failed.querySelector('time')?.className).not.toContain('opacity-0');
     expect(failed.querySelector('span.text-destructive')).toBeTruthy();
     expect(thread.textContent).not.toContain('3 repair attempts exhausted');
-    const archived = thread.querySelector('[data-capsule="archived"]')!;
+    const archived = thread.querySelector('[data-event="archived"]')!;
     expect(archived.previousElementSibling?.getAttribute('aria-label')).toBe('今天');
     expect(thread.textContent).not.toContain('在 Thread 中回复');
     // Four consecutive events fold to the last two and expand again.
     const more = Array.from(thread.querySelectorAll('button')).find(button => button.textContent === '展开 2 条系统事件')!;
     await click(more);
-    expect(titles()).toEqual(['已更新资料', '历史自动修复记录（已折叠）', '状态：进行中 → 待审核', `提交 ${sha.slice(0, 7)} feat: add the caption`,
+    expect(titles()).toEqual([expect.stringContaining('状态：待处理 → 进行中'), '已更新资料', '历史自动修复记录（已折叠）', '状态：进行中 → 待审核', `提交 ${sha.slice(0, 7)} feat: add the caption`,
       'E2E「Caption is readable」未通过', 'E2E「Caption is visible」未通过', '合入前 CI 未通过：`pnpm test` 退出 1']);
     await click(Array.from(thread.querySelectorAll('button')).find(button => button.textContent === '收起系统事件')!);
-    expect(capsules()).toHaveLength(5);
+    expect(events()).toHaveLength(6);
     // Source: three-column workbench spec §7.2.
     const scroll = vi.spyOn(Element.prototype, 'scrollIntoView');
     const discussionTab = panel.querySelector('[role="tab"][id$="-discussion"]')!;
@@ -310,10 +307,13 @@ describe('Ticket thread', () => {
     const panel = await openTicket(key);
     const timeline = panel.querySelector('[aria-label="讨论串消息"]')!;
     const dividers = [...timeline.querySelectorAll('[role="separator"]')];
-    expect(dividers.map(node => node.textContent)).toEqual(['今天', '系统开工', '系统开工 · 第 2 轮']);
-    expect(dividers[2].getAttribute('aria-label')).toContain('状态：待处理 → 进行中');
-    expect(dividers[2].parentElement?.querySelector('button[aria-label="Worker · 运行中"]')).toBeTruthy();
-    expect(timeline.querySelectorAll('[data-capsule="notice"]')).toHaveLength(4);
+    expect(dividers.map(node => node.textContent)).toEqual(['今天']);
+    const rounds = [...timeline.querySelectorAll('[data-event="round"]')];
+    expect(rounds[0].textContent).toContain('系统派发了');
+    expect(rounds[1].textContent).toContain('第 2 轮派发了');
+    expect(rounds[1].getAttribute('title')).toContain('状态：待处理 → 进行中');
+    expect(rounds[1].querySelector('button[aria-label="编码实施 · 运行中"]')?.textContent).toContain('fixture/worker');
+    expect(timeline.querySelectorAll('[data-event="notice"]')).toHaveLength(4);
     expect(timeline.textContent).not.toContain('展开');
   });
 
@@ -324,9 +324,9 @@ describe('Ticket thread', () => {
     const footer = form.parentElement!;
     const content = panel.querySelector('[aria-label="讨论串消息"]')!.closest('.overflow-y-auto');
     expect(content?.classList).toContain('overscroll-none');
-    expect(content?.nextElementSibling).toBe(footer);
-    expect(footer.classList).toContain('shrink-0');
-    expect(footer.classList).not.toContain('sticky');
+    expect(content?.contains(footer)).toBe(true);
+    expect(footer.classList).toContain('sticky');
+    expect(footer.classList).toContain('bottom-0');
     expect(footer.classList).not.toContain('border-t');
     expect(footer.textContent).not.toContain('在 Thread 中回复');
     expect(panel.textContent).not.toContain('自动修复中');
@@ -356,8 +356,8 @@ describe('Ticket thread', () => {
     const sheet = document.querySelector('[role="dialog"]')!;
     expect(sheet.textContent).toContain('复制消息');
     expect(sheet.textContent).not.toContain('在 Thread 中回复');
-    const archived = thread.querySelector('[data-capsule="archived"]')!;
-    expect(archived.className).toContain('px-4');
+    const archived = thread.querySelector('[data-event="archived"]')!;
+    expect(archived.className).toContain('min-h-11');
     expect(archived.querySelector('button')).toBeTruthy();
     expect(thread.querySelector('[data-message-id="next-day"]')?.className).toContain('px-0');
   }, 30_000);
@@ -380,14 +380,11 @@ describe('Ticket thread', () => {
       const panel = await openTicket(key);
       await settle();
       const thread = panel.querySelector('[aria-label="Thread"]')!;
-      const row = thread.querySelector<HTMLElement>('ol > li[data-bot-activity="ticket-bot"]')!;
-      expect(row.textContent).toContain('单据助手');
-      expect(row.textContent).toContain('BOT');
-      expect(row.textContent).toContain('正在输入…');
-      expect(row.textContent).not.toMatch(/\d+\s*秒|查阅|思考|撰写|排队/);
-      expect(row.querySelector('[role="status"]')?.getAttribute('aria-live')).toBe('polite');
-      expect(row.querySelector('[role="status"]')?.getAttribute('aria-label')).toBe('单据助手 正在输入…');
-      expect(thread.querySelector('ol')?.lastElementChild?.previousElementSibling).toBe(row);
+      const status = panel.querySelector('[data-composer]')!.previousElementSibling!;
+      expect(status.getAttribute('data-bot-activity')).toBe('ticket-bot');
+      expect(status.textContent).toBe('单据助手正在回复…');
+      expect(status.getAttribute('aria-live')).toBe('polite');
+      expect(thread.querySelector('[data-bot-activity]')).toBeNull();
       const reads = () => list.mock.calls.length;
       // A typing turn reads every second.
       const working = reads();
@@ -414,7 +411,7 @@ describe('Ticket thread', () => {
       runs = [];
       await act(() => cache.refetchQueries({ queryKey: chatKey }));
       await settle();
-      expect(thread.querySelector('[data-bot-activity]')).toBeNull();
+      expect(panel.querySelector('[data-bot-activity]')).toBeNull();
     } finally { vi.useRealTimers(); notifyManager.setScheduler(defaultScheduler); }
   }, 30_000);
 
@@ -428,7 +425,7 @@ describe('Ticket thread', () => {
     </LayoutProvider></QueryClientProvider>);
     expect(html).toContain('工作中（1）');
     expect(html).toContain('门禁未通过');
-    expect(html).toContain('aria-label="CI / 门禁执行中"');
+    expect(html).toContain('aria-label="工作中"');
   });
 });
 

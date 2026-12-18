@@ -65,11 +65,18 @@ interface Device {
   protocolErrors: number
   nextStreamId: number
   streams: Map<number, Stream>
+  retired: Set<number>
   /** The device is offline: nothing is sent to it and its connection is closing or closed. */
   offline: boolean
   /** Owners that asked to hear that the device went away. */
   listeners: (() => void)[]
   peer?: MeshPeer
+}
+
+/** Frames already in flight can outlive a stream. Keep one full batch of closed IDs per connection. */
+export function rememberRetiredStream(retired: Set<number>, id: number): void {
+  retired.add(id)
+  if (retired.size > RELAY_MAX_STREAMS) retired.delete(retired.values().next().value!)
 }
 
 type StreamFailure = 'upstream_failed' | 'node_disconnected'
@@ -268,6 +275,7 @@ export class MeshHub {
     device.nextStreamId = id === 0xFFFFFFFF ? 1 : id + 1
     const stream: Stream = { id, device, upload, response, responded: false, responseEnded: false, uploadFinished: false,
       requestEnded: false, uncredited: 0, written: 0, credited: 0, blocked: false, done: false }
+    device.retired.delete(id)
     device.streams.set(id, stream)
     this.send(device, { type: 'req', id, method, path, headers: relayEndToEndHeaders(headers), body: upload !== undefined })
     if (upload) {
@@ -315,6 +323,7 @@ export class MeshHub {
   private drop(stream: Stream): void {
     stream.done = true
     stream.device.streams.delete(stream.id)
+    rememberRetiredStream(stream.device.retired, stream.id)
     stream.onDrop?.()
   }
 
@@ -372,6 +381,7 @@ export class MeshHub {
   /** Write the device's status and headers at once, so a stream's first event is not held back. */
   private onResponse(device: Device, id: number, status: number, headers: [string, string][]): void {
     const stream = device.streams.get(id)
+    if (!stream && device.retired.has(id)) return
     if (!stream || stream.done || stream.responded) { this.protocolError(device, id); return }
     try { stream.response.head(status, relayEndToEndHeaders(headers)) } catch { this.failStream(stream, 'upstream_failed'); return }
     stream.responded = true
@@ -381,6 +391,7 @@ export class MeshHub {
     const frame = decodeRelayData(data)
     if (!frame) { this.protocolError(device); return }
     const stream = device.streams.get(frame.id)
+    if (!stream && device.retired.has(frame.id)) return
     if (!stream || stream.done || !stream.responded || stream.responseEnded) { this.protocolError(device, frame.id); return }
     stream.written += frame.chunk.byteLength
     stream.blocked = !stream.response.write(frame.chunk)
@@ -434,7 +445,7 @@ export class MeshHub {
   /** A device passed the handshake: it is online now, and an older connection of the same device yields. */
   private register(socket: WebSocket, identity: MeshHubIdentity): MeshPeer {
     const device: Device = { key: identity.key, label: identity.label, socket, lastSeen: Date.now(), protocolErrors: 0, nextStreamId: 1, streams: new Map(),
-      offline: false, listeners: [] }
+      retired: new Set(), offline: false, listeners: [] }
     const previous = this.devices.get(device.key)
     this.devices.set(device.key, device)
     this.log('online', `device online ${device.label}${identity.version === undefined ? '' : ` version=${JSON.stringify(identity.version)}`}`)

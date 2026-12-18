@@ -1,3 +1,5 @@
+import { relative, sep } from 'node:path'
+import { addGitProject, probeGitProject, suggestProjectName } from '../../core/project/add.mts'
 import { discoverProjectsAsync } from '../../core/project/loader.mts'
 import { ProjectManager } from '../../core/project/manager.mts'
 import {
@@ -11,6 +13,7 @@ import type {
   ProjectListResult,
   ProjectPullResult,
   ProjectPushResult,
+  ProjectProbeResult,
   ProjectRegisterResult,
   ProjectStatusResult,
   ProjectWorktreeCreateResult,
@@ -24,6 +27,7 @@ import type { ProjectCommitLogResult } from '../../protocol/methods/project.mts'
 
 export interface ProjectRpcHandlerOptions {
   workspaceRoot: string
+  workspaceConfigured?: boolean
   onProjectsChanged?: () => Promise<void>
 }
 
@@ -118,6 +122,20 @@ export function registerProjectHandlers(router: RpcRouter, options: ProjectRpcHa
   })
   router.register('project.commitLog', async (params) => {
     return projectJsonResult<ProjectCommitLogResult>(() => manager.commitLog(params.project, params.limit ?? 20))
+  })
+  router.register('project.probe', async (params) => {
+    return projectJsonResult<ProjectProbeResult>(async () => {
+      const { checkout_path, project, default_branch, ci } = await probeGitProject(params.checkout_path)
+      return { checkout_path, project: suggestProjectName(project), default_branch, ci }
+    })
+  })
+  router.register('project.add', async (params) => {
+    return projectJsonResult<ProjectRegisterResult>(async () => {
+      if (options.workspaceConfigured === false) throw new Error('请先选择工作区。')
+      const { project, file, path, default_branch } = await addGitProject(manager.workspaceRoot, params)
+      await options.onProjectsChanged?.()
+      return { project, file: relative(manager.workspaceRoot, file).split(sep).join('/'), path, default_branch, registered: true }
+    })
   })
   router.register('project.register', async (params) => {
     return projectJsonResult<ProjectRegisterResult>(async () => {

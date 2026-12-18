@@ -1,7 +1,50 @@
 import { existsSync, readFileSync, statSync } from 'node:fs'
-import { access, stat } from 'node:fs/promises'
+import { execFile } from 'node:child_process'
+import { promisify } from 'node:util'
+import { access, lstat, readdir, stat, unlink } from 'node:fs/promises'
+import { GitCommandError } from '../project/git-failure.mts'
+import { TicketError } from '../ticket/types.mts'
 import { isMissing, readOptionalText } from '../workspace/file-io.mts'
-import { join, resolve } from 'node:path'
+import { basename, join, resolve } from 'node:path'
+
+const run = promisify(execFile)
+
+/** Only probe the process table when there is state to repair. Fail closed on an unavailable probe. */
+export async function requireIdleGit(): Promise<void> {
+  const windows = process.platform === 'win32'
+  const result = await run(windows ? 'tasklist' : 'ps', windows ? ['/FO', 'CSV', '/NH'] : ['-A', '-o', 'comm='],
+    { windowsHide: true, timeout: 5000 }).catch(() => undefined)
+  if (!result?.stdout.trim() || /(?:^\s*|[/\\"])(?:git|git-[\w-]+)(?:\.exe)?(?:"|\s|$)/im.test(result.stdout)) {
+    throw new TicketError('worktree_busy', 'Cannot confirm that Git is idle. Worktree recovery deferred.')
+  }
+}
+
+/** Never follow a lock symlink, or unlink a replacement created during the process probe. */
+export async function checkGitLocks(dir: string, checkOperation = false): Promise<void> {
+  const names = await readdir(dir)
+  const locks = names.filter(name => name.endsWith('.lock'))
+  const operating = checkOperation && names.some(name => ['rebase-merge', 'rebase-apply', 'MERGE_HEAD'].includes(name))
+  if (!locks.length && !operating) return
+  const entries = await Promise.all(locks.map(async name => {
+    const path = join(dir, name)
+    const info = await lstat(path).catch(error => { if (!isMissing(error)) throw error })
+    if (!info) return
+    if (!info.isFile() || Date.now() - info.mtimeMs < 120_000) throw new GitCommandError('preflight', 'A Git lock is already held.')
+    return { path, info }
+  }))
+  await requireIdleGit()
+  for (const entry of entries) {
+    if (!entry) continue
+    const { path, info } = entry
+    const latest = await lstat(path).catch(error => { if (!isMissing(error)) throw error })
+    if (!latest) continue
+    if (info.ino !== latest.ino || info.dev !== latest.dev || info.ctimeMs !== latest.ctimeMs || info.mtimeMs !== latest.mtimeMs) {
+      throw new TicketError('worktree_busy', 'The Git lock changed during preflight.')
+    }
+    await unlink(path).catch(error => { if (!isMissing(error)) throw error })
+    console.info('Removed a stale Git lock', basename(path))
+  }
+}
 
 const operationMarks = ['index.lock', 'rebase-merge', 'rebase-apply', 'MERGE_HEAD', 'CHERRY_PICK_HEAD', 'REVERT_HEAD', 'sequencer']
 

@@ -249,6 +249,7 @@ export class WorktreeRecovery {
     const { key, project } = ticket
     const meta = ticket.meta
     if (!meta?.close_cleanup_requested || !project || !meta.worktree_id || !matchesTicketEnv(env, this.envName())) return
+    using _activity = this.state.enterStage(key, 'cleanup', '正在清理工作树', project)
     const id = meta.worktree_id
     const binding = JSON.stringify([project, id, meta.branch, env, meta.todo_id])
     const dir = join(this.state.routerDir, 'retained')

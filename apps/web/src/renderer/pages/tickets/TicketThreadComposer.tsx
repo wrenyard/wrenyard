@@ -1,13 +1,16 @@
 import { X } from 'lucide-react';
 import { useState } from 'react';
 import { useMutation } from '@tanstack/react-query';
-import { TICKET_ATTACHMENT_TYPES } from '@wrenyard/protocol/common';
+import type { BotActivity } from '@wrenyard/protocol/common';
+import { StatusDot } from '../../components/status-label';
 import { DEVICE_OFFLINE_NOTICE, requestFailure } from '../../lib/offline-owner';
 import { ComposerPicker, ComposerShell } from '../channels/ComposerShell';
-import { useTicketFiles } from './TicketFilePicker';
+import { ticketFileAccept, useTicketFiles } from './TicketFilePicker';
 
 /** The ticket thread composer: the channel composer shell with every ticket attachment type and no mentions. */
-export function TicketThreadComposer({ send, disabled = false, initialDraft = '', onDraft }: {
+export function TicketThreadComposer({ send, activity, botStage, disabled = false, initialDraft = '', onDraft }: {
+  activity?: BotActivity;
+  botStage?: boolean;
   send: (message: string, files: File[]) => Promise<void>;
   initialDraft?: string;
   onDraft?: (draft: string) => void;
@@ -22,7 +25,9 @@ export function TicketThreadComposer({ send, disabled = false, initialDraft = ''
   const images = selection.files.every(file => file.type.startsWith('image/'));
   const canSend = !disabled && !action.isPending && (!!draft.trim() || !!selection.files.length);
   const placeholder = disabled ? DEVICE_OFFLINE_NOTICE : '给单据助手发消息…';
-  return <ComposerShell form={selection.inputEvents} label="发送给单据助手" placeholder={placeholder} text={draft}
+  const replying = !!activity || action.isPending;
+  const showStatus = !disabled && activity?.status !== 'failed' && (replying || botStage);
+  const composer = <ComposerShell form={selection.inputEvents} label="发送给单据助手" placeholder={placeholder} text={draft}
     ready={canSend} sending={action.isPending} over={selection.over} disabled={disabled}
     field={{ value: draft, placeholder, title: disabled ? DEVICE_OFFLINE_NOTICE : undefined, onChange: event => setDraft(event.target.value) }}
     onSubmit={() => { if (canSend) action.mutate({ message: draft.trim(), files: selection.files }); }}
@@ -33,8 +38,15 @@ export function TicketThreadComposer({ send, disabled = false, initialDraft = ''
           onClick={() => selection.remove(index)}><X size={14} /></button>
       </li>)}
     </ul>}
-    picker={<ComposerPicker label="附件" title="添加附件" accept={`${TICKET_ATTACHMENT_TYPES.join(', ')},.md,.markdown,.txt,.pdf,.mp4,.webm`}
+    picker={<ComposerPicker label="附件" title="添加附件" accept={ticketFileAccept}
       disabled={action.isPending || disabled} onChange={files => { selection.add(files); }} />}
-    status={action.isPending ? <span role="status" className="ml-1 text-xs text-muted-foreground">单据助手正在回复…</span> : undefined}
     error={selection.error || (action.isError ? requestFailure(action.error, '发送失败：') : '')} />;
+  return <>
+    {showStatus && <div role="status" aria-live="polite" data-bot-activity="ticket-bot"
+      className="mb-1.5 flex items-center gap-2 px-3 text-xs text-muted-foreground">
+      <StatusDot tone="running" />
+      <span className="truncate">{replying ? '单据助手正在回复…' : '单据助手正在思考…'}</span>
+    </div>}
+    {composer}
+  </>;
 }

@@ -11,18 +11,20 @@ import { resolveWorkspaceSpecPath } from '../workspace/doc-paths.mts'
 import { describeEvidence } from '../router/evidence-derivatives.mts'
 import { assertRealInside } from '../../daemon/services/bot-agents/config.mts'
 import { evidenceFileId } from './e2e.mts'
-import { ticketAttachmentRetentionDays } from './attachments.mts'
+import { htmlFile, ticketAttachmentRetentionDays } from './attachments.mts'
 import { TicketError, type TicketFile, type TicketView } from './types.mts'
 
 const dayMs = 86_400_000
 const sevenDaysMs = 7 * dayMs
 const textReadLimit = 256 * 1024
+const htmlReadLimit = 2 * 1024 * 1024
 
 function shortHash(value: string): string {
   return createHash('sha256').update(value).digest('hex').slice(0, 8)
 }
 
 function specMime(path: string): string {
+  if (htmlFile.test(path)) return 'text/html'
   const extension = extname(path).toLowerCase()
   if (extension === '.md' || extension === '.markdown') return 'text/markdown'
   if (extension === '.pdf') return 'application/pdf'
@@ -112,16 +114,18 @@ export async function readTicketFile(workspace: string, ticket: TicketView, id: 
   try {
     const handle = await open(path, constants.O_RDONLY | constants.O_NONBLOCK)
     try {
-      if (!(await handle.stat()).isFile()) throw new TicketError('file_unavailable', 'This file is not available.')
-      const bytes = Buffer.alloc(textReadLimit + 1)
+      const info = await handle.stat()
+      if (!info.isFile()) throw new TicketError('file_unavailable', 'This file is not available.')
+      const limit = file.mime === 'text/html' ? htmlReadLimit : textReadLimit
+      const bytes = Buffer.alloc(Math.min(info.size, limit) + 1)
       let length = 0
       while (length < bytes.length) {
         const { bytesRead } = await handle.read(bytes, length, bytes.length - length, length)
         if (!bytesRead) break
         length += bytesRead
       }
-      const truncated = length > textReadLimit
-      const body = bytes.subarray(0, Math.min(length, textReadLimit))
+      const truncated = length > limit
+      const body = bytes.subarray(0, Math.min(length, limit))
       const decoder = new StringDecoder('utf8')
       return { ...base, text: truncated ? decoder.write(body) : decoder.end(body), ...(truncated && { truncated: true }) }
     } finally { await handle.close() }
@@ -133,11 +137,11 @@ export async function readTicketFile(workspace: string, ticket: TicketView, id: 
 
 export type FactTicketFile = TicketFile & { text?: string | null }
 
-/** Text uploads join the fact pack; media remains available through evidence_view. */
+/** Only plain text and Markdown uploads are inlined. Prototypes stay available on demand. */
 export async function factTicketFiles(workspace: string, ticket: TicketView): Promise<FactTicketFile[]> {
   const files = await ticketFiles(workspace, ticket)
   return Promise.all(files.map(async file => {
-    if (file.kind !== 'upload' || !file.mime.startsWith('text/')) return file
+    if (file.kind !== 'upload' || file.mime === 'text/html' || !file.mime.startsWith('text/')) return file
     const attachment = ticket.attachments?.find(item => item.id === file.id)
     const path = attachment && ticketAttachmentPath(workspace, ticket.key, attachment.path)
     if (!path) return { ...file, text: null }

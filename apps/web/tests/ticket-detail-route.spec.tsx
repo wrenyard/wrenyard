@@ -32,7 +32,7 @@ let epic: string, story: string, sibling: string, task: string;
 const generation = 1;
 const api = createWorkspaceBridge((method, params) => rpc.invoke(method, params ?? {}) as Promise<WorkspaceResult<typeof method>>);
 const aside = () => host.querySelector<HTMLElement>('aside[data-side-panel]');
-const tree = () => host.querySelector<HTMLElement>('ul[aria-label="意图树"]')!;
+const tree = () => host.querySelector<HTMLElement>('ul[aria-label="项目页面"]')!;
 const button = (label: string, scope: ParentNode = host) => scope.querySelector<HTMLButtonElement>(`button[aria-label="${label}"]`)!;
 const click = (el: HTMLElement) => act(() => el.click());
 const back = () => act(() => history.back());
@@ -53,6 +53,7 @@ async function mount(path?: string, compact = false) {
 }
 
 beforeEach(async () => {
+  setAllNodes(true);
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
   vi.stubGlobal('fetch', async () => new Response(null, { status: 503 }));
   notifyManager.setScheduler(queueMicrotask);
@@ -101,7 +102,7 @@ afterEach(async () => {
   vi.unstubAllEnvs();
 });
 
-it('opens and expands a split link, returning to the same tree with its scroll anchor, filter and focus', async () => {
+it('opens and expands a split link, returning to the same tree with its scroll anchor and focus', async () => {
   const BrowserObserver = ResizeObserver;
   let notifyScroller: (() => void) | undefined;
   vi.stubGlobal('ResizeObserver', class extends BrowserObserver {
@@ -113,11 +114,7 @@ it('opens and expands a split link, returning to the same tree with its scroll a
   });
   await mount('/projects?layout=regular');
   const originalTree = tree();
-  const input = host.querySelector<HTMLInputElement>('input[aria-label="搜索单据"]')!;
-  await act(() => {
-    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(input, 'report');
-    input.dispatchEvent(new Event('input', { bubbles: true }));
-  });
+  await click(button(`展开 ${epic}`));
   const opener = button(`打开 ${story}`);
   const scroller = opener.closest<HTMLElement>('[data-page-scroller]')!;
   const row = opener.closest<HTMLElement>('[data-intent-row]')!;
@@ -162,7 +159,6 @@ it('opens and expands a split link, returning to the same tree with its scroll a
   expect(location.search).toBe('?layout=regular');
   expect(tree()).toBe(originalTree);
   expect(button(`折叠 ${epic}`).getAttribute('aria-expanded')).toBe('true');
-  expect(input.value).toBe('report');
   expect(document.activeElement).toBe(opener);
 });
 
@@ -186,7 +182,8 @@ it('closes an overlay before stepping back and ignores Escape during typing and 
   if (button(`展开 ${epic}`)) await click(button(`展开 ${epic}`));
   await click(button(`打开 ${story}`));
   await rendered('Export report');
-  const editor = host.querySelector<HTMLInputElement>('input[aria-label="搜索单据"]')!;
+  await click(button('编辑标题', aside()!));
+  const editor = aside()!.querySelector<HTMLInputElement>('input[aria-label="单据标题"]')!;
   function escape(target: EventTarget, isComposing = false) {
     return act(() => { target.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true, isComposing })); });
   }
@@ -237,17 +234,16 @@ it('opens each breadcrumb ancestor and locates a nested Story from the work page
   for (const key of [epic, story, nested.key, bug.key]) {
     cache.setQueryData(['workspace', generation, 'ticket', key], await api.ticket.get({ key }));
   }
-  setAllNodes(true);
   toggleNode('project:', false);
   await mount(`/work?ticket=${bug.key}`);
   const path = () => aside()!.querySelector<HTMLElement>('nav[aria-label="单据路径"]')!;
   const parents = () => [...path().querySelectorAll<HTMLButtonElement>('[data-property="parent"]')];
   expect(path().textContent).toBe(`reports/export/${epic}/${story}/${nested.key}/${bug.key}`);
   expect(button('复制单号', path()).textContent).toBe(bug.key);
-  expect(button('在意图树中定位')).toBeNull();
+  expect(button('在项目页面中查看')).toBeNull();
   await click(parents()[0]);
   expect(detailTitle()).toBe('Report planning');
-  expect(button('在意图树中定位')).toBeNull();
+  expect(button('在项目页面中查看', aside()!.querySelector('header')!)).toBeTruthy();
   await back();
   await click(parents()[1]);
   expect(detailTitle()).toBe('Export report');
@@ -257,7 +253,9 @@ it('opens each breadcrumb ancestor and locates a nested Story from the work page
   expect(detailTitle()).toBe(nested.title);
   vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
   const scroll = vi.spyOn(HTMLElement.prototype, 'scrollIntoView');
-  await click(button('在意图树中定位', aside()!));
+  const locate = button('在项目页面中查看', aside()!);
+  expect(locate.getAttribute('aria-description')).toBe('在项目页面中查看');
+  await click(locate);
   expect(location.pathname + location.search).toBe('/projects');
   expect(aside()).toBeNull();
   for (const label of ['无项目 项目', epic, story]) expect(button(`折叠 ${label}`, tree()).getAttribute('aria-expanded')).toBe('true');
@@ -268,25 +266,33 @@ it('opens each breadcrumb ancestor and locates a nested Story from the work page
   expect(row.dataset.highlighted).toBeUndefined();
 });
 
-it.each(['done', 'cancelled'] as const)('reveals a %s Story hidden by the current project page filters', async to => {
+it.each(['compact', 'narrow', 'fullscreen'] as const)('reveals the project tree from the %s ticket header', async layout => {
+  const compact = layout === 'compact';
+  if (layout === 'narrow') vi.spyOn(HTMLElement.prototype, 'clientWidth', 'get').mockReturnValue(800);
+  cache.setQueryData(['workspace', generation, 'ticket', story], await api.ticket.get({ key: story }));
+  await mount(`/projects?ticket=${story}`, compact);
+  if (!compact) await click(button('全屏展开'));
+  const layer = compact ? host.querySelector('.mobile-stack-layer[aria-hidden="false"]') : aside();
+  await click(button('在项目页面中查看', layer!.querySelector('header')!));
+  expect(location.pathname + location.search).toBe(layout === 'fullscreen' ? `/projects?ticket=${story}` : '/projects');
+  expect(tree().closest('[hidden], [inert]')).toBeNull();
+  expect(tree().querySelector('[data-highlighted="true"]')?.textContent).toContain('Export report');
+});
+
+it.each(['done', 'cancelled'] as const)('reveals an archived %s Story in the project tree', async to => {
   await api.ticket.transition({ key: story, to, reason: 'Archived report' });
   await primeBoard();
   cache.setQueryData(['workspace', generation, 'ticket', story], await api.ticket.get({ key: story }));
   await mount('/projects');
-  const search = host.querySelector<HTMLInputElement>('input[aria-label="搜索单据"]')!;
-  const project = host.querySelector<HTMLSelectElement>('select[aria-label="项目"]')!;
   await act(() => {
-    project.value = 'none';
-    project.dispatchEvent(new Event('change', { bubbles: true }));
-    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(search, 'Preview');
-    search.dispatchEvent(new Event('input', { bubbles: true }));
     openSidePanel({ view: 'ticket', generation, ticketKey: story });
   });
   expect(button(`打开 ${story}`, tree())).toBeNull();
-  await click(button('在意图树中定位', aside()!));
+  const detail = aside()!;
+  await click(button('在项目页面中查看', detail));
+  expect(aside()).toBe(detail);
+  expect(location.search).toBe(`?ticket=${story}`);
   expect(button('显示已归档').getAttribute('aria-pressed')).toBe('true');
-  expect(search.value).toBe('');
-  expect(project.value).toBe('none');
   await act(async () => { await cache.refetchQueries({ queryKey: ['workspace', generation, 'intent-tree', { includeArchived: true }] }, { cancelRefetch: false }); });
   expect(button(`打开 ${story}`, tree()).closest('[data-highlighted="true"]')).toBeTruthy();
 });
@@ -310,7 +316,7 @@ it('keeps the outer ticket address while opening related tickets, sessions and a
   root = createRoot(host);
   await mount(`/work?ticket=${task}`);
   await rendered('Write CSV');
-  expect(button('在意图树中定位', aside()!)).toBeNull();
+  expect(button('在项目页面中查看', aside()!)).toBeNull();
   const openSection = (label: string) => click([...aside()!.querySelectorAll<HTMLElement>('[role="tab"]')].find(el => el.textContent?.startsWith(label))!);
   await openSection('会话');
   await vi.waitFor(() => expect(aside()?.querySelector('[aria-label="会话记录"] button')).not.toBeNull());

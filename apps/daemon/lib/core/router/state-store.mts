@@ -7,6 +7,8 @@ import { resolveWrenyardEvidenceDir, resolveWrenyardRouterDir, resolveWrenyardSt
 import { loadWorktreeRootConfig } from '../../config/reader.mts'
 import { managedWorktreeRootsAsync, type ManagedWorktreeRoot } from '../../config/worktree-roots.mts'
 import { WORKTREE_METADATA_DIR } from '../storage/legacy-state.mts'
+import type { TicketLiveStage } from '@wrenyard/protocol/workspace'
+import { publishTicketBoardChanged } from '../../events/event-bus.mts'
 import { sameExecution } from './progression.mts'
 import { KEY_PATTERN, persist, persistAsync, readJson, readJsonIfPresent, underLockAsync } from '../ticket/persistence.mts'
 import { normalizeDeliveryIntent } from '../ticket/delivery-migration.mts'
@@ -88,6 +90,10 @@ export function pidIsAlive(pid: number): boolean {
   }
 }
 
+export class GitProcessUnavailable extends TicketError {
+  constructor() { super('delivery_deferred', 'Could not verify the Git integration process identity. Delivery will retry after backoff.') }
+}
+
 // Serialize the owner check and unlink so simultaneous contenders cannot reap a successor.
 async function tryLock(dir: string, name: string) {
   const path = join(dir, name)
@@ -102,12 +108,23 @@ async function tryLock(dir: string, name: string) {
     return {
       async holdProcess(pid: number) {
         const child = await processIdentity(pid)
-        if (!child.started_at) throw new Error('Could not identify the Git integration process.')
+        if (!child.started_at) throw new GitProcessUnavailable()
         await persistAsync(dir, { [name]: { ...owner, child } })
       },
       release() { return releasing ??= unlink(path) },
     }
   }, true)
+}
+
+// Project commands, automatic rebases and delivery share the same write lock across manager instances.
+const worktreeRevisions = new Map<string, number>()
+
+export function worktreeRevision(workspace: string, project: string): number {
+  return worktreeRevisions.get(`${workspace}\0${project}`) ?? 0
+}
+
+export function invalidateWorktreeReads(workspace: string, project: string): void {
+  worktreeRevisions.set(`${workspace}\0${project}`, worktreeRevision(workspace, project) + 1)
 }
 
 const recordWrites = new FileMutationQueue()
@@ -118,7 +135,37 @@ export class RouterStateStore {
   readonly slotsDir: string
   private readonly manualDeliveriesDir: string
 
-  constructor(workspace: string) {
+  private readonly stages = new Map<string, Set<TicketLiveStage>>()
+
+  /** Scope a transient stage to the operation, including early returns and aborts. */
+  enterStage(key: string, kind: TicketLiveStage['kind'], label: string, detail?: string) {
+    const active = this.stages.get(key) ?? new Set<TicketLiveStage>()
+    this.stages.set(key, active)
+    const stage: TicketLiveStage = { kind, label, detail, started_at: new Date().toISOString(), inspect: { kind: 'discussion' } }
+    active.add(stage)
+    const notify = () => void publishTicketBoardChanged(this.workspace, key)
+    notify()
+    return {
+      move(kind: TicketLiveStage['kind'], label: string, detail?: string) {
+        Object.assign(stage, { kind, label, detail, started_at: new Date().toISOString() })
+        notify()
+      },
+      [Symbol.dispose]: () => {
+        active.delete(stage)
+        if (!active.size) this.stages.delete(key)
+        notify()
+      },
+    }
+  }
+
+  currentStage(key: string) {
+    const active = this.stages.get(key)
+    if (!active) return
+    const stages = [...active]
+    return stages.findLast(stage => stage.kind !== 'waiting_lock') ?? stages[0]
+  }
+
+  constructor(private readonly workspace: string) {
     this.todosDir = resolveWrenyardTodosDir(workspace)
     this.routerDir = resolveWrenyardRouterDir(workspace)
     this.slotsDir = join(this.routerDir, 'slots')
@@ -228,7 +275,17 @@ export class RouterStateStore {
 
   async tryRouterLock(): Promise<(() => Promise<void>) | null> { return (await tryLock(this.routerDir, 'router.lock'))?.release ?? null }
 
-  tryDeliveryLock(project: string) { return tryLock(this.routerDir, `merge-${encodeURIComponent(project)}.lock`) }
+  async tryDeliveryLock(project: string) {
+    const lock = await tryLock(this.routerDir, `merge-${encodeURIComponent(project)}.lock`)
+    if (!lock) return null
+    return {
+      ...lock,
+      release: () => {
+        invalidateWorktreeReads(this.workspace, project)
+        return lock.release()
+      },
+    }
+  }
 
   async acquireDeliveryLock(project: string, signal?: AbortSignal) {
     for (;;) {

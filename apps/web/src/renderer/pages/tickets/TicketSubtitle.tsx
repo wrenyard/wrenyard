@@ -1,6 +1,9 @@
 import { canPlanTicket } from '@wrenyard/protocol/common';
+import { cn } from 'cn';
+import { ChevronDown, GitBranch, GitMerge, Monitor } from 'lucide-react';
+import type { ComponentProps } from 'react';
 import type { WorkspaceBridge, WorkspaceResult } from '../../../workspace-bridge';
-import { StatusLabel } from '../../components/status-label';
+import { StatusDot } from '../../components/status-label';
 import { useNow } from '../../hooks/use-now';
 import { formatRelativeUpdated } from '../../lib/format';
 import { DEVICE_OFFLINE_NOTICE } from '../../lib/offline-owner';
@@ -14,10 +17,32 @@ import { PlanningStatus } from './PlanningStatus';
 
 type Ticket = WorkspaceResult<'ticket.get'>;
 
-function Branch({ branch }: { branch: string }) {
-  return <button type="button" aria-label="复制分支" title={`复制 ${branch}`} className="inline-flex min-w-0 items-center gap-1 text-left font-mono hover:text-primary"
-    onClick={() => void copyToClipboard(branch, '已复制分支').catch(() => undefined)}>
-    <span className="truncate">{branch}</span>
+function SubtitleBadge({ className, ...props }: ComponentProps<'span'>) {
+  return <span {...props} data-slot="badge" className={cn(
+    'inline-flex h-6 min-w-0 max-w-full items-center gap-1.5 rounded-md border border-border/60 bg-surface-container-low px-2 text-[11.5px] leading-none whitespace-nowrap',
+    className)} />;
+}
+
+function DeliveryBadge({ ticket }: { ticket: Ticket }) {
+  const merged = ticket.meta?.merged_branch;
+  const target = merged ?? ticket.delivery_target?.branch;
+  const worktree = boundWorktree(ticket);
+  const source = ticket.meta?.branch ?? (worktree && `wrenyard/${worktree}`);
+  if (!target) return <SubtitleBadge data-property="delivery" title={source ? `工作分支 ${source}` : undefined}>
+    <GitBranch size={12} aria-hidden="true" />交付到：无
+  </SubtitleBadge>;
+
+  const label = merged ? '已合入：' : '交付到：';
+  const mapping = source ? `工作分支 ${source} → ${target}` : `${label}${target}`;
+  return <button type="button" data-property="delivery" className="group inline-flex min-w-0 max-w-full items-center rounded-md"
+    aria-label={`${label}${target}，复制目标分支`} title={`${mapping} · 点击复制目标分支`}
+    onClick={() => void copyToClipboard(target, '已复制分支').catch(() => undefined)}>
+    <SubtitleBadge className="transition-colors group-hover:bg-surface-container">
+      {merged ? <GitMerge size={12} className="shrink-0 text-success" aria-hidden="true" />
+        : <GitBranch size={12} className="shrink-0 text-muted-foreground" aria-hidden="true" />}
+      <span className="shrink-0 text-muted-foreground">{label}</span>
+      <span className="max-w-[14rem] truncate font-mono font-medium text-foreground">{target}</span>
+    </SubtitleBadge>
   </button>;
 }
 
@@ -25,27 +50,33 @@ export function TicketSubtitle({ ticket, api, generation }: { ticket: Ticket; ap
   const planning = canPlanTicket(ticket.type);
   const offline = useOfflineOwner(ticket);
   const now = useNow();
-  const worktree = boundWorktree(ticket);
-  const delivery = ticket.delivery_target;
-  const merged = ticket.meta?.merged_branch;
+  const tone = ticket.upstream_paused ? 'muted' : statusTone(ticket.status);
+  const canTransition = planning && !ticket.upstream_paused;
+  const status = <SubtitleBadge data-property="status" className={cn('font-medium',
+    tone === 'active' || tone === 'success' ? 'border-success/20 bg-success/10 text-success'
+      : tone === 'warning' ? 'border-warning/20 bg-warning/10 text-warning'
+      : tone === 'danger' ? 'border-destructive/20 bg-destructive/10 text-destructive'
+      : 'bg-surface-container text-muted-foreground')}>
+    <StatusDot tone={tone} />{ticket.upstream_paused ? pauseLabel : columnLabels[ticket.status]}
+    {canTransition && <ChevronDown size={13} aria-hidden="true" />}
+  </SubtitleBadge>;
   const reason = ticket.status === 'cancelled' ? ticket.cancelled_reason : ticket.status === 'blocked' ? ticket.blocked_reason : undefined;
   return <div aria-label="单据摘要" className="mt-2 min-w-0 text-xs text-muted-foreground">
-    <div className="flex min-w-0 flex-wrap items-center gap-x-2.5 gap-y-1.5" data-property="status">
-      {ticket.upstream_paused ? <StatusLabel tone="muted" label={pauseLabel} />
-        : planning ? <PlanningStatus api={api.ticket} generation={generation} node={ticket} />
-        : <StatusLabel tone={statusTone(ticket.status)} label={columnLabels[ticket.status]} />}
-      {ticket.type === 'story' ? <span>{storySyncLabels[ticket.syncState ?? 'unsynced']}</span>
+    <div className="flex min-w-0 flex-wrap items-center gap-1.5">
+      {canTransition ? <PlanningStatus api={api.ticket} generation={generation} node={ticket}>{status}</PlanningStatus> : status}
+      {ticket.type === 'story' ? ticket.syncState && <span>{storySyncLabels[ticket.syncState]}</span>
         : ticket.upstream_paused && <span data-property="pause" className="font-mono tabular-nums">{pauseDetail(ticket.upstream_paused)}</span>}
-      {!planning && <span className="inline-flex min-w-0 max-w-full items-center gap-1.5" data-property="delivery" title={offline ? DEVICE_OFFLINE_NOTICE : undefined}>
-        {worktree && <Branch branch={`wrenyard/${worktree}`} />}
-        {worktree && delivery && !merged && <span>→</span>}
-        {merged ? <>已合入 <Branch branch={merged} /></>
-          : delivery ? <Branch branch={delivery.branch} /> : <span>交付到无</span>}
-      </span>}
+      {!planning && <DeliveryBadge ticket={ticket} />}
       {planning && (ticket.progress?.total ?? 0) > 0 && <span data-property="progress"><IntentProgressBar node={ticket} /></span>}
-      <span className="inline-flex items-center gap-1.5"><PriorityIcon priority={ticket.priority} />{PRIORITY_LABELS[ticket.priority]}</span>
-      {!planning && ticket.env && <span data-property="env">{ticket.env}</span>}
-      <time dateTime={ticket.updated_at}>{formatRelativeUpdated(ticket.updated_at, now)}</time>
+      <SubtitleBadge data-property="priority">
+        <PriorityIcon priority={ticket.priority} className={ticket.priority === 'urgent' || ticket.priority === 'highest' ? 'bg-destructive/10 text-destructive' : undefined} />
+        {PRIORITY_LABELS[ticket.priority]}
+      </SubtitleBadge>
+      {!planning && ticket.env && <SubtitleBadge data-property="env" className={offline ? 'border-dashed opacity-60' : undefined}
+        title={offline ? `${ticket.env} · ${DEVICE_OFFLINE_NOTICE}` : ticket.env}>
+        <Monitor size={12} className="shrink-0" aria-hidden="true" /><span className="truncate font-mono">{ticket.env}</span>
+      </SubtitleBadge>}
+      <time className="whitespace-nowrap text-xs tabular-nums text-muted-foreground" dateTime={ticket.updated_at}>{formatRelativeUpdated(ticket.updated_at, now)}</time>
     </div>
     {reason && <p data-property={ticket.status === 'cancelled' ? 'cancelled' : 'blocked'} title={reason}
       className={ticket.status === 'blocked' ? 'mt-2 text-destructive' : 'mt-2'}>{reason}</p>}

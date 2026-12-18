@@ -1,6 +1,7 @@
 import { mkdir, readFile, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
-import type { PlannerState, TicketSessionRef, TicketSummary, UpstreamPause } from '@wrenyard/protocol/workspace'
+import type { PlannerState, TicketSessionRef, TicketSummary, UpstreamPause, WorkspaceDocListResult } from '@wrenyard/protocol/workspace'
+import { parseDatedSlug } from '../../core/workspace/doc-paths.mts'
 import type { ProjectManager } from '../../core/project/manager.mts'
 import { TicketBoard } from '../../core/ticket/store.mts'
 import { TicketError } from '../../core/ticket/types.mts'
@@ -76,6 +77,24 @@ export class PlannerSessions {
     this.isBot = isBot
   }
 
+  async resolveDocuments(project: string, ids: string[]) {
+    if (!this.rpc) throw new TicketError('agent_unavailable', 'Planner service unavailable.')
+    const { documents } = await this.rpc.invoke('workspace.doc.list', { project }) as WorkspaceDocListResult
+    const refs = new Map<string, { id: string; title: string; path: string }>()
+    for (const raw of ids) {
+      const id = raw.trim()
+      const matches = documents.filter(({ name }) => {
+        const dated = parseDatedSlug(name)
+        return name === id || dated && (dated.slug === id || `${dated.date}/${dated.slug}` === id)
+      })
+      if (!matches.length) throw new TicketError('invalid_argument', `项目 ${project} 中未找到文档 ${id}。`)
+      if (matches.length > 1) throw new TicketError('invalid_argument', `文档 ${id} 不唯一，请指定完整文档 ID。`)
+      const { name, title, path } = matches[0]
+      refs.set(path, { id: name, title, path })
+    }
+    return [...refs.values()]
+  }
+
   schedule(key: string, id: string) {
     if (this.paused || this.active.has(id)) return
     const stop = new AbortController()
@@ -120,12 +139,15 @@ export class PlannerSessions {
       if (!isLocalPlanner(ref, this.envName()) || (ref.status !== 'queued' && ref.status !== 'running')) return
       if (outcome !== 'completed') board.failPlanner(id, outcome === 'timed_out' ? outcome : 'failed')
       const target = board.view(key)
-      const tasks = board.list({}, new Set(Object.values(state.plans).flatMap(plan => plan.tasks)))
+      const plans = state.stories.flatMap(story => state.plans[story] ?? [])
+      const created = new Set(plans.flatMap(plan => plan.tasks))
+      const covered = new Set(plans.flatMap(plan => plan.covered))
+      const tasks = board.list({}, created)
       const text = formatSyncSummary(target, state, tasks, outcome, result?.exitCode)
       const planner = target.sync_thread ? { ...state, pendingSummary: { thread: target.sync_thread, text } } : state
       board.updateSession(key, { sessionId: id, status: outcome === 'timed_out' ? 'failed' : outcome, planner,
         piSessionId: result?.piSessionId, model: result?.model }, 'session')
-      board.comment(key, text, `planner:${key}`)
+      board.syncComment(key, text, `planner:${key}`, { created_tasks: [...created], covered_tasks: [...covered].filter(id => !created.has(id)) })
       return planner
     })
     if (state) await this.deliver(key, id, state)

@@ -1,3 +1,4 @@
+import { admissionStatus, type ResourceSnapshot } from '@wrenyard/protocol/workspace'
 import { resolveWrenyardStateRoot } from '@wrenyard/paths'
 import { readUpdateStatus } from '../../core/activity/update-status.mts'
 import { bundledSuiteRoot, bundledSuiteVersion, runningFromBundle } from '../../layout/suite-root.mts'
@@ -39,9 +40,11 @@ export interface CoreRpcHandlerOptions {
   lowDiskState?: () => { status: 'ok' | 'low' | 'unavailable'; availableBytes: number | null; minimumBytes: number; error: string | null }
   startedAt: number
   workspaceRoot: string
+  workspaceConfigured?: boolean
   configPath?: string
   /** Device name reported by `daemon.status`; defaults to the host name. */
   envName?: string
+  resourceSnapshot?: () => ResourceSnapshot
   webStatus?: () => NonNullable<DaemonStatusResult['web']>
   selfUpdateStatus?: () => NonNullable<DaemonStatusResult['selfUpdate']>
   workspaceSyncStatus?: () => NonNullable<DaemonStatusResult['workspaceSync']>
@@ -344,6 +347,7 @@ export function registerCoreHandlers(router: RpcRouter, options: CoreRpcHandlerO
     return {
       ok: true as const,
       workspaceRoot: options.workspaceRoot,
+      workspaceConfigured: options.workspaceConfigured ?? true,
       envName: resolveEnvName(options),
       ...(options.workspaceSyncStatus && { workspaceSync: options.workspaceSyncStatus() }),
       version: bundledSuiteVersion,
@@ -351,12 +355,13 @@ export function registerCoreHandlers(router: RpcRouter, options: CoreRpcHandlerO
       shutting_down: options.isShuttingDown?.() === true,
       idle: options.isIdle?.() ?? false,
       ...(options.selfUpdateStatus ? { selfUpdate: options.selfUpdateStatus() } : {}),
+      ...(options.resourceSnapshot && { admission: admissionStatus(options.resourceSnapshot()) }),
       ...counts,
       lowDisk: options.lowDiskState?.() ?? { status: 'unavailable' as const, availableBytes: null, minimumBytes: 3 * 1024 ** 3, error: 'Low-disk monitor unavailable' },
     } satisfies DaemonStatusResult
   })
   const projectOptions = { workspaceRoot: options.workspaceRoot, onProjectsChanged: options.onProjectsChanged }
-  registerProjectHandlers(router, projectOptions, options.projectManager)
+  registerProjectHandlers(router, options, options.projectManager)
 
   registerStorageHandlers(router, () => options.workspaceRoot, options.configPath)
 

@@ -1,4 +1,4 @@
-import type { AdmissionView } from '@wrenyard/protocol/workspace'
+import { MIN_ADMISSION_DISK_GB, type AdmissionView } from '@wrenyard/protocol/workspace'
 import type { MachineResources } from './sampler.mts'
 
 export { ADMISSION_ZONES, PRESSURE_REASONS, type AdmissionView } from '@wrenyard/protocol/workspace'
@@ -46,7 +46,7 @@ function pressure(machine: Watermarks, freeMemMB: number | null): AdmissionView[
   if (machine.cpuBusyPct !== null && machine.cpuBusyPct >= 80) return 'cpu'
   // Paging file growth is not thrashing while at least 8 GB of physical memory stays free.
   if (machine.swapSurging && (freeMemMB === null || freeMemMB < MEMORY_FREE_GREEN_MB)) return 'swap'
-  if (machine.diskFreeGB !== null && machine.diskFreeGB < 20) return 'disk'
+  if (machine.diskFreeGB !== null && machine.diskFreeGB < MIN_ADMISSION_DISK_GB) return 'disk'
   return undefined
 }
 

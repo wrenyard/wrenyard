@@ -676,7 +676,7 @@ describe('Project automation CI', { timeout: 60_000 }, () => {
       mkdirSync(join(cwd, 'node_modules'))
       writeFileSync(join(cwd, 'node_modules', 'dep.txt'), 'ignored\n')
     })
-    configure('gol', [{ command: dirty.command }])
+    configure('gol', [{ command: CANDIDATE_CHECK }, { command: dirty.command }])
     const { key } = await create()
     const todo = await reviewed(key)
     const worktree = todo.worktree_path!
@@ -715,8 +715,16 @@ describe('Project automation CI', { timeout: 60_000 }, () => {
     expect(git(checkout, 'rev-parse', 'HEAD^')).toBe(advanced)
     expect(git(checkout, 'show', 'HEAD:change.txt')).toBe(`candidate ${key}`)
     expect(git(checkout, 'ls-tree', '--name-only', 'HEAD')).not.toContain('generated.txt')
-    expect(done.meta?.ci_runs?.map(run => run.phase)).toEqual(['integration', 'integration', 'integration'])
-    expect(done.meta?.ci_runs?.at(-1)).toMatchObject({ commit: head(), target: `trunk@${advanced.slice(0, 7)}` })
+    const runs = done.meta!.ci_runs!
+    expect(runs.map(run => run.phase)).toEqual(['integration', 'integration', 'integration'])
+    expect(runs.at(-1)).toMatchObject({ commit: head(), target: `trunk@${advanced.slice(0, 7)}` })
+    expect(new Set(runs.map(run => run.commit)).size).toBe(3)
+    expect(ran(CANDIDATE_CHECK)).toBe(3)
+    for (const { commit, items: [spec, project] } of runs) {
+      expect(project).toMatchObject({ source: 'project', status: 'passed', duration_ms: 0, exit: 0 })
+      const log = await call('ticket.ci.log', { key, uri: project.log_uri })
+      expect(log.chunks[0].d).toContain(`Reused passing spec test from this run on commit ${commit} (${spec.log_uri})`)
+    }
     expect(triggers(key).filter(item => item.kind === 'gate.failed')).toHaveLength(0)
     expect(await systemMessages(key)).toEqual([expect.objectContaining({ authorKind: 'system', event: { kind: 'merged', target: `trunk@${head().slice(0, 7)}` } })])
   })
@@ -867,11 +875,11 @@ describe('Project automation CI', { timeout: 60_000 }, () => {
     const released = signalled()
     const duplicate = command('repeated-check', async ({ out }) => {
       out(`dup-${++count}\n`)
-      if (count === 3) { running.resolve(); await released.promise }
+      if (count === 2) { running.resolve(); await released.promise }
       return 0
     })
     configure('gol', [{ command: duplicate }, { command: duplicate }])
-    const { key } = await create('gol', duplicate)
+    const { key } = await create()
     expect((await ticket(key)).ci).toMatchObject({ total: 3, items: [{ source: 'ticket', state: 'not_run' }, { source: 'project', state: 'not_run' }, { source: 'project', state: 'not_run' }] })
     const todo = await reviewed(key)
     expect(count).toBe(0)
@@ -881,8 +889,7 @@ describe('Project automation CI', { timeout: 60_000 }, () => {
     expect(view.items.map(item => item.state)).toEqual(['passed', 'passed', 'running'])
     expect(view.items[0]).toMatchObject({ source: 'ticket', phase: 'integration', log_uri: expect.stringMatching(/\/1-0\.jsonl$/) })
     expect(view.items[1]).toMatchObject({ source: 'project', phase: 'integration', log_uri: expect.stringMatching(/\/1-1\.jsonl$/) })
-    expect(view.items[2]).toMatchObject({ source: 'project', phase: 'integration' })
-    expect(view.items[2].log_uri).toBeUndefined()
+    expect(view.items[2]).toMatchObject({ source: 'project', phase: 'integration', log_uri: expect.stringMatching(/\/1-2\.jsonl$/) })
     expect(view.last).toMatchObject({ phase: 'integration' })
     released.resolve()
     await delivery

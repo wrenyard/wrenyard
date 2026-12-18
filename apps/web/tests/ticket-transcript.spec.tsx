@@ -18,6 +18,8 @@ import {
   workerEventsCopy,
   workerFiles,
 } from '../../../tests/spec/_web-daemon';
+import { lightboxState, setLightboxState } from '../src/renderer/components/lightbox-store';
+import { transport } from '../src/renderer/lib/node-transport';
 import { TicketSessionInspector } from '../src/renderer/pages/tickets/TicketSessionInspector';
 import { transcriptBlocks } from '../src/renderer/pages/tickets/transcript-blocks';
 import { normalizeTranscript } from '../src/renderer/pages/tickets/transcript-model';
@@ -79,16 +81,16 @@ describe('Transcript window', () => {
     };
     poll(assistant({ type: 'toolCall', id: 'a', name: 'bash', arguments: { command: 'ls' } }), 100);
     poll({ type: 'tool_execution_update', toolCallId: 'a', toolName: 'bash', partialResult: { content: 'partial' }, provisional: true }, 100);
-    expect(normalizeTranscript(window.events)[0].steps).toMatchObject([{ summary: 'ls', output: 'partial', status: 'running' }]);
+    expect(normalizeTranscript(window.events)[0].steps).toMatchObject([{ summary: '运行 ls', output: 'partial', status: 'running' }]);
     poll({ type: 'message_end', message: { role: 'toolResult', toolCallId: 'a', toolName: 'bash', content: 'files' } }, 200);
     poll(snapshot, 200);
     poll(assistant({ type: 'text', text: 'Next' }, read('b')), 300);
     poll(result('b'), 400);
     expect(window.events.every(event => !event.provisional)).toBe(true);
     expect(transcriptBlocks(normalizeTranscript(window.events, window.offsets))).toMatchObject([
+      { kind: 'tools', units: [{ steps: [{ id: 'a', summary: '运行 ls', output: 'files', status: 'done' }] }] },
       { kind: 'message', message: { text: 'Next' } },
-      { kind: 'tools', units: [{ steps: [{ id: 'a', summary: 'ls', output: 'files', status: 'done' },
-        { id: 'b', summary: 'b.md', status: 'done' }] }] },
+      { kind: 'tools', units: [{ steps: [{ id: 'b', summary: 'b.md', status: 'done' }] }] },
     ]);
   });
 
@@ -129,6 +131,22 @@ describe('Transcript window', () => {
     expect(next.key).toBe(continued.key);
   });
 
+  it('separates tool runs at progress messages and marks only the run before the answer as answered', () => {
+    const events = [
+      assistant({ type: 'text', text: 'Inspect' }, read('a')), result('a'),
+      assistant(read('b')), result('b'), assistant(read('c')), result('c'),
+      assistant(thought('Review changes'), { type: 'text', text: 'Verify' }, read('d')), result('d'),
+      text('Done'),
+    ];
+    expect(transcriptBlocks(normalizeTranscript(events))).toMatchObject([
+      { kind: 'message', message: { text: 'Inspect', steps: [] } },
+      { kind: 'tools', answered: false, units: [{ steps: [{ id: 'a' }, { id: 'b' }, { id: 'c' }] }] },
+      { kind: 'message', message: { text: 'Verify', thoughts: [], steps: [] } },
+      { kind: 'tools', answered: true, units: [{ thought: { text: 'Review changes' }, steps: [{ id: 'd' }] }] },
+      { kind: 'message', message: { text: 'Done' } },
+    ]);
+  });
+
   it('groups each thought with subsequent tools up to the final answer, including thoughts in the same message', () => {
     const events = [text('Opening'), ...run, assistant(read('c'), thought('Check'), read('d')), assistant(thought('Conclusion'), { type: 'text', text: 'Answer' })];
     const offsets = events.map((_, i) => i + 10);
@@ -145,8 +163,33 @@ describe('Transcript window', () => {
     ]);
     const older = transcriptBlocks(normalizeTranscript([text('Earlier', 'user'), ...events], [0, ...offsets]));
     expect(older[2].key).toBe(blocks[1].key);
-    const thoughts = transcriptBlocks(normalizeTranscript(['One', 'Two', 'Three'].map(value => assistant(thought(value)))));
-    expect(thoughts).toMatchObject([{ kind: 'tools', answered: false, units: ['One', 'Two', 'Three'].map(text => ({ thought: { text } })) }]);
+  });
+
+  it('merges adjacent thoughts within a message, stopping at body text', () => {
+    const events = [assistant(thought('One'), thought('Two'), { type: 'text', text: 'Progress' }, thought('Three'))];
+    expect(transcriptBlocks(normalizeTranscript(events))).toMatchObject([
+      { kind: 'tools', units: [{ thought: { text: 'One\n\nTwo' }, steps: [] }, { thought: { text: 'Three' }, steps: [] }] },
+      { kind: 'message', message: { text: 'Progress' } },
+    ]);
+  });
+
+  it('keeps the first offset, time span and live state across thought-only messages', () => {
+    const events = [
+      assistant({ ...thought('One'), startedAt: 10, endedAt: 20 }),
+      assistant({ ...thought('Two'), startedAt: 30, endedAt: 40 }),
+      { ...assistant(thought('Three')), type: 'message_update', provisional: true },
+    ];
+    expect(transcriptBlocks(normalizeTranscript(events, [100, 200, 300]))).toMatchObject([
+      { kind: 'tools', units: [{ thought: { text: 'One\n\nTwo\n\nThree', offset: 100, startedAt: 10, endedAt: 40, thinking: true }, steps: [] }] },
+    ]);
+  });
+
+  it('attaches the whole merged thought to the next tool and starts fresh after the call', () => {
+    const events = [assistant(thought('One')), assistant(thought('Two'), thought('Three'), read('a'), thought('Four'), read('b'))];
+    expect(transcriptBlocks(normalizeTranscript(events))).toMatchObject([{ kind: 'tools', units: [
+      { thought: { text: 'One\n\nTwo\n\nThree' }, steps: [{ id: 'a' }] },
+      { thought: { text: 'Four' }, steps: [{ id: 'b' }] },
+    ] }]);
   });
 
   it('adds the prepended height to the anchor and uses the inclusive 48px sticky threshold', () => {
@@ -218,6 +261,8 @@ describe('Ticket Transcript inspector', () => {
     deferOlder.resolve();
     await act(() => root.unmount());
     host.remove();
+    setLightboxState(null);
+    vi.restoreAllMocks();
     cache.clear();
     vi.useRealTimers();
     await service.stop();
@@ -244,6 +289,14 @@ describe('Ticket Transcript inspector', () => {
     return { viewport, resize: (value: number) => { height = value; } };
   }
 
+  const groupButton = () => host.querySelector<HTMLButtonElement>('[data-slot="tool-run"] button[aria-expanded]')!;
+  async function openUnit(index = 0) {
+    await eventually(() => expect(groupButton()).not.toBeNull());
+    await act(() => groupButton().click());
+    const rows = groupButton().closest('article')!.querySelectorAll<HTMLButtonElement>('button[aria-expanded]');
+    await act(() => rows[index + 1].click());
+  }
+
   it('opens at the tail in one read, prepends once per request, and renders the session start and failed group', async () => {
     status('completed');
     const earlier = jsonl(Array.from({ length: 10 }, (_, i) => text(`Earlier ${i}`, 'user')));
@@ -255,8 +308,10 @@ describe('Ticket Transcript inspector', () => {
     expect(viewport.scrollTop).toBe(500);
     expect(reads()).toEqual([{ key, sessionId, direction: 'backward', view: 'transcript' }]);
     expect(viewport.textContent).not.toMatch(/Earlier 0|事件分页|上一页|下一页|跟随最新/);
-    const group = viewport.querySelector<HTMLButtonElement>('button[aria-expanded]')!;
-    expect(group.getAttribute('aria-expanded')).toBe('true');
+    const group = groupButton();
+    expect(group.getAttribute('aria-expanded')).toBe('false');
+    expect(group.textContent).toContain('1 失败');
+    await openUnit();
     expect(group.textContent).toContain('1 失败');
     expect(host.querySelector('button:has([data-status-dot].bg-destructive)')?.textContent).toContain('失败');
     viewport.scrollTop = 100;
@@ -281,10 +336,12 @@ describe('Ticket Transcript inspector', () => {
     await eventually(() => expect(buttons()[0]?.textContent).toBe('已工作 2 分钟'));
     const group = buttons()[0];
     expect(group.getAttribute('aria-expanded')).toBe('false');
-    expect(buttons().map(button => button.textContent)).toEqual(['已工作 2 分钟', '已工作 0 秒', '查阅 1 个文件', '思考 · 约 9 字', '查阅c.md']);
+    expect(buttons().map(button => button.textContent)).toEqual(['已工作 2 分钟', '已工作 0 秒']);
     await act(() => group.click());
-    const rows = [...group.closest('article')!.querySelectorAll<HTMLButtonElement>('button[aria-expanded]')].slice(1);
-    expect(rows.map(row => row.textContent)).toEqual(['查阅 1 个文件', '思考 · 约 11 字', '查阅a.md', '查阅 1 个文件', '思考 · 约 12 字', '查阅b.md']);
+    expect(buttons().map(button => button.textContent)).toEqual(['已工作 2 分钟', '查看 1 个文件', '查看 1 个文件', '已工作 0 秒']);
+    await act(() => buttons()[1].click());
+    const rows = buttons().slice(1, -1);
+    expect(rows.map(row => row.textContent)).toEqual(['查看 1 个文件', '思考了 11 字', '查看 a.md', '查看 1 个文件']);
     expect(viewport.querySelector('pre')).toBeNull();
     await act(() => rows[1].click());
     expect(viewport.textContent).toContain('First check');
@@ -301,31 +358,60 @@ describe('Ticket Transcript inspector', () => {
     expect(viewport.scrollTop).toBe(600);
   });
 
-  it('loads a clipped thought at its original offset only when expanded and keeps the full path in a tooltip', async () => {
+  it('loads clipped thoughts at their original offsets only when expanded and keeps the full path in a tooltip', async () => {
     status('completed');
     const reasoning = 'x'.repeat(33000) + 'end of thought';
+    const more = 'y'.repeat(33000) + 'end of next thought';
     const path = 'src/components/guide.md';
     const opening = jsonl([text('Check', 'user'), { type: 'message_start', message: { role: 'assistant', content: [] } }]);
-    await writeFile(log, opening + jsonl([assistant(thought('First'), thought(reasoning), { ...read('guide'), arguments: { path, limit: 25 } }), result('guide')]));
+    const first = jsonl([assistant(thought('First'), thought(reasoning))]);
+    await writeFile(log, opening + first + jsonl([
+      assistant(thought(more), thought('Last'), { ...read('guide'), arguments: { path, limit: 25 } }), result('guide'),
+    ]));
     const { viewport } = await mount();
-    await eventually(() => expect(viewport.textContent).toContain('查阅guide.md#L1-25'));
+    await openUnit();
+    expect(viewport.textContent).toContain('查看 guide.md#L1-25');
     expect(viewport.textContent).not.toContain(path);
-    expect(viewport.querySelector(`[title="${path}"]`)?.textContent).toBe('guide.md');
+    expect(viewport.querySelector(`[title="${path}"]`)?.textContent).toBe('查看 guide.md');
     expect(reads()).toHaveLength(1);
-    const triggers = [...viewport.querySelectorAll('button')].filter(row => row.textContent?.startsWith('思考 ·'));
-    await act(() => triggers[1].click());
-    await eventually(() => expect(viewport.textContent).toContain(reasoning));
-    expect(reads().at(-1)).toMatchObject({ view: 'raw', limit: 1, cursor: Buffer.byteLength(opening) });
+    const trigger = [...viewport.querySelectorAll('button')].find(row => row.textContent?.startsWith('思考了'))!;
+    await act(() => trigger.click());
+    await eventually(() => {
+      expect(viewport.textContent).toContain(reasoning);
+      expect(viewport.textContent).toContain(more);
+    });
+    expect(viewport.textContent).toContain('First');
+    expect(viewport.textContent).toContain('Last');
+    expect(reads().slice(1)).toMatchObject([
+      { view: 'raw', limit: 1, cursor: Buffer.byteLength(opening) },
+      { view: 'raw', limit: 1, cursor: Buffer.byteLength(opening + first) },
+    ]);
+  });
+
+  it('shows live status only on the latest tool run after a progress message', async () => {
+    await writeFile(log, jsonl([
+      assistant({ type: 'text', text: 'Inspect' }, read('a')), result('a'),
+      assistant({ type: 'text', text: 'Verify' }, read('b')),
+    ]));
+    const { viewport } = await mount();
+    await eventually(() => expect([...viewport.querySelectorAll('[data-slot="tool-run"]')].map(row => row.textContent))
+      .toEqual(['已工作 0 秒', '查看 b.md']));
+    expect(viewport.querySelectorAll('.transcript-live-title')).toHaveLength(1);
   });
 
   it('follows the last tool run grouping while thinking streams and the next reply arrives', async () => {
-    const thinking = assistant(thought('Checking'));
+    const thinking = assistant(thought('**First**\n**Checking**\nMore details'));
     await writeFile(log, jsonl([text('Opening'), ...run, { ...thinking, type: 'message_update' }]));
     const { viewport } = await mount();
-    await eventually(() => expect(viewport.textContent).toContain('正在思考…'));
-    const group = viewport.querySelector('button[aria-expanded]')!;
-    expect(group.getAttribute('aria-expanded')).toBe('true');
-    expect(group.closest('article')?.textContent).toContain('正在思考…');
+    await eventually(() => expect(groupButton()?.textContent).toBe('Checking'));
+    const group = groupButton();
+    expect(group.getAttribute('aria-expanded')).toBe('false');
+    expect(group.querySelector('.transcript-live-title')).not.toBeNull();
+    await appendFile(log, jsonl([assistant(thought('Checking'), read('c'))]));
+    await eventually(() => expect(group.textContent).toBe('查看 c.md'));
+    await openUnit();
+    expect(group.textContent).toBe('正在工作…');
+    expect(group.querySelector('.transcript-live-title')).toBeNull();
     await appendFile(log, jsonl([assistant(thought('Checking'), { type: 'text', text: 'Final answer' })]));
     await eventually(() => expect(viewport.textContent).toContain('Final answer'));
     expect(group.getAttribute('aria-expanded')).toBe('true');
@@ -333,17 +419,23 @@ describe('Ticket Transcript inspector', () => {
     expect(group.textContent).toContain('正在工作…');
     status('completed');
     await act(() => cache.invalidateQueries({ queryKey: ['workspace', 1, 'ticket', key, 'sessions'] }));
-    await eventually(() => expect(group.getAttribute('aria-expanded')).toBe('false'));
+    await eventually(() => expect(group.textContent).toBe('已工作 0 秒'));
+    expect(group.getAttribute('aria-expanded')).toBe('true');
+    expect(viewport.textContent).toContain('查看 a.md');
+    await act(() => group.click());
+    expect(group.textContent).toBe('已工作 0 秒');
+    expect(group.querySelector('.transcript-live-title')).toBeNull();
   });
 
   // Source: Transcript layout and file change preview spec, sections 3 and 6.
   it('keeps transcript alignment across tool statuses and while thinking settles', async () => {
-    const thought = { role: 'assistant', content: [{ type: 'thinking', thinking: 'Consider the result' }] };
+    const message = { role: 'assistant', content: [thought('Review'), thought('Consider the result')] };
     await writeFile(log, jsonl([call('a'), result('a'), call('b'), result('b', true), call('c'),
-      { type: 'message_start', message: { role: 'assistant', content: [] } }, { type: 'message_update', message: thought }]));
+      { type: 'message_start', message: { role: 'assistant', content: [] } }, { type: 'message_update', message }]));
     const { viewport } = await mount();
     const buttons = () => [...viewport.querySelectorAll('button')];
-    await eventually(() => expect(viewport.textContent).toContain('正在思考…'));
+    await openUnit();
+    expect(buttons().some(button => button.textContent === '思考')).toBe(false);
 
     const rows = buttons().filter(button => button.textContent?.includes('guide.md'));
     expect(rows).toHaveLength(3);
@@ -353,17 +445,17 @@ describe('Ticket Transcript inspector', () => {
     expect(rows[2].querySelector('[aria-label="执行中"][data-live]')).not.toBeNull();
 
     const thinking = buttons().find(button => button.textContent === '正在思考…')!;
-    expect(thinking.children[0].querySelector('[data-status-dot][data-live]')).not.toBeNull();
-    expect(thinking.querySelectorAll('[data-status-dot], svg.lucide-brain')).toHaveLength(1);
+    expect(thinking.querySelector('[data-status-dot][data-live]')).not.toBeNull();
     expect(thinking.children[1].textContent).toBe('正在思考…');
-    const slotClass = thinking.children[0].className;
-    await appendFile(log, jsonl([{ type: 'message_end', message: thought }]));
+    await act(() => thinking.click());
+    expect(viewport.textContent).toContain('Review');
+    expect(viewport.textContent).toContain('Consider the result');
+    await appendFile(log, jsonl([{ type: 'message_end', message }]));
     await eventually(() => {
-      const settled = buttons().find(button => button.textContent?.startsWith('思考 ·'));
-      expect(settled?.children[0].querySelector('svg.lucide-brain')).toBeTruthy();
-      expect(settled?.children[0].className).toBe(slotClass);
-      expect(settled?.children[1].textContent).toMatch(/^思考 ·/);
+      const settled = buttons().find(button => button.textContent === '思考了 27 字');
+      expect(settled?.children[1].textContent).toBe('思考了 27 字');
       expect(settled?.querySelector('[data-status-dot]')).toBeNull();
+      expect(settled?.querySelector('svg.lucide-brain')).not.toBeNull();
     });
   });
 
@@ -375,6 +467,43 @@ describe('Ticket Transcript inspector', () => {
     await eventually(() => expect(trigger()).toBeDefined());
     await act(() => trigger()!.click());
   }
+
+  it('loads only the expanded image result, opens the lightbox and embeds linked video evidence', async () => {
+    status('completed');
+    vi.spyOn(transport, 'mediaTarget').mockReturnValue({ target: { name: 'test', base: location.origin, route: 'local', token: '' } });
+    const uri = `state://evidence/${key}/${todoId}/demo.mp4`;
+    const sha256 = 'a'.repeat(64);
+    const data = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=';
+    const opening = jsonl([assistant({ ...read('image'), arguments: { path: 'preview.png' } },
+      { type: 'toolCall', id: 'video', name: 'evidence_view', arguments: { id: uri } },
+      { type: 'toolCall', id: 'cmd', name: 'bash', arguments: { summary: '检查结果', command: 'git status' } })]);
+    await writeFile(log, opening + jsonl([
+      { type: 'message_end', message: { role: 'toolResult', toolCallId: 'image', content: [
+        { type: 'text', text: 'Preview' }, { type: 'image', mimeType: 'image/png', data }] } },
+      { type: 'tool_execution_end', toolCallId: 'video', result: { content: uri } },
+    ]));
+    cache.setQueryData(['workspace', 1, 'ticket', key], { files: [{ uri, sha256, name: 'demo.mp4', mime: 'video/mp4' }] });
+    await mount();
+    await openUnit();
+    const bash = [...host.querySelectorAll('button')].find(button => button.textContent === '检查结果');
+    expect(bash?.querySelectorAll('svg')).toHaveLength(2);
+    expect(host.querySelector('img,video')).toBeNull();
+    expect(reads()).toHaveLength(1);
+    await openTool('查看 preview.png');
+    const src = `data:image/png;base64,${data}`;
+    await eventually(() => expect(host.querySelector('img')?.src).toBe(src));
+    expect(reads().at(-1)).toEqual({ key, sessionId, cursor: Buffer.byteLength(opening), direction: 'forward', view: 'raw', limit: 1 });
+    expect(host.querySelector('[aria-label="工具输出"]')?.textContent).toBe('Preview');
+    await act(() => host.querySelector('img')!.closest('button')!.click());
+    expect(lightboxState()?.items).toEqual([{ name: 'preview.png', src }]);
+    setLightboxState(null);
+    await openTool('查看 preview.png');
+    await openTool('查看 preview.png');
+    await openTool('查看证据 demo.mp4');
+    expect(host.querySelectorAll('video[controls]')).toHaveLength(1);
+    expect(host.querySelector('video')?.getAttribute('src')).toBe(`/api/evidence/${key}/${sha256}`);
+    expect(reads()).toHaveLength(2);
+  });
 
   // Source: Transcript layout and file change preview spec, sections 4–6.
   it('renders the file change preview from a native Pi result without its call in the window', async () => {
@@ -393,6 +522,7 @@ describe('Ticket Transcript inspector', () => {
     await mkdir(dirname(saved), { recursive: true });
     await writeFile(saved, JSON.stringify({ attempts: [{ pi_session_file: native }] }));
     await mount();
+    await openUnit();
     await openTool('编辑+3 -2');
 
     expect(diffRows()).toEqual([
@@ -412,7 +542,10 @@ describe('Ticket Transcript inspector', () => {
       { ...result('edit', true), toolName: 'edit', result: { content: 'Could not find the original text' } },
     ]));
     await mount();
-    await openTool('编辑sample.ts+2 -1失败');
+    await openUnit();
+    await openTool('编辑 sample.ts+2 -1失败');
+    expect(host.querySelector('button .tabular-nums .text-success')?.textContent).toBe('+2');
+    expect(host.querySelector('button .tabular-nums .text-destructive')?.textContent).toBe('-1');
 
     expect(host.textContent).toContain('未生效的修改');
     expect(diffRows()).toEqual([['', '−', 'old'], ['', '+', 'new'], ['', '+', 'inserted']]);
@@ -429,7 +562,8 @@ describe('Ticket Transcript inspector', () => {
       write('clipped.txt', `${lines.join('\n')}\n${'x'.repeat(32 * 1024)}\nmissing end`), { ...result('clipped.txt'), toolName: 'write' },
     ]));
     await mount();
-    await openTool('新建sample.txt+300 -0');
+    await openUnit();
+    await openTool('新建 sample.txt+300 -0');
 
     expect(host.textContent).toContain('写入内容');
     const expected = lines.map((line, index) => [String(index + 1), '+', line]);
@@ -439,8 +573,8 @@ describe('Ticket Transcript inspector', () => {
     expect(diffRows()).toEqual(expected);
     expect(host.textContent).not.toContain('显示全部');
 
-    await openTool('新建sample.txt+300 -0');
-    await openTool('新建clipped.txt');
+    await openTool('新建 sample.txt+300 -0');
+    await openTool('新建 clipped.txt');
     expect(host.textContent).toMatch(/…\[已截断 \d+ KiB\]/);
     expect(diffRows()).toEqual(expected.slice(0, 200));
   });
@@ -453,7 +587,8 @@ describe('Ticket Transcript inspector', () => {
       { ...result('edit'), toolName: 'edit', result: { content: 'result', details: { patch: 'unknown format' } } },
     ]));
     await mount();
-    await openTool('编辑sample.ts');
+    await openUnit();
+    await openTool('编辑 sample.ts');
 
     expect(diff()).toBeNull();
     expect(host.querySelector('[aria-label="工具参数"]')?.textContent).toBe(JSON.stringify(args, null, 2));

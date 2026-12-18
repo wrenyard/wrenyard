@@ -3,24 +3,16 @@ import { DECISION_PROMPT_MAX_LENGTH, PROPOSAL_DECISIONS, PROPOSAL_LABELS, propos
 import { checkTicketDescription, checkTicketTitle } from './authoring.mts'
 import { editSpecs, specInput } from './spec-items.mts'
 import { isHumanActor } from './intent.mts'
-import { TicketError, type IntentAuthority, type IntentChanges, type IntentChangeProposal, type ProposalCopy, type ProposalSpec, type SpecTestItem, type Ticket } from './types.mts'
+import { TicketError, type IntentChanges, type IntentChangeProposal, type ProposalCopy, type ProposalSpec, type SpecTestItem, type Ticket } from './types.mts'
 
 export function requireHuman(actor: string, isRegisteredBot?: (id: string) => boolean) {
   if (!isHumanActor(actor, isRegisteredBot)) throw new TicketError('forbidden_actor', '此操作需要由人类确认。')
 }
 
-export function requireUnlocked(ticket: Ticket) {
-  if (ticket.lock) throw new TicketError('ticket_locked', '该节点已被锁定，只有人类可以修改。')
-}
-
-export function guardIntent(ticket: Ticket, actor: string, authority?: IntentAuthority, isRegisteredBot?: (id: string) => boolean) {
+export function guardIntent(ticket: Ticket, actor: string, isRegisteredBot?: (id: string) => boolean) {
   if (isHumanActor(actor, isRegisteredBot)) return
   if (ticket.type === 'epic') throw new TicketError('epic_requires_human', 'Epic 必须由人亲自编辑')
-  if (ticket.type !== 'story') return
-  requireUnlocked(ticket)
-  if (!actor.startsWith('bot:') || authority !== 'conversation') {
-    throw new TicketError('intent_change_requires_proposal', '修改此节点的需求需要提交提案。')
-  }
+  if (ticket.type === 'story') throw new TicketError('intent_change_requires_proposal', '修改此节点的需求需要提交提案。')
 }
 
 function definition({ status: _status, evidence: _evidence, updated_at: _time, ...fields }: SpecTestItem): ProposalSpec { return fields }

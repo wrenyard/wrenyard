@@ -122,7 +122,7 @@ it('loads an old synced Story without reviving its queued review card', async ()
   expect(readFileSync(outbox, 'utf8')).toBe(legacy)
   expect(await pendingChannelEvents(root)).toEqual([])
   expect(await channels.listMessages({ channelId: channel.id })).toMatchObject({ messages: [] })
-  expect(await rpc.invoke('ticket.get', { key: story.key })).toMatchObject({ status: 'done', syncState: 'synced' })
+  expect(await rpc.invoke('ticket.get', { key: story.key })).toMatchObject({ status: 'done', syncState: undefined })
   expect(await rpc.invoke('ticket.list', { type: ['story'], status: ['in_review'] })).toEqual([])
 })
 
@@ -209,12 +209,14 @@ it('syncs each Story on its own plan and requires people to close Stories after 
   await channels.reconcileProjectChannels(['reports'])
   const parent = make('story'), child = make('story', parent.key), leaf = make('story', child.key), sibling = make('story', parent.key)
   const caller = board(b => openPlanner(b, parent.key))
-  const intent_hash = caller.ticket.sync_round!.intent_hash
+  expect(caller.ticket.sync_round).not.toHaveProperty('intent_hash')
   const get = (key: string) => rpc.invoke('ticket.get', { key }) as Promise<TicketView>
   const plan = (key: string, tasks: { title: string }[] = []) => rpc.invoke('ticket.syncPlanned', { key, summary: '已核查导出。', tasks }, caller)
   const planned = await plan(parent.key, [{ title: 'Add the export action' }]) as TicketView
   for (const view of [planned, await get(parent.key)]) {
-    expect(view).toMatchObject({ status: 'in_progress', syncState: 'synced', sync_snapshot: { intent_hash, source: 'sync' },
+    expect(view.syncState).toBeUndefined()
+    expect(view).not.toHaveProperty('sync_snapshot')
+    expect(view).toMatchObject({ status: 'in_progress',
       story_tasks: [{ parent: parent.key, status: 'todo' }], progress: { completed: 0, total: 1 } })
     expect(view).not.toHaveProperty('sync_round')
   }
@@ -224,19 +226,19 @@ it('syncs each Story on its own plan and requires people to close Stories after 
     data: { code: 'invalid_transition' }, message: expect.stringContaining('A Story cannot move to in_review'),
   })
   await expect(rpc.invoke('ticket.transition', { key: parent.key, to: 'done' })).rejects.toMatchObject({ data: { code: 'open_child_stories' } })
-  await expect(plan(child.key)).resolves.toMatchObject({ status: 'in_progress', syncState: 'synced' })
+  await expect(plan(child.key)).resolves.toMatchObject({ status: 'in_progress', syncState: undefined })
   expect((await get(leaf.key)).syncState).toBe('syncing')
-  await expect(plan(leaf.key)).resolves.toMatchObject({ status: 'in_progress', syncState: 'synced' })
+  await expect(plan(leaf.key)).resolves.toMatchObject({ status: 'in_progress', syncState: undefined })
   expect((await get(sibling.key)).syncState).toBe('syncing')
-  await expect(plan(sibling.key)).resolves.toMatchObject({ status: 'in_progress', syncState: 'synced' })
-  await expect(get(parent.key)).resolves.toMatchObject({ status: 'in_progress', syncState: 'synced' })
+  await expect(plan(sibling.key)).resolves.toMatchObject({ status: 'in_progress', syncState: undefined })
+  await expect(get(parent.key)).resolves.toMatchObject({ status: 'in_progress', syncState: undefined })
   // Synced child Stories still count as open until a person closes them.
   await expect(rpc.invoke('ticket.transition', { key: parent.key, to: 'done' })).rejects.toMatchObject({ data: { code: 'open_child_stories' } })
   board(b => { b.move(leaf.key, 'done', 'local'); b.move(child.key, 'done', 'local'); b.move(sibling.key, 'done', 'local') })
   await expect(rpc.invoke('ticket.transition', { key: parent.key, to: 'done' })).rejects.toMatchObject({ data: { code: 'open_child_tasks' } })
   for (const to of ['in_progress', 'in_review', 'done']) await rpc.invoke('ticket.transition', { key: task.key, to })
-  await expect(get(parent.key)).resolves.toMatchObject({ status: 'in_progress', syncState: 'synced', progress: { completed: 1, total: 1 },
-    sync_snapshot: planned.sync_snapshot, history: planned.history })
+  await expect(get(parent.key)).resolves.toMatchObject({ status: 'in_progress', syncState: undefined, progress: { completed: 1, total: 1 },
+    history: planned.history })
   await expect(rpc.invoke('ticket.transition', { key: parent.key, to: 'done' })).resolves.toMatchObject({ status: 'done' })
 })
 
@@ -282,7 +284,7 @@ it('rejects a duplicate plan atomically and records the covering task in the rev
   }
   const summary = `导出合计已由 ${existing.key} 覆盖。`
   const revised = await rpc.invoke('ticket.syncPlanned', { ...plan, summary, tasks: [newTask] }, caller) as TicketView
-  expect(revised.history.at(-1)).toMatchObject({ field: 'sync_snapshot', reason: summary })
+  expect(revised.history.at(-1)).toMatchObject({ field: 'sync_round', reason: summary })
   const active = board(b => b.view(leaf.key)).story_tasks?.filter(task => task.status !== 'done')
   expect(active?.map(task => task.title)).toEqual([existing.title, newTask.title])
 })

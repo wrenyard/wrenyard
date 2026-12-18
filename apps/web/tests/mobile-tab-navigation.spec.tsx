@@ -240,7 +240,7 @@ describe('mobile primary tab navigation and edge-swipe guard', () => {
     await click(tabButton('项目'));
     expect(location.pathname).toBe('/projects');
     expect(pushSpy).toHaveBeenCalledTimes(1);
-    const storyOpener = host.querySelector<HTMLButtonElement>(`button[aria-label="打开 ${story.key}"]`)!;
+    const storyOpener = host.querySelector<HTMLButtonElement>(`[data-intent-row] button[title="${story.title}"]`)!;
     await click(storyOpener);
     expect(location.search).toContain(`ticket=${story.key}`);
     expect(pushSpy).toHaveBeenCalledTimes(2);

@@ -12,6 +12,7 @@ import { Button } from '@/renderer/components/ui/button';
 import { Spinner } from '@/renderer/components/ui/spinner';
 import { toast } from '@/renderer/lib/notify';
 import { getSessionBridge } from '@/renderer/lib/session';
+import { LocalMediaLink } from './local-media-link';
 import { lightboxState, setLightboxState, subscribeLightbox, type LightboxItem, type LightboxState } from './lightbox-store';
 
 const REVEAL_LABEL = navigator.userAgent.includes('Mac') ? '在访达中显示' : '在文件管理器中显示';
@@ -38,6 +39,7 @@ function LightboxView({ current }: { current: LightboxState }) {
   const item = current.items[current.index]!;
   const { src, loading } = useOriginal(item);
   const [videoError, setVideoError] = useState<string>();
+  const [loaded, setLoaded] = useState<string>();
   const count = current.items.length;
   const close = useCallback((): void => {
     setLightboxState(null);
@@ -101,11 +103,13 @@ function LightboxView({ current }: { current: LightboxState }) {
             </Button>
           </>
         )}
+        {!media && item.localUrl && loaded === src && <LocalMediaLink href={item.localUrl} />}
         <Button variant="ghost" size="icon-sm" className="size-11" aria-label="关闭" title="关闭" onClick={close}>
           <X />
         </Button>
       </div>
-      <div className="relative min-h-0 flex-1 p-6 pt-0" onClick={event => { if (event.target === event.currentTarget) close(); }}>
+      <div className="relative min-h-0 flex-1 p-6 pt-0" onClick={event => { if (event.target === event.currentTarget) close(); }}
+        onLoadCapture={() => setLoaded(src)} onLoadedMetadata={() => setLoaded(src)} onErrorCapture={() => setLoaded(undefined)}>
         {item.mediaType === 'video'
           ? videoError === src
             ? <p role="alert" className="grid h-full place-items-center text-sm text-muted-foreground">视频无法加载</p>

@@ -22,7 +22,7 @@ export function WorkspacePage({ page, workspace, children, actions }: { page: Wo
     </Page>;
   }
   return <Page data-page={page}>
-    <PageHeader tools><PageTitle>项目</PageTitle></PageHeader>
+    <PageHeader tools><PageTitle>项目</PageTitle>{actions}</PageHeader>
     <PageContent flush className="[overflow-anchor:none]">
       {tickets.isLoadingError && <p role="status" className="px-4 py-3">单据列表暂不可用</p>}
       {tickets.isPending && <p className="px-4 py-3">正在读取单据…</p>}

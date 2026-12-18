@@ -188,7 +188,8 @@ it('accepts only registered projects under the Story root in intent_sync_plan', 
   expect(await ticket('ticket.get', { key: ci.key })).toMatchObject({ parent: key, project: 'sample/ci', env: 'Boreal', blocked_by: [app.key],
     delivery_target: { branch: 'release', isDefault: true } })
   expect(stored(key)).not.toHaveProperty('sync_round')
-  expect(stored(key)).toMatchObject({ sync_snapshot: { source: 'sync' }, sessions: [{ planner: {
+  expect(stored(key)).not.toHaveProperty('sync_snapshot')
+  expect(stored(key)).toMatchObject({ sessions: [{ planner: {
     env: 'Atlas', request: { entry: 'cli' }, plans: { [key]: { questions: [] } },
   } }] })
 })

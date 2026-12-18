@@ -102,14 +102,14 @@ describe('Ticket workbench', () => {
     expect(html).not.toContain('aria-label="属性"');
     expect(html).not.toMatch(/技术细节|交付到|独占工作树|提交 SHA|规格测试 0\/1/);
     expect(html).not.toMatch(/单据上下文|验收证据 ·/);
-    expect(html.match(/<header\b.*?<\/header>/s)?.[0]).toContain('lucide-lock-open');
+    expect(html.match(/<header\b.*?<\/header>/s)?.[0]).toContain('aria-label="编辑标题"');
     expect(html.match(/<header\b.*?<\/header>/s)?.[0]).not.toContain('lucide-bookmark');
     expect(html.match(/<header\b.*?<\/header>/s)?.[0]).not.toMatch(/>TKT-\d+</);
     expect(html).not.toMatch(/批准 → Todo|通过 → Done|打回返工|流转状态/);
     expect(html).not.toContain('开始工作会话');
     await api.ticket.transition({ key, to: 'in_progress' });
     expect(await workbench(key)).not.toContain('开始工作会话');
-    expect(await workbench(key)).toContain('未同步');
+    expect(await workbench(key)).not.toMatch(/未同步|已同步/);
     expect(await workbench(key)).not.toMatch(/批准交付|打回返工|待审核/);
 
     const task = await api.ticket.create({ title: 'Verify CSV export' });
@@ -161,7 +161,7 @@ describe('Ticket workbench', () => {
     const html = await workbench(key);
     // Source: thread activity and system timeline redesign spec, sections 5.2 and 6.
     const thread = html.match(/<section aria-label="Thread"[^>]*>(.*?)<\/section>/s)?.[1] ?? '';
-    for (const text of ['系统开工', 'Worker · 运行中 · worker', '开启工作会话', '工作会话 · 运行中 · reviewer']) expect(thread).toContain(text);
+    for (const text of ['系统派发了', '编码实施', 'Worker · 运行中 · worker', '工作会话 · 运行中 · reviewer']) expect(thread).toContain(text);
     expect(thread.match(/aria-label="工作会话 · 运行中"/g)).toHaveLength(1);
     expect(thread).not.toContain('data-card-kind="live-run"');
     expect(thread).not.toMatch(/在 Thread 中回复/);
@@ -208,8 +208,8 @@ describe('Ticket workbench', () => {
     expect(html.match(/data-slot="message"/g)).toHaveLength(2);
     expect(html).toContain('data-streamdown="strong">status</span>');
     expect(html).toMatch(/<code[^>]*>HEAD<\/code>/);
-    expect(html.match(/aria-expanded="false"/g)).toHaveLength(2);
-    expect(html).toContain('思考 ·');
+    expect(html.match(/aria-expanded="false"/g)).toHaveLength(1);
+    expect(html).toContain('查看 HEAD');
     expect(html).toContain('失败');
     expect(html).not.toMatch(/hidden envelope|Inspect the checkout|missing file|原始事件|agent_end|turn_end/);
   });
@@ -232,12 +232,13 @@ describe('Ticket workbench', () => {
     expect(start.nextCursor).toBe(Buffer.byteLength(prefix));
     await cache.fetchQuery({ queryKey: ['workspace', generation, 'ticket', key, 'sessions'], queryFn: () => api.ticket.session.list({ key }) });
     const inspector = () => render(<TicketSessionInspector {...target} />);
-    expect(inspector()).toContain('正在思考…');
+    expect(inspector()).toContain('比较 98');
     expect(inspector()).not.toMatch(/<textarea|<form|继续此会话/);
     await appendFile(log, '\n');
     const full = await readTail();
     expect(full.events).toEqual([...start.events, call]);
     expect(inspector()).toContain('查看 git 状态');
+    expect(inspector()).not.toContain('执行 查看 git 状态');
     const state = fromTail(full);
     await appendFile(log, JSON.stringify(output) + '\n');
     const next = await api.ticket.session.events({ ...request, direction: 'forward', cursor: state.liveCursor });

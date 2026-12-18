@@ -29,6 +29,8 @@ export {
 } from './ipc-client.ts'
 export {
   JsonRpcClient,
+  managedAgentActor,
+  validAgentActor,
   type JsonRpcClientOptions,
   type JsonRpcClientTransport,
   type JsonRpcRequestOptions,

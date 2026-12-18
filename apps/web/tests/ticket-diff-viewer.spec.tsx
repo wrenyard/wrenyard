@@ -440,12 +440,15 @@ describe('Ticket diff view', () => {
     const view = await openDiff(api);
     const fold = () => view().querySelector<HTMLButtonElement>('button[aria-label="全部收起"]')!;
     const expand = () => view().querySelector<HTMLButtonElement>('button[aria-label="全部展开"]')!;
-    expect(expand().disabled).toBe(false);
-    expect(fold().disabled).toBe(false);
+    expect(expand()).toBeNull();
+    expect(fold().querySelector('.lucide-chevrons-down-up')).not.toBeNull();
     await click(fold());
     expect(filesOf(view()).map(entry => entry.open)).toEqual([false, false, false, false, false]);
-    expect(fold().disabled).toBe(true);
+    expect(fold()).toBeNull();
+    expect(expand().querySelector('.lucide-chevrons-up-down')).not.toBeNull();
     await click(expand());
+    expect(expand()).toBeNull();
+    expect(fold()).not.toBeNull();
     expect(filesOf(view()).every(entry => entry.open)).toBe(true);
     // A file left out by the patch budget is read once it opens like any other.
     await settle(() => expect(file(view(), 'docs/late.md').querySelectorAll('[data-diff-line]').length).toBeGreaterThan(0));

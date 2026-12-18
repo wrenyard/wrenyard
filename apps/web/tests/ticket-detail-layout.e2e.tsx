@@ -190,10 +190,12 @@ describe('Ticket detail properties and tabs', () => {
   it('opens the full canvas with the discussion below the description and ordered inspector sections', async () => {
     const { story, created, tree } = await richTicket();
     const panel = await openTicket(created.key, 'regular', true, true);
-    expect(panel.querySelector('header')?.textContent).toBe(created.title);
+    expect(panel.querySelector('header')?.textContent).toContain(created.title);
     expect(panel.querySelector('[aria-label="属性"], [role="tablist"]')).toBeNull();
     expect(panel.querySelector('[data-property="env"]')?.textContent).toBe('Atlas');
-    expect(panel.querySelector('[data-property="delivery"]')?.textContent).toContain(`wrenyard/${tree.worktree_id}`);
+    const delivery = panel.querySelector<HTMLButtonElement>('button[data-property="delivery"]')!;
+    expect(delivery.textContent).toBe('交付到：main');
+    expect(delivery.title).toContain(`工作分支 ${tree.branch} → main`);
     expect(panel.querySelector('[aria-label="讨论"]')?.textContent).toContain('Wide preview');
     const change = () => panel.querySelector<HTMLElement>('[data-section="变更"]');
     await act(async () => vi.waitFor(() => expect(change()?.textContent).toContain('工作树干净')));
@@ -279,15 +281,17 @@ describe('Ticket detail properties and tabs', () => {
     expect(compact.className).toContain('[&_button]:min-h-11');
     expect(compact.querySelector('[role="complementary"]')).toBeNull();
     expect(Array.from(compact.querySelectorAll('[role="tab"]'), tab => tab.textContent)).toEqual([
-      expect.stringMatching(/^讨论\d+$/), '会话0', '测试与证据2/5', '变更与关联',
+      expect.stringMatching(/^讨论\d+$/), '会话0', '测试与证据', '变更与关联',
     ]);
     expect(compact.querySelectorAll('textarea')).toHaveLength(1);
     expect(compact.querySelector('[aria-label="更多属性"]')).toBeNull();
     await selectTab(compact, '测试与证据');
+    expect(compact.querySelector('[aria-label="自动化测试"] h3')?.textContent).toContain('1/3');
+    expect(compact.querySelector('[aria-label="验收证据"] h3')?.textContent).toContain('1/2');
     expect(compact.querySelector('[aria-label="验收证据"] [data-lightbox-root]')?.classList).toContain('grid-cols-4');
   }, 30_000);
 
-  it('uses child progress and a 44px lock target for Stories without execution-only properties', async () => {
+  it('uses child progress for Stories without execution-only properties', async () => {
     const story = await api.ticket.create({ title: 'Plan readable details', type: 'story', description: '## 验收标准\n- Keep the details readable.',
       project: 'sample', labels: ['v2'], spec_paths: ['docs/detail.md'] });
     const first = await api.ticket.create({ title: 'First child', parent: story.key, project: 'sample' });
@@ -308,9 +312,7 @@ describe('Ticket detail properties and tabs', () => {
     expect(panel.querySelector('[data-property="commit"]')).toBeNull();
     expect(panel.querySelector('[aria-label="相关单据"]')?.textContent).toContain('First child');
     const compact = await openTicket(story.key, 'compact');
-    const lock = compact.querySelector(`header button[aria-label="锁定 ${story.key}"]`)!;
-    expect(lock.classList).toContain('size-11');
-    expect(lock.classList).not.toContain('w-7');
+    expect(compact.querySelector('header button[aria-label="编辑标题"]')).toBeTruthy();
   });
 
   // Source: ticket detail discussion and sessions tabs spec, sections 1 and 4.
@@ -431,7 +433,7 @@ describe('Ticket detail properties and tabs', () => {
       board.completeDelivery(delivered.key, { actor: 'local' }, { commit: sha, candidate: sha, mergedBranch: 'main', pushed: false, released: true, evidence: [] });
     });
     const panel = await openTicket(delivered.key);
-    expect(panel.querySelector('[data-property="delivery"]')?.textContent).toContain('已合入 main');
+    expect(panel.querySelector('[data-property="delivery"]')?.textContent).toBe('已合入：main');
     expect(panel.querySelector('[aria-label="更多属性"]')).toBeNull();
   });
 

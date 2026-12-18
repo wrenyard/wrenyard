@@ -54,6 +54,7 @@ function HighlightedText({ text, terms }: { text: string; terms: readonly string
  * standard label-left / control-right row.
  */
 const STACKED_CUSTOM_CONTROLS: ReadonlySet<CustomControlKey> = new Set([
+  'botAlerts',
   'connectionNodes',
   'connectionCustom',
   'workspace',

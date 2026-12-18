@@ -4,9 +4,9 @@ import type { ReadScope } from '../common/scope.ts'
 import type { ActivityReadState, TicketActivityMarkReadParams, TicketActivityParams, TicketActivityResult } from '../daemon/index.ts'
 import type { AdmissionView, ResourceSnapshot } from './router-resources.ts'
 import type { CiLogPage, RouterOptions, RuntimeTodoRecord, SlotLease, TickResult } from './ticket-router.ts'
-import type { CreateInput, DeliveryInput, IntentAuthority, IntentChanges, IntentTree, ProposalCopy, ReopenTarget, SyncWorkInput,
+import type { CreateInput, DeliveryInput, IntentChanges, IntentTree, ProposalCopy, ReopenTarget, SyncWorkInput,
   TicketCiView, TicketFile, TicketFileRead, TicketFilter, TicketInstructionInput, TicketLinks, TicketMessageAttachments, TicketDeliveryMeta, TicketQueueRow, TicketResolution,
-  TicketSessionInput, TicketSummary, TicketSummaryFilter, TicketSummaryResult, TicketUploadRefs, TicketView, UpdateInput } from './ticket-types.ts'
+  TicketSessionInput, TicketSummary, TicketSummaryFilter, TicketSummaryResult, TicketUpload, TicketUploadRefs, TicketView, UpdateInput } from './ticket-types.ts'
 import type { TicketChangesParams, TicketChangesResult, TicketDiffParams, TicketDiffResult } from './ticket-changes.ts'
 
 export function needsTicketAttention(row: Pick<TicketQueueRow, 'type' | 'status' | 'reviewNeeded'>): boolean {
@@ -16,13 +16,11 @@ export function needsTicketAttention(row: Pick<TicketQueueRow, 'type' | 'status'
 
 interface Key { key: string }
 interface Actor { actor?: string }
-interface Authority { intentAuthority?: IntentAuthority }
 interface Inputs {
-  'ticket.lock': Key & Actor & { locked: boolean }
   'ticket.proposal.create': Key & Actor & ProposalCopy & { changes: IntentChanges }
   'ticket.proposal.resolve': Key & Actor & { proposalId: string; decision: ProposalDecision }
   'ticket.tree': Pick<TicketFilter, 'project' | 'includeArchived'> & { rootProject?: string; scope?: ReadScope }
-  'ticket.startSync': Key & Actor & { reason?: string; entry?: 'ui' | 'cli' }
+  'ticket.startSync': Key & Actor & { reason?: string; entry?: 'ui' | 'cli'; instruction?: string; doc_ids?: string[]; uploads?: (TicketUpload | string)[] }
   'ticket.syncPlanned': Key & Actor & { summary: string; tasks?: SyncWorkInput[]; questions?: string[] }
   'ticket.botReply': Key & Actor & { text: string }
   'ticket.instruct': Key & Actor & TicketInstructionInput & TicketUploadRefs
@@ -37,17 +35,18 @@ interface Inputs {
   'ticket.diff': TicketDiffParams
   'ticket.file.read': Key & { id: string }
   'ticket.create': CreateInput & Actor & TicketUploadRefs
-  'ticket.update': Key & UpdateInput & Actor & Authority & TicketUploadRefs
-  'ticket.attachment.upload': { name: string; data: string }
+  'ticket.update': Key & UpdateInput & Actor & TicketUploadRefs
+  'ticket.attachment.upload': TicketUpload
   'ticket.transition': Key & Actor & { to: TicketStatus; reason?: string; resolution?: TicketResolution; close?: boolean }
   'ticket.reopen': Key & Actor & { to?: ReopenTarget; reason?: string }
+  'ticket.retryDelivery': Key & Actor
   'ticket.deliver': Key & DeliveryInput
   'ticket.close': Key & Actor & { reason?: string; resolution?: TicketResolution }
-  'ticket.link': Key & Actor & Authority & TicketLinks & { parent?: string }
-  'ticket.unlink': Key & Actor & Authority & TicketLinks & { parent?: null }
-  'ticket.spec': Key & Actor & Authority & Pick<UpdateInput, 'specs'>
+  'ticket.link': Key & Actor & TicketLinks & { parent?: string }
+  'ticket.unlink': Key & Actor & TicketLinks & { parent?: null }
+  'ticket.spec': Key & Actor & Pick<UpdateInput, 'specs'>
   'ticket.comment': Key & TicketMessageAttachments & { body: string; author?: string }
-  'ticket.links': Key & TicketLinks & Actor & Authority & { remove?: boolean }
+  'ticket.links': Key & TicketLinks & Actor & { remove?: boolean }
   'ticket.session.add': Key & TicketSessionInput & Actor
   'ticket.session.update': Key & TicketSessionInput & Actor
   'router.tick': Partial<RouterOptions>

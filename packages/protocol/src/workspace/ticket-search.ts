@@ -2,7 +2,7 @@ import { TICKET_STATUS_LABELS, type TicketType } from '../common/index.ts'
 import type { StorySyncState, TicketQueueRow } from './ticket-types.ts'
 
 export const STORY_SYNC_LABELS = {
-  unsynced: '未同步', syncing: '同步中', synced: '已同步', failed: '同步失败', timed_out: '同步超时',
+  syncing: '同步中', failed: '同步失败', timed_out: '同步超时',
 } as const satisfies Record<StorySyncState, string>
 export const TICKET_TYPE_LABELS = { epic: 'Epic', story: 'Story', task: '任务', bug: '缺陷', subtask: '子任务' } as const satisfies Record<TicketType, string>
 
@@ -16,8 +16,8 @@ export function matchesTicketSearch(ticket: SearchableTicket, tokens: readonly s
   const project = (ticket.project ?? '无项目').toLowerCase()
   const status: string[] = [ticket.status, TICKET_STATUS_LABELS[ticket.status]]
   if (ticket.status === 'todo') status.push('未启动')
-  const syncState = ticket.syncState ?? (ticket.type === 'story' ? 'unsynced' : undefined)
-  if (syncState) status.push(syncState, STORY_SYNC_LABELS[syncState])
+  const { syncState } = ticket
+  if (syncState && STORY_SYNC_LABELS[syncState]) status.push(syncState, STORY_SYNC_LABELS[syncState])
   const type = [ticket.type, TICKET_TYPE_LABELS[ticket.type].toLowerCase()]
   if (ticket.type === 'epic') type.push('史诗')
   if (ticket.type === 'story') type.push('故事')

@@ -1,8 +1,7 @@
-import { timingSafeEqual } from 'node:crypto'
 import type { IncomingHttpHeaders } from 'node:http'
 import { createRemoteJWKSet, jwtVerify } from 'jose'
 import { MESH_REQUEST_HOST } from '@wrenyard/protocol/relay'
-import type { WebConfig } from '../config/types.mts'
+import { hostedWebOrigin, type WebConfig } from '../config/types.mts'
 
 export interface WebAccess {
   status: number
@@ -18,13 +17,18 @@ export function allowsMeshCall(host: string | undefined, lan: boolean): boolean 
   return lan || host === MESH_REQUEST_HOST
 }
 
-/** Only direct same-origin and non-browser loopback requests are exempt from authentication. */
+/**
+ * The access check of one request to the web service, by its Host:
+ * - Direct loopback requests (127.0.0.1 / localhost without forwarding headers) are local to this machine;
+ *   by default only the official hosted Web App (`https://app.wrenyard.com`, gated by browser Private Network Access)
+ *   or explicitly configured `web.allowedOrigins` receives CORS headers.
+ * - Any non-loopback or gateway-forwarded request requires a verified Cloudflare Access JWT.
+ */
 export function webAccess(config?: WebConfig, publicUrl?: string) {
   const issuer = config?.cfAccess && `https://${config.cfAccess.teamDomain}`
   const jwks = issuer && createRemoteJWKSet(new URL('/cdn-cgi/access/certs', issuer))
-  const allowedOrigins = config?.allowedOrigins ?? []
-  const bearer = config?.loopbackToken && Buffer.from(`Bearer ${config.loopbackToken}`)
-  return async (headers: IncomingHttpHeaders, port: number | null, documentNavigation: boolean, method?: string): Promise<WebAccess> => {
+  const allowedOrigins = config?.allowedOrigins ?? [hostedWebOrigin]
+  return async (headers: IncomingHttpHeaders, port: number | null, documentNavigation: boolean, _method?: string): Promise<WebAccess> => {
     const host = headers.host
     // A request that arrived through a gateway names the reserved host: it is never this device's own loopback request.
     const viaGateway = host === MESH_REQUEST_HOST
@@ -38,14 +42,7 @@ export function webAccess(config?: WebConfig, publicUrl?: string) {
     if (local) {
       // A tunnel must preserve its public Host. The loopback exception is for direct requests.
       const forwarded = Object.keys(headers).some(name => name === 'forwarded' || name.startsWith('x-forwarded-') || name.startsWith('cf-'))
-      if (forwarded) return { status: 403 }
-      if (!corsOrigin) return { status: 200 }
-      if (!bearer) return { status: 403 }
-      // Browsers send the preflight without credentials. The server answers it before dispatch.
-      if (method === 'OPTIONS' && headers['access-control-request-method']) return { status: 200, corsOrigin }
-      const presented = Buffer.from(headers.authorization ?? '')
-      if (presented.length !== bearer.length || !timingSafeEqual(presented, bearer)) return { status: 401 }
-      return { status: 200, corsOrigin }
+      return forwarded ? { status: 403 } : { status: 200, corsOrigin }
     }
     if (!viaGateway && origin !== publicUrl && !allowedOrigins.includes(origin)) return { status: 403 }
     const jwt = headers['cf-access-jwt-assertion']

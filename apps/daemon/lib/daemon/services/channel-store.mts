@@ -1071,8 +1071,11 @@ export class ChannelStore {
             const message = typeof messageId === 'string' ? loaded.byId.get(messageId) : undefined
             if (!message || typeof cardIndex !== 'number' || typeof optionId !== 'string') continue
             const card = message.cards?.[cardIndex]
-            if (card?.kind === 'decision' && !card.resolvedOptionId && (card.options.some(option => option.id === optionId) || (optionId === 'stale' && card.options.some(o => o.action?.type === 'ticket.proposal.resolve')))) {
-              indexResolution(loaded, message, card, cardIndex, optionId)
+            if (card?.kind !== 'decision' || card.resolvedOptionId) continue
+            const proposal = card.options.some(o => o.action?.type === 'ticket.proposal.resolve')
+            const resolved = proposal && optionId.startsWith('accept_') ? 'accept' : optionId
+            if (card.options.some(option => option.id === resolved) || (resolved === 'stale' && proposal)) {
+              indexResolution(loaded, message, card, cardIndex, resolved)
             }
             continue
           }
@@ -1588,6 +1591,14 @@ function restoreMessage(entry: unknown, channelId: string): ChannelMessage | und
   if (typeof id !== 'string' || typeof authorId !== 'string' || typeof text !== 'string' || typeof createdAt !== 'string') return undefined
   if (!AUTHOR_KINDS.includes(authorKind as ChannelAuthorKind)) return undefined
   if (threadRootId !== undefined && typeof threadRootId !== 'string') return undefined
+  // A retired proposal option must not discard the whole message and its replies on reload.
+  if (Array.isArray(cards)) for (const card of cards) {
+    if (card?.kind !== 'decision' || !Array.isArray(card.options)) continue
+    card.options = card.options.filter((option: unknown) => {
+      const action = isRecord(option) && option.action
+      return !isRecord(action) || action.type !== 'ticket.proposal.resolve' || PROPOSAL_DECISIONS.some(decision => decision === action.decision)
+    })
+  }
   let restoredCards: RichCardPayload[] = []
   try { restoredCards = parseCards(cards) } catch { return undefined }
   const files = restoreChannelAttachments(attachments)

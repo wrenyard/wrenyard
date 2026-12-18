@@ -1,8 +1,8 @@
 # Self-hosting Wrenyard
 
-Run `wrenyard daemon run` on the machine that holds your repositories.
-The daemon serves the Web App and runs tickets. Add Git sync to share the
-workspace and a gateway to reach machines behind a firewall.
+Install the daemon as a user service on the machine that holds your
+repositories. It serves the Web App and runs tickets even when you close
+the browser. Git sync and remote access are optional.
 
 ```text
 Browser / PWA <--> Local daemon / Gateway <--> Shared Git workspace
@@ -16,58 +16,58 @@ Browser / PWA <--> Local daemon / Gateway <--> Shared Git workspace
   for Bash and POSIX-style checks.
 - [Pi](https://www.npmjs.com/package/@earendil-works/pi-coding-agent) on
   `PATH` and a [model endpoint](../model-providers.md) for agent runs.
+- At least **20 GB free** on the volume containing the state directory
+  (by default `~/.local/state/wrenyard/`). Below this threshold Wrenyard
+  pauses new tasks. Leave extra room for worktrees and build caches.
 - Optional `ffmpeg` and `ffprobe` for image and video review.
 
 ## Single-node setup
 
-From a clone of [Wrenyard](https://github.com/wrenyard/wrenyard), build
-on the target platform. Keep `release/rsi/wrenyard/` and `release/rsi/web/`
-together when moving the installation.
+[Install from source](../../README.md#install-from-source) on the target
+machine. Keep the clone in place. Sign in as the checkout owner and use a
+terminal where `node`, `git`, `pi` and `wrenyard` are on `PATH`.
+
+For a fresh installation, run the following from the Git project you want
+to work on. The wizard creates a separate workspace and connects your model.
+Skip setup steps you already completed. If you tried `wrenyard daemon run`,
+stop that foreground instance with Ctrl+C before installing the service.
 
 ```sh
-pnpm install --frozen-lockfile
-pnpm pack:rsi
-export PATH="$PWD/release/rsi/wrenyard:$PATH"
+wrenyard init
+wrenyard project add .
+wrenyard daemon install
+wrenyard doctor
 ```
 
-On Windows, add `release\rsi\wrenyard` to `Path` and use `wrenyard.cmd`.
-The launcher uses the host's Node.js and Pi installations.
+`wrenyard daemon install` captures the tool paths, starts the user service
+and checks local IPC. Use `--config path` consistently for a custom config.
+Once `doctor` passes, open [127.0.0.1:47821](http://127.0.0.1:47821/) and
+[submit a task](getting-started.md#submit-a-task). If a check fails, start with
+the reported **Fix** and the [troubleshooting guide](#verification-and-troubleshooting).
 
-Create a workspace directory separate from your project checkouts. Save
-`config.json` in `~/.config/wrenyard/` or `%USERPROFILE%\.config\wrenyard\`
-on Windows. Replace the example path, model ID and credentials.
-
-```json
-{
-  "workspace": { "root": "/srv/workspace" },
-  "endpoint": { "url": "https://models.example.org/v1", "token": "<endpoint-token>" },
-  "models": { "default": { "model": "provider/model" } }
-}
-```
-
-Keep this file outside Git. Merge the sections below into the same file
-and restart the daemon after editing it.
-
-```sh
-wrenyard daemon run
-```
-
-Open [127.0.0.1:47821](http://127.0.0.1:47821/). To keep the daemon running,
-stop the foreground instance and have your service manager run the same
-command as the checkout owner. Use the absolute launcher path and include
-Node.js, Pi and Git in the service's `PATH`.
-
-| Platform | Service settings |
+| Platform | User service |
 | --- | --- |
-| macOS | Create a `launchd` LaunchAgent with `ProgramArguments` set to the launcher, `daemon`, `run` and `KeepAlive` enabled. |
-| Linux | Use a `systemd` user service with `ExecStart=/opt/wrenyard/wrenyard daemon run` and `Restart=on-failure`. |
-| Windows | In Task Scheduler, run `wrenyard.cmd` with arguments `daemon run` at logon. Disable the task time limit. |
+| macOS | `~/Library/LaunchAgents/com.wrenyard.daemon.plist` with KeepAlive and logs in `~/.local/state/wrenyard/logs/` |
+| Linux | `~/.config/systemd/user/wrenyard.service` managed by the user's systemd session |
+| Windows | A Wrenyard Daemon logon task for the current user with no time limit |
 
-### Register a repository
+Run `wrenyard daemon uninstall` to stop the service and remove its definition.
+This keeps the configuration, logs and workspace. If you move the installation
+or change tool paths, uninstall the service and install it again.
 
-Save `projects/aurora/aurora.wyproj` in the workspace. Use the machine's
-`hostname` as the key in `hosts` and the Git checkout root as its value.
-Add one mapping per execution device.
+## Advanced configuration
+
+For the optional features below, merge the JSON snippets into
+`~/.config/wrenyard/config.json` (`%USERPROFILE%\.config\wrenyard\config.json`
+on Windows). Keep credentials outside Git. Restart the service through your
+platform's service manager after manual edits.
+
+### Project settings
+
+`wrenyard project add` creates `projects/<name>/<name>.wyproj` in the workspace.
+To share the project across devices, add a `hosts` entry per device using its
+`hostname` and absolute checkout root. This example also sets a worktree pool
+and a test command.
 
 ```yaml
 name: aurora
@@ -111,22 +111,10 @@ profiles, integrates changes from `origin` and pushes the workspace branch.
 Project code stays in its own repository. The default interval is five minutes.
 Run `wrenyard workspace sync` for an immediate round.
 
-## Allow a hosted Web App to connect to this machine
-
-By default, only the local Web App can call the loopback API from a browser.
-To allow a trusted HTTPS site, add its exact origin to `web.allowedOrigins`
-and set `web.loopbackToken` in `config.json` to a separate random secret
-of at least 32 visible ASCII characters. Generate one with `openssl rand -hex 32`.
-Restart the daemon and add `http://127.0.0.1:47821` with that token under
-**Settings → Connection** in the hosted app. The browser stores the token
-for that site and sends it as a Bearer credential. Only grant this access
-to a site you trust to control the daemon. Remove `web.loopbackToken` and
-restart the daemon to disable cross-origin loopback access.
-
 ## Remote access with Cloudflare Tunnel and Access
 
 For a single origin, serve the Web App and API together at `node-a.example.org`.
-For separate origins, publish `release/rsi/web/` at `https://app.example.org`
+For separate origins, publish `apps/web/out/web/` from `pnpm build` at `https://app.example.org`
 and use `https://node-a.example.org` for the daemon.
 
 1. Create a Cloudflare Access self-hosted application for `node-a.example.org`.
@@ -210,11 +198,12 @@ App selects `local → lan → direct → mesh` in order of availability. Use
 
 ### Automatic updates for managed nodes
 
-`pnpm pack:rsi` writes `latest.json` and `wrenyard-<version>.tar.gz` to
-`release/rsi-dist/`. Serve both from the same trusted HTTPS directory.
-For each update, set `WRENYARD_SUITE_VERSION` to a higher patch version
-before building. The archive contains the daemon and CLI. Serve the Web App
-separately.
+This option requires a versioned node archive and a service manager that
+runs the managed launcher. The source installation above runs directly from
+your checkout. For managed nodes, serve `latest.json` and the matching
+`wrenyard-<version>.tar.gz` from the same trusted HTTPS directory. Increase
+the version for each update. The archive contains the daemon and CLI. Serve
+the Web App separately.
 
 Extract the archive into `<install-root>/versions/<version>/`, using the
 exact version from the manifest. Stop the existing daemon and add the
@@ -253,13 +242,47 @@ account. The reply goes to that chat. **Channels** shows a read-only copy.
 ```sh
 wrenyard doctor
 wrenyard daemon status --json
-wrenyard workspace sync --json
+wrenyard router status
 ```
 
-- If Pi is missing, check the service account's `PATH`.
-- Check `selfUpdate` in daemon status for the running version and update phase.
-- With sync enabled, expect `synced` or `up_to_date`. On failure, read `reason`
-  and check the workspace branch, `origin` and Git credentials.
+### Service and first ticket
+
+- **Service unavailable.** Check `daemon.running`, `ipc.ok` and `web.url` in
+  daemon status. Check the LaunchAgent logs on macOS, `journalctl --user -u
+  wrenyard.service` on Linux or the logon task's last run result on Windows.
+  If only the Web App is missing, run `pnpm build` in the installation clone
+  and check that port 47821 is free for the daemon.
+- **Missing Pi or Git.** Run `pi --version` and `git --version` as the service
+  user. If you changed `PATH`, reinstall the service from that terminal.
+- **Workspace or project unavailable.** Check the workspace permissions and
+  `wrenyard project list`. Register an unlisted checkout with `wrenyard project add .`
+  from its root. For a shared project, check this device's `hosts` entry.
+- **Model check fails.** Test the endpoint under **设置 → 模型**. For HTTP 401
+  or 403, check credentials and access. For an empty list, check the `/models`
+  path or pull a local model. Choose a listed default and check [provider
+  compatibility](../model-providers.md).
+- **Task stays queued.** Look for **已暂停启动新任务** in **Work** (工作).
+  When `admission.zone` is `brake`, read `admission.reason`. For `disk`, run
+  `wrenyard storage preview` to review cleanup candidates. Free space on the
+  **State disk** reported by `doctor` until at least **20 GB** is available.
+  For `cpu`, `memory` or `swap`, reduce other workloads. New tasks resume
+  automatically when pressure clears. Check `wrenyard doctor` again.
+
+### Mesh and workspace sync
+
+1. Run `wrenyard doctor` on each device. Check its local `/api/health` and
+   compare `envName` and `version` with the nodes under **设置 → 连接**.
+   For duplicate names, match the first eight characters of `nodeId`.
+2. If a node is missing, verify the shared `nodes.meshToken`, the gateway's
+   HTTPS `nodes.publicUrl` and the private node's `nodes.seeds`. Check that
+   the tunnel supports WebSocket upgrades at `/_mesh/connect` and that only
+   this path bypasses Access.
+3. If a node is reachable but its tickets are out of date, check `workspaceSync`
+   in daemon status. With sync enabled, `wrenyard workspace sync --json` starts
+   a sync, including a push. Expect `synced` or `up_to_date`. On failure, read
+   `reason` and check the workspace branch, `origin` and Git credentials.
+
+### Cross-origin access
 
 Test the cross-origin preflight without a login cookie.
 

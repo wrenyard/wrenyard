@@ -675,6 +675,8 @@ html[data-appearance-switching] *::after {
 /* Contain overscroll only on the axis a container really scrolls: a horizontal strip or a
    content-sized box must still hand a vertical drag to the page scroller behind it. */
 [data-layout="compact"] .overflow-auto { overscroll-behavior: contain; }
+/* Keep the floating create button viewport-fixed in browsers where inline-size containers capture fixed descendants. */
+[data-layout="compact"] [data-page="projects"] > [data-page-scroller] { container-type: normal; }
 [data-layout="compact"] .overflow-x-auto { overscroll-behavior-x: contain; }
 [data-layout="compact"] .overflow-y-auto { overscroll-behavior-y: contain; }
 [data-layout="compact"] .overscroll-none { overscroll-behavior: none; }
@@ -734,6 +736,21 @@ dialog:modal {
   animation-duration: var(--default-transition-duration);
   animation-delay: 0s;
   animation-timing-function: ease-out;
+}
+
+@keyframes transcript-shimmer {
+  from { background-position: 100% 0; }
+  to { background-position: 0 0; }
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  html:not([data-motion="reduce"]) .transcript-live-title {
+    background-image: linear-gradient(105deg, var(--muted-foreground) 40%, var(--foreground) 50%, var(--muted-foreground) 60%);
+    background-size: 250% 100%;
+    background-clip: text;
+    color: transparent;
+    animation: transcript-shimmer 2.4s ease-in-out infinite;
+  }
 }
 
 @keyframes status-breathe {

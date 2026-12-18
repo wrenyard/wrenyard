@@ -7,6 +7,17 @@ export const SPEC_TEST_STATUSES = ['pending', 'passed', 'failed', 'skipped'] as 
 /** Every session a ticket records. `router-worker`, `worker` and `reviewer` are external Pi sessions; a reviewer is read-only. */
 export const TICKET_SESSION_KINDS = ['router-worker', 'manual', 'worker', 'story-bot', 'reviewer', 'planner'] as const
 export const TICKET_SESSION_STATUSES = ['running', 'completed', 'failed', 'interrupted', 'queued'] as const
+/** Whether a channel Bot still has to fill in the details a ticket lacks. */
+export const TICKET_ENRICHMENT_STATUSES = ['pending', 'done', 'failed'] as const
+export type TicketEnrichmentStatus = typeof TICKET_ENRICHMENT_STATUSES[number]
+/** The state of the channel Bot round that completes a ticket raised from a person's own words. */
+export interface TicketEnrichment {
+  status: TicketEnrichmentStatus
+  requested_at: string
+  updated_at?: string
+  bot_id?: string
+  error?: string
+}
 /** The role an external Pi session plays for a ticket: a person's working session, a coding Worker or a read-only reviewer. */
 export const EXTERNAL_SESSION_ROLES = ['manual', 'worker', 'reviewer'] as const
 export type ExternalSessionRole = typeof EXTERNAL_SESSION_ROLES[number]
@@ -66,7 +77,11 @@ export interface SpecTestItem {
   updated_at: string
 }
 export interface SpecSummary extends Record<SpecTestStatus, number> { total: number }
-export interface TicketComment {
+export interface SyncTaskLists {
+  created_tasks: string[]
+  covered_tasks: string[]
+}
+export interface TicketComment extends Partial<SyncTaskLists> {
   id: string
   author: string
   body: string
@@ -74,7 +89,7 @@ export interface TicketComment {
   attachments?: string[]
   evidence?: AcceptanceArtifactMeta[]
 }
-export interface TicketHistoryEntry {
+export interface TicketHistoryEntry extends Partial<SyncTaskLists> {
   id: string
   timestamp: string
   actor: string
@@ -105,7 +120,15 @@ export interface AcceptanceArtifactMeta {
   width?: number
   height?: number
 }
-export interface TicketFailure { code: string; detail: string; conflicts?: string[] }
+export interface TicketFailure {
+  code: string
+  detail: string
+  conflicts?: string[]
+  stage?: string
+  error_type?: string
+  error_code?: string
+  exit_code?: number
+}
 
 export interface IntegrationFailure {
   code: 'integration_conflict' | 'integration_ci_failed'
@@ -139,10 +162,22 @@ export interface TicketCiRun {
   started_at: string
   items: TicketCiResult[]
 }
+export const TICKET_LIVE_STAGE_KINDS = ['worker', 'reviewer', 'planner', 'ticket_bot', 'preflight', 'rebase', 'acceptance',
+  'spec_tests', 'project_ci', 'merge', 'cleanup', 'waiting_backoff', 'waiting_lock'] as const
+export interface TicketLiveStage {
+  kind: typeof TICKET_LIVE_STAGE_KINDS[number]
+  label: string
+  detail?: string
+  started_at?: string
+  retry_at?: string
+  attempts?: number
+  inspect?: { kind: 'session'; sessionId: string } | { kind: 'ci'; index: number; log_uri?: string } | { kind: 'discussion' }
+}
 export interface TicketCiView {
   items: (CiItem & {
     state: TicketCiResult['status'] | 'not_run' | 'running'
     phase?: CiPhase
+    started_at?: string
     exit?: number
     duration_ms?: number
     log_uri?: string
@@ -175,7 +210,7 @@ export interface TicketApproval {
 export interface EscalationInput { reason: string; summary: string; suggestedOptions?: string[] }
 export interface TicketEscalation extends EscalationInput {
   threadRootId: string
-  escalatedBy: 'ticket-bot' | `story-bot:${string}`
+  escalatedBy: 'router' | 'ticket-bot' | `story-bot:${string}`
   escalatedAt: string
 }
 export interface TicketReviewOption {
@@ -204,7 +239,11 @@ export interface TicketDeliveryMeta {
   review_summary?: TicketReviewSummary & { candidate_commit: string; intent_hash: string }
   worker_rounds?: number
   worker_request?: { id: string; text: string; turnId?: string }
+  /** Absent until a ticket raised from a person's own words asks a channel Bot to complete it. */
+  enrichment?: TicketEnrichment
   last_failure?: TicketFailure
+  /** Review intent for a requested retry of the bound candidate. */
+  delivery_retry?: string
   integration_failure?: IntegrationFailure
   ci_runs?: TicketCiRun[]
   escalation?: TicketEscalation
@@ -260,7 +299,14 @@ export type TicketSessionOrigin = { by: 'router' } | { by: 'ticket-bot'; turns: 
 export interface PlannerState {
   /** Only the initiating device can resume a planner. Older sessions have no owner. */
   env?: string
-  request: { actor: string; entry: 'ui' | 'cli' | 'bot'; reason?: string }
+  request: {
+    actor: string
+    entry: 'ui' | 'cli' | 'bot'
+    reason?: string
+    instruction?: string
+    documents?: { id: string; title: string; path: string }[]
+    attachments?: string[]
+  }
   stories: string[]
   deadline: string
   reminded?: boolean
@@ -310,8 +356,6 @@ export interface TicketSessionInput {
   continuation?: TicketSessionContinuation
 }
 
-export type IntentAuthority = 'conversation' | 'autonomous'
-export interface TicketLock { locked_at: string; locked_by: string }
 export type ProposalSpec = Omit<SpecInput, 'status' | 'evidence'> & { status?: 'pending' }
 export interface IntentChanges { title?: string; description?: string; spec_tests?: ProposalSpec[] }
 export interface ProposalCopy { summary: string; impact: string[]; reason: string }
@@ -336,7 +380,7 @@ export interface IntentChangeProposal {
 }
 
 export type SyncIssue = 'failed' | 'timed_out'
-export type StorySyncState = 'unsynced' | 'syncing' | 'synced' | SyncIssue
+export type StorySyncState = 'syncing' | SyncIssue
 export type SyncThread = { channel_id: string; thread_root_id: string }
 
 export interface TicketSyncRound {
@@ -345,7 +389,6 @@ export interface TicketSyncRound {
   requested_by: string
   deadline_at?: string
   failure?: SyncIssue
-  intent_hash?: string
   planner_session_id?: string
   questions?: string[]
   planned_at?: string
@@ -358,11 +401,9 @@ export interface TicketExternalSource {
 }
 
 export interface Ticket {
-  lock?: TicketLock | null
   proposals?: IntentChangeProposal[]
-  sync_snapshot?: { intent_hash: string; source: 'delivery' | 'manual' | 'sync' } | null
   sync_requested?: boolean
-  /** An open round waits for the plan, then for its tasks. */
+  /** A round ends when the planner submits the plan. */
   sync_round?: TicketSyncRound | null
   /** Optional project channel thread of the latest sync round. */
   sync_thread?: SyncThread
@@ -380,6 +421,8 @@ export interface Ticket {
   deliver_to?: string
   title: string
   description: string
+  /** The person's own plain-text words, kept verbatim and separate from AI-supplied detail. Absent on older records. */
+  human_input?: string
   status: TicketStatus
   priority: TicketPriority
   labels: string[]
@@ -421,6 +464,7 @@ export interface TicketSummary extends Omit<Ticket, 'description' | 'reporter' |
   completed_at?: string
 }
 export interface TicketView extends Ticket {
+  readonly live_stage?: TicketLiveStage
   upstream_paused?: TicketSummary['upstream_paused']
   delivery_target: TicketDeliveryTarget | null
   /** Root through direct parent. Older daemons only provide parent. */
@@ -447,10 +491,13 @@ export interface TicketFilter {
   /** Pass false to hide archived Epics and Stories. Lists include them by default. */
   includeArchived?: boolean
 }
+export const TICKET_ACTIVE_KINDS = ['agent', 'bot', 'ci', 'preparing', 'system_wait'] as const
+export const TICKET_SYSTEM_STAGES = ['preflight', 'rebase', 'merge', 'cleanup', 'waiting_lock', 'waiting_backoff'] as const
 export interface TicketQueueRow extends Pick<TicketSummary, 'key' | 'title' | 'project' | 'type' | 'status' | 'priority' | 'env' |
   'updated_at' | 'completed_at' | 'labels' | 'syncState' | 'inboxVisible' | 'upstream_paused'> {
   activeSessions: number
-  activeKind?: 'agent' | 'bot' | 'ci'
+  activeKind?: typeof TICKET_ACTIVE_KINDS[number]
+  activeStage?: typeof TICKET_SYSTEM_STAGES[number]
   automation?: true
   gateFailed?: true
   reviewNeeded?: true
@@ -485,8 +532,13 @@ export interface CreateInput extends TicketLinks {
   env?: string | null
   deliver_to?: string | null
   acceptance?: Partial<TicketAcceptanceSpec>
-  title: string
+  /** Omitted only when `human_input` supplies the words a placeholder title is derived from. */
+  title?: string
   description?: string
+  /** The person's own plain-text words; stored verbatim, never rendered as Markdown. */
+  human_input?: string
+  /** Ask a channel Bot to complete the ticket even when a description is supplied; false skips the round. */
+  enrich?: boolean
   project?: string | null
   prefix?: string
   sourceChannelId?: string
@@ -508,6 +560,10 @@ export interface UpdateInput {
   acceptance?: Partial<TicketAcceptanceSpec>
   title?: string
   description?: string
+  /** Only a person may replace the words a ticket already holds. */
+  human_input?: string
+  /** Marks a pending enrichment round as finished. */
+  enrichment_done?: boolean
   type?: TicketType
   priority?: TicketPriority
   assignee?: string | null
@@ -540,9 +596,9 @@ export interface IntentProgress {
   total: number
 }
 
-export interface IntentNode extends Pick<Ticket, 'key' | 'title' | 'type' | 'status' | 'lock' | 'cancelled_reason'> {
+export interface IntentNode extends Pick<Ticket, 'key' | 'title' | 'type' | 'status' | 'cancelled_reason'> {
   children: IntentNode[]
-  /** A sync round is open: the project bot is checking or its tasks are running. */
+  /** The planner is checking the Story or all Stories under the Epic. */
   syncing?: boolean
   syncIssue?: SyncIssue
   syncState?: StorySyncState
@@ -552,5 +608,6 @@ export interface IntentNode extends Pick<Ticket, 'key' | 'title' | 'type' | 'sta
 interface Bug extends Pick<Ticket, 'key' | 'title' | 'status'> { affects: string[] }
 export interface IntentTree { roots: IntentNode[]; bugs: Bug[] }
 
+export interface TicketUpload { name: string; data: string }
 export interface TicketUploadRefs { uploads?: string[] }
 export interface TicketMessageAttachments extends TicketUploadRefs { attachments?: string[] }

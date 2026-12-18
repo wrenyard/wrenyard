@@ -2,16 +2,17 @@ import { TICKET_PRIORITIES, type Ticket, type TicketPriority, type TicketSession
 
 export { TICKET_E2E_STATUSES, TICKET_REVIEW_FOCUSES, TICKET_STATUSES, TICKET_TYPES,
   type TicketE2EInput, type TicketE2EItem, type TicketE2EStatus, type TicketReviewFocus, type TicketStatus, type TicketType } from '@wrenyard/protocol/common'
-export { TICKET_PRIORITIES, TICKET_RESOLUTIONS, SPEC_TEST_STATUSES, TICKET_SESSION_KINDS,
+export { TICKET_PRIORITIES, TICKET_RESOLUTIONS, SPEC_TEST_STATUSES, TICKET_SESSION_KINDS, TICKET_ENRICHMENT_STATUSES,
   TICKET_SESSION_STATUSES, EXTERNAL_SESSION_ROLES, REOPEN_TARGETS, SYNC_WORK_TYPES, ACCEPTANCE_MODES, TICKET_INSTRUCTION_KINDS } from '@wrenyard/protocol/workspace'
 export type {
   AcceptanceArtifactMeta, CiItem, CiPhase, CreateInput, DeliveryInput, DeliveryResult, EscalationInput,
-  ExternalSessionRole, IntegrationFailure, IntentAuthority, IntentChangeProposal, IntentChanges,
+  ExternalSessionRole, IntegrationFailure, IntentChangeProposal, IntentChanges,
   PendingDeliveryCleanup, ProposalCopy, ProposalSpec, ReopenTarget, ReworkVerification, SpecEdits, SpecInput,
   SpecSummary, SpecTestItem, SpecTestStatus, StorySyncState, SyncIssue, SyncThread, SyncWorkInput, Ticket,
   TicketAcceptanceSpec, TicketApproval, TicketCiResult, TicketCiRun, TicketCiView, TicketComment, TicketDeliveryMeta,
+  TicketEnrichment, TicketEnrichmentStatus,
   TicketEscalation, TicketFailure, TicketFile, TicketFilter, TicketHistoryEntry, TicketInstruction,
-  TicketInstructionInput, TicketLinks, TicketLock, TicketPriority, TicketResolution, TicketReviewOption,
+  TicketInstructionInput, TicketLinks, TicketPriority, TicketResolution, TicketReviewOption,
   TicketReviewSummary, TicketSessionContinuation, TicketSessionInput, TicketSessionKind, TicketSessionOrigin, TicketSessionRef, TicketSessionStatus, TicketSummary,
   TicketSyncRound, TicketView, UpdateInput,
 } from '@wrenyard/protocol/workspace'

@@ -28,7 +28,7 @@ export interface ReviewerOutcome {
 
 const FOCUS: Record<ReviewFocus, string> = {
   code: 'Review functional correctness, main-path regressions, and test coverage of the declared acceptance criteria.',
-  alignment: 'Compare the implementation or plan with the ticket, parent Story and Specs. Treat a locked Story as authoritative.',
+  alignment: 'Compare the implementation or plan with the ticket, parent Story and Specs.',
   evidence: 'Compare the derived evidence images in the fact pack with the acceptance criteria. Mark unavailable or inconclusive evidence unclear.',
 }
 

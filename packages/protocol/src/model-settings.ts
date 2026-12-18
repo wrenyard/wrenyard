@@ -34,6 +34,8 @@ export interface AvailableModelOption {
 }
 
 export interface ModelSettingsSnapshot {
+  /** Explicit endpoint configuration, independent of catalog availability. */
+  endpointConfigured?: boolean
   /** Saved slots without obsolete fallback data, including a retired `channelBot` / `ticketBot` key while it still exists. */
   slots: Partial<Record<ModelConfigSlot | LegacyBotSlot, unknown>>
   /** Effective choices for the five slots. */
@@ -47,7 +49,21 @@ export interface ModelSettingsSetParams {
   models: Partial<Record<ModelConfigSlot, ModelSlotInput>> & Record<string, unknown>
 }
 
+export interface ModelEndpointSummary {
+  url: string
+  tokenConfigured: boolean
+}
+
+export interface ModelEndpointInput {
+  url: string
+  /** An omitted credential can only be reused at the same base URL. */
+  token?: string
+}
+
 export interface ModelSettingsMethods {
+  'config.models.endpoint.get': RpcMethod<Record<string, never>, ModelEndpointSummary>
+  'config.models.endpoint.test': RpcMethod<ModelEndpointInput, AvailableModelOption[]>
+  'config.models.endpoint.set': RpcMethod<ModelEndpointInput, ModelEndpointSummary>
   'config.models.get': RpcMethod<Record<string, never>, ModelSettingsSnapshot>
   'config.models.set': RpcMethod<ModelSettingsSetParams, ModelSettingsSnapshot>
 }

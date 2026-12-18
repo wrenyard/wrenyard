@@ -69,7 +69,7 @@ export function createWebBridge(): WrenyardShellApi {
       console.warn('Online notification delivery failed', error);
       emit('web-push-error', error instanceof Error ? error.message : String(error));
     });
-    if (/^(ticket|channel|workspace)\.|^web\.notification$/.test(kind)) emit('ticket-activity-changed');
+    if (/^(ticket|channel|workspace)\.|^web\.notification$|^bot\.alert$/.test(kind)) emit('ticket-activity-changed');
     // A changed read cursor only moves the activity dots; it does not touch the tickets.
     if (kind === 'ticket.activity_read') return;
     if (data?.method === 'workspace.switch') {

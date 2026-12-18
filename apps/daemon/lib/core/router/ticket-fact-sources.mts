@@ -8,6 +8,7 @@ import { assertRealInside } from '../../daemon/services/bot-agents/config.mts'
 import { commitMessageToken, privatePathToken, readCommitMessages, redactWorktreeRoots, type CommitMessageRules } from '../project/commit-hygiene.mts'
 import { KEY_PATTERN, persistAsync, underLockAsync } from '../ticket/persistence.mts'
 import { TicketBoard } from '../ticket/store.mts'
+import { htmlFile } from '../ticket/attachments.mts'
 import { factTicketFiles } from '../ticket/files.mts'
 import { TicketError, type AcceptanceArtifactMeta, type TicketView } from '../ticket/types.mts'
 import { resolveWorkspaceSpecPath } from '../workspace/doc-paths.mts'
@@ -81,7 +82,7 @@ async function gitFacts(todo: RuntimeTodoRecord, candidate: string, defaultBranc
     git('diff', ...diffFlags, '--patch', range, '--', ...patchPaths),
     git('-c', 'core.quotePath=false', 'log', '--format=', '--patch', '--diff-merges=first-parent', ...diffFlags,
       '--unified=0', '--output-indicator-new=>', range, '--'),
-    git('--no-optional-locks', 'status', '--porcelain', '-uall'),
+    git('--no-optional-locks', 'status', '--porcelain', '-unormal'),
     commitMessages(worktree, range),
   ])
   const privacy = scanPrivacy(history, commits, rules)
@@ -133,7 +134,7 @@ async function ticketFacts(workspace: string, ticket: TicketView) {
     parent: ticket.parent ? board.view(ticket.parent) : null,
     children: ticket.children.map(({ key }) => board.view(key)),
   }))
-  const specs = await Promise.all(ticket.spec_paths.map(async path => ({ path, text: await specText(workspace, path) })))
+  const specs = await Promise.all(ticket.spec_paths.filter(path => !htmlFile.test(path)).map(async path => ({ path, text: await specText(workspace, path) })))
   return { ticket, ...related, specs, files: await factTicketFiles(workspace, ticket) }
 }
 

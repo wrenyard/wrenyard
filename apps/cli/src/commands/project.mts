@@ -1,5 +1,6 @@
 
 import { parseArgs } from 'node:util'
+import { handleProjectAdd, PROJECT_ADD_USAGE } from './project-add.mts'
 import { requireNoPositionals, requireSinglePositional } from '../helpers.mts'
 import {
   connectConfiguredWrenyardClient,
@@ -10,11 +11,13 @@ import {
 
 export async function handleProject(args: string[]): Promise<number> {
   const subcommand = args[0]
+  const usage = `Usage: wrenyard project <add|list|describe|status|pull|push|diff|commit|register|worktree> ...\n  ${PROJECT_ADD_USAGE}`
   if (!subcommand || subcommand === '--help' || subcommand === '-h') {
-    console.log('Usage: wrenyard project <list|describe|status|pull|push|diff|commit|register|worktree> ...')
+    console.log(usage)
     return subcommand ? 0 : 1
   }
 
+  if (subcommand === 'add') return handleProjectAdd(args.slice(1))
   if (subcommand === 'list') return handleProjectList(args.slice(1))
   if (subcommand === 'describe') return handleProjectDescribe(args.slice(1))
   if (subcommand === 'status') return handleProjectStatus(args.slice(1))
@@ -25,7 +28,7 @@ export async function handleProject(args: string[]): Promise<number> {
   if (subcommand === 'register') return handleProjectRegister(args.slice(1))
   if (subcommand === 'worktree') return handleProjectWorktree(args.slice(1))
 
-  console.error('Usage: wrenyard project <list|describe|status|pull|push|diff|commit|register|worktree> ...')
+  console.error(usage)
   return 1
 }
 

@@ -124,6 +124,26 @@ afterEach(async () => {
   vi.unstubAllEnvs();
 });
 
+it.each(['regular', 'compact'] as const)('explains the active brake above the %s queue and clears it on recovery', async layout => {
+  const key = ['workspace', generation, 'router'];
+  const status = await api.router.status();
+  const { controller, machine } = status.resources;
+  const update = (reason?: 'disk' | 'cpu' | 'memory') => cache.setQueryData(key, { ...status, resources: { ...status.resources,
+    controller: { ...controller, zone: reason ? 'brake' : 'hold', reason },
+    machine: { ...machine, diskFreeGB: reason === 'disk' ? 19.3 : 20, cpuBusyPct: reason === 'cpu' ? 90 : 10, memUsedPct: reason === 'memory' ? 85 : 30 },
+  } });
+  update('disk');
+  await mount('/work', layout);
+  const banner = () => host.querySelector('[data-page="work"] > [role="status"]');
+  expect(banner()?.textContent).toMatch(/已暂停.*新任务.*19\.3 GB.*20 GB.*清理.*自动恢复/);
+  await act(async () => { update('cpu'); });
+  expect(banner()?.textContent).toMatch(/CPU.*90%.*自动恢复/);
+  await act(async () => { update('memory'); });
+  expect(banner()?.textContent).toMatch(/内存.*85%.*自动恢复/);
+  await act(async () => { update(); });
+  expect(banner()).toBeNull();
+});
+
 // Source: work queue status spec, section 3.2.
 const pause = { reason: 'upstream_paused', pause_kind: 'upstream_quota', pause_detail: 'HTTP 429', paused_at: '', resume_after: '', count: 1 } as const;
 it.each<[string, Partial<TicketQueueRow>, boolean]>([
@@ -138,7 +158,10 @@ it.each<[string, Partial<TicketQueueRow>, boolean]>([
   ['排队中', { status: 'todo' }, false],
   ['已完成', { status: 'done', activeKind: 'bot' }, false],
   ['Agent 正在干活', { activeSessions: 1 }, false],
-  ['CI / 门禁执行中', { automation: true }, false],
+  ['准备工作树 / 变基 / 合入中', { activeKind: 'preparing', automation: true }, false],
+  ['等待系统资源 / 目标分支空闲', { activeKind: 'system_wait', automation: true }, false],
+  ['工作中', { automation: true }, false],
+  ['工作中', { activeKind: 'system_wait', activeStage: 'waiting_backoff' }, true],
   ['工作中', { activeKind: 'bot', upstream_paused: pause }, true],
   ['工作中', { activeKind: 'ci', automation: true }, true],
   ['排队中', { status: 'todo', activeKind: 'agent', activeSessions: 1 }, true],
@@ -345,27 +368,7 @@ it('shows all recent completions under a static heading while active groups page
   expect(heading(recent).querySelector('button, [aria-expanded]')).toBeNull();
   expect(rows(recent)).toHaveLength(30);
   expect(queue().textContent).not.toContain('加载更多');
-  await click(button('筛选单据'));
-  const popover = document.querySelector('[role="dialog"][aria-label="筛选单据"]')!;
-  const select = (label: string, value: string) => act(() => {
-    const field = popover.querySelector<HTMLSelectElement>(`select[aria-label="${label}"]`)!;
-    field.value = value;
-    field.dispatchEvent(new Event('change', { bubbles: true }));
-  });
-  await select('项目', 'project:reports');
-  expect(rows(recent)).toHaveLength(30);
-  expect(list('排队中')).toBeNull();
-  await select('类型', 'task');
-  expect(list(recent)).toBeNull();
-  expect(queue().textContent).toContain('没有匹配的单据');
-  await select('类型', 'bug');
-  const input = popover.querySelector('input')!;
-  await act(() => {
-    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(input, ' REPORT 30 ');
-    input.dispatchEvent(new Event('input', { bubbles: true }));
-  });
-  expect(titles(recent)).toEqual(['Delivered report 30']);
-  expect(heading(recent).textContent).toBe('最近完成（1）');
+  expect(queue().querySelector('[aria-label="筛选单据"]')).toBeNull();
   await act(() => navigate('projects'));
   const active = await api.ticket.create({ title: 'Now in progress' });
   await api.ticket.transition({ key: active.key, to: 'in_progress' });

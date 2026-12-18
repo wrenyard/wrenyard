@@ -1,3 +1,4 @@
+import { isIPv4 } from 'node:net'
 import { isAbsolute, resolve } from 'node:path'
 import { DEFAULT_REASONING_EFFORT, isReasoningEffort } from '@wrenyard/models'
 import { MODEL_CONFIG_SLOTS, type LegacyBotSlot } from '@wrenyard/protocol'
@@ -37,16 +38,14 @@ export function normalizeWrenyardServiceConfig(
   const reviewerMaxToolCalls = bounded(router.reviewerMaxToolCalls, Number.MAX_SAFE_INTEGER - 5)
   const pauseGraceMs = bounded(router.pauseGraceMs, 2147483647)
   const turnTimeoutMs = bounded(record(config.bots).turnTimeoutMs, 2147483647)
+  const alerts = record(config.botAlerts)
+  const bark = record(alerts.bark)
   const drainMode = router.drainMode === 'turn' || router.drainMode === 'instant' ? router.drainMode : undefined
   const worktreeRoots = normalizeWorktreeRootConfig(router, options.warn)
   const web = record(config.web)
   const allowedOrigins = web.allowedOrigins
   if (allowedOrigins !== undefined && !(Array.isArray(allowedOrigins) && allowedOrigins.every(isExactHttpsOrigin))) {
     throw new Error('web.allowedOrigins requires exact HTTPS origins')
-  }
-  const loopbackToken = web.loopbackToken
-  if (loopbackToken !== undefined && (typeof loopbackToken !== 'string' || !/^[\x21-\x7e]{32,}$/.test(loopbackToken))) {
-    throw new Error('web.loopbackToken requires at least 32 visible ASCII characters')
   }
   const access = record(web.cfAccess)
   let cfAccess
@@ -70,7 +69,7 @@ export function normalizeWrenyardServiceConfig(
     if (!cfAccess) throw new Error('web.cfAccess is required when nodes.relay.enabled is true')
     if (!allowedOrigins?.includes(nodes.relay.url)) throw new Error('web.allowedOrigins must include nodes.relay.url when nodes.relay.enabled is true')
   }
-  // The mesh public address identifies this server. It grants no browser access to loopback.
+  // The mesh public address is passed separately to webAccess so it does not pollute explicit web.allowedOrigins.
   if (nodes?.mesh?.publicUrl !== undefined && !cfAccess) throw new Error('web.cfAccess is required when nodes.publicUrl is set')
 
   // Project runtime settings from the raw document. Unknown keys are carried
@@ -80,7 +79,7 @@ export function normalizeWrenyardServiceConfig(
       enabled: booleanValue(service.enabled, true),
       ...(serviceIpc ? { ipc: serviceIpc } : {}),
     },
-    ...(config.web === undefined ? {} : { web: { allowedOrigins, loopbackToken, cfAccess } }),
+    ...(config.web === undefined ? {} : { web: { allowedOrigins, cfAccess } }),
     ...(nodes === undefined ? {} : { nodes }),
     ...(manifestUrl ? { update: { manifestUrl, intervalMs: updateIntervalMs } } : {}),
     ...(endpoint === undefined ? {} : { endpoint }),
@@ -90,12 +89,19 @@ export function normalizeWrenyardServiceConfig(
       ...(syncIntervalMs === undefined ? {} : { intervalMs: Math.max(MIN_WORKSPACE_SYNC_INTERVAL_MS, syncIntervalMs) }),
     } }),
     ...(models === undefined ? {} : { models }),
+    ...(config.botAlerts === undefined ? {} : { botAlerts: {
+      app: alerts.app !== false,
+      connectors: Object.fromEntries(Object.entries(record(alerts.connectors)).map(([id, enabled]) => [id, enabled !== false])),
+      ...(typeof bark.url === 'string' && { bark: { enabled: bark.enabled === true, url: bark.url.trim(),
+        minSeverity: bark.minSeverity === 'info' || bark.minSeverity === 'critical' ? bark.minSeverity : 'warning' } }),
+    } }),
     ...(turnTimeoutMs === undefined ? {} : { bots: { turnTimeoutMs } }),
     ...(intervalMs || workerTimeoutMs || botTimeoutMs || maxWorkerRounds !== undefined || reviewerMaxToolCalls || pauseGraceMs || drainMode || worktreeRoots.worktreeRoot || worktreeRoots.worktreeRoots ? {
       router: { intervalMs, workerTimeoutMs, ...(botTimeoutMs && { botTimeoutMs }), ...(maxWorkerRounds !== undefined && { maxWorkerRounds }),
         ...(reviewerMaxToolCalls && { reviewerMaxToolCalls }), ...(pauseGraceMs && { pauseGraceMs }), ...(drainMode && { drainMode }), ...worktreeRoots },
     } : {}),
     workspaceRoot,
+    ...(!stringValue(workspace.root, '') && !env.WRENYARD_WORKSPACE?.trim() && { workspaceFallback: true }),
   }
 }
 
@@ -193,17 +199,21 @@ function exactOrigin(value: unknown, key: string): string | undefined {
   return value
 }
 
-/**
- * Normalize the optional standard endpoint. Both fields are required for a
- * usable connection; an incomplete or malformed entry reads back as absent so
- * the default endpoint applies.
- */
+export function parseModelEndpointUrl(value: string) {
+  const url = URL.parse(value)
+  if (!url || url.username || url.password || /[?#]/.test(value)) return undefined
+  const host = url.hostname
+  const loopback = host === 'localhost' || host === '[::1]' || (isIPv4(host) && host.startsWith('127.'))
+  if (url.protocol !== 'https:' && !(loopback && url.protocol === 'http:')) return undefined
+  return { url: url.href.replace(/\/+$/, ''), loopback }
+}
+
 export function normalizeWrenyardEndpointConfig(value: unknown): WrenyardEndpointConfig | undefined {
   const raw = record(value)
-  const url = stringValue(raw.url, '')
+  const base = parseModelEndpointUrl(stringValue(raw.url, ''))
   const token = stringValue(raw.token, '')
-  if (!url || !token) return undefined
-  return { url, token }
+  if (!base || (!token && !base.loopback)) return undefined
+  return { url: base.url, token }
 }
 
 /**

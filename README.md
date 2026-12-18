@@ -33,35 +33,64 @@ Close the browser while the agent works, then review the diff and test results f
 
 ## Quick start
 
-Install Git, Node.js ≥ 24.19, pnpm 11.19 and [Pi](https://www.npmjs.com/package/@earendil-works/pi-coding-agent).
-On macOS or Linux, run the following in a terminal.
+### Install from source
+
+Use Node.js ≥ 24.19 with npm, pnpm 11.19 and Git with a commit identity.
+On Windows, use Git for Windows and PowerShell. Keep at least **20 GB free**
+on the disk that holds Wrenyard's state.
 
 ```sh
+npm install -g @earendil-works/pi-coding-agent
 git clone https://github.com/wrenyard/wrenyard.git
 cd wrenyard
 pnpm install --frozen-lockfile
-pnpm pack:rsi
-export PATH="$PWD/release/rsi/wrenyard:$PATH"
-wrenyard daemon run
+pnpm build
+npm link
 ```
 
-On Windows, use Git for Windows and replace the last two lines with
-`.\release\rsi\wrenyard\wrenyard.cmd daemon run` in PowerShell.
+`pnpm build` builds the Web App. `npm link` puts `wrenyard` alongside other
+global npm commands. Keep the clone and its dependencies in place.
 
-Open [127.0.0.1:47821](http://127.0.0.1:47821/). Follow
-[Getting started](docs/guides/getting-started.md) to select a workspace,
-connect a model endpoint and deliver your first ticket.
+### Five minutes to your first ticket
 
-For a persistent service, remote access or a second device, see
-[Self-hosting](docs/guides/self-hosting.md).
+1. **Set up the workspace and model.** Run `wrenyard init`. Accept
+   `~/wrenyard-workspace` for tickets and instructions. Keep it separate from
+   your code. Choose a [provider](docs/model-providers.md),
+   enter your key when prompted and pick a chat model that supports tool calls.
+   For local Ollama, start the server and pull a model first.
+2. **Register a project and start the service.** Try a local repository
+   with no remote. From the Wrenyard clone, make sure `../aurora` is unused.
+
+   ```sh
+   git init -b main ../aurora
+   git -C ../aurora commit --allow-empty -m "Initial commit"
+   wrenyard project add ../aurora
+   wrenyard daemon install
+   wrenyard doctor
+   ```
+
+3. **Submit a task.** Once `doctor` confirms the daemon, project and model
+   are ready, run the following commands.
+
+   ```sh
+   wrenyard ticket create --project aurora --type task --title "Create the project README" --description "Create README.md with just the heading # Aurora."
+   wrenyard ticket board --project aurora
+   ```
+
+Open [Work](http://127.0.0.1:47821/) (工作) to follow the ticket. When it
+reaches `done`, run `git -C ../aurora show main:README.md` to see `# Aurora`.
+The service runs in the background. Completion time depends on the model.
+
+Prefer the [three-step Web setup](docs/guides/getting-started.md)? Start there
+after installation. For service management, queued tasks and remote access,
+see [Self-hosting](docs/guides/self-hosting.md).
 
 ## CLI quick reference
 
-In another terminal, add the launcher directory to `PATH`.
 Replace `<KEY>` with a ticket key from the board.
 
 ```text
-wrenyard doctor                # Check the installation and Pi
+wrenyard doctor                # Check service, disk, projects, Pi and models
 wrenyard daemon status         # Inspect the running daemon
 wrenyard project list          # List projects on this device
 wrenyard ticket board          # Show the ticket board

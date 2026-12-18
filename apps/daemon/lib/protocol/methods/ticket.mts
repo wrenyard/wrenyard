@@ -1,7 +1,7 @@
 import { PROPOSAL_DECISIONS } from '@wrenyard/protocol/channel'
 import { READ_SCOPES, TICKET_CREATION_STATUSES } from '@wrenyard/protocol/common'
 import { ACTIVITY_READ_IDS_LIMIT } from '@wrenyard/protocol/daemon'
-import { CHANGE_FILE_STATUSES, TICKET_CHANGE_NOTICES, TICKET_CHANGE_SOURCES, TICKET_DIFF_OMISSIONS, TICKET_DIFF_PATHS_LIMIT, TICKET_DIFF_SCOPES } from '@wrenyard/protocol/workspace'
+import { CHANGE_FILE_STATUSES, TICKET_CHANGE_NOTICES, TICKET_CHANGE_SOURCES, TICKET_DIFF_OMISSIONS, TICKET_DIFF_PATHS_LIMIT, TICKET_DIFF_SCOPES, TICKET_ACTIVE_KINDS, TICKET_LIVE_STAGE_KINDS, TICKET_SYSTEM_STAGES } from '@wrenyard/protocol/workspace'
 import type { TicketMethod } from '@wrenyard/protocol/workspace'
 import { ADMISSION_ZONES, PRESSURE_REASONS } from '../../core/resources/admission-controller.mts'
 import { ACCEPTANCE_MODES, REOPEN_TARGETS, SPEC_TEST_STATUSES, SYNC_WORK_TYPES, TICKET_INSTRUCTION_KINDS, TICKET_PRIORITIES,
@@ -10,7 +10,7 @@ import { RUNTIME_TODO_STATUSES } from '../../core/router/types.mts'
 import type { JsonSchema } from '../jsonrpc.mts'
 import { messageAttachments, uploadRefs } from './ticket-attachments.mts'
 
-export type { BotReplyResult, IntentChanges, IntentChangeProposal, ProposalSpec, RouterStatus, SyncDispatch, TicketLock,
+export type { BotReplyResult, IntentChanges, IntentChangeProposal, ProposalSpec, RouterStatus, SyncDispatch,
   TicketMethod, TicketParams, TicketResults } from '@wrenyard/protocol/workspace'
 
 const string = { type: 'string' }
@@ -23,6 +23,7 @@ const array = (items: JsonSchema) => ({ type: 'array', items })
 const strings = array(text)
 const enumeration = (values: readonly string[]) => ({ type: 'string', enum: values })
 const object = (properties: Record<string, JsonSchema>, required: string[] = []) => ({ type: 'object', properties, required, additionalProperties: false })
+const upload = { name: { ...text, maxLength: 1024 }, data: string }
 const options = { type: enumeration(TICKET_TYPES), priority: enumeration(TICKET_PRIORITIES), status: enumeration(TICKET_STATUSES) }
 const acceptance = object({ mode: enumeration(ACCEPTANCE_MODES), command: string, expect_output: strings })
 const externalSource = object({ platform: text, submitter: text }, ['platform', 'submitter'])
@@ -30,7 +31,6 @@ const definition = { id: text, feature: text, rule: text, rule_description: stri
 const specs = array(object({ ...definition, status: enumeration(SPEC_TEST_STATUSES), evidence: string }, ['feature', 'rule', 'example', 'kind', 'status']))
 const e2e = array(object({ title: { ...text, maxLength: 40 }, description: { type: 'string', maxLength: 200 } }, ['title']))
 const proposalChanges = object({ title: text, description: string, spec_tests: array(object({ ...definition, status: enumeration(['pending']) }, ['feature', 'rule', 'example', 'kind'])) })
-const intentAuthority = enumeration(['conversation', 'autonomous'])
 const specEdits = object({ replace: bool, add: specs, remove: strings, changes: array(object({ id: text, status: enumeration(SPEC_TEST_STATUSES), evidence: string }, ['id'])) })
 const session = { key: text, actor: text, sessionId: text, kind: enumeration(TICKET_SESSION_KINDS), model: text, status: enumeration(TICKET_SESSION_STATUSES), piSessionId: text }
 const parentDescription = 'Parent ticket key. A Story can be rooted or nested under an Epic or another Story. Epics must be root tickets.'
@@ -44,15 +44,20 @@ function method(fields: Record<string, JsonSchema>, required: string[], result: 
   return { params: object({ ...fields, workspace: text }, required), result }
 }
 function linkMethod(parent: JsonSchema) {
-  const schema = method({ key: text, actor: text, intentAuthority, parent, blocks: { ...strings, minItems: 1 }, blocked_by: { ...strings, minItems: 1 } }, ['key'])
+  const schema = method({ key: text, actor: text, parent, blocks: { ...strings, minItems: 1 }, blocked_by: { ...strings, minItems: 1 } }, ['key'])
   return { ...schema, params: { ...schema.params, anyOf: Object.keys(links).map(field => ({ required: [field] })) } }
 }
 const count = { type: 'integer', minimum: 0 }
+const liveStage = object({ kind: enumeration(TICKET_LIVE_STAGE_KINDS), label: text, detail: string, started_at: timestamp,
+  retry_at: timestamp, attempts: count, inspect: { anyOf: [object({ kind: { const: 'session' }, sessionId: text }, ['kind', 'sessionId']),
+    object({ kind: { const: 'ci' }, index: count, log_uri: text }, ['kind', 'index']), object({ kind: { const: 'discussion' } }, ['kind'])] },
+}, ['kind', 'label'])
 const listFilter = { type: array(options.type), priority: array(options.priority), status: array(options.status), project: nullable,
   includeArchived: bool, labels: strings, parent: nullable, assignee: nullable, search: string, ...scope }
 const queueRow = object({ key: text, title: text, project: nullable, ...options, env: string, updated_at: timestamp, labels: strings,
-  syncState: enumeration(['unsynced', 'syncing', 'synced', 'failed', 'timed_out']), inboxVisible: { const: false }, activeSessions: count,
-  activeKind: enumeration(['agent', 'bot', 'ci']), automation: { const: true }, gateFailed: { const: true }, reviewNeeded: { const: true }, blockedReason: string, cancelledReason: string,
+  syncState: enumeration(['syncing', 'failed', 'timed_out']), inboxVisible: { const: false }, activeSessions: count,
+  activeKind: enumeration(TICKET_ACTIVE_KINDS), activeStage: enumeration(TICKET_SYSTEM_STAGES),
+  automation: { const: true }, gateFailed: { const: true }, reviewNeeded: { const: true }, blockedReason: string, cancelledReason: string,
   upstream_paused: object({ reason: { const: 'upstream_paused' }, pause_kind: enumeration(['upstream_quota', 'upstream_unavailable']),
     pause_detail: string, paused_at: timestamp, resume_after: timestamp, count }, ['reason', 'pause_kind', 'pause_detail', 'paused_at', 'resume_after', 'count']),
   attentionSince: timestamp, blockedBy: strings, completed_at: timestamp,
@@ -67,12 +72,13 @@ const drainMethod = (draining: boolean) => method({}, [], object({
 const changeFile = object({ path: string, oldPath: string, status: enumeration(CHANGE_FILE_STATUSES), additions: count, deletions: count,
   binary: { const: true }, submodule: { const: true } }, ['path', 'status'])
 export const ticketMethods = {
-  'ticket.lock': method({ key: text, actor: text, locked: bool }, ['key', 'locked']),
   'ticket.proposal.create': method({ key: text, actor: text, changes: proposalChanges, summary: text, impact: strings, reason: text }, ['key', 'changes', 'summary', 'impact', 'reason']),
   'ticket.proposal.resolve': method({ key: text, actor: text, proposalId: text, decision: enumeration(PROPOSAL_DECISIONS) }, ['key', 'proposalId', 'decision']),
   'ticket.tree': method({ project: nullable, rootProject: text, includeArchived: bool, ...scope }, [], { type: 'object', required: ['roots', 'bugs'],
     properties: { roots: array({ type: 'object' }), bugs: array({ type: 'object' }) } }),
-  'ticket.startSync': method({ key: text, actor: text, reason: string, entry: enumeration(['ui', 'cli']) }, ['key'], { type: 'object', required: ['ticket', 'stories', 'sessionId'] }),
+  'ticket.startSync': method({ key: text, actor: text, reason: string, entry: enumeration(['ui', 'cli']), instruction: string, doc_ids: strings,
+    uploads: { ...uploadRefs.uploads, items: { anyOf: [uploadRefs.uploads.items, object(upload, ['name', 'data'])] } } },
+    ['key'], { type: 'object', required: ['ticket', 'stories', 'sessionId'] }),
   'ticket.syncPlanned': method({ key: text, actor: text, summary: text, questions: strings,
     tasks: { type: 'array', maxItems: 20, items: object({ title: text, description: string, type: enumeration(SYNC_WORK_TYPES), status: enumeration(TICKET_CREATION_STATUSES),
       ref: text, env: nullableString, priority: options.priority, spec_paths: strings, e2e, blocked_by: strings, attachments: strings, spec_tests: proposalChanges.properties.spec_tests,
@@ -81,7 +87,7 @@ export const ticketMethods = {
   'ticket.botReply': method({ key: text, actor: text, text: { type: 'string', pattern: '\\S', maxLength: 4000 } }, ['key', 'text'], { type: 'object', required: ['botId', 'channelId', 'threadRootId', 'messageId'] }),
   'ticket.instruct': method({ key: text, actor: text, kind: enumeration(TICKET_INSTRUCTION_KINDS),
     text: { ...string, maxLength: 4000 }, optionId: text, ...messageAttachments }, ['key', 'kind']),
-  'ticket.get': method({ key: text, ...scope }, ['key'], { ...view, required: [...view.required, 'ci', 'files'] }),
+  'ticket.get': method({ key: text, ...scope }, ['key'], { ...view, required: [...view.required, 'ci', 'files'], properties: { live_stage: liveStage } }),
   'ticket.evidence': method({ key: text, ...scope }, ['key'], object({ key: text, type: options.type, env: string,
     meta: { anyOf: [object({ acceptance_evidence: array({ type: 'object' }), todo_id: nullable, candidate_commit: nullableString },
       ['acceptance_evidence', 'todo_id', 'candidate_commit']), { type: 'null' }] },
@@ -106,14 +112,18 @@ export const ticketMethods = {
   'ticket.diff': method({ key: text, scope: enumeration(TICKET_DIFF_SCOPES), commit: text, paths: { ...array(string), maxItems: TICKET_DIFF_PATHS_LIMIT } }, ['key'], object({
     fingerprint: string, omittedFiles: count, files: array(object({ ...changeFile.properties, patch: string, omitted: enumeration(TICKET_DIFF_OMISSIONS) }, changeFile.required)),
   }, ['fingerprint', 'files', 'omittedFiles'])),
-  'ticket.attachment.upload': method({ name: { ...text, maxLength: 1024 }, data: string }, ['name', 'data'], object({ id: text, token: text }, ['id', 'token'])),
-  'ticket.create': method({ ...options, ...links, ...uploadRefs, actor: text, title: text, description: string, env: nullableString, deliver_to: nullable, acceptance, project: nullable, prefix: text, reporter: text, assignee: text, labels: strings, spec_paths: strings, spec_tests: specs, e2e, sourceChannelId: text, sourceThreadId: text, external_source: externalSource }, ['title']),
-  'ticket.update': method({ ...uploadRefs, key: text, actor: text, intentAuthority, title: text, description: string, env: nullableString, deliver_to: nullable, acceptance, type: options.type, priority: options.priority, assignee: nullable, parent: links.parent, worktree_id: nullable, labels: strings, addLabels: strings, removeLabels: strings, addPaths: strings, removePaths: strings,
+  'ticket.attachment.upload': method(upload, ['name', 'data'], object({ id: text, token: text }, ['id', 'token'])),
+  'ticket.create': method({ ...options, ...links, ...uploadRefs, actor: text, title: text, description: string, human_input: { ...text, description: 'The person’s own plain-text words, stored verbatim and shown before AI-supplied detail.' }, enrich: bool, env: nullableString, deliver_to: nullable, acceptance, project: nullable, prefix: text, reporter: text, assignee: text, labels: strings, spec_paths: strings, spec_tests: specs, e2e, sourceChannelId: text, sourceThreadId: text, external_source: externalSource }, []),
+  'ticket.update': method({ ...uploadRefs, key: text, actor: text, title: text, description: string, human_input: { ...text, description: 'The person’s own plain-text words. Only a person may replace words the ticket already holds.' }, enrichment_done: bool, env: nullableString, deliver_to: nullable, acceptance, type: options.type, priority: options.priority, assignee: nullable, parent: links.parent, worktree_id: nullable, labels: strings, addLabels: strings, removeLabels: strings, addPaths: strings, removePaths: strings,
     specs: specEdits, e2e }, ['key']),
   'ticket.activity': method({ since: timestamp, limit: positive }, [], object({
-    items: array(object({ id: text, kind: enumeration(['review', 'done']), ticketKey: text,
-      ticketType: enumeration(['story', 'task', 'subtask', 'bug']), title: text, at: string, detail: string },
-    ['id', 'kind', 'ticketKey', 'ticketType', 'title', 'at'])),
+    items: array({ anyOf: [
+      object({ id: text, kind: enumeration(['review', 'done']), ticketKey: text,
+        ticketType: enumeration(['story', 'task', 'subtask', 'bug']), title: text, at: string, detail: string },
+      ['id', 'kind', 'ticketKey', 'ticketType', 'title', 'at']),
+      object({ id: text, kind: enumeration(['bot.alert']), botId: text, ticketKey: text, title: text, at: string,
+        detail: text, severity: enumeration(['info', 'warning', 'critical']) }, ['id', 'kind', 'botId', 'title', 'at', 'detail', 'severity']),
+    ] }),
     readState,
   }, ['items'])),
   'ticket.activity.markRead': method({ lastReadAt: timestamp, readIds: { ...strings, maxItems: ACTIVITY_READ_IDS_LIMIT } }, [], readState),
@@ -123,13 +133,14 @@ export const ticketMethods = {
   'ticket.transition': method({ key: text, to: options.status, actor: text, reason: string, resolution: enumeration(TICKET_RESOLUTIONS), close: bool }, ['key', 'to']),
   'ticket.reopen': method({ key: text, to: enumeration(REOPEN_TARGETS), actor: text,
     reason: { ...string, description: 'The concrete changes needed before the next review. Required when the project Bot reopens the ticket.' } }, ['key']),
+  'ticket.retryDelivery': method({ key: text, actor: text }, ['key']),
   'ticket.deliver': method({ key: text, actor: text, todo_id: text, commit: text, evidence: strings, evidence_summary: string }, ['key']),
   'ticket.comment': method({ key: text, author: text, body: string, ...messageAttachments }, ['key', 'body']),
   'ticket.close': method({ key: text, actor: text, reason: string, resolution: enumeration(TICKET_RESOLUTIONS) }, ['key']),
   'ticket.link': linkMethod({ ...text, description: parentDescription }),
   'ticket.unlink': linkMethod({ type: 'null', description: 'Pass null to clear the parent link.' }),
-  'ticket.spec': method({ key: text, actor: text, intentAuthority, specs: { ...specEdits, description: 'Omit to inspect existing spec tests, or supply edits to add, change, remove or replace tests.' } }, ['key']),
-  'ticket.links': method({ key: text, ...links, remove: bool, actor: text, intentAuthority }, ['key']),
+  'ticket.spec': method({ key: text, actor: text, specs: { ...specEdits, description: 'Omit to inspect existing spec tests, or supply edits to add, change, remove or replace tests.' } }, ['key']),
+  'ticket.links': method({ key: text, ...links, remove: bool, actor: text }, ['key']),
   'ticket.session.add': method(session, ['key', 'sessionId', 'model']),
   'ticket.session.update': method(session, ['key', 'sessionId']),
   'router.tick': method({ project: text, model: text, reasoningEffort: text, workerTimeoutMs: positive, dryRun: bool }, [], { type: 'object', required: ['picked_up'] }),

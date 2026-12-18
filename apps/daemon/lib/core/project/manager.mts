@@ -20,7 +20,8 @@ import {
   type GitDiffOptions,
   type GitStatus,
 } from '../vcs/index.mts'
-import { RouterStateStore } from '../router/state-store.mts'
+import { invalidateWorktreeReads, RouterStateStore, worktreeRevision } from '../router/state-store.mts'
+import { SingleFlight } from '../vcs/single-flight.mts'
 import { TicketBoard } from '../ticket/store.mts'
 import { persist } from '../ticket/persistence.mts'
 import { TicketError } from '../ticket/types.mts'
@@ -100,6 +101,7 @@ const DIRTY_TEXT_LIMIT = 64 * 1024
 const creatingWorktrees = new Set<string>()
 const worktreeReads = new Map<string, Set<Promise<void>>>()
 const WORKTREE_READ_CONCURRENCY = 2
+const WORKTREE_LIST_TTL_MS = 5_000
 
 interface CreateWorktreeOptions {
   id?: string
@@ -217,6 +219,8 @@ export function listAllManagedWorktreePaths(stateRoot: string): Map<string, stri
 export class ProjectManager {
   readonly workspaceRoot: string
 
+  private readonly worktreeLists = new Map<string, { key: string; expires: number; trees: WorktreeInfo[] }>()
+  private readonly worktreeFlights = new SingleFlight()
   private readonly stateRoot: string
   private readonly readWorktreeConfig: () => WorktreeRootConfig | undefined
   private readonly hostname: string
@@ -395,23 +399,38 @@ export class ProjectManager {
   private async readProjectWorktrees(project: ProjectEntry, signal?: AbortSignal): Promise<WorktreeInfo[]> {
     if (project.noWorktree) return []
 
+    const revision = worktreeRevision(this.workspaceRoot, project.name)
+    const key = JSON.stringify([project.name, project.path, revision])
+    return this.worktreeFlights.run(key, signal, run => this.scanProjectWorktrees(project, revision, run))
+  }
+
+  private async scanProjectWorktrees(project: ProjectEntry, revision: number, signal: AbortSignal): Promise<WorktreeInfo[]> {
     const roots = await this.managedWorktreeRootsAsync()
     const metadata = (await this.listWorktreeMetadataAsync(project.name)).sort((a, b) => a.id.localeCompare(b.id))
     const checkout = await normalizePathAsync(project.path)
+    // Recheck membership and directory safety even when the Git results are still fresh.
+    const key = JSON.stringify([revision, checkout, metadata])
+    const cached = this.worktreeLists.get(project.name)
+    const hit = cached?.key === key && cached.expires > Date.now() ? cached : undefined
+    const previous = new Map(hit?.trees.map(tree => [tree.id, tree]))
     const results: (WorktreeInfo | undefined)[] = new Array(metadata.length)
     let next = 0
     const read = async () => {
-      while (next < metadata.length && !signal?.aborted) {
+      while (next < metadata.length && !signal.aborted) {
         const index = next++
         const tree = metadata[index]
         if (await this.existingMetadataDirectoryAsync(tree, roots)) {
-          results[index] = await this.describeWorktree(checkout, tree, signal)
+          results[index] = previous.get(tree.id) ?? await this.describeWorktree(checkout, tree, signal)
         }
       }
     }
     await Promise.all(Array.from({ length: WORKTREE_READ_CONCURRENCY }, read))
-    signal?.throwIfAborted()
-    return results.filter(result => result !== undefined)
+    signal.throwIfAborted()
+    const trees = results.filter(result => result !== undefined)
+    if (revision === worktreeRevision(this.workspaceRoot, project.name)) {
+      this.worktreeLists.set(project.name, { key, expires: hit?.expires ?? Date.now() + WORKTREE_LIST_TTL_MS, trees })
+    }
+    return trees
   }
 
   assertWorktreeSupported(projectName: string, projects = discoverProjects(this.workspaceRoot)): void {
@@ -778,7 +797,7 @@ export class ProjectManager {
 
     try {
       if (!(await worktreeEntryAsync(join(managedPath, '.git')))?.isFile()) throw new Error(`Worktree '${id}' has no linked Git checkout`)
-      const status = await this.gitAsync(managedPath, ['status', '--porcelain', '-uall', '--ignore-submodules=none'], { signal, work: 'git' })
+      const status = await this.gitAsync(managedPath, ['--no-optional-locks', 'status', '--porcelain', '-unormal', '--ignore-submodules=none'], { signal, work: 'git' })
       if (status.trim()) throw new Error(`Worktree '${id}' contains modified or untracked files; use --force to delete it`)
       if (!sameMetadata(await this.readWorktreeMetadataAsync(id, canonicalRoot), metadata) ||
           !await this.isSafeManagedDirectoryAsync(managedPath, roots)) throw new Error('Worktree changed during removal validation')
@@ -892,7 +911,7 @@ export class ProjectManager {
       if (hasPath) {
         const dir = (await this.gitAsync(path, ['rev-parse', '--absolute-git-dir'])).trim()
         force = !!await worktreeEntryAsync(join(dir, 'modules'))
-        if ((await this.gitAsync(path, ['--no-optional-locks', 'status', '--porcelain', '-uall', '--ignore-submodules=none'], { work: 'git' })).trim()) {
+        if ((await this.gitAsync(path, ['--no-optional-locks', 'status', '--porcelain', '-unormal', '--ignore-submodules=none'], { work: 'git' })).trim()) {
           if (head || !generatedOnly || !await generatedOnly(path)) {
             throw new TicketError('dirty_worktree', 'Uncommitted work remains in the managed worktree.')
           }
@@ -1638,6 +1657,7 @@ export class ProjectManager {
 
     const result = await new GitRepository(project.path).pull()
     if (result.pulled) {
+      invalidateWorktreeReads(this.workspaceRoot, project.name)
       return {
         ...base,
         branch: result.branch,
@@ -1715,7 +1735,9 @@ export class ProjectManager {
         throw new Error(`commit must target a managed worktree for project '${entry.name}'`)
       }
     }
-    return new GitRepository(await this.resolveCheckoutCwd(target)).commitFiles(input)
+    const result = await new GitRepository(await this.resolveCheckoutCwd(target)).commitFiles(input)
+    invalidateWorktreeReads(this.workspaceRoot, project)
+    return result
   }
 
   async resolveWorktreePath(worktreeId: string, projectName: string, binding?: { ticket: string; checkoutRoot: string }): Promise<string> {
@@ -1925,6 +1947,7 @@ export class ProjectManager {
     mkdirSync(root, { recursive: true })
     if (!lstatSync(root).isDirectory()) throw new Error('Managed worktree metadata path is unsafe')
     persist(root, { [`${validateWorktreeId(metadata.id)}.json`]: metadata })
+    invalidateWorktreeReads(this.workspaceRoot, metadata.project)
   }
 
   private async createWorktreeMetadata(metadata: WorktreeMetadata, signal?: AbortSignal): Promise<void> {
@@ -2018,7 +2041,7 @@ export class ProjectManager {
 
   private async isClean(path: string, signal?: AbortSignal): Promise<boolean> {
     try {
-      return (await this.gitAsync(path, ['status', '--porcelain'], { signal, work: 'git' })).trim() === ''
+      return (await this.gitAsync(path, ['--no-optional-locks', 'status', '--porcelain', '-unormal'], { signal, work: 'git' })).trim() === ''
     } catch {
       signal?.throwIfAborted()
       return false
@@ -2048,7 +2071,7 @@ export class ProjectManager {
   }
 
   private async dirtyDetails(path: string): Promise<WorktreeDirtyDetails> {
-    const entries = parsePorcelainStatus(await this.gitAsync(path, ['status', '--porcelain=v1', '--untracked-files=all'], { work: 'git' }))
+    const entries = parsePorcelainStatus(await this.gitAsync(path, ['--no-optional-locks', 'status', '--porcelain=v1', '--untracked-files=all'], { work: 'git' }))
     const files = unique(entries.flatMap((entry) => entry.original_path ? [entry.original_path, entry.path] : [entry.path]))
     const untracked: WorktreeUntrackedContent[] = []
     for (const entry of entries) {

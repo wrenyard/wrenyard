@@ -9,6 +9,7 @@
  * RPC methods.
  */
 
+import { randomUUID } from 'node:crypto'
 import { appendFile, mkdir, readFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import type {
@@ -114,6 +115,10 @@ export function createMockConnector(
 
     status(): ExternalConnectorStatusSnapshot {
       return current
+    },
+
+    sendProactive(chatId, text) {
+      return this.send({ deliveryId: randomUUID(), chatType: 'dm', chatId, text })
     },
 
     async send(message: ExternalOutgoingMessage): Promise<void> {

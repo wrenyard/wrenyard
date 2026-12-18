@@ -564,6 +564,10 @@ class TelegramConnector implements ExternalConnector {
     })
   }
 
+  sendProactive(chatId: string, text: string): Promise<void> {
+    return this.send({ deliveryId: randomUUID(), chatType: 'dm', chatId, text })
+  }
+
   /** Send text, then one message per ticket card, then attachments; every acknowledged step is checkpointed. */
   async send(message: ExternalOutgoingMessage, onProgress?: (remaining: string, sentAttachments: number, sentCards?: number) => Promise<void>): Promise<void> {
     const signal = this.controller.signal

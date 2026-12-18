@@ -566,7 +566,8 @@ export class TicketSessionService {
   /** Older attempts kept one ref for the whole transcript and recorded continuation IDs only in its run files. */
   async listForDiscussion(ticket: TicketView): Promise<TicketSessionRef[]> {
     const refs: TicketSessionRef[] = []
-    for (const ref of await this.list(ticket.key)) {
+    // Discussion reads use the same committed snapshot and leave session settlement to the writer.
+    for (const ref of ticket.sessions ?? []) {
       if (ref.kind !== 'router-worker' || ref.origin) { refs.push(ref); continue }
       const registered = new Set([ref.sessionId, ...ref.continuations?.map(run => run.runId) ?? []])
       const runs = await this.workerRuns(ticket, ref)

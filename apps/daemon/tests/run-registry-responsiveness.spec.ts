@@ -6,6 +6,7 @@ import { basename, join } from 'node:path'
 import { PassThrough } from 'node:stream'
 import { setTimeout as delay } from 'node:timers/promises'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
+import { signalChildGroup } from '../lib/core/resources/managed-bash/process-groups.mts'
 import { runCommand } from '../lib/core/router/acceptance.mts'
 import { PiRuntimeService } from '../lib/daemon/execution/pi-runtime-service.mts'
 import { runDirectory, RunRegistry, type RunRecord } from '../lib/daemon/execution/run-registry.mts'
@@ -119,6 +120,43 @@ function orphan(state: RunRecord['state'] = 'running'): RunRecord {
   return { run_id: 'orphan', owner: { kind: 'acceptance', ref: 'fixture' }, daemon: { pid: ownerPid, started_at: born },
     cwd: root, session: {}, pgid: groupPid, group_started_at: born, started_at: new Date().toISOString(), state, result_file: '' }
 }
+
+it.each(['before', 'during'] as const)('skips managed bash registration when the child exits %s the Windows identity probe', async timing => {
+  const record = orphan()
+  const { child, exit } = waitingChild()
+  const probe = deferred<Complete>()
+  platformCommands((_, complete) => probe.resolve(complete))
+  if (timing === 'before') exit(0)
+  const attaching = registry.attachBash(root, record, 'quick', child as unknown as ChildProcess)
+  if (timing === 'during') {
+    const complete = await probe.promise
+    exit(0)
+    complete(new Error('Process no longer exists'), '', '')
+  }
+  const forget = await attaching
+  expect(process.kill).toHaveBeenCalledTimes(timing === 'before' ? 0 : 1)
+  expect(record.bash_groups).toBeUndefined()
+  await forget()
+  expect(await registry.read(root, record.run_id)).toBeUndefined()
+})
+
+it('registers a live managed bash group until Windows tree termination completes', async () => {
+  const record = orphan()
+  const { child, exit } = waitingChild()
+  const command = child as unknown as ChildProcess
+  platformCommands(undefined, complete => {
+    exit(1)
+    complete(null, '', '')
+  })
+  const forget = await registry.attachBash(root, record, 'long', command)
+  expect((await registry.read(root, record.run_id))?.bash_groups).toEqual([
+    { pgid: groupPid, group_started_at: born, tool_call_id: 'long' },
+  ])
+  await expect(signalChildGroup(command, 'SIGKILL')).resolves.toBe(true)
+  expect(processes.has(groupPid)).toBe(false)
+  await forget()
+  expect((await registry.read(root, record.run_id))?.bash_groups).toBeUndefined()
+})
 
 it('answers control requests during Pi identity and disk waits, then releases the gate and removes the finished record', async () => {
   const probing = deferred<Complete>()

@@ -89,7 +89,7 @@ describe('Evidence workbench', () => {
     expect(page.chunks.every(chunk => chunk.s === 'err')).toBe(true);
     expect(page.chunks.map(chunk => chunk.d).join('')).toBe('first line\n<last line>\n');
     const cache = new QueryClient();
-    const queryKey = ['workspace', generation, 'ticket', key, 'ci-log', uri];
+    const queryKey = ['workspace', generation, 'ticket', key, 'ci-log', uri, false];
     const render = () => renderToStaticMarkup(<QueryClientProvider client={cache}>
       <TicketCiPanel ticket={detail} api={api} generation={generation} />
     </QueryClientProvider>);

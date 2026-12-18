@@ -42,6 +42,27 @@ const connectorRecordSchema = {
   },
 } as const satisfies JsonSchema
 
+const barkUrl = { type: 'string', maxLength: 2048 } as const
+export const botAlertUpdateSchema = {
+  oneOf: [
+    { type: 'object', required: ['app'], additionalProperties: false, properties: { app: { type: 'boolean' } } },
+    { type: 'object', required: ['connectorId', 'enabled'], additionalProperties: false, properties: { connectorId: idSchema, enabled: { type: 'boolean' } } },
+    { type: 'object', required: ['barkEnabled'], additionalProperties: false, properties: { barkEnabled: { type: 'boolean' } } },
+    { type: 'object', required: ['barkUrl'], additionalProperties: false, properties: { barkUrl } },
+  ],
+} as const satisfies JsonSchema
+export const botAlertSettingsSchema = {
+  type: 'object', required: ['app', 'connectors', 'barkConfigured', 'barkEnabled'], additionalProperties: false,
+  properties: {
+    app: { type: 'boolean' }, connectors: { type: 'object', additionalProperties: { type: 'boolean' } },
+    barkConfigured: { type: 'boolean' }, barkEnabled: { type: 'boolean' },
+  },
+} as const satisfies JsonSchema
+export const barkTestSchema = {
+  params: { type: 'object', additionalProperties: false, properties: { url: { ...barkUrl, minLength: 1 } } },
+  result: { type: 'object', required: ['sent'], additionalProperties: false, properties: { sent: { const: true } } },
+} as const
+
 export const connectorListParamsSchema = { type: 'object', additionalProperties: false } as const satisfies JsonSchema
 export const connectorListResultSchema = {
   type: 'object', required: ['connectors'], additionalProperties: false,

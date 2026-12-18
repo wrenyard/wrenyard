@@ -180,7 +180,7 @@ function workspaceGit(options: { branch: () => string; counts: string; staged?: 
   const calls: string[] = []
   const remote = 'a'.repeat(40)
   vi.mocked(runGit).mockImplementation(async (_cwd, args) => {
-    const [command, ...rest] = args.slice(2)
+    const [command, ...rest] = args.slice(args[2] === '--no-optional-locks' ? 3 : 2)
     calls.push(command)
     switch (command) {
       case 'rev-parse':

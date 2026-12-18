@@ -10,6 +10,7 @@ import { TicketError, type Ticket } from './types.mts'
 
 const digest = /^[a-f0-9]{64}$/
 const safeName = /^[^/\\:<>"|?*\p{Cc}]{1,100}$/u
+export const htmlFile = /\.html?$/i
 const mimeTypes = new Set<string>(TICKET_ATTACHMENT_TYPES)
 const imageTypes = new Set<string>(TICKET_IMAGE_TYPES)
 
@@ -91,7 +92,7 @@ export function textPayload(data: Buffer): boolean {
 }
 
 function invalid(): never {
-  throw new TicketError('invalid_attachment', 'Attach an image, Markdown, text, PDF, MP4 or WebM file.')
+  throw new TicketError('invalid_attachment', 'Attach an image, Markdown, HTML, text, PDF, MP4 or WebM file.')
 }
 
 export function prepareTicketUpload(input: { name: string; data: string }): PreparedTicketUpload {
@@ -104,11 +105,15 @@ export function prepareTicketUpload(input: { name: string; data: string }): Prep
   if (data.toString('base64') !== input.data) invalid()
   const media = detectAttachmentMedia(input.name, data)
   if (!media) invalid()
-  const name = Array.from(input.name.split(/[/\\]/).at(-1)!.replace(/[:<>"|?*\p{Cc}]/gu, '_').trim().replace(/^\.+|[. ]+$/g, '')).slice(0, 55).join('') || 'attachment'
+  const clean = input.name.split(/[/\\]/).at(-1)!.replace(/[:<>"|?*\p{Cc}]/gu, '_').trim().replace(/^\.+|[. ]+$/g, '') || 'attachment'
+  const suffix = media.mime === 'text/html' ? extname(clean) : ''
+  const stem = suffix ? clean.slice(0, -suffix.length) : clean
+  const name = Array.from(stem).slice(0, 55 - suffix.length).join('') + suffix
   return { data, name, ...media, sha256: createHash('sha256').update(data).digest('hex') }
 }
 
 export function detectAttachmentMedia(name: string, data: Buffer): Pick<PreparedTicketUpload, 'mime' | 'width' | 'height'> | undefined {
+  if (htmlFile.test(name)) return textPayload(data) ? { mime: 'text/html' } : undefined
   const image = readImageHeader(data)
   let mime: TicketAttachment['mime']
   let width: number | undefined
@@ -132,7 +137,7 @@ export function detectAttachmentMedia(name: string, data: Buffer): Pick<Prepared
 
 function attachmentPath(key: string, sha: string, name: string, mime: TicketAttachment['mime']) {
   const format = mime === 'text/markdown' ? 'md' : mime === 'text/plain' ? 'txt' : mime === 'application/pdf' ? 'pdf' : mime.split('/')[1]
-  const extension = format === 'jpeg' ? /\.jpe?g$/i : format === 'md' ? /\.(?:md|markdown)$/i : new RegExp(`\\.${format}$`, 'i')
+  const extension = format === 'html' ? htmlFile : format === 'jpeg' ? /\.jpe?g$/i : format === 'md' ? /\.(?:md|markdown)$/i : new RegExp(`\\.${format}$`, 'i')
   return `attachments/${key}/${sha.slice(0, 8)}-${name}${extension.test(name) ? '' : `.${format}`}`
 }
 
@@ -195,7 +200,7 @@ export function attachmentPrompt(workspace: string, ...tickets: AttachmentSource
   const entries = tickets.flatMap(ticket => (ticket.attachments ?? []).flatMap(item => {
     const path = ticketAttachmentPath(workspace, ticket.key, item.path)
     if (!path) return []
-    const type = item.mime.startsWith('image/') ? 'image' : item.mime.startsWith('text/') ? 'text' : item.mime === 'application/pdf' ? 'pdf' : 'video'
+    const type = item.mime === 'text/html' ? 'html' : item.mime === 'application/pdf' ? 'pdf' : item.mime.split('/')[0]
     return [`${type}: ${path}`]
   }))
   return entries.length ? ['## Ticket attachments', ...entries] : []

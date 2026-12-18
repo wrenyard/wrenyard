@@ -130,6 +130,20 @@ afterEach(() => {
   vi.unstubAllGlobals(); vi.restoreAllMocks(); vi.useRealTimers();
 });
 
+it('never sends model credentials to a custom node over remote HTTP', async () => {
+  const net = network();
+  const remote = 'http://node.example';
+  net.healthReply(local, offline());
+  net.healthReply(hosted, offline());
+  net.healthReply(remote, health('Remote'));
+  net.rpc(remote, { 'project.catalog': () => [] });
+  const transport = await setup({ net, cache: { [profileKey]: { remotes: [{ url: remote }] } } });
+  for (const method of ['config.models.endpoint.test', 'config.models.endpoint.set']) {
+    await expect(transport.invoke(method, { nodeKey: nodeIdOf('Remote'), url: 'https://models.example', token: 'example-credential' })).rejects.toThrow('HTTPS');
+    expect(net.rpcCalls().some(call => call.method === method)).toBe(false);
+  }
+});
+
 // Regression: health and RPC can have different access rules on the same route.
 it.each(['network', 401, 403, 405] as const)('keeps a healthy peer retryable when RPC fails with %s', async failure => {
   const net = network();
@@ -722,9 +736,12 @@ it('starts sync on the online Story host and prefers the primary when both host 
   });
   net.rpc(tunnelB, {
     'project.catalog': () => [{ name: story.project, hostVisible: true }, { name: shared.project, hostVisible: true }],
+    'workspace.doc.list': () => ({ documents: [] }),
     'ticket.startSync': () => ({ sessionId: 'remote' }),
   });
   const transport = await setup({ net });
+  await transport.invoke('workspace.doc.list', { project: story.project });
+  expect(net.rpcCalls().filter(call => call.method === 'workspace.doc.list').map(call => call.url)).toEqual([`${tunnelB}/api/rpc`]);
   const request = { key: story.key, reason: 'Include totals' };
   await expect(transport.invoke('ticket.startSync', request)).resolves.toEqual({ sessionId: 'remote' });
   await transport.invoke('ticket.list');
@@ -732,6 +749,61 @@ it('starts sync on the online Story host and prefers the primary when both host 
   expect(net.rpcCalls().filter(call => call.method === 'ticket.get').map(call => call.params)).toEqual([{ key: story.key, scope: 'workspace' }]);
   expect(net.rpcCalls().filter(call => call.method === 'ticket.startSync').map(call => [call.url, call.params]))
     .toEqual([[`${tunnelB}/api/rpc`, request], [`${tunnelA}/api/rpc`, { key: shared.key }]]);
+});
+
+it.each(['story', 'epic'])('reads the %s activity transcript on its planner device and leaves other sessions on their owners', async type => {
+  const net = network();
+  twoDevices(net, { b: health('B') });
+  const key = 'RP-1';
+  const session = { kind: 'planner', sessionId: 'remote', planner: { env: 'B' }, status: 'running' };
+  const previous = { ...session, sessionId: 'previous', planner: { env: 'A' }, status: 'completed' };
+  const detail = { key, type, project: 'reports/app', sessions: [previous, session],
+    live_stage: { kind: 'planner', inspect: { kind: 'session', sessionId: session.sessionId } } };
+  const task = { key: 'RP-2', type: 'task', env: 'B' };
+  net.rpc(tunnelA, {
+    'ticket.get': params => params.key === task.key ? task : type === 'story' ? { key, type, project: detail.project, sessions: [previous] } : detail,
+    'project.catalog': () => [{ name: detail.project, hostVisible: type === 'epic' }],
+    'ticket.session.events': () => ({ events: ['primary history'] }),
+    'ticket.session.list': () => [previous],
+  });
+  net.rpc(tunnelB, {
+    'project.catalog': () => [{ name: detail.project, hostVisible: true }],
+    'ticket.startSync': () => ({ ticket: detail, sessionId: session.sessionId, stories: [key] }),
+    'ticket.get': () => detail,
+    'ticket.session.list': () => detail.sessions,
+    'ticket.session.events': params => ({ events: [params.key, params.sessionId, params.direction] }),
+  });
+  const transport = await setup({ net });
+  // A new sync can precede workspace replication. An existing sync can run elsewhere even when A hosts the project.
+  if (type === 'story') await transport.invoke('ticket.startSync', { key });
+  const opened = await transport.invoke<typeof detail>('ticket.get', { key });
+  const sessionId = opened.live_stage.inspect.sessionId;
+  await expect(transport.invoke('ticket.session.list', { key })).resolves.toEqual(detail.sessions);
+  for (const direction of ['backward', 'forward']) {
+    await expect(transport.invoke('ticket.session.events', { key, sessionId, direction, view: 'transcript' }))
+      .resolves.toEqual({ events: [key, sessionId, direction] });
+  }
+  await expect(transport.invoke('ticket.session.events', { key, sessionId: previous.sessionId })).resolves.toEqual({ events: ['primary history'] });
+  await expect(transport.invoke('ticket.session.events', { key: task.key, sessionId: 'worker', direction: 'forward' }))
+    .resolves.toEqual({ events: [task.key, 'worker', 'forward'] });
+  net.healthReply(tunnelB, offline());
+  await transport.refresh();
+  await transport.refresh();
+  await expect(transport.invoke('ticket.session.events', { key, sessionId })).rejects.toMatchObject({ code: 'NODE_OFFLINE', node: 'B' });
+});
+
+it('keeps a locally launched planner on the loopback node when its display name omits .local', async () => {
+  const net = network();
+  twoDevices(net, { local: publishing('laptop.local'), b: health('B') });
+  const key = 'RP-3';
+  const sessionId = 'local-plan';
+  net.rpc(local, {
+    'ticket.get': () => ({ key, type: 'story', sessions: [{ kind: 'planner', sessionId, status: 'running', planner: { env: 'laptop' } }] }),
+    'ticket.session.events': () => ({ events: ['local plan'] }),
+  });
+  const transport = await setup({ net });
+  await transport.invoke('ticket.get', { key });
+  await expect(transport.invoke('ticket.session.events', { key, sessionId })).resolves.toEqual({ events: ['local plan'] });
 });
 
 it('creates an execution ticket on the node that registers its project, and refuses while that node is offline', async () => {

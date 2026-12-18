@@ -44,7 +44,7 @@ export function useActivityReadState(items: readonly ActivityItem[]) {
 
 function visibleActivity({ items }: TicketActivityResult): TicketActivityResult {
   // Older daemons may still return start entries. Filter once before rendering or counting.
-  return { items: items.filter(item => item.kind === 'review' || item.kind === 'done') };
+  return { items: items.filter(item => item.kind === 'review' || item.kind === 'done' || item.kind === 'bot.alert') };
 }
 
 export function useTicketActivity(generation: number, enabled: boolean, open: boolean) {

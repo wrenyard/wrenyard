@@ -141,7 +141,7 @@ describe('Web workspace bridge', () => {
       cache.setQueryData(['workspace', 0, 'intent-tree', { includeArchived: false }], await api.ticket.tree({ includeArchived: false }));
       const tree = renderToStaticMarkup(createElement(QueryClientProvider, { client: cache },
         createElement(BoardPage, { tickets: board, generation: 0, api })));
-      expect(tree).toContain('<ul aria-label="意图树"');
+      expect(tree).toContain('<ul aria-label="项目页面"');
       // Story lifecycle spec §3.2 item 2.1: the Sync control of the row is an icon button. It keeps its name for
       // readers, shows no text, and a data attribute names its state.
       expect(tree).toMatch(/Clarify the scope[^]*?aria-label="同步 TKT-2"[^>]*data-sync-state="idle"[^>]*><svg[^]*?<\/svg><\/button>/);

@@ -1,17 +1,24 @@
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, utimesSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { afterEach, expect, it, vi } from 'vitest'
+import { preflightWorktree } from '../lib/core/project/worktree-driver.mts'
 import { TicketRouter } from '../lib/core/router/engine.mts'
 import { workerFiles } from '../lib/core/router/state-store.mts'
 import { WORKTREE_METADATA_DIR } from '../lib/core/storage/legacy-state.mts'
+import { reviewIntentHash } from '../lib/core/ticket/intent-tree.mts'
 import { TicketBoard } from '../lib/core/ticket/store.mts'
 import { runGit } from '../lib/core/vcs/git.mts'
 import { PiRuntimeService, type PiLaunchSpec } from '../lib/daemon/execution/pi-runtime-service.mts'
 import { fixedBudget } from './resource-fixtures.ts'
 import { registerProject } from './worktree-git-fixture.ts'
 
-// Source: upstream quota pause and auto-resume spec. Only Git and Pi are doubles.
+// The clock, process table, Git and Pi are doubles. Router and ticket state persist across restarts.
+const processes = vi.hoisted(() => vi.fn<() => Promise<{ stdout: string }>>())
+vi.mock('node:child_process', async original => {
+  const { promisify } = await import('node:util')
+  return { ...await original<typeof import('node:child_process')>(), execFile: Object.assign(vi.fn(), { [promisify.custom]: processes }) }
+})
 vi.mock('../lib/core/vcs/git.mts', () => ({ runGit: vi.fn(), runGitSync: vi.fn() }))
 const options = { model: 'fixture/model', reasoningEffort: 'low', workerTimeoutMs: 120000 }
 const id = 'abcdef12'
@@ -35,7 +42,11 @@ async function setup(error: string) {
   const worktree = join(root, 'worktrees', id)
   const metadata = join(root, 'worktrees', WORKTREE_METADATA_DIR)
   const checkout = join(root, 'checkout')
-  for (const path of [worktree, metadata, join(checkout, '.git')]) mkdirSync(path, { recursive: true })
+  const gitDir = join(checkout, '.git', 'worktrees', id)
+  for (const path of [worktree, metadata, gitDir]) mkdirSync(path, { recursive: true })
+  writeFileSync(join(worktree, '.git'), `gitdir: ${gitDir}\n`)
+  writeFileSync(join(gitDir, 'gitdir'), `${join(worktree, '.git')}\n`)
+  writeFileSync(join(gitDir, 'index'), 'fixture index')
   writeFileSync(join(metadata, `${id}.json`), JSON.stringify({ id, project: 'sample', path: worktree }))
   registerProject(workspace, 'sample', checkout, { git: { default_branch: 'main' } })
   const key = TicketBoard.run(workspace, false, board => {
@@ -51,6 +62,7 @@ async function setup(error: string) {
     if (args[0] === 'branch') stdout = cwd === worktree ? branch : 'main'
     if (args[0] === 'for-each-ref') stdout = `refs/heads/main\0${base}\0${checkout}\0`
     if (args[0] === 'rev-parse') stdout = args[1] === 'HEAD' ? launches.length ? candidate : base : join(checkout, '.git')
+    if (args.includes('--absolute-git-dir') && cwd === worktree) stdout = gitDir
     if (args.includes('--show-toplevel')) stdout = cwd
     if (args[0] === 'rev-list') stdout = args.includes(`${base}..${candidate}`) ? '1' : '0'
     return { code: 0, stdout, stderr: '' }
@@ -79,11 +91,11 @@ async function setup(error: string) {
     worker: { client: 'pi', model: options.model, reasoning_effort: 'low', run_id: `router-${id}-1`, pid: null,
       started_at: now, finished_at: null, exit_code: null, result_file }, error: null, blocked_reason: null, created_at: now, updated_at: now })
   router.state.writeSlot({ todo_id: id, ticket_key: key, project: 'sample', started_at: now, continuation: false })
-  return { router, start, view, launches, piId }
+  return { router, start, view, launches, piId, gitDir, worktree, checkout, workspace, key }
 }
 
 it.each([false, true])('resumes the same worker session at the deadline and completes handoff (restart: %s)', async restart => {
-  const { router, start, view, launches, piId } = await setup('HTTP 429 quota exceeded, Retry-After: 300')
+  const { router, start, view, launches, piId, gitDir } = await setup('HTTP 429 quota exceeded, Retry-After: 300')
   const due = Date.now() + 300000
   await router.tick(options)
   expect(router.state.readTodo(id).paused).toMatchObject({ reason: 'upstream_paused', pause_kind: 'upstream_quota',
@@ -102,11 +114,124 @@ it.each([false, true])('resumes the same worker session at the deadline and comp
   expect(view().meta?.last_failure).toBeUndefined()
   expect(launches).toMatchObject([{ resumeSessionId: piId }])
   expect(next.state.readTodo(id).paused).toBeUndefined()
+  if (restart) {
+    const lock = join(gitDir, 'index.lock')
+    writeFileSync(lock, '')
+    utimesSync(lock, new Date(), new Date())
+    await next.tick(options)
+    expect(next.state.readTodo(id).infra_retry?.retry_at).toBe(Date.now() + 15_000)
+    vi.setSystemTime(Date.now() + 120_001)
+    processes.mockResolvedValueOnce({ stdout: 'node\n' })
+  }
   await next.tick(options)
+  expect(next.state.readTodo(id).infra_retry).toBeUndefined()
+  expect(launches).toHaveLength(1)
   expect(view().meta?.last_failure).toBeUndefined()
   expect(view().meta).toMatchObject({ attempts: 1, candidate_commit: candidate })
   expect(view().meta?.worker_rounds ?? 0).toBe(0)
   expect(view().sessions).toMatchObject([{ status: 'completed', piSessionId: piId }])
+})
+
+it('backs off on a retained Git lock across restarts and alerts the project only after 15 minutes', async () => {
+  const { router, start, view, launches, gitDir } = await setup('HTTP 429 quota exceeded, Retry-After: 300')
+  await router.tick(options)
+  const since = Date.now() + 300_000
+  vi.setSystemTime(since)
+  const lock = join(gitDir, 'index.lock')
+  writeFileSync(lock, '')
+  utimesSync(lock, new Date(), new Date(since + 900_000)) // A live writer keeps this lock fresh.
+  await router.tick(options)
+  const retry = () => router.state.readTodo(id).infra_retry
+  expect(retry()).toMatchObject({ since, code: 'git_failed', attempts: 1, retry_at: since + 15_000 })
+  const restarted = await start()
+  await restarted.reconcile()
+  await restarted.tick(options)
+  expect(retry()?.attempts).toBe(1)
+  for (const delay of [30_000, 60_000, 120_000, 120_000]) {
+    vi.setSystemTime(retry()!.retry_at)
+    await restarted.tick(options)
+    expect(retry()?.retry_at).toBe(Date.now() + delay)
+    expect(view().status).toBe('in_progress')
+    expect(view().meta?.last_failure).toBeUndefined()
+    expect(view().meta?.escalation).toBeUndefined()
+  }
+  vi.setSystemTime(since + 900_000)
+  await restarted.tick(options)
+  expect(view()).toMatchObject({ status: 'blocked', meta: { escalation: { escalatedBy: 'router', reason: '环境阻塞', summary: expect.stringContaining('Git lock') } } })
+  expect(view().meta?.worker_rounds ?? 0).toBe(0)
+  expect(launches).toEqual([])
+  expect(retry()).toBeUndefined()
+})
+
+it('keeps a verified candidate and delivery intent when the shared checkout is occupied', async () => {
+  const { router, view, launches, checkout, workspace, key } = await setup('interrupted')
+  const intent = TicketBoard.run(workspace, false, board => reviewIntentHash(board.handoff(key, candidate, [])))
+  await router.state.updateTodo(id, todo => Object.assign(todo, { status: 'ready', candidate_commit: candidate,
+    verified_commit: candidate, verified_intent: intent, verified_evidence: [] }))
+  const git = vi.mocked(runGit)
+  const normal = git.getMockImplementation()!
+  git.mockImplementation(async (cwd, args, opts) => {
+    if (args[1] === 'HEAD') return { code: 0, stdout: candidate, stderr: '' }
+    if (cwd === checkout && args.includes('status')) return { code: 0, stdout: ' M shared.txt', stderr: '' }
+    return normal(cwd, args, opts)
+  })
+  await router.tick(options)
+  expect(router.state.readTodo(id)).toMatchObject({ status: 'ready', infra_retry: { code: 'checkout_not_ready', attempts: 1 },
+    delivery_intent: { candidate, step: 'rebasing' } })
+  await router.tick(options)
+  expect(router.state.readTodo(id).infra_retry?.attempts).toBe(1)
+  expect(view()).toMatchObject({ status: 'in_progress', meta: { candidate_commit: candidate } })
+  expect(view().meta?.last_failure).toBeUndefined()
+  expect(view().meta?.worker_rounds ?? 0).toBe(0)
+  expect(launches).toEqual([])
+})
+
+it.each(['rebase-merge', 'rebase-apply', 'MERGE_HEAD'])('protects live Git then removes an orphan lock and aborts %s', async mark => {
+  const { router, gitDir } = await setup('interrupted')
+  const lock = join(gitDir, 'index.lock')
+  writeFileSync(lock, '')
+  utimesSync(lock, 0, 0)
+  if (mark === 'MERGE_HEAD') writeFileSync(join(gitDir, mark), base)
+  else {
+    mkdirSync(join(gitDir, mark))
+    writeFileSync(join(gitDir, mark, 'head-name'), `refs/heads/${branch}`)
+    writeFileSync(join(gitDir, mark, 'orig-head'), base)
+  }
+  const todo = router.state.readTodo(id)
+  processes.mockResolvedValueOnce({ stdout: 'git\n' }).mockResolvedValueOnce({ stdout: 'node\n' })
+  await expect(preflightWorktree(router.projects, todo)).rejects.toMatchObject({ code: 'worktree_busy' })
+  expect(existsSync(lock)).toBe(true)
+  await preflightWorktree(router.projects, todo)
+  expect(existsSync(lock)).toBe(false)
+  expect(runGit).toHaveBeenCalledWith(todo.worktree_path, [mark === 'MERGE_HEAD' ? 'merge' : 'rebase', '--abort'], expect.anything())
+})
+
+it('rebuilds a damaged managed index only at the verified candidate', async () => {
+  const { router, worktree, checkout } = await setup('interrupted')
+  const todo = router.state.readTodo(id)
+  const git = vi.mocked(runGit)
+  const normal = git.getMockImplementation()!
+  let rebuilt = false
+  git.mockImplementation(async (cwd, args, opts) => {
+    const ok = (stdout: string) => ({ code: 0, stdout, stderr: '' })
+    if (!rebuilt && args.includes('status')) return { code: 128, stdout: '', stderr: 'fatal: index file corrupt' }
+    if (args.includes(`${candidate}^{commit}`) || args[1] === 'HEAD') return ok(candidate)
+    if (args[0] === 'for-each-ref') return ok(`refs/heads/${branch}\0${candidate}\0${worktree}\0`)
+    if (args[0] === 'worktree' && args[1] === 'list') return ok(`worktree ${worktree}\0branch refs/heads/${branch}\0\0`)
+    if (args[0] === 'worktree' && args[1] === 'add') {
+      expect(cwd).toBe(checkout)
+      expect(args.slice(-2)).toEqual([worktree, branch])
+      expect(existsSync(worktree)).toBe(false)
+      mkdirSync(worktree)
+      rebuilt = true
+    }
+    return normal(cwd, args, opts)
+  })
+  processes.mockResolvedValueOnce({ stdout: 'node\n' })
+  await expect(preflightWorktree(router.projects, todo)).resolves.toBeUndefined()
+  expect(rebuilt).toBe(false)
+  await preflightWorktree(router.projects, todo, candidate)
+  expect(rebuilt).toBe(true)
 })
 
 it('still records a worker failure for an ordinary assertion error', async () => {

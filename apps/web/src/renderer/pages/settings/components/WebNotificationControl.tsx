@@ -13,6 +13,7 @@ const notificationKindLabels = {
   'ticket.escalated': '需要处理（升级）',
   'rsi_update.failed': '更新失败',
   done: '单据完成',
+  'bot.alert': 'Bot 主动提醒',
   'channel.bot_message': '频道 Bot 消息',
 };
 const permissions = { granted: '已允许', denied: '已拒绝', default: '尚未授权', unsupported: '当前浏览器不支持' };

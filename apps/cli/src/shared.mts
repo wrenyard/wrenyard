@@ -46,6 +46,7 @@ export interface WrenyardStatus {
     startedAt?: string
     mode?: 'source' | 'installed'
   }
+  admission?: import('@wrenyard/protocol/daemon').DaemonStatusResult['admission']
   web?: import('@wrenyard/protocol/daemon').DaemonStatusResult['web']
   selfUpdate?: import('@wrenyard/protocol/daemon').DaemonStatusResult['selfUpdate']
   workspaceSync?: import('@wrenyard/protocol/daemon').DaemonStatusResult['workspaceSync']

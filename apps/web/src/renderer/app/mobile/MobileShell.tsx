@@ -99,6 +99,7 @@ export function MobileShell({ page, workspace, navigation, children, unreadActiv
       <div className={channelsRoot || settingsRoot ? 'hidden' : 'flex min-h-0 flex-1 flex-col'}>{children}</div>
     </div>
     {shouldRenderTabBar({ layout: 'compact', keyboardOpen, stackDepth: panel.stack.length, conversationOpen: canBack }) &&
-      <MobileTabBar page={page} reviewCount={workspace.reviewCount} unreadChannels={unreadChannels} onSelect={selectTab} />}
+      <MobileTabBar page={page} unfinishedWorkCount={workspace.unfinishedWorkCount} reviewCount={workspace.reviewCount}
+        unreadChannels={unreadChannels} onSelect={selectTab} />}
   </div>;
 }

@@ -42,7 +42,7 @@ export function upgradeNotificationFilters(filters?: readonly SavedNotificationK
 
 export interface WebNotification {
   id: string
-  kind: NotificationKind | 'test'
+  kind: NotificationKind | 'bot.alert' | 'test'
   title: string
   body: string
   tag: string

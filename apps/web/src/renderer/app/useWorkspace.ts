@@ -10,11 +10,10 @@ import { emit, listen, transport } from '../lib/web-transport';
 import { shell } from '@/renderer/lib/desktop';
 import { useNowMinute } from '@/renderer/hooks/use-now';
 import { navigate, useCurrentLocation } from '@/renderer/lib/navigation';
-import { modelSettingsQuery, settingsQuery, useDevices } from '@/renderer/lib/queries';
+import { modelSettingsQuery, projectCatalogQuery, settingsQuery, useDevices } from '@/renderer/lib/queries';
 import { useAgentsQuery } from '@/renderer/pages/agents/queries';
 import { workspaceChannelsKey } from '../lib/channel-read';
 import { groupWork, workDecisionKey } from '../pages/board/model';
-import type { ShellPage } from '../../shell-contract';
 import { ticketDetailQuery, useTicketSummaries } from '../lib/ticket-queries';
 
 export function openWorkspaceDeepLink(generation: number, compact = false, type?: TicketType) {
@@ -37,7 +36,7 @@ export function openWorkspaceDeepLink(generation: number, compact = false, type?
 
 const subscribeWorkspace = (change: () => void) => listen('web-workspace-identity', change);
 
-export function useWorkspace(enabled: boolean, page?: ShellPage) {
+export function useWorkspace(enabled: boolean) {
   const settings = useQuery({ ...settingsQuery, enabled });
   const liveGeneration = useSyncExternalStore(subscribeWorkspace, transport.workspaceGeneration, transport.workspaceGeneration);
   const generation = liveGeneration || settings.data?.service.workspace.generation || 0;
@@ -71,10 +70,11 @@ export function useWorkspace(enabled: boolean, page?: ShellPage) {
   const polling = { enabled: enabled && (Boolean(generation) || settings.isError), refetchInterval: 3000 };
   const root = ['workspace', generation];
   const channels = useQuery({ ...polling, queryKey: workspaceChannelsKey(generation), queryFn: ({ signal }) => shell.channel.list({ includeDecisions: true }, signal) });
-  const queuePage = page === 'work' || page === 'projects';
-  const tickets = useTicketSummaries(shell.ticket, generation, {}, enabled && queuePage);
-  const attention = useTicketSummaries(shell.ticket, generation, { attentionOnly: true }, enabled && !queuePage);
+  // Every primary page keeps the lightweight summaries, so the Work entry counts unfinished tasks everywhere.
+  const tickets = useTicketSummaries(shell.ticket, generation, {}, enabled);
   const router = useQuery({ ...polling, queryKey: [...root, 'router'], queryFn: () => shell.router.status() });
+  const workspaceStatus = settings.data?.service.workspace.status;
+  const projects = useQuery({ ...projectCatalogQuery(shell.project, generation), enabled: enabled && generation > 0 && !!shell.project });
   const models = useQuery({ ...modelSettingsQuery, enabled: enabled && Boolean(shell.config), refetchInterval: 15000 });
   const bots = useAgentsQuery(enabled);
   const location = useCurrentLocation();
@@ -109,7 +109,7 @@ export function useWorkspace(enabled: boolean, page?: ShellPage) {
     const date = datesByMessage.get(`${decision.channelId}:${decision.messageId}`);
     return date ? [[workDecisionKey(decision), date] as const] : [];
   }));
-  const counted = queuePage ? tickets.data ?? attention.data : attention.data ?? tickets.data;
+  const counted = tickets.data;
   // Recent completions age out of the queue on their own, so the groups follow the clock between list refreshes.
   const now = useNowMinute();
   const work = groupWork(counted ?? [], decisions, devices, decisionDates, now);
@@ -124,8 +124,9 @@ export function useWorkspace(enabled: boolean, page?: ShellPage) {
     if (knownType) open(knownType);
     else void cache.fetchQuery(ticketDetailQuery(shell.ticket, generation, key)).then(ticket => open(ticket.type), () => open());
   }
-  return { work, workReady, devices, reviewCount: work.attention.length, enabled, generation, path, location, selectedId,
-    channels, tickets, router, bots, models, select, openTicket };
+  return { work, workReady, devices, reviewCount: work.attention.length,
+    unfinishedWorkCount: work.attention.length + work.working.length + work.queued.length, enabled, generation, path, location, selectedId,
+    channels, tickets, router, bots, models, workspaceStatus, projects, select, openTicket };
 }
 
 export type Workspace = ReturnType<typeof useWorkspace>;
