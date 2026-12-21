@@ -78,7 +78,7 @@ async function verify_PUSH_1a() {
   expect((await subscribe('DELETE', { endpoint: apple })).status).toBe(204)
   expect((await subscribe('POST', { endpoint, keys })).status).toBe(204)
   // A v6 page can re-register its default filters after the daemon upgrades.
-  expect((await subscribe('POST', { endpoint, keys, filters: [...defaultNotificationKinds, 'done'] })).status).toBe(204)
+  expect((await subscribe('POST', { endpoint, keys, filters: ['review', 'ticket.escalated', 'rsi_update.failed', 'done'] })).status).toBe(204)
   expect(devices()).toEqual([{ endpoint, keys, filters: defaultNotificationKinds }])
   // A subscriber from an older client can still save its other filters.
   expect((await subscribe('POST', { endpoint, keys, filters: ['in_progress', 'resource.peak', 'done'] })).status).toBe(204)
@@ -158,7 +158,7 @@ it('migrates v6 subscriptions before dispatch and persists grouped opt-ins acros
   let store = await WebPushStore.open(root, log)
   try {
     expect(devices().map((device: { filters: string[] }) => device.filters)).toEqual([defaultNotificationKinds, ['done', 'in_review', 'blocked', 'channel.bot_message'], []])
-    expect(JSON.parse(readFileSync(join(root, 'web-push-subscriptions.json'), 'utf8')).version).toBe(7)
+    expect(JSON.parse(readFileSync(join(root, 'web-push-subscriptions.json'), 'utf8')).version).toBe(8)
     await store.dispatch(review, online)
     expect(store.status(endpoint).lastDelivery).toMatchObject({ kind: 'review', outcome: 'online' })
     expect(store.status(customized).lastDelivery).toBeUndefined()

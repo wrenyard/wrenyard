@@ -11,7 +11,7 @@ import type { WorkspaceBridge, WorkspaceResult } from '../../../workspace-bridge
 import { DEVICE_OFFLINE_NOTICE, isNodeOffline } from '../../lib/offline-owner';
 import { useTicketOffline } from '../../lib/queries';
 import { ticketEvidenceQuery } from '../../lib/ticket-queries';
-import { MediaLoading, useMediaLoad, usePreviewMedia } from './MediaLoading';
+import { MediaLoading, usePreviewMedia } from './MediaLoading';
 import { OfflineOwnerNotice } from './OfflineOwnerNotice';
 
 type GalleryItem = { src?: string; sha256?: string; label: string; mediaType: 'image' | 'video'; width?: number; height?: number; capturedAt?: string };
@@ -44,13 +44,13 @@ export function galleryItem(key: string, artifact: TicketArtifact & { captured_a
     capturedAt: artifact.captured_at?.trim() || (epoch ? new Date(Number(epoch)).toISOString() : undefined) };
 }
 
-function ExpandedImage({ src, label, zoom }: { src: string; label: string; zoom: boolean }) {
-  const { dimensions, failed, onLoad, onError } = useMediaLoad(src);
-  if (failed) return <p role="status" className="p-6 text-center text-xs text-muted-foreground">无法加载预览</p>;
+function ExpandedImage({ source, label, zoom }: { source: string; label: string; zoom: boolean }) {
+  const { src, loading, error, onLoad, onError } = usePreviewMedia(source);
+  if (error) return <p role="status" className="p-6 text-center text-xs text-muted-foreground">{error}</p>;
   return <div className="relative max-h-[80vh] overflow-auto">
-    {!dimensions && <MediaLoading className="h-48 w-[min(32rem,80vw)]" label="正在加载预览…" />}
-    <img src={src} alt={label} onLoad={onLoad} onError={onError}
-      className={!dimensions ? 'absolute inset-0 opacity-0' : zoom ? 'max-w-none' : 'mx-auto max-h-[80vh] max-w-full object-contain'} />
+    {loading && <MediaLoading className="h-48 w-[min(32rem,80vw)]" label="正在加载预览…" />}
+    {src && <img src={src} alt={label} onLoad={onLoad} onError={onError}
+      className={loading ? 'absolute inset-0 opacity-0' : zoom ? 'max-w-none' : 'mx-auto max-h-[80vh] max-w-full object-contain'} />}
   </div>;
 }
 
@@ -58,8 +58,9 @@ function GalleryFigure({ item, strip, inset, thumbnails }: { item: GalleryItem; 
   const dialog = useRef<HTMLDialogElement>(null);
   const [expanded, setExpanded] = useState(false);
   const [zoom, setZoom] = useState(false);
-  const { src, localUrl, loading, error, dimensions, onLoad, onError } = usePreviewMedia(item.src);
-  const [width, height] = dimensions ?? [item.width, item.height];
+  const previewWidth = item.mediaType === 'video' ? undefined : strip || thumbnails ? 320 : 1080;
+  const { src, originalPath, localUrl, loading, error, dimensions, onLoad, onError } = usePreviewMedia(item.src, previewWidth);
+  const [width, height] = !originalPath && dimensions ? dimensions : [item.width, item.height];
   const compact = useShellLayout() === 'compact';
   const placeholder = loading && <MediaLoading label={strip ? undefined : '正在加载预览…'}
     className={thumbnails ? 'h-12' : strip ? 'aspect-video w-full' : compact ? 'h-48' : 'h-64'} />;
@@ -85,7 +86,7 @@ function GalleryFigure({ item, strip, inset, thumbnails }: { item: GalleryItem; 
             {expanded && dimensions && localUrl && <LocalMediaLink href={localUrl} />}
             <button type="button" className="rounded-lg bg-surface-container-high px-2.5 py-1 hover:bg-surface-container" onClick={() => dialog.current?.close()}>关闭</button>
           </div>
-          {expanded && <ExpandedImage key={src} src={src} label={item.label} zoom={zoom} />}
+          {expanded && <ExpandedImage key={src} source={originalPath ?? src} label={item.label} zoom={zoom} />}
         </dialog>
       </>}
     {!strip && <figcaption className="space-y-0.5 break-all border-t border-border/60 px-3 py-2 text-[11px] text-muted-foreground [&_strong]:block [&_strong]:text-xs [&_strong]:text-foreground"><strong>{item.label}</strong>
@@ -116,7 +117,7 @@ export function TicketDecisionEvidence({ runtime, api, generation, ticket }: {
 
 /** One evidence frame the size of a ticket card thumbnail: a screenshot, or the first frame of a recording. */
 function EvidenceThumbnail({ item }: { item: GalleryItem }) {
-  const { src, loading, error, onLoad, onError } = usePreviewMedia(item.src);
+  const { src, loading, error, onLoad, onError } = usePreviewMedia(item.src, item.mediaType === 'image' ? 320 : undefined);
   const media = cn('block h-12 w-16 object-cover', loading && 'opacity-0');
   return <span data-card-thumbnail="" title={error} className="relative mt-0.5 block h-12 w-16 shrink-0 overflow-hidden rounded-lg bg-surface-container-low">
     {loading && <MediaLoading className="absolute inset-0" />}

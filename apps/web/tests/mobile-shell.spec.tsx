@@ -30,19 +30,19 @@ const source = (file: string) => readFileSync(new URL(`../src/renderer/${file}`,
 
 // Source: 2026-12-02-wrenyard-v2-mobile-iphone-responsive-ui.md §6.
 describe('MOB_1a safe areas and the keyboard viewport', () => {
-  it('starts inside the safe area and requests a zoomable device-width viewport that resizes for the keyboard', () => {
+  it('starts edge to edge with a zoomable device-width viewport that resizes for the keyboard', () => {
     const viewport = source('index.html').match(/<meta name="viewport"[^>]+>/)![0];
-    for (const token of ['width=device-width', 'viewport-fit=contain', 'interactive-widget=resizes-content']) expect(viewport).toContain(token);
+    for (const token of ['width=device-width', 'viewport-fit=cover', 'interactive-widget=resizes-content']) expect(viewport).toContain(token);
     expect(viewport).not.toMatch(/maximum-scale|user-scalable=no/);
   });
   afterEach(() => vi.unstubAllGlobals());
   it.each([
-    { standalone: true, displayStandalone: false, fit: 'contain' },
-    { standalone: false, displayStandalone: true, fit: 'contain' },
-    { standalone: false, displayStandalone: false, fit: 'cover' },
-    { standalone: undefined, displayStandalone: true, fit: 'cover' },
-    { standalone: undefined, displayStandalone: false, fit: 'cover' },
-  ])('boots with $fit for navigator.standalone=$standalone and display-mode standalone=$displayStandalone', ({ standalone, displayStandalone, fit }) => {
+    { standalone: true, displayStandalone: false, iosStandalone: true },
+    { standalone: false, displayStandalone: true, iosStandalone: true },
+    { standalone: false, displayStandalone: false, iosStandalone: false },
+    { standalone: undefined, displayStandalone: true, iosStandalone: false },
+    { standalone: undefined, displayStandalone: false, iosStandalone: false },
+  ])('keeps cover and sets the iOS marker for navigator.standalone=$standalone and display-mode standalone=$displayStandalone', ({ standalone, displayStandalone, iosStandalone }) => {
     const { document } = new Window();
     document.head.innerHTML = source('index.html').match(/<meta name="viewport"[^>]+>/)![0];
     const viewport = document.querySelector('meta')!;
@@ -50,13 +50,13 @@ describe('MOB_1a safe areas and the keyboard viewport', () => {
     vi.stubGlobal('document', document);
     vi.stubGlobal('window', { navigator: { standalone }, matchMedia: (query: string) => ({ matches: query === '(display-mode: standalone)' && displayStandalone }) });
     bootViewport();
-    expect(viewport.content).toBe(initial.replace('viewport-fit=contain', `viewport-fit=${fit}`));
-    expect(document.documentElement.hasAttribute('data-ios-standalone')).toBe(fit === 'contain');
+    expect(viewport.content).toBe(initial);
+    expect(document.documentElement.hasAttribute('data-ios-standalone')).toBe(iosStandalone);
   });
   it('sizes the root to the visible height and uses safe insets and accessible input sizes', () => {
     const css = source('globals.css');
     expect(css).toMatch(/#root\s*\{[^}]*var\(--app-height, 100dvh\)/);
-    expect(css).not.toMatch(/#root\s*\{[^}]*100svh/);
+    expect(css).not.toMatch(/#root\s*\{[^}]*(?:--app-height\s*:|100s?vh)/);
     for (const edge of ['top', 'bottom', 'left', 'right']) expect(css).toContain(`env(safe-area-inset-${edge}`);
     expect(css).toMatch(/\[data-layout="compact"\] :is\(input, textarea, select\)\s*\{ font-size: 16px/);
     expect(css).toMatch(/@media \(hover: none\)\s*\{ \[data-hover-reveal\]/);
@@ -64,7 +64,7 @@ describe('MOB_1a safe areas and the keyboard viewport', () => {
   it('excludes address bar changes and accounts for an offset visual viewport', () => {
     const metrics = (height: number, offsetTop = 0) => viewportMetrics({ innerHeight: 844, visualViewport: { height, offsetTop } });
     expect(metrics(508)).toEqual({ appHeight: 508, keyboardInset: 336, keyboardOpen: true });
-    expect(metrics(800).keyboardOpen).toBe(false);
+    expect(metrics(800)).toEqual({ appHeight: 800, keyboardInset: 44, keyboardOpen: false });
     expect(metrics(700, 25).keyboardOpen).toBe(false);
     expect(metrics(700, 24).keyboardOpen).toBe(true);
     expect(viewportMetrics({ innerHeight: 844, visualViewport: null })).toEqual({ appHeight: 844, keyboardInset: 0, keyboardOpen: false });
@@ -76,12 +76,19 @@ it.each([false, true])('MTB_1a keeps title and actions together below the safe i
   document.body.innerHTML = compact(<MobileTopBar canBack title="频道" action={<button>新建频道</button>} scrolled={scrolled} />);
   const header = document.querySelector('header')!;
   const row = header.querySelector('[data-mobile-title]')!.parentElement!;
+  expect(header.classList.contains('mobile-top-bar')).toBe(true);
   expect(header.classList.contains('pt-(--safe-top)')).toBe(true);
   expect(header.classList.contains('bg-surface-shell')).toBe(true);
   expect(header.className).not.toMatch(/backdrop-|gradient/);
   expect(row.parentElement).toBe(header);
   expect(row.classList.contains('min-h-(--mobile-topbar-height)')).toBe(true);
   expect(Array.from(row.querySelectorAll('button'), button => button.getAttribute('aria-label') ?? button.textContent)).toEqual(['返回', '新建频道']);
+});
+
+it('keeps the opaque header at the iOS standalone viewport edge even with a zero top inset', () => {
+  const header = source('globals.css').match(/html\[data-ios-standalone\]\[data-layout="compact"\] \.mobile-top-bar\s*\{([^}]*)\}/)?.[1];
+  expect(header).toContain('position: sticky');
+  expect(header).toContain('top: 0');
 });
 
 // Source: 2026-12-02-wrenyard-v2-mobile-iphone-responsive-ui.md §§5, 7.

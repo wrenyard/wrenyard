@@ -12,10 +12,10 @@ export interface TicketViewState {
 // The shell remounts the detail when entering mobile mode. A fresh navigation gets a new target.
 const views = new WeakMap<object, TicketViewState>();
 
-export function ticketViewState(target?: object): TicketViewState {
+export function ticketViewState(target?: object & { tab?: DetailTab }): TicketViewState {
   const saved = target && views.get(target);
   if (saved) return saved;
-  const view: TicketViewState = { draft: '', tab: 'discussion', checks: new Map(), showAll: false };
+  const view: TicketViewState = { draft: '', tab: target?.tab ?? 'discussion', checks: new Map(), showAll: false };
   if (target) views.set(target, view);
   return view;
 }

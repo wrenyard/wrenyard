@@ -61,7 +61,7 @@ async function verify_PCH_1b() {
     const owner = `${rootProject}-bot`
     expect(await reader.getChannelByRootProject(rootProject)).toEqual({ ...channel, name: rootProject, rootProject, ownerBotId: owner, memberBotIds: [owner] })
     expect((await reader.listMessages({ channelId: channel.id })).messages).toEqual([root])
-    expect(await reader.listThread({ channelId: channel.id, threadRootId: root.id })).toEqual({ root, replies: [reply] })
+    expect(await reader.listThread({ channelId: channel.id, threadRootId: root.id })).toEqual({ root, replies: [reply], hasMore: false, totalReplies: 1 })
     expect(await readFile(file)).toEqual(bytes)
     for (const change of [{ name: 'different' }, { ownerBotId: 'different-bot' }]) {
       await expect(reader.updateChannel({ channelId: channel.id, ...change })).rejects.toMatchObject({ code: 'channel_field_invalid' })
@@ -94,7 +94,7 @@ async function verify_PCH_1d() {
     expect(await reader.getChannelByRootProject(root)).toBeUndefined()
     await expect(reader.listMessages({ channelId: channel.id })).rejects.toMatchObject({ code: 'channel_not_found' })
   }
-  expect(await reader.listThread({ channelId: gol.id, threadRootId: sync.id })).toEqual({ root: sync, replies: [reply] })
+  expect(await reader.listThread({ channelId: gol.id, threadRootId: sync.id })).toEqual({ root: sync, replies: [reply], hasMore: false, totalReplies: 1 })
   expect(await readFile(index)).toEqual(bytes)
 
   await reader.reconcileProjectChannels(['gol', 'remote'])

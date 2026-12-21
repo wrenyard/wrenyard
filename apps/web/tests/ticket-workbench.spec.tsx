@@ -135,14 +135,13 @@ describe('Ticket workbench', () => {
     expect(detail).not.toMatch(/验收证据 ·|打回返工|FF-Merge|清理 Worktree/);
     // Source: three-column workbench spec §7.2. The overview and discussion gallery resolve the same delivered files.
     expect(detail).toContain('aria-label="验收证据"');
-    const request = <T,>(method: string, params: unknown) => rpc.invoke(method, params) as Promise<T>;
     const delivered = (await api.ticket.chat.list({ key })).messages.find(message => message.cards?.some(card => card.kind === 'evidence'))!;
     const gallery = render(renderPanelContent({ view: 'evidence', generation, card: delivered.cards![0] as Extract<typeof delivered.cards[number], { kind: 'evidence' }> }, api, null));
     for (const [index, artifact] of ticket.meta!.acceptance_evidence.entries()) {
       const url = ticketEvidenceCard(ticket, ticket.meta!.acceptance_evidence).artifacts[index].uri;
-      expect(gallery).toContain(`src="${url}"`);
-      expect(detail.split(`src="${url}"`)).toHaveLength(2);
-      const preview = await resolveWebEvidence(url, () => dir, request);
+      expect(gallery).toContain(`src="${url}?w=1080"`);
+      expect(detail.split(`src="${url}?w=320"`)).toHaveLength(2);
+      const preview = await resolveWebEvidence(url, () => dir);
       expect(await readFile(preview!.path)).toEqual(await readFile(evidence[index]));
       expect(preview?.isCurrent()).toBe(true);
     }

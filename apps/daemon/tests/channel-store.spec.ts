@@ -59,7 +59,7 @@ it('restores a thread image and serves its verified bytes after reopening the st
   const { token } = await store.stageAttachment({ channelId, name: 'capture.png', data: image.toString('base64') })
   const reply = await store.replyInThread({ ...user, channelId, threadRootId: root.id, uploads: [token] })
   const restored = reopen()
-  expect(await restored.listThread({ channelId, threadRootId: root.id })).toEqual({ root, replies: [reply] })
+  expect(await restored.listThread({ channelId, threadRootId: root.id })).toEqual({ root, replies: [reply], hasMore: false, totalReplies: 1 })
   const sha256 = reply.attachments![0].sha256
   const serve = createVerifiedEvidenceHandler(async () => {
     const media = await restored.resolveAttachment(channelId, reply.id, sha256)
@@ -192,6 +192,24 @@ describe('threads', () => {
       expect(thread.root.id).toBe(first.id)
       expect(thread.replies.map(message => message.text)).toEqual(['in thread'])
     }
+  })
+
+  it('pages back through thread replies and reports the total reply count', async () => {
+    const channel = await store.createChannel({ name: 'general', ownerBotId: 'coordinator' })
+    const root = await store.postMessage({ channelId: channel.id, ...user, text: 'root' })
+    const posted: ChannelMessage[] = []
+    for (let index = 1; index <= 120; index++) posted.push(await store.replyInThread({ channelId: channel.id, threadRootId: root.id, ...user, text: `r${index}` }))
+    const list = (params: object = {}) => router.invoke('channel.thread.list', { channelId: channel.id, threadRootId: root.id, ...params }) as Promise<{
+      root: ChannelMessage; replies: ChannelMessage[]; hasMore: boolean; totalReplies: number
+    }>
+    const newest = await list()
+    expect(newest).toMatchObject({ root, replies: posted.slice(-50), hasMore: true, totalReplies: 120 })
+    const middle = await list({ before: newest.replies[0].id })
+    expect(middle).toMatchObject({ replies: posted.slice(20, 70), hasMore: true, totalReplies: 120 })
+    const first = await list({ before: middle.replies[0].id })
+    expect(first).toMatchObject({ replies: posted.slice(0, 20), hasMore: false, totalReplies: 120 })
+    expect(await list({ before: posted[0].id })).toMatchObject({ replies: [], hasMore: false, totalReplies: 120 })
+    await expect(router.invoke('channel.thread.list', { channelId: channel.id, threadRootId: root.id, limit: 201 })).rejects.toThrow()
   })
 
   it('refuses a reply to a reply because threads do not nest', async () => {

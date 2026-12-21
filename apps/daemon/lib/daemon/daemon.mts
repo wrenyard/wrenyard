@@ -1,4 +1,6 @@
-import { createHash } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
+import { publishWrenyardEvent } from '../events/event-bus.mts'
+import { AdmissionAlerts } from '../core/resources/admission-controller.mts'
 import { resolveEnvName } from '../config/env-name.mts'
 import { effectiveEndpoint, findModelSlot, resolveRoleModel } from '../config/endpoint.mts'
 import { TicketRouterService } from './services/ticket-router-service.mts'
@@ -8,7 +10,7 @@ import { PREVIOUS_SUITE_VERSION_ENV, REJECTED_SUITE_VERSION_ENV, SELF_UPDATE_EXI
 import { bundledSuiteRoot, bundledSuiteVersion, runningFromBundle } from '../layout/suite-root.mts'
 import { ProjectManager } from '../core/project/manager.mts'
 import { ResourceBudgetManager } from '../core/resources/budget-manager.mts'
-import { SystemResourceSampler, type ResourceSampler } from '../core/resources/sampler.mts'
+import { SystemResourceSampler, type MachineResources, type ResourceSampler } from '../core/resources/sampler.mts'
 import { TicketBoard } from '../core/ticket/store.mts'
 import { TicketEventBus } from '../core/ticket/event-bus.mts'
 import { registerTicketHandlers } from '../server/handlers/ticket.mts'
@@ -985,7 +987,17 @@ async function createWrenyardDaemonResources(
   // A previous daemon may have died with external Pi sessions still marked running; settle them from their results before anything lists them.
   await workspaceScoped.ticketSessions.reconcileAll()
   await runtime.piRuntime.startManagedBash()
-  await runtime.budget.start()
+  const admissionAlerts = new AdmissionAlerts()
+  const notifyAdmission = ({ diskFreeGB }: MachineResources) => {
+    if (!webServer) return
+    const now = Date.now()
+    const alert = admissionAlerts.observe(runtime.budget.admission(), diskFreeGB, now)
+    if (!alert) return
+    void publishWrenyardEvent({ id: randomUUID(), kind: alert.kind, source: 'admission-controller',
+      severity: alert.kind === 'system.resource_brake' ? 'error' : 'warning', refs: {},
+      data: { reason: alert.reason }, occurredAt: new Date(now).toISOString() })
+  }
+  await runtime.budget.start(notifyAdmission)
   coreOptions = {
     webStatus: () => webServer?.status ?? disabledWeb,
     workspaceSyncStatus: () => workspaceScoped.ticketRouter.workspaceSync.status,
@@ -1292,6 +1304,8 @@ async function createWrenyardDaemonResources(
     envName, workspace: () => workspaceScoped.workspaceRoot,
     channels: () => workspaceScoped.channelStore, currentEnvName: () => resolveEnvName(runtime.readConfig()),
     warn: error => writeDaemonLog('warn', 'web listener unavailable', error), logPush: writeDaemonLog })
+  // The first sample precedes the Web Push event subscription.
+  notifyAdmission(runtime.budget.snapshot().machine)
   // Once the web service listens, the mesh connects to the other gateways: a request they forward is handed to that service.
   mesh?.start(webServer.status)
   // Once the web service listens, a device with the relay switched on goes online on it through the outbound tunnel.

@@ -114,8 +114,10 @@ describe('Ticket first screen', () => {
     expect(card.closest('details')).toBeNull();
     expect(panel.querySelector('[aria-label="单据进度"]')).toBeNull();
     const capture = card.querySelector<HTMLImageElement>('[aria-label="验收证据"] img')!;
+    const evidenceUrl = `/api/evidence/${key}/${artifact.sha256}`;
+    expect(capture.getAttribute('src')).toBe(`${evidenceUrl}?w=320`);
     expect(capture.getAttribute('src')).toBe(inboxCard.querySelector('img')?.getAttribute('src'));
-    const media = await resolveWebEvidence(capture.src, () => workspace, <T,>(method: string, params: unknown) => rpc.invoke(method, params) as Promise<T>);
+    const media = await resolveWebEvidence(capture.src, () => workspace);
     expect(await readFile(media!.path)).toEqual(await readFile(screenshot));
     // Self-contained minimal decision card spec §3.4 also applies to the reused card.
     expect(card.querySelector('[aria-label="验收门禁"]')).toBeNull();
@@ -128,7 +130,7 @@ describe('Ticket first screen', () => {
     const evidence = (await api.ticket.chat.list({ key })).messages.find(message => message.text.startsWith('**验收报告**'))!.cards![0];
     if (evidence.kind !== 'evidence') throw new Error('Expected the evidence card');
     expect(renderToStaticMarkup(<QueryClientProvider client={cache}>{renderPanelContent({ view: 'evidence', generation, card: evidence }, api, null)}</QueryClientProvider>))
-      .toContain(`src="${capture.getAttribute('src')}"`);
+      .toContain(`src="${evidenceUrl}?w=1080"`);
   });
 
   it('TFS_1b shows progress in the properties above requirements while verification is pending', async () => {

@@ -191,7 +191,7 @@ export class TicketChatService {
   private ticket(key: string) { return TicketBoard.readLatest(this.tickets.workspace, board => board.view(key, board.visibleProjects())) }
 
   /** The ticket thread: speech, cards and one capsule per system fact, in time order, with the Bot's work as its last row. */
-  async list(inputKey: string): Promise<TicketChatListResult> {
+  async list(inputKey: string, options: { limit?: number; before?: string } = {}): Promise<TicketChatListResult> {
     const ticket = await TicketBoard.read(this.tickets.workspace, board => board.view(inputKey, board.visibleProjects()))
     assertSessionTarget(ticket)
     const { key } = ticket
@@ -210,7 +210,11 @@ export class TicketChatService {
       subjects,
     })
     const activity = this.activities.get(key)
-    return { messages, activeRuns: activity ? [activity] : [] }
+    const totalCount = messages.length
+    const limit = Math.min(options.limit ?? 50, 200)
+    const end = options.before ? Math.max(0, messages.findIndex(message => message.id === options.before)) : totalCount
+    const start = Math.max(0, end - limit)
+    return { messages: messages.slice(start, end), activeRuns: activity ? [activity] : [], hasMore: start > 0, totalCount }
   }
 
   isTyping(key: string) { return this.activities.get(key)?.status === 'typing' }

@@ -33,7 +33,6 @@ const day = 86_400_000
 describe('Ticket attachments in the state root', () => {
   let root: string, workspace: string, state: string, rpc: RpcRouter, runtime: PiRuntimeService, service: TicketRouterService
   const call = <M extends WrenyardMethod>(method: M, params: MethodParams<M>) => rpc.invoke(method, params) as Promise<MethodResult<M>>
-  const request = <T,>(method: string, params: unknown) => rpc.invoke(method as WrenyardMethod, params) as Promise<T>
   const ipc = <T,>(method: string, params: unknown) => rpc.invoke(method as WrenyardMethod, params, { transport: 'ipc' }) as Promise<T>
   const upload = (name: string, bytes: Buffer) => call('ticket.attachment.upload', { name, data: bytes.toString('base64') })
   const view = (key: string) => TicketBoard.run(workspace, true, board => board.view(key))
@@ -41,7 +40,7 @@ describe('Ticket attachments in the state root', () => {
   const stored = (...parts: string[]) => join(resolveWrenyardAttachmentsDir(workspace), ...parts)
   const legacy = (...parts: string[]) => join(workspace, 'tickets', ...parts)
   const fileOf = (path: string) => path.split('/').at(-1)!
-  const serve = (url: string) => createVerifiedEvidenceHandler(target => resolveWebEvidence(target, () => workspace, request))(new Request(`http://localhost${url}`))
+  const serve = (url: string) => createVerifiedEvidenceHandler(target => resolveWebEvidence(target, () => workspace))(new Request(`http://localhost${url}`))
   const put = (path: string, text: string) => {
     mkdirSync(dirname(path), { recursive: true })
     writeFileSync(path, text)
@@ -91,6 +90,20 @@ describe('Ticket attachments in the state root', () => {
     expect(statSync(stored(ticket.key, pngFile)).mode & 0o777).toBe(0o600)
   })
 
+  it('resolves concurrent previews from the board without building ticket views and rejects a workspace switch', async () => {
+    const uploads = await Promise.all([upload('screen.png', png), upload('notes.md', Buffer.from('notes'))])
+    const { key } = await call('ticket.create', { title: 'Review files', uploads: uploads.map(item => item.token) })
+    const views = vi.spyOn(TicketBoard.prototype, 'view')
+    try {
+      let active = workspace
+      const media = await Promise.all(uploads.map(item => resolveWebEvidence(`/api/evidence/${key}/${item.id}`, () => active)))
+      expect(media.map(item => item?.digest)).toEqual(uploads.map(item => item.id))
+      expect(views).not.toHaveBeenCalled()
+      active = ''
+      expect(media.map(item => item?.isCurrent())).toEqual([false, false])
+    } finally { views.mockRestore() }
+  })
+
   it('ST-2 reads an attachment that only exists in the workspace through every reader and prefers the state copy', async () => {
     const notes = Buffer.from('# Workspace copy\nFull text')
     const notesUpload = await upload('notes.md', notes)
@@ -115,6 +128,7 @@ describe('Ticket attachments in the state root', () => {
     const image = await serve(`/api/evidence/${ticket.key}/${pngSha}`)
     expect(image.status).toBe(200)
     expect(image.headers.get('content-type')).toBe('image/png')
+    expect(image.headers.get('cache-control')).toBe('private, max-age=31536000, immutable')
     expect(Buffer.from(await image.arrayBuffer())).toEqual(png)
     const document = await serve(`/api/evidence/${ticket.key}/${notesUpload.id}`)
     expect(document.status).toBe(200)
@@ -177,6 +191,7 @@ describe('Ticket attachments in the state root', () => {
       expect(existsSync(stored(key))).toBe(false)
     }
     const response = await serve(`/api/evidence/${second.key}/${file.id}`)
+    expect(response.headers.get('cache-control')).toBe('no-store')
     expect(response.headers.get('content-disposition')).toMatch(/^attachment;/)
     expect(response.headers.get('content-security-policy')).toMatch(/^sandbox(?:;|$)/)
     expect(await response.text()).toBe(`${prefix}界`)

@@ -505,16 +505,16 @@ describe('Telegram Bot API long polling', () => {
     peer.dm('分段回复')
     await until(() => peer.calls.filter(call => call.method === 'sendMessage').length >= 2 && inputs.length === 1)
     expect(peer.sent.map(part => part.text)).toEqual([long.slice(0, 4096)])
-    // The first part is acknowledged and the rest is checkpointed as still unsent.
-    const readOutbox = async () => (JSON.parse(await readFile(harness.connectorsStatePath, 'utf8')) as { outbox: { text: string; status: string }[] }).outbox
-    expect(await readOutbox()).toEqual([expect.objectContaining({ text: long.slice(4096), status: 'pending' })])
+    // The source and acknowledged part count let the connector restore formatting on redelivery.
+    const readOutbox = async () => (JSON.parse(await readFile(harness.connectorsStatePath, 'utf8')) as { outbox: { text: string; status: string; sentTextParts?: number }[] }).outbox
+    expect(await readOutbox()).toEqual([expect.objectContaining({ text: long, sentTextParts: 1, status: 'pending' })])
     await vi.advanceTimersByTimeAsync(2_999)
     expect(peer.sent).toHaveLength(1)
     await vi.advanceTimersByTimeAsync(1)
     await until(() => peer.sent.length === 3)
     await idle()
     expect(peer.sent.map(part => part.text)).toEqual([long.slice(0, 4096), long.slice(4096, 8192), long.slice(8192)])
-    expect(await readOutbox()).toEqual([expect.objectContaining({ text: long.slice(8192), status: 'sent' })])
+    expect(await readOutbox()).toEqual([expect.objectContaining({ text: '', status: 'sent' })])
   })
 
   it('ST-4: reports an invalid token and a polling conflict with a reason, stops asking, and never exposes the token', async ({ onTestFinished }) => {

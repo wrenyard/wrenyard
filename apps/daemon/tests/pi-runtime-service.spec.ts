@@ -1,7 +1,7 @@
 import { existsSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { resolveRoleLaunchModel } from '../lib/config/index.mts'
 import type { WrenyardModelsConfig } from '../lib/config/types.mts'
 import { teardownDaemonResources } from '../lib/daemon/daemon.mts'
@@ -10,6 +10,8 @@ import {
     PiRuntimeError,
     PiRuntimeService,
     resolvePiExecutable,
+    settlePiRun,
+    shouldCleanupWorktree,
     type PiLaunchSpec
 } from '../lib/daemon/execution/pi-runtime-service.mts'
 import { workerCompactionExtension } from '../lib/daemon/execution/worker-compaction.mts'
@@ -111,6 +113,31 @@ describe('daemon shutdown', () => {
     await teardownDaemonResources({ piRuntime: runtime })
     await expect(runtime.launch(spec())).rejects.toMatchObject({ code: 'pi_runtime_closed' })
     expect(invocations()).toEqual([])
+  })
+})
+
+describe('worktree cleanup policy', () => {
+  const base = { role: 'worker' as const, owner: { kind: 'worker' as const, ref: 'todo' } }
+
+  it('only enables cleanup for explicitly marked worktree Workers', () => {
+    expect(shouldCleanupWorktree({ ...base, worktreePath: '/trees/job-1' })).toBe(true)
+    expect(shouldCleanupWorktree({ ...base, worktreePath: undefined })).toBe(false)
+    expect(shouldCleanupWorktree({ role: 'reviewer', owner: { kind: 'reviewer', ref: 'ticket' }, worktreePath: '/trees/job-1' })).toBe(false)
+    expect(shouldCleanupWorktree({ role: 'planner', owner: { kind: 'planner', ref: 'story' }, worktreePath: '/trees/job-1' })).toBe(false)
+    expect(shouldCleanupWorktree({ role: 'bots', owner: { kind: 'bot-task', ref: 'task' }, worktreePath: '/trees/job-1' })).toBe(false)
+  })
+
+  it('cleans after a rejected run and releases even when cleanup fails', async () => {
+    const events: string[] = []
+    const cleanup = vi.fn(async () => { events.push('cleanup'); throw new Error('scan failed') })
+    const release = vi.fn(() => { events.push('release') })
+    const log = vi.fn()
+    await settlePiRun(Promise.reject(new Error('run failed')), cleanup, release, log, 'run-1')
+    expect(events).toEqual(['release', 'cleanup'])
+    expect(cleanup).toHaveBeenCalledOnce()
+    expect(release).toHaveBeenCalledOnce()
+    expect(log).toHaveBeenCalledWith('warn', 'worktree process cleanup failed', expect.objectContaining({ runId: 'run-1' }))
+    expect(log).toHaveBeenCalledWith('warn', 'pi settlement failed', expect.objectContaining({ runId: 'run-1' }))
   })
 })
 

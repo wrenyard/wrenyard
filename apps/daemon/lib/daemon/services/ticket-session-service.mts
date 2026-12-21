@@ -818,7 +818,7 @@ export class TicketSessionService {
           if (rebase?.aborted) board.comment(ticket.key, worktreeRebaseAbortEvent(rebase), 'router')
           if (rebase && rebase.status !== 'current') board.comment(ticket.key, worktreeRebaseEvent(rebase), 'router')
           const notice = previous && rebase ? rebaseNotice(rebase) : undefined
-          spec = { runId: files.runId, priority: ticket.priority, workspace: this.workspace, cwd: context.cwd, systemPrompt,
+          spec = { runId: files.runId, priority: ticket.priority, workspace: this.workspace, cwd: context.cwd, worktreePath: worker && worktreePath ? worktreePath : undefined, systemPrompt,
             prompt: worker ? [notice, state, message].filter(Boolean).join('\n') : message,
             ...(role === 'manual' ? {} : { owner: { kind: 'session' as const, ref: ticket.key }, role: 'worker' as const, lease: 'pi-worker' as const, timeoutMs: this.timeoutMs }),
             ...(managedBash && { managedBash }),

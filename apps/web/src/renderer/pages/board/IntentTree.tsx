@@ -10,6 +10,7 @@ import { openSidePanel, useSidePanelState } from '../../lib/side-panel';
 import { IntentIconButton } from '../tickets/IntentControls';
 import { useSyncDialog } from '../tickets/SyncDialog';
 import { IntentProgressBar } from '../tickets/IntentProgressBar';
+import { CreateTicketShortcut } from './CreateTicketButton';
 import { WorkingAgents } from './WorkingAgents';
 import type { useIntentTreeCollapse } from './intent-tree-collapse';
 import { isArchived, pauseDetail, pauseLabel, storySyncLabels, type ProjectJump, type TicketLiveness } from './model';
@@ -186,6 +187,7 @@ export function IntentTree({ api, generation, tree, includeArchived, projectsByK
       : node.syncing ? '同步进行中'
       : syncState === 'sent' ? '规划员已开始同步'
       : '交给规划员核查实现与描述的差距并安排任务';
+    const project = projectsByKey.get(node.key) ?? null;
     const selected = node.key === selectedKey ? true : undefined;
     const liveness = subtreeLiveness.get(node.key);
     const hasLiveness = Boolean(liveness && (liveness.agents.length > 0 || liveness.offline));
@@ -225,14 +227,18 @@ export function IntentTree({ api, generation, tree, includeArchived, projectsByK
             {node.progress?.total
               ? <IntentProgressBar node={node} hint={false} fixedColumn className={cn(columnClass.progress, 'flex-nowrap justify-end gap-2')} />
               : <span aria-hidden="true" className={columnClass.progress} />}
-            {node.status === 'cancelled'
-              ? <span aria-hidden="true" className={columnClass.button} />
-              : <IntentIconButton label={problem ? `${storySyncLabels[issue]}，重新同步 ${node.key}` : `同步 ${node.key}`} description={syncTip}
-                data-sync-state={syncState} disabled={sync.pending} onClick={() => sync.open({ key: node.key, title: node.title, project: projectsByKey.get(node.key) ?? null })}
+            {node.status === 'cancelled' ? <>
+              <span aria-hidden="true" className={columnClass.button} />
+              <span aria-hidden="true" className={columnClass.button} />
+            </> : <>
+              <IntentIconButton label={problem ? `${storySyncLabels[issue]}，重新同步 ${node.key}` : `同步 ${node.key}`} description={syncTip}
+                data-sync-state={syncState} disabled={sync.pending} onClick={() => sync.open({ key: node.key, title: node.title, project })}
                 className={syncState === 'failed' || syncState === 'timed_out' ? 'text-destructive' : undefined}>
                 <RefreshCw aria-hidden="true"
                   className={dispatching || (node.syncing && !problem) ? 'animate-spin' : undefined} />
-              </IntentIconButton>}
+              </IntentIconButton>
+              <CreateTicketShortcut api={api} generation={generation} parent={node} project={project} />
+            </>}
           </div>
         </div>
       </div>}
@@ -263,12 +269,17 @@ export function IntentTree({ api, generation, tree, includeArchived, projectsByK
     const expanded = !(collapse.overrides[key] ?? false);
     const Chevron = expanded ? ChevronDown : ChevronRight;
     return <li key={key} ref={project === groupTarget ? jumpGroup : undefined} className="min-w-0 not-first:mt-3">
-      <button type="button" aria-label={`${expanded ? '折叠' : '展开'} ${label} 项目`} aria-expanded={expanded}
-        onClick={() => collapse.toggleNode(key, false)}
-        className={cn('sticky top-0 z-10 flex w-full min-w-0 items-center gap-2 bg-surface-canvas px-4 text-left text-xs font-semibold text-muted-foreground hover:text-foreground', compact ? 'min-h-11' : 'h-8')}>
-        <span className={cn('grid shrink-0 place-items-center', compact ? '-mx-2.5 size-11' : 'size-7')}><Chevron size={16} aria-hidden="true" /></span>
-        <span className="truncate">{label}</span><span className="shrink-0 font-normal tabular-nums text-muted-foreground/70">{group.count}</span>
-      </button>
+      <div className="group/project sticky top-0 z-10 flex items-center bg-surface-canvas">
+        <button type="button" aria-label={`${expanded ? '折叠' : '展开'} ${label} 项目`} aria-expanded={expanded}
+          onClick={() => collapse.toggleNode(key, false)}
+          className={cn('flex w-full min-w-0 items-center gap-2 px-4 text-left text-xs font-semibold text-muted-foreground hover:text-foreground', compact ? 'min-h-11' : 'h-8')}>
+          <span className={cn('grid shrink-0 place-items-center', compact ? '-mx-2.5 size-11' : 'size-7')}><Chevron size={16} aria-hidden="true" /></span>
+          <span className="truncate">{label}</span><span className="shrink-0 font-normal tabular-nums text-muted-foreground/70">{group.count}</span>
+        </button>
+        {!compact && <span className="mr-4 shrink-0 [@media(hover:hover)]:opacity-0 group-hover/project:opacity-100 group-focus-within/project:opacity-100">
+          <CreateTicketShortcut api={api} generation={generation} project={project} />
+        </span>}
+      </div>
       {expanded && (group.roots.length
         ? <ul aria-label={`${label} 项目意图`} className="min-w-0">{group.roots.map(node => renderNode(node, 0))}</ul>
         : <p className={cn(messageClass, 'text-muted-foreground')}>没有匹配的意图</p>)}

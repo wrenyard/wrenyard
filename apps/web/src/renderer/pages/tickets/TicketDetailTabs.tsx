@@ -1,6 +1,6 @@
 import { useInfiniteQuery, useQueries } from '@tanstack/react-query';
 import { canPlanTicket, ticketElapsedLabel, ticketSessionStatuses } from '@wrenyard/protocol/common';
-import { ChevronRight, File, FileCode, FileText, FileType, Film, Plus, X } from 'lucide-react';
+import { ChevronRight, File, FileCheck, FileCode, FileText, FileType, Film, Plus, X } from 'lucide-react';
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { cn } from 'cn';
 import type { WorkspaceBridge, WorkspaceResult } from '../../../workspace-bridge';
@@ -13,7 +13,8 @@ import { pushSidePanel } from '../../lib/side-panel';
 import { MediaLoading, usePreviewMedia } from './MediaLoading';
 import { DEVICE_OFFLINE_NOTICE, offlineOwner, type OfflineOwner } from '../../lib/offline-owner';
 import { useDevices } from '../../lib/queries';
-import { ticketPreviewUrl } from '../../../ticket-evidence';
+import { ticketPreviewUrl, type TicketArtifact } from '../../../ticket-evidence';
+import { prefetchEvidenceImage } from '../../lib/use-evidence-source';
 import { StatusDot, StatusLabel, type StatusTone } from '../../components/status-label';
 import { sessionTone } from './TicketSessionCard';
 import { manualPromptQuery, sessionTitle } from './session-title';
@@ -23,9 +24,11 @@ import { TicketChangesSection } from './TicketChangesSection';
 import { useNow } from '../../hooks/use-now';
 import { uploadTicketFiles, useTicketFiles, TicketFilePicker } from './TicketFilePicker';
 import { useIntentMutation } from './IntentControls';
+import { TicketTypeIcon } from '../../components/TicketTypeIcon';
 import { WorkStatusIcon } from '../../components/WorkStatusIcon';
 import { useTicketSummaries } from '../../lib/ticket-queries';
-import { workPrerequisites, workStatus, type WorkTicket } from '../board/model';
+import { CreateTicketShortcut } from '../board/CreateTicketButton';
+import { ticketTypeLabels, workPrerequisites, workStatus, type WorkTicket } from '../board/model';
 import type { TicketViewState, DetailTab } from './workbench-state';
 
 type Ticket = WorkspaceResult<'ticket.get'>;
@@ -175,6 +178,40 @@ export function TicketCiPanel({ ticket, api, generation, reveal, offline = false
   </InspectorSection>;
 }
 
+const previewCount = 4;
+
+function inspectorPreviews({ key, files = [], e2e = [] }: Pick<Ticket, 'key' | 'files' | 'e2e'>, artifacts: TicketArtifact[], seen = new Set<string | undefined>()) {
+  const byId = new Map(files.map(file => [file.id, file]));
+  const acceptance = e2e.map(item => {
+    const linked = item.evidence.map(id => byId.get(id)).filter(file => file !== undefined);
+    const previews = linked.filter(file => { const id = file.sha256 ?? file.uri; if (seen.has(id)) return false; seen.add(id); return true; });
+    return { item, files: previews, hasEvidence: linked.length > 0 };
+  });
+  const evidence = artifacts.flatMap(artifact => { if (seen.has(artifact.sha256)) return []; seen.add(artifact.sha256); return [galleryItem(key, artifact)]; });
+  return { acceptance, evidence };
+}
+
+/** The inspector may still be behind a tab when the ticket opens. Warm one row of images only. */
+export function useTicketThumbnailPrefetch({ key, meta, files, attachments, e2e }: Ticket, offline: boolean) {
+  const artifacts = meta?.acceptance_evidence;
+  useEffect(() => {
+    if (offline || !(files?.length || attachments?.length || artifacts?.length)) return;
+    const { acceptance, evidence } = inspectorPreviews({ key, files, e2e }, artifacts ?? []);
+    const expired = new Set(files?.filter(file => file.expired).map(file => file.sha256));
+    const paths = new Set<string>();
+    function addImage(file: Pick<TicketFile, 'sha256' | 'mime'>) {
+      if (file.sha256 && !expired.has(file.sha256) && file.mime.startsWith('image/')) paths.add(ticketPreviewUrl(key, { sha256: file.sha256 }));
+    }
+    for (const card of acceptance) card.files.slice(0, previewCount).forEach(addImage);
+    for (const item of evidence) {
+      if (item.src && item.mediaType === 'image' && !expired.has(item.sha256)) paths.add(item.src);
+    }
+    const uploads = files?.length ? files.filter(file => file.kind === 'upload') : attachments;
+    uploads?.forEach(addImage);
+    Array.from(paths).slice(0, previewCount).forEach(path => prefetchEvidenceImage(`${path}?w=320`));
+  }, [key, artifacts, files, attachments, e2e, offline]);
+}
+
 function E2eCard({ item, ticket, files, hasEvidence, tabbed }: { item: NonNullable<Ticket['e2e']>[number]; ticket: Ticket; files: TicketFile[]; hasEvidence: boolean; tabbed: boolean }) {
   const tone = item.status === 'passed' ? 'success' : item.status === 'failed' ? 'danger' : 'warning';
   const label = item.status === 'passed' ? '已通过' : item.status === 'failed' ? '未通过' : '未完成';
@@ -189,15 +226,15 @@ function E2eCard({ item, ticket, files, hasEvidence, tabbed }: { item: NonNullab
       </div><span className="text-[11px] text-muted-foreground">{label}</span>
     </header>
     {item.note && <p className="text-xs text-muted-foreground">{judge && `${judge}：`}{item.note}</p>}
-    {files.length > 0 && <div data-lightbox-root="" className="grid grid-cols-4 gap-1.5">{files.slice(0, 4).map((file, index) => <MediaPreview key={file.id} ticket={ticket} file={file} overflow={index === 3 ? files.length - 4 : 0} />)}</div>}
+    {files.length > 0 && <div data-lightbox-root="" className="grid grid-cols-4 gap-1.5">{files.slice(0, previewCount).map((file, index) => <MediaPreview key={file.id} ticket={ticket} file={file} overflow={index === previewCount - 1 ? files.length - previewCount : 0} />)}</div>}
     {!hasEvidence && item.status === 'pending' && <p className="text-xs text-muted-foreground/70">等待证据</p>}
   </article>;
 }
 function MediaPreview({ ticket, file, overflow }: { ticket: Ticket; file: TicketFile; overflow: number }) {
   const source = !file.expired && file.sha256 ? ticketPreviewUrl(ticket.key, { sha256: file.sha256 }) : undefined;
-  const { src, localUrl, loading, error, onLoad, onError } = usePreviewMedia(source);
   const video = file.mime.startsWith('video/');
-  const register = useLightboxItem(src && !error ? { src, localUrl, name: file.name, mediaType: video ? 'video' : 'image' } : undefined);
+  const { src, originalPath, localUrl, loading, error, onLoad, onError } = usePreviewMedia(source, video ? undefined : 320);
+  const register = useLightboxItem(src && !error ? { src, originalPath, localUrl, name: file.name, mediaType: video ? 'video' : 'image' } : undefined);
   if (file.expired || error) return <div role="status" className="grid h-12 place-items-center rounded-sm bg-surface-container text-[10px] text-muted-foreground">{file.expired ? '已过期' : error}</div>;
   const className = cn('size-full object-cover', loading && 'opacity-0');
   return <button ref={register} type="button" disabled={!src} aria-label={`${video ? '播放视频' : '放大图片'} · ${file.name}`} className="relative h-12 overflow-hidden rounded-sm bg-surface-container" onClick={event => openLightbox(event.currentTarget)}>
@@ -219,7 +256,7 @@ function AttachmentRow({ ticket, file, api, generation, offline }: { ticket: Tic
   const [error, setError] = useState('');
   const image = file.mime.startsWith('image/');
   const thumbnail = image && file.kind !== 'evidence' && file.sha256 ? ticketPreviewUrl(ticket.key, { sha256: file.sha256 }) : undefined;
-  const { src, loading, error: previewError, onLoad, onError } = usePreviewMedia(thumbnail);
+  const { src, loading, error: previewError, onLoad, onError } = usePreviewMedia(thumbnail, 320);
   const video = file.mime.startsWith('video/');
   const text = file.mime.startsWith('text/');
   const Icon = file.mime === 'text/html' ? FileCode : file.mime === 'application/pdf' ? FileType : text || file.kind === 'spec' ? FileText : video ? Film : File;
@@ -232,7 +269,9 @@ function AttachmentRow({ ticket, file, api, generation, offline }: { ticket: Tic
   }
   return <li className={cn('min-w-0', file.expired && 'opacity-60')}>
     <button type="button" title={offline ? DEVICE_OFFLINE_NOTICE : file.uri.replace(/^workspace:\/\//, '')} disabled={offline} className="flex min-h-9 w-full min-w-0 items-center gap-2 px-1 py-1 text-left disabled:opacity-60" onClick={() => {
-      if (image || video || text) pushSidePanel({ view: 'ticket-file', generation, ticketKey: ticket.key, fileId: file.id, name: file.name }); else void download();
+      if (image || video || text) pushSidePanel({ view: 'ticket-file', generation, ticketKey: ticket.key, fileId: file.id,
+        name: file.name, mime: file.mime, sha256: file.expired ? undefined : file.sha256 });
+      else void download();
     }}>
       <span className="relative grid size-6 shrink-0 place-items-center overflow-hidden rounded-sm bg-surface-container text-muted-foreground">
         {loading && <MediaLoading className="absolute inset-0" />}
@@ -256,18 +295,15 @@ export function TicketInspector({ ticket, api, generation, reveal, sessions, ses
   const { artifacts } = useTicketArtifacts(id => api.ticket.runtime.get({ id }), generation, ticket, verification && !offline);
   const seen = new Set(showDecision ? ticketReviewMedia(ticket, artifacts, true).map(evidenceIdentity) : []);
   const files = ticket.files ?? [];
-  const byId = new Map(files.map(file => [file.id, file]));
-  const acceptance = planning ? [] : (ticket.e2e ?? []).map(item => {
-    const linked = item.evidence.map(id => byId.get(id)).filter(file => file !== undefined);
-    const previews = linked.filter(file => { const id = file.sha256 ?? file.uri; if (seen.has(id)) return false; seen.add(id); return true; });
-    return <E2eCard key={item.id} tabbed={tabbed} item={item} ticket={ticket} files={previews} hasEvidence={linked.length > 0} />;
-  });
-  const evidence = planning ? [] : artifacts.flatMap(artifact => { if (seen.has(artifact.sha256)) return []; seen.add(artifact.sha256); return [galleryItem(ticket.key, artifact)]; });
+  const { acceptance, evidence } = planning ? { acceptance: [], evidence: [] } : inspectorPreviews(ticket, artifacts, seen);
   return <>
     {relations && !planning && <TicketChangesSection tabbed={tabbed} ticket={ticket} api={api} generation={generation} offline={offline} />}
     {verification && <TicketCiPanel tabbed={tabbed} view={view} ticket={ticket} api={api} generation={generation} reveal={reveal} offline={!!offline} />}
     {verification && (acceptance.length > 0 || evidence.length > 0) && <InspectorSection name="验收证据" collapsible={!tabbed} count={`${(ticket.e2e ?? []).filter(item => item.status === 'passed').length}/${(ticket.e2e ?? []).length}`}>
-      <div className="space-y-3">{acceptance}{evidence.length > 0 && <EvidenceGallery items={evidence} strip inset thumbnails />}</div>
+      <div className="space-y-3">
+        {acceptance.map(card => <E2eCard key={card.item.id} tabbed={tabbed} ticket={ticket} {...card} />)}
+        {evidence.length > 0 && <EvidenceGallery items={evidence} strip inset thumbnails />}
+      </div>
     </InspectorSection>}
     {relations && (files.length > 0 || canAdd) && <AttachmentsSection tabbed={tabbed} ticket={ticket} api={api} generation={generation} files={files} canAdd={canAdd} offline={!!offline} />}
     {tab === 'sessions' && !sessions.length && !sessionsPending && !sessionsError && <p className="py-8 text-center text-muted-foreground">无</p>}
@@ -353,16 +389,19 @@ function TicketLabelsSection({ tabbed, ticket, api, generation, canEdit }: { tab
   </InspectorSection>;
 }
 
+const taskRank = { in_progress: 1, in_review: 1, blocked: 1, done: 2, todo: 3, backlog: 3, cancelled: 4 };
+
 function RelatedTickets({ tabbed, ticket, api, generation }: { tabbed: boolean; ticket: Ticket; api: WorkspaceBridge; generation: number }) {
-  const children = ticket.type === 'story' ? ticket.story_tasks ?? [] : ticket.children;
+  const storyTasks = ticket.story_tasks?.filter(task => !canPlanTicket(task.type)) ?? [];
+  const children = new Map([...storyTasks, ...ticket.children].map(child => [child.key, child]));
   const parentKey = ticket.story_key ?? ticket.parent;
-  const related = [
+  const dependencies = [
     ...(parentKey ? [{ key: parentKey, relation: ticket.story_key ? '父单 · 随父单执行' : '父单' }] : []),
-    ...children.map(child => ({ key: child.key, relation: '子单' })),
     ...(ticket.blocked_by ?? []).map(key => ({ key, relation: '被阻塞' })),
     ...(ticket.blocks ?? []).map(key => ({ key, relation: '阻塞' })),
   ];
-  const live = useTicketSummaries(api.ticket, generation, { keys: related.map(row => row.key) }, related.length > 0);
+  const keys = [...new Set([...children.keys(), ...dependencies.map(row => row.key)])];
+  const live = useTicketSummaries(api.ticket, generation, { keys }, keys.length > 0);
   const devices = useDevices();
   const byKey = new Map(live.data?.map(row => [row.key, row]));
   const prerequisites = new Map<string, Pick<WorkTicket, 'status'>>(byKey);
@@ -370,25 +409,58 @@ function RelatedTickets({ tabbed, ticket, api, generation }: { tabbed: boolean; 
   const missing = [...new Set(live.data?.flatMap(workPrerequisites))].filter(key => !prerequisites.has(key));
   const extra = useTicketSummaries(api.ticket, generation, { keys: missing }, missing.length > 0);
   for (const row of extra.data ?? []) prerequisites.set(row.key, row);
-  if (!related.length) return null;
-  return <InspectorSection name="相关单据" collapsible={!tabbed} count={related.length}>
-    <ul aria-label="相关单据列表" className="min-w-0 space-y-0.5">{related.map(({ key, relation }) => {
-      const row = byKey.get(key);
-      const title = row?.title ?? children.find(child => child.key === key)?.title ?? key;
-      const status = row && workStatus(row, Boolean(offlineOwner(row, devices)), prerequisites);
-      return <li key={`${relation}-${key}`}>
-        <button type="button" className="flex w-full min-w-0 items-center gap-2 rounded-lg px-2 py-2 text-left hover:bg-surface-container-low"
-          onClick={() => pushSidePanel({ view: 'ticket', ticketKey: key, generation })}>
-          <WorkStatusIcon status={status === 'queued' && row?.status === 'backlog' ? 'backlog' : status} />
-          <span className="flex min-w-0 flex-1 flex-col gap-1">
-            <span className="truncate text-[13.5px] font-medium leading-snug" title={title}>{title}</span>
-            <span className="flex min-w-0 items-center gap-2 text-xs text-muted-foreground">
-              <span className="shrink-0 font-mono">{key}</span><span className="truncate">{relation}</span>
+  function rank(child: Pick<Ticket, 'key' | 'status'>) {
+    const row = byKey.get(child.key);
+    return row?.reviewNeeded ? 0 : taskRank[row?.status ?? child.status];
+  }
+  const tasks = [...children.values()].filter(child => !canPlanTicket(child.type)).sort((a, b) => rank(a) - rank(b));
+  const stories = [...children.values()].filter(child => child.type === 'story');
+  const groups: { label: string; rows: { key: string; relation?: string }[] }[] = [
+    { label: '执行任务', rows: tasks },
+    { label: '子 Story', rows: stories },
+    { label: '父单与依赖', rows: dependencies },
+  ];
+  const count = tasks.length + stories.length + dependencies.length;
+  const canCreateChild = canPlanTicket(ticket.type) && ticket.status !== 'cancelled';
+  if (!count && !canCreateChild) return null;
+  return <InspectorSection name="相关单据" collapsible={!tabbed} count={count}
+    action={canCreateChild && <CreateTicketShortcut api={api} generation={generation} parent={ticket} project={ticket.project} />}>
+    <div className="space-y-3">{groups.map(({ label, rows }) => rows.length > 0 && <div key={label}>
+      <h4 className="flex items-center gap-1.5 px-2 text-[11px] font-medium text-muted-foreground">{label}<span className="tabular-nums">{rows.length}</span></h4>
+      <InspectorRows label={label}>{rows.map(({ key, relation }) => {
+        const row = byKey.get(key);
+        const item = row ?? children.get(key);
+        const title = item?.title ?? key;
+        const type = item?.type;
+        const status = row && workStatus(row, Boolean(offlineOwner(row, devices)), prerequisites);
+        const execution = type && !canPlanTicket(type);
+        const review = execution && (row?.reviewNeeded || item?.status === 'in_review');
+        const evidence = !relation && execution && (review || item?.status === 'done');
+        return <li key={`${relation}-${key}`} className="flex min-w-0 items-center">
+          <button type="button" className="flex min-w-0 flex-1 items-center gap-2 px-2 py-2 text-left"
+            onClick={() => pushSidePanel({ view: 'ticket', ticketKey: key, generation })}>
+            <WorkStatusIcon status={status === 'queued' && row?.status === 'backlog' ? 'backlog' : status} />
+            <span className="flex min-w-0 flex-1 flex-col gap-1">
+              <span className="truncate text-[13.5px] font-medium leading-snug" title={title}>{title}</span>
+              <span className="flex min-w-0 items-center gap-1 text-xs text-muted-foreground">
+                {type && <>
+                  <span aria-hidden="true"><TicketTypeIcon type={type} /></span>
+                  <span className="shrink-0">{type === 'epic' ? '史诗' : ticketTypeLabels[type]}</span>·
+                </>}
+                <span className="truncate font-mono">{key}</span>
+                {relation && <span className="truncate">· {relation}</span>}
+                {review && <span className="shrink-0">· 待验收</span>}
+              </span>
             </span>
-          </span>
-        </button>
-      </li>;
-    })}</ul>
+          </button>
+          {evidence && <button type="button" aria-label={`查看 ${key} 的测试与证据`} title="查看证据"
+            className="grid size-11 shrink-0 place-items-center text-muted-foreground hover:text-foreground active:text-primary"
+            onClick={() => pushSidePanel({ view: 'ticket', ticketKey: key, generation, tab: 'verification' })}>
+            <FileCheck className="size-4" aria-hidden="true" />
+          </button>}
+        </li>;
+      })}</InspectorRows>
+    </div>)}</div>
   </InspectorSection>;
 }
 

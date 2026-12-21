@@ -664,6 +664,12 @@ html[data-appearance-switching] *::after {
   -webkit-text-size-adjust: 100%;
   -webkit-tap-highlight-color: transparent;
 }
+/* WebKit samples a fixed or sticky surface at the top edge. The status bar
+   can already be outside the viewport, leaving --safe-top at zero. */
+html[data-ios-standalone][data-layout="compact"] .mobile-top-bar {
+  position: sticky;
+  top: 0;
+}
 [data-layout="compact"][data-keyboard="open"] { --composer-padding: 8px; }
 /* body is not a scroll container, so the viewport itself ends overscroll chains. */
 [data-layout="compact"] { overscroll-behavior: none; }

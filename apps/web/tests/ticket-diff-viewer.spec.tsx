@@ -214,55 +214,68 @@ const diffCalls = (invoke: Mock) => invoke.mock.calls.filter(call => call[0] ===
 const methods = (invoke: Mock) => invoke.mock.calls.map(call => call[0]);
 
 describe('Ticket change section', () => {
-  it('lists basenames and stats under each scope and opens the same path in the selected group', async () => {
-    const { api, invoke } = bridge();
-    const section = await openTicket(api);
-    await settle(() => expect(section()?.textContent).toContain('未提交'));
-    expect(diffCalls(invoke)).toHaveLength(0);
-    expect(section()!.querySelector('button[aria-label="查看全部变更的 Diff"]')).toBeNull();
-    const groups = Array.from(section()!.querySelectorAll('li'), row => Array.from(row.querySelectorAll('button')));
-    expect(groups.map(group => group.map(button => button.textContent))).toEqual([
-      ['未提交', 'notes.txt+2', 'late.md+120'], ['feat(web): add the diff viewbbbbbbb', 'app.tsx+3−1', 'huge.md+30000−3', 'late.md+120'],
-      ['refactor(web): share the diff linesaaaaaaa', 'old.css', 'logo.png'],
-    ]);
-    expect(groups[1][1].title).toBe(app.path);
-    await click(groups[0][0]);
-    expect(getSidePanelState()).toMatchObject({ view: 'ticket-diff', ticketKey: key, scope: 'uncommitted' });
-    closeSidePanel();
-    await click(groups[0][2]);
-    expect(getSidePanelState()).toMatchObject({ scope: 'uncommitted', file: late.path });
-    closeSidePanel();
-    await click(groups[1][3]);
-    expect(getSidePanelState()).toMatchObject({ scope: 'commit', commit: second, file: late.path });
-    closeSidePanel();
-    await click(groups[2][0]);
-    expect(getSidePanelState()).toMatchObject({ view: 'ticket-diff', ticketKey: key, scope: 'commit', commit: first });
-    expect(getSidePanelState()).not.toHaveProperty('file');
+  it('opens the full diff from the ticket totals without expanding the collapsed section', async () => {
+    const section = await openTicket(bridge().api);
+    const heading = section()!.querySelector('summary')!;
+    await click(heading);
+    expect(section()!.hasAttribute('open')).toBe(false);
+    const totals = heading.querySelector('button[aria-label="查看全部变更的 Diff"]');
+    expect(totals?.textContent).toBe('+30123−4');
+    await click(totals);
+    expect(getSidePanelState().stack.at(-1)?.target).toEqual({ view: 'ticket-diff', ticketKey: key, generation: 1 });
+    expect(section()!.hasAttribute('open')).toBe(false);
+    await click(heading);
+    expect(section()!.hasAttribute('open')).toBe(true);
   });
 
-  it('shows the first five files per group and opens its full diff from the remaining count', async () => {
-    const visible = summary.files;
-    const files = [...visible, { ...app, path: 'six.ts' }, { ...app, path: 'seven.ts' }, { ...app, path: 'eight.ts' }];
-    summary = summaryOf({ files, uncommittedFiles: files.slice(0, 6), commits: [
-      { ...summary.commits[0], files: 7, changedFiles: files.slice(0, 7) },
-      { ...summary.commits[1], changedFiles: undefined },
-    ] });
+  it.each([
+    { additions: 2, deletions: 0, expected: '+2' },
+    { additions: 0, deletions: 3, expected: '−3' },
+    { additions: 0, deletions: 0, expected: undefined },
+  ])('shows only nonzero totals in the narrow header with $additions additions and $deletions deletions', async ({ additions, deletions, expected }) => {
+    summary = summaryOf({ totals: { files: 5, additions, deletions } });
     const section = await openTicket(bridge().api);
-    await settle(() => expect(section()?.textContent).toContain('全部变更'));
-    const groups = section()!.querySelectorAll('li');
-    const expected = [
-      { remaining: 1, selection: { scope: 'uncommitted' } },
-      { remaining: 3, selection: {} },
-      { remaining: 2, selection: { scope: 'commit', commit: second } },
-    ];
-    for (const [index, { remaining, selection }] of expected.entries()) {
-      const buttons = Array.from(groups[index].querySelectorAll('button'));
-      expect(buttons.slice(1, -1).map(button => button.title)).toEqual(visible.map(file => file.path));
-      expect(buttons.at(-1)?.textContent).toBe(`还有 ${remaining} 个文件`);
-      await click(buttons.at(-1));
-      expect(getSidePanelState().stack.at(-1)?.target).toEqual({ view: 'ticket-diff', ticketKey: key, generation: 1, ...selection });
-      closeSidePanel();
+    await work(() => resizeCanvas(600));
+    await click(host.querySelector('[role="tab"][id$="-relations"]'));
+    const header = section()!.querySelector('header')!;
+    expect(header.querySelector('button')?.textContent).toBe(expected);
+  });
+
+  it('lists each aggregate file once and opens its full path in the ticket diff', async () => {
+    const { api, invoke } = bridge();
+    const section = await openTicket(api);
+    await settle(() => expect(section()?.textContent).toContain('app.tsx+3−1'));
+    expect(diffCalls(invoke)).toHaveLength(0);
+    expect(section()!.querySelector('summary')?.textContent).toBe('变更5+30123−4');
+    const buttons = Array.from(section()!.querySelectorAll('li button'));
+    expect(buttons.map(button => button.textContent)).toEqual(['app.tsx+3−1', 'old.css', 'logo.png', 'huge.md+30000−3', 'late.md+120']);
+    for (const commit of summary.commits) {
+      expect(section()!.textContent).not.toContain(commit.subject);
+      expect(section()!.textContent).not.toContain(commit.sha.slice(0, 7));
     }
+    await click(buttons.at(-1));
+    expect(getSidePanelState().stack.at(-1)?.target).toEqual({ view: 'ticket-diff', ticketKey: key, generation: 1, file: late.path });
+  });
+
+  it('falls back to uncommitted files when they are the only changes', async () => {
+    summary = summaryOf({ files: [], commits: [], totals: { files: 0, additions: 122, deletions: 0 } });
+    const section = await openTicket(bridge().api);
+    await settle(() => expect(section()?.textContent).toContain('notes.txt+2'));
+    expect(section()!.querySelector('summary')?.textContent).toBe('变更2+122');
+    await click(section()!.querySelector('button[title="notes.txt"]'));
+    expect(getSidePanelState().stack.at(-1)?.target).toEqual({ view: 'ticket-diff', ticketKey: key, generation: 1, file: 'notes.txt' });
+  });
+
+  it('shows ten files and opens the full diff from the remaining count including truncated files', async () => {
+    const files = Array.from({ length: 12 }, (_, index) => ({ ...app, path: `src/${index}.ts` }));
+    summary = summaryOf({ files, filesTruncated: 2, totals: { files: 14, additions: 42, deletions: 14 } });
+    const section = await openTicket(bridge().api);
+    await settle(() => expect(section()?.textContent).toContain('还有 4 个文件'));
+    expect(section()!.querySelector('summary')?.textContent).toBe('变更14+42−14');
+    const buttons = Array.from(section()!.querySelectorAll<HTMLButtonElement>('li button'));
+    expect(buttons.slice(0, -1).map(button => button.title)).toEqual(files.slice(0, 10).map(file => file.path));
+    await click(buttons.at(-1));
+    expect(getSidePanelState().stack.at(-1)?.target).toEqual({ view: 'ticket-diff', ticketKey: key, generation: 1 });
   });
 
   it.each([
@@ -291,7 +304,7 @@ describe('Ticket change section', () => {
     const section = await openTicket(api);
     await settle(() => expect(section()?.textContent).toContain('app.tsx+3−1'));
     expect(section()!.textContent).toContain('此单据合入时没有记录基准，只显示最后一个提交。');
-    expect(section()!.textContent).toContain('另有 3 个提交未列出');
+    expect(section()!.textContent).not.toContain('另有 3 个提交未列出');
     expect(section()!.textContent).not.toContain('还有');
     await click(section()!.querySelector(`button[title="${app.path}"]`));
     expect(getSidePanelState()).toMatchObject({ view: 'ticket-diff', file: app.path });
@@ -643,9 +656,9 @@ describe('Ticket header', () => {
   it('names the ticket above its diff view and returns to it', async () => {
     const { api } = bridge();
     await openInPanel(api);
-    await settle(() => expect(changeSection()?.textContent).toContain('notes.txt'));
-    await click(changeSection()?.querySelector('button[title="notes.txt"]'));
-    expect(getSidePanelState()).toMatchObject({ view: 'ticket-diff', ticketKey: key, scope: 'uncommitted', file: 'notes.txt' });
+    await settle(() => expect(changeSection()?.textContent).toContain('app.tsx'));
+    await click(changeSection()?.querySelector(`button[title="${app.path}"]`));
+    expect(getSidePanelState().stack.at(-1)?.target).toEqual({ view: 'ticket-diff', ticketKey: key, generation: 1, file: app.path });
     const header = host.querySelector('aside > header')!;
     expect(header.className).not.toContain('border-b');
     expect(header.textContent).toContain(`${key}/变更`);

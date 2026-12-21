@@ -60,6 +60,7 @@ describe('Ticket screenshots in the workbench', () => {
     cache.clear();
     await service.stop();
     await runtime.shutdown();
+    vi.restoreAllMocks();
     vi.unstubAllGlobals();
     vi.unstubAllEnvs();
     vi.useRealTimers();
@@ -100,23 +101,74 @@ describe('Ticket screenshots in the workbench', () => {
     expect(message.textContent).toContain('Compare the report spacing');
     const imageButton = message.querySelector<HTMLButtonElement>('button[aria-label="放大图片 · agents.png"]')!;
     const url = imageButton.querySelector('img')!.getAttribute('src');
-    expect(url).toBe(`/api/evidence/${key}/${id}`);
+    const originalPath = `/api/evidence/${key}/${id}`;
+    expect(url).toBe(`${originalPath}?w=1080`);
     await React.act(() => imageButton.click());
-    expect(lightboxState()?.items).toEqual([{ name: 'agents.png', src: url }]);
+    expect(lightboxState()?.items).toEqual([{ name: 'agents.png', src: url, originalPath }]);
     await React.act(() => element.querySelector<HTMLButtonElement>('[role="tab"][id$="-relations"]')!.click());
     const attachment = element.querySelector<HTMLButtonElement>('[aria-label="附件文件"] button')!;
     expect(attachment.textContent).toContain('agents.png');
+    expect(attachment.querySelector('img')?.getAttribute('src')).toBe(`${originalPath}?w=320`);
     // Source: three-column workbench spec §6.2, attachments open one level deeper.
     setLightboxState(null);
     await React.act(() => attachment.click());
     const target = getSidePanelState();
-    expect(target).toMatchObject({ view: 'ticket-file', ticketKey: key, name: 'agents.png' });
+    expect(target).toMatchObject({ view: 'ticket-file', ticketKey: key, name: 'agents.png', sha256: id, mime: 'image/png' });
     if (target.view !== 'ticket-file') throw new Error('Expected the attachment detail');
-    await cache.fetchQuery({ queryKey: ['workspace', generation, 'ticket', key, 'file', target.fileId],
-      queryFn: () => api.ticket.file.read({ key, id: target.fileId }) });
-    const preview = renderToStaticMarkup(<QueryClientProvider client={cache}>{renderPanelContent(target, api)}</QueryClientProvider>);
-    expect(preview).toContain(`src="${url}"`);
-    expect(preview).toContain('alt="agents.png"');
+    const read = vi.spyOn(api.ticket.file, 'read');
+    cache.clear();
+    await React.act(() => root.render(<QueryClientProvider client={cache}>{renderPanelContent(target, api)}</QueryClientProvider>));
+    expect(element.querySelector('img[alt="agents.png"]')?.getAttribute('src')).toBe(url);
+    expect(element.textContent).not.toContain('正在读取附件');
+    expect(read).not.toHaveBeenCalled();
+  });
+
+  it('uses cached video metadata for an older panel and reads text or unresolved files by ID', async () => {
+    const key = 'TEST-1';
+    const sha256 = 'b'.repeat(64);
+    const video = { id: 'clip', mime: 'video/mp4', sha256 };
+    cache.setQueryData(['workspace', generation, 'ticket', key], { files: [video] });
+    const read = vi.spyOn(api.ticket.file, 'read').mockResolvedValue({ kind: 'upload', id: 'notes', name: 'notes', mime: 'text/plain', text: 'Notes' });
+    const open = (fileId: string, mime?: string) => React.act(() => root.render(<QueryClientProvider client={cache}>
+      {renderPanelContent({ view: 'ticket-file', ticketKey: key, generation, fileId, name: fileId, mime, sha256: mime && sha256 }, api)}
+    </QueryClientProvider>));
+    await open(video.id);
+    expect(element.querySelector('video')?.getAttribute('src')).toBe(`/api/evidence/${key}/${sha256}`);
+    expect(read).not.toHaveBeenCalled();
+    await open('notes', 'text/plain');
+    await open('unresolved');
+    expect(read.mock.calls).toEqual([[{ key, id: 'notes' }], [{ key, id: 'unresolved' }]]);
+  });
+
+  it('warms only one row of images before opening the tabs and shares pending and completed downloads', async () => {
+    const { key } = await api.ticket.create({ title: 'Inspect evidence' });
+    await warm(key);
+    const path = ['workspace', generation, 'ticket', key];
+    const ticket = cache.getQueryData<WorkspaceResult<'ticket.get'>>(path)!;
+    const digests = ['a', 'b', 'c', 'd', 'e'].map(letter => letter.repeat(64));
+    const files = digests.slice(1).map((sha256, index) => ({
+      kind: 'upload', id: String(index), name: `upload-${index}`, uri: `ticket://attachments/${key}/${index}`, mime: 'image/png', sha256,
+    }));
+    const shot = { kind: 'screenshot', sha256: digests[0], uri: `state://evidence/${key}/shot.png` };
+    const video = { kind: 'video', sha256: 'f'.repeat(64), uri: `state://evidence/${key}/clip.mp4` };
+    cache.setQueryData(path, { ...ticket, files, meta: { acceptance_evidence: [video, shot, shot] } });
+    const route = vi.spyOn(transport, 'mediaTarget').mockReturnValue({ offline: true });
+    const pending = Promise.withResolvers<Response>();
+    const fetch = vi.spyOn(transport, 'fetch').mockImplementation(async () => new Response('image')).mockReturnValueOnce(pending.promise);
+    await React.act(() => root.render(workbench(key)));
+    expect(fetch).not.toHaveBeenCalled();
+    await React.act(() => root.render(null));
+    route.mockReturnValue({ target: { name: 'remote', base: 'https://node.example.org', route: 'direct', token: '' } });
+    await React.act(() => root.render(workbench(key)));
+    const paths = () => fetch.mock.calls.map(([url]) => url);
+    const urls = digests.map(digest => `/api/evidence/${key}/${digest}?w=320`);
+    expect(paths()).toEqual(urls.slice(0, 4));
+    expect(fetch.mock.calls.every(([, options]) => options?.priority === 'low')).toBe(true);
+    await React.act(async () => element.querySelector<HTMLButtonElement>('[id$="-verification"]')!.click());
+    await React.act(async () => pending.resolve(new Response('image')));
+    expect(element.querySelector('img[alt="shot.png"]')?.getAttribute('src')).toMatch(/^blob:/);
+    await React.act(async () => element.querySelector<HTMLButtonElement>('[id$="-relations"]')!.click());
+    expect(paths()).toEqual([...urls.slice(0, 4), `/api/evidence/${key}/${video.sha256}`, urls[4]]);
   });
 
   it('opens an interactive HTML sandbox, resizes its viewport and shows the unmodified source', async () => {
@@ -133,6 +185,7 @@ describe('Ticket screenshots in the workbench', () => {
     const { fileId } = target;
     await cache.fetchQuery({ queryKey: ['workspace', generation, 'ticket', key, 'file', fileId],
       queryFn: () => api.ticket.file.read({ key, id: fileId }) });
+    const read = vi.spyOn(api.ticket.file, 'read');
     const actions = document.createElement('div');
     const originalUrl = location.href;
     window.happyDOM.setURL('https://preview.test/');
@@ -147,6 +200,7 @@ describe('Ticket screenshots in the workbench', () => {
     try {
       await React.act(() => root.render(<QueryClientProvider client={cache}>{renderPanelContent(target, api, actions)}</QueryClientProvider>));
       await React.act(async () => window.happyDOM.waitUntilComplete());
+      expect(read).toHaveBeenCalledExactlyOnceWith({ key, id: fileId });
       const viewport = element.querySelector('iframe')!;
       const frame = viewport.contentDocument!.querySelector('iframe')!;
       expect(frame.getAttribute('sandbox')).toBe('allow-scripts');

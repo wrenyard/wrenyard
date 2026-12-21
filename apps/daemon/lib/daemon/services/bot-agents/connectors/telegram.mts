@@ -4,19 +4,18 @@ import { mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises'
 import { request as httpRequest } from 'node:http'
 import { request as httpsRequest } from 'node:https'
 import { dirname, extname, join } from 'node:path'
-import { MAX_CHANNEL_ATTACHMENT_BYTES, MAX_CHANNEL_VIDEO_BYTES, type TicketCardPayload } from '@wrenyard/protocol/channel'
+import { MAX_CHANNEL_ATTACHMENT_BYTES, MAX_CHANNEL_VIDEO_BYTES } from '@wrenyard/protocol/channel'
 import { TICKET_IMAGE_TYPES } from '@wrenyard/protocol/common'
 import {
   unreceivedAttachmentNote,
   ExternalRequestRefused,
   type ConnectorFactory, type ExternalButton, type ExternalCallbackQuery, type ExternalChatType, type ExternalConnector, type ExternalConnectorHandlers, type ExternalConnectorStatusSnapshot,
-  type ExternalIncomingAttachment, type ExternalIncomingMessage, type ExternalOutgoingAttachment, type ExternalOutgoingMessage,
+  type ExternalIncomingAttachment, type ExternalIncomingMessage, type ExternalOutgoingAttachment, type ExternalOutgoingMessage, type SendProgress,
 } from './types.mts'
 import { telegramTicketCard } from '../ticket-cards.mts'
+import { TELEGRAM_TEXT_MAX, telegramTextParts, type TelegramTextPart } from './telegram-markdown.mts'
 
 const TELEGRAM_API_BASE_URL = 'https://api.telegram.org'
-/** `sendMessage` accepts up to 4096 UTF-16 code units, which are also the units of JS string indexes. */
-const TELEGRAM_TEXT_MAX = 4096
 /** Seconds a `getUpdates` request is held when nothing is pending. */
 const TELEGRAM_POLL_TIMEOUT_S = 30
 /** Idle limit of one request; a long poll may sit out the poll timeout plus a margin. */
@@ -301,28 +300,6 @@ function incomingCallback(query: TelegramCallbackQuery | undefined): ExternalCal
   }
 }
 
-/**
- * Split a reply into parts of at most 4096 code units: after a paragraph, else after a line, else
- * at the limit, never inside a surrogate pair. Splitting the unsent remainder yields the same parts again.
- */
-function splitTelegramText(text: string): string[] {
-  const parts: string[] = []
-  let start = 0
-  while (text.length - start > TELEGRAM_TEXT_MAX) {
-    let end = start + TELEGRAM_TEXT_MAX
-    if (end < text.length && /[\uD800-\uDBFF]/u.test(text[end - 1]!)) end -= 1
-    const window = text.slice(start, end)
-    const paragraph = window.lastIndexOf('\n\n')
-    const line = window.lastIndexOf('\n')
-    if (paragraph >= 0) end = start + paragraph + 2
-    else if (line >= 0) end = start + line + 1
-    parts.push(text.slice(start, end))
-    start = end
-  }
-  if (start < text.length) parts.push(text.slice(start))
-  return parts.filter(part => part.trim() !== '')
-}
-
 /** Telegram wants a numeric chat id as a number; anything else (a `@channelname`) stays a string. */
 function chatTarget(chatId: string): number | string {
   return /^-?\d+$/u.test(chatId) ? Number(chatId) : chatId
@@ -366,7 +343,6 @@ class TelegramConnector implements ExternalConnector {
   private running = false
   private controller = new AbortController()
   private loop: Promise<void> = Promise.resolve()
-  private retry?: NodeJS.Timeout
   /** The next update to ask for; undefined lets Telegram start at its earliest unconfirmed update. */
   private offset?: number
   private botId?: number
@@ -410,7 +386,6 @@ class TelegramConnector implements ExternalConnector {
 
   async stop(): Promise<void> {
     this.running = false
-    clearTimeout(this.retry)
     this.controller.abort()
     await this.loop
     this.handlers = undefined
@@ -496,11 +471,11 @@ class TelegramConnector implements ExternalConnector {
   private pause(ms: number, signal: AbortSignal): Promise<void> {
     return new Promise(resolve => {
       const done = (): void => {
-        clearTimeout(this.retry)
+        clearTimeout(timer)
         signal.removeEventListener('abort', done)
         resolve()
       }
-      this.retry = setTimeout(done, ms)
+      const timer = setTimeout(done, ms)
       if (signal.aborted) done()
       else signal.addEventListener('abort', done, { once: true })
     })
@@ -564,25 +539,26 @@ class TelegramConnector implements ExternalConnector {
     })
   }
 
-  sendProactive(chatId: string, text: string): Promise<void> {
-    return this.send({ deliveryId: randomUUID(), chatType: 'dm', chatId, text })
+  sendProactive(chatId: string, text: string, sentTextParts?: number, onProgress?: SendProgress): Promise<void> {
+    return this.send({ deliveryId: randomUUID(), chatType: 'dm', chatId, text, sentTextParts }, onProgress)
   }
 
   /** Send text, then one message per ticket card, then attachments; every acknowledged step is checkpointed. */
-  async send(message: ExternalOutgoingMessage, onProgress?: (remaining: string, sentAttachments: number, sentCards?: number) => Promise<void>): Promise<void> {
+  async send(message: ExternalOutgoingMessage, onProgress?: SendProgress): Promise<void> {
     const signal = this.controller.signal
     // In a group the first part answers the message that started the turn.
     const replyTo = message.chatType === 'group' ? numericMessageId(message.replyToMessageId) : undefined
-    const parts = splitTelegramText(message.text)
+    const parts = telegramTextParts(message.text)
     const cards = message.cards ?? []
     const attachments = message.attachments ?? []
-    for (const [index, part] of parts.entries()) {
-      await this.withRetry(() => this.sendPart(message.chatId, part, index === 0 ? replyTo : undefined, signal), signal)
-      // The text is complete before the first card or attachment, so redelivery never repeats a part.
-      if (index < parts.length - 1 || cards.length > 0 || attachments.length > 0) await onProgress?.(parts.slice(index + 1).join(''), 0, 0)
+    for (let index = message.sentTextParts ?? 0; index < parts.length; index++) {
+      await this.sendPart(message.chatId, parts[index], index === 0 ? replyTo : undefined, signal)
+      // Reparse the full Markdown on resume so a continuation retains its enclosing tags and link definitions.
+      if (index + 1 < parts.length) await onProgress?.(message.text, 0, 0, index + 1)
+      else if (index > 0 || cards.length || attachments.length) await onProgress?.('', 0, 0)
     }
     for (const [index, card] of cards.entries()) {
-      await this.sendTicketCard(message.chatId, card, signal)
+      await this.sendPart(message.chatId, telegramTicketCard(card, TELEGRAM_TEXT_MAX), undefined, signal)
       await onProgress?.('', 0, index + 1)
     }
     for (const [index, file] of attachments.entries()) {
@@ -606,26 +582,20 @@ class TelegramConnector implements ExternalConnector {
     }
   }
 
-  private sendPart(chatId: string, text: string, replyTo: number | undefined, signal: AbortSignal): Promise<void> {
-    return this.call('sendMessage', {
+  private async sendPart(chatId: string, { html, plain }: TelegramTextPart, replyTo: number | undefined, signal: AbortSignal): Promise<void> {
+    const target = {
       chat_id: chatTarget(chatId),
-      text,
-      // Plain text: a parse mode that fails to parse would drop the whole part.
       ...(replyTo !== undefined ? { reply_parameters: { message_id: replyTo } } : {}),
-    }, signal)
-  }
-
-  /** HTML is preferred; a 400 means Telegram rejected its markup, so retry this same card as plain text. */
-  private async sendTicketCard(chatId: string, card: TicketCardPayload, signal: AbortSignal): Promise<void> {
-    const { html, plain } = telegramTicketCard(card, TELEGRAM_TEXT_MAX)
-    try {
-      await this.withRetry(() => this.call('sendMessage', {
-        chat_id: chatTarget(chatId), text: html, parse_mode: 'HTML',
-      }, signal), signal)
-    } catch (error) {
-      if (!(error instanceof TelegramApiError) || error.status !== 400) throw error
-      await this.withRetry(() => this.sendPart(chatId, plain, undefined, signal), signal)
     }
+    if (html !== plain) {
+      try {
+        await this.withRetry(() => this.call('sendMessage', { ...target, text: html, parse_mode: 'HTML' }, signal), signal)
+        return
+      } catch (error) {
+        if (!(error instanceof TelegramApiError) || error.status !== 400) throw error
+      }
+    }
+    await this.withRetry(() => this.call('sendMessage', { ...target, text: plain }, signal), signal)
   }
 
   /** Upload one reply attachment as a photo, a video or a document. */
@@ -741,12 +711,24 @@ class TelegramConnector implements ExternalConnector {
   }
 }
 
+function validateTelegramApiBaseUrl(raw: string): string {
+  const url = raw.trim().replace(/\/+$/u, '')
+  const parsed = URL.canParse(url) ? new URL(url) : undefined
+  const host = parsed?.hostname.toLowerCase() ?? ''
+  const loopback = host === 'localhost' || host === '127.0.0.1' || host === '::1' || host === '[::1]'
+  if (!parsed || parsed.username || parsed.password || parsed.search || parsed.hash ||
+      !(parsed.protocol === 'https:' || (parsed.protocol === 'http:' && loopback))) {
+    throw new Error('Telegram API endpoint must use HTTPS; HTTP is only allowed for loopback addresses.')
+  }
+  return url
+}
+
 export function createTelegramConnectorFactory(): ConnectorFactory {
   return ({ id, credentials }, context) => new TelegramConnector(
     id,
     typeof credentials.token === 'string' ? credentials.token.trim() : '',
     typeof credentials.apiBaseUrl === 'string' && credentials.apiBaseUrl.trim()
-      ? credentials.apiBaseUrl.trim().replace(/\/+$/u, '')
+      ? validateTelegramApiBaseUrl(credentials.apiBaseUrl)
       : TELEGRAM_API_BASE_URL,
     context,
   )

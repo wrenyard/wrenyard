@@ -1,7 +1,8 @@
 import { randomBytes, randomUUID } from 'node:crypto'
 import { isRequestedTicketReview, projectBotId, PROPOSAL_LABELS, rootProjectOf, type ProposalDecision } from '@wrenyard/protocol/channel'
 import type { PlannerState, SyncTaskLists } from '@wrenyard/protocol/workspace'
-import { canPlanTicket, type TicketDeliveryTarget } from '@wrenyard/protocol/common'
+import { canPlanTicket, verifiedTicketArtifacts, type TicketDeliveryTarget } from '@wrenyard/protocol/common'
+import { RouterStateStore } from '../router/state-store.mts'
 import { currentTicketLabels, normalizeLegacyDelivery } from './delivery-migration.mts'
 import { checkProposalCopy, guardIntent, proposalCard, proposalFields, proposalSpecs, requireHuman } from './proposals.mts'
 import { resolveEnvName } from '../../config/env-name.mts'
@@ -537,20 +538,42 @@ export class TicketBoard {
     return result
   }
 
-  static async read<T>(root: string, action: (board: TicketBoard) => T | Promise<T>): Promise<T> {
-    const dir = join(root, 'tickets')
-    if (!existsSync(dir)) return action(new TicketBoard(dir))
+  private static readSnapshot(root: string, dir: string) {
+    if (!existsSync(dir)) return
     const canonical = realpathSync.native(dir)
     let refresh = refreshes.get(canonical)
     if (refresh) {
       // A concurrent refresh may itself be recovering an interrupted write.
       const previous = snapshots.get(canonical)
-      if (previous && (boardWriter(canonical) || gitOperationInProgress(root))) return action(new TicketBoard(dir, previous))
+      if (previous && (boardWriter(canonical) || gitOperationInProgress(root))) return previous
     } else {
       refresh = refreshSnapshot(canonical, root).finally(() => refreshes.delete(canonical))
       refreshes.set(canonical, refresh)
     }
-    return action(new TicketBoard(dir, await refresh))
+    return refresh
+  }
+
+  static async read<T>(root: string, action: (board: TicketBoard) => T | Promise<T>): Promise<T> {
+    const dir = join(root, 'tickets')
+    return action(new TicketBoard(dir, await TicketBoard.readSnapshot(root, dir)))
+  }
+
+  /** Look up one media reference without cloning a ticket or building its detail view. */
+  static async readMedia(root: string, key: string, digest: string) {
+    const snapshot = await TicketBoard.readSnapshot(root, join(root, 'tickets'))
+    const ticket = snapshot?.files.get(`${normalizeKey(key)}.json`)?.ticket
+    if (!ticket) return null
+    if (digest.startsWith('spec:')) return { specPaths: [...ticket.spec_paths] }
+    const attachment = ticket.attachments?.find(entry => entry.sha256 === digest)
+    if (attachment) return { attachment: { path: attachment.path, mime: attachment.mime } }
+    for (const comment of ticket.comments) {
+      const artifact = comment.evidence?.find(entry => entry.sha256 === digest && entry.uri.startsWith(`state://evidence/${key}/`))
+      if (artifact) return { artifact: { uri: artifact.uri, kind: artifact.kind } }
+    }
+    const artifacts = await verifiedTicketArtifacts(ticket, async id =>
+      await new RouterStateStore(root).readTodoIfPresent(id) ?? { ticket_key: null })
+    const artifact = artifacts.find(entry => entry.sha256 === digest)
+    return artifact ? { artifact: { uri: artifact.uri, kind: artifact.kind } } : null
   }
 
   /** Start a fresh check for workflows, using the last committed version during a write. */

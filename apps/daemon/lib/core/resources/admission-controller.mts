@@ -4,6 +4,8 @@ import type { MachineResources } from './sampler.mts'
 export { ADMISSION_ZONES, PRESSURE_REASONS, type AdmissionView } from '@wrenyard/protocol/workspace'
 export const GREEN_WINDOW_MS = 2_000
 const BRAKE_COOLDOWN_MS = 60_000
+const CRITICAL_BRAKE_MS = 10 * 60_000
+const ALERT_COOLDOWN_MS = 30 * 60_000
 const MEMORY_REDLINE = 0.8
 const MEMORY_FREE_BRAKE_MB = 4096
 const MEMORY_FREE_GREEN_MB = 8192
@@ -11,6 +13,36 @@ const MEMORY_FREE_GREEN_MB = 8192
 export interface AdmissionState extends Omit<AdmissionView, 'open'> {
   greenSince?: number
   lastDecreaseAt?: number
+}
+
+// Admission changedAt also changes when the concurrency limit drops during a continuous brake.
+export class AdmissionAlerts {
+  private brakeSince?: number
+  private previous?: string
+  private readonly lastSent = new Map<string, number>()
+
+  observe(state: Pick<AdmissionView, 'zone' | 'reason'>, diskFreeGB: number | null, now: number) {
+    if (state.zone !== 'brake') {
+      this.brakeSince = undefined
+      this.previous = undefined
+      this.lastSent.clear()
+      return
+    }
+    this.brakeSince ??= now
+    // Other pressure can mask low disk in the controller's single diagnostic reason.
+    const reason = diskFreeGB !== null && diskFreeGB < MIN_ADMISSION_DISK_GB ? 'disk' : state.reason
+    if (!reason) return
+    const critical = reason === 'disk' || now - this.brakeSince > CRITICAL_BRAKE_MS
+    const kind = critical ? 'system.resource_brake' : 'system.resource_pressure'
+    // Escalation must reach critical-only subscribers even during the pressure cooldown.
+    const signature = `${kind}:${reason}`
+    if (signature === this.previous) return
+    this.previous = signature
+    const previous = this.lastSent.get(signature)
+    if (previous !== undefined && now - previous < ALERT_COOLDOWN_MS) return
+    this.lastSent.set(signature, now)
+    return { kind, reason } as const
+  }
 }
 
 export interface AdmissionDemand {

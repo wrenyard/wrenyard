@@ -37,6 +37,7 @@ import {
   type BotProjects,
 } from './config.mts'
 import { newRoutineId, readRoutines, removeRoutine, ROUTINE_ID_PATTERN, writeRoutine, type RoutineDefinition } from './routine-files.mts'
+import { parseSchedule, updatedSchedule } from './routine-schedule.mts'
 
 /** The kernel surface the executors call back into. */
 export interface AgentToolContext {
@@ -149,6 +150,8 @@ const ROUTINE_TOOL: ToolSpec = {
   description: [
     'Manage your own routines on this device: each fires silently as a [wake:routine <id>] message. Only notify_user delivers a final report.',
     '`list` shows them, `create` adds one, `update` changes the given fields of one, `remove` deletes one.',
+    'Times use this device’s local time zone. Create with exactly one of intervalMinutes, at or cron. On update, any of these replaces the whole schedule.',
+    'Update window or days alone to keep the current schedule. Clear window with an empty string and days with an empty list.',
     'Keep the text a short trigger and put procedure details in a memory that the text names.',
   ].join(' '),
   parameters: {
@@ -158,7 +161,11 @@ const ROUTINE_TOOL: ToolSpec = {
       id: { type: 'string', description: 'Routine id (8 hex characters); update and remove only.' },
       name: { type: 'string', description: 'Short routine name.' },
       text: { type: 'string', description: 'The trigger text the routine wakes you with.' },
-      intervalMinutes: { type: 'integer', description: 'Minutes between runs (1 to 10080); required to create.' },
+      intervalMinutes: { type: 'integer', description: 'Minutes between runs (1 to 10080).' },
+      window: { type: 'string', description: 'Interval only. HH:MM-HH:MM, aligned to the start, excluding the end.' },
+      days: { type: 'array', items: { type: 'string' }, description: 'Weekdays (mon through sun) for intervalMinutes or at. With days alone, intervals align to midnight.' },
+      at: { anyOf: [{ type: 'string' }, { type: 'array', items: { type: 'string' }, minItems: 1, maxItems: 24 }], description: 'One HH:MM time or up to 24 times.' },
+      cron: { type: 'string', description: 'Five fields (minute hour day month weekday). No seconds or macros.' },
       state: { type: 'string', enum: ['active', 'paused'], description: 'New routines start active.' },
     },
     required: ['op'],
@@ -637,29 +644,25 @@ async function writeOwnRoutine(
   const id = args.op === 'update' ? requireString(args, 'id', 'update requires id') : undefined
   const name = optionalString(args, 'name')
   const prompt = optionalString(args, 'text')
-  const interval = args.intervalMinutes
-  if (Object.hasOwn(args, 'on') || Object.hasOwn(args, 'match')) throw new Error('routines require a time interval')
-  if (interval !== undefined && typeof interval !== 'number') throw new Error('intervalMinutes must be an integer')
   const state = optionalString(args, 'state')
   if (state !== undefined && state !== 'active' && state !== 'paused') throw new Error('state must be active or paused')
   if (id === undefined) {
     if (prompt === undefined) throw new Error('create requires text')
-    if (interval === undefined) throw new Error('create requires intervalMinutes')
     return await writeRoutine(ctx.routinesDir, {
       id: newRoutineId(existing.map(routine => routine.id)),
       ...(name === undefined ? {} : { name }),
-      intervalMinutes: interval,
+      ...parseSchedule(args),
       state: state ?? 'active',
       prompt,
     })
   }
   const current = requireRoutineId(id, read)
   const updated: RoutineDefinition = {
-    ...current,
-    ...(name === undefined ? {} : { name }),
-    intervalMinutes: interval ?? current.intervalMinutes,
-    ...(state === undefined ? {} : { state }),
-    ...(prompt === undefined ? {} : { prompt }),
+    id: current.id,
+    name: name ?? current.name,
+    ...updatedSchedule(current, args),
+    state: state ?? current.state,
+    prompt: prompt ?? current.prompt,
   }
   return await writeRoutine(ctx.routinesDir, updated)
 }

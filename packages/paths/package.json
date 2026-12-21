@@ -10,6 +10,7 @@
     "./image": "./src/image.ts"
   },
   "dependencies": {
+    "@cf-wasm/photon": "0.4.1",
     "@wrenyard/execution": "workspace:*"
   },
   "devDependencies": {

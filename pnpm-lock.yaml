@@ -135,6 +135,15 @@ importers:
       jose:
         specifier: ^6.2.19
         version: 6.2.19
+      mdast-util-from-markdown:
+        specifier: ^2.0.3
+        version: 2.0.3(supports-color@7.2.0)
+      mdast-util-gfm-strikethrough:
+        specifier: ^2.0.1
+        version: 2.0.1(supports-color@7.2.0)
+      micromark-extension-gfm-strikethrough:
+        specifier: ^2.1.0
+        version: 2.1.0
       web-push:
         specifier: 3.6.7
         version: 3.6.7(supports-color@7.2.0)
@@ -145,6 +154,9 @@ importers:
         specifier: ^2.7.0
         version: 2.9.0
     devDependencies:
+      '@types/mdast':
+        specifier: ^4.0.4
+        version: 4.0.4
       '@types/node':
         specifier: ^22.0.0
         version: 22.20.1
@@ -439,6 +451,9 @@ importers:
 
   packages/paths:
     dependencies:
+      '@cf-wasm/photon':
+        specifier: 0.4.1
+        version: 0.4.1
       '@wrenyard/execution':
         specifier: workspace:*
         version: link:../execution

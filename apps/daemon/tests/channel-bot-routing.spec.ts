@@ -94,11 +94,21 @@ afterEach(async () => {
 })
 
 async function post(text: string, threadRootId?: string) {
-  const result = await rpc.invoke(threadRootId ? 'channel.thread.reply' : 'channel.message.post', {
-    channelId: channel.id, authorId: 'user', authorKind: 'user', text, ...(threadRootId ? { threadRootId } : {}),
-  }) as { message: ChannelMessage }
-  await idle()
-  return result.message
+  // Wait for the actual reply before checking that any follow-up work has drained.
+  const reply = deferred<void>()
+  const unsubscribe = store.subscribeMessages((target, message) => {
+    if (target.id === channel.id && message.threadRootId === threadRootId && message.authorKind === 'bot' && message.text) reply.resolve()
+  })
+  try {
+    const result = await rpc.invoke(threadRootId ? 'channel.thread.reply' : 'channel.message.post', {
+      channelId: channel.id, authorId: 'user', authorKind: 'user', text, ...(threadRootId ? { threadRootId } : {}),
+    }) as { message: ChannelMessage }
+    await reply.promise
+    await idle()
+    return result.message
+  } finally {
+    unsubscribe()
+  }
 }
 
 async function idle() {

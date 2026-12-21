@@ -1,5 +1,6 @@
 import { useSyncExternalStore } from 'react';
 import type { EvidenceCardPayload, RichCardPayload } from '@wrenyard/protocol/channel';
+import type { DetailTab } from '../pages/tickets/workbench-state';
 
 export type ChannelPanelTarget =
   | { view: 'thread'; threadRootId: string; messageId?: string }
@@ -9,11 +10,11 @@ export type ChannelPanel = ChannelPanelTarget & { channelId: string; generation:
 
 export type SidePanelTarget = { generation: number } & (
   | { view: 'thread'; channelId: string; threadRootId: string }
-  | { view: 'ticket'; ticketKey: string; automatic?: true }
+  | { view: 'ticket'; ticketKey: string; automatic?: true; tab?: DetailTab }
   | { view: 'work-decision'; decisionKey: string }
   | { view: 'evidence'; card: EvidenceCardPayload }
   | { view: 'transcript'; ticketKey: string; sessionId: string; label?: string }
-  | { view: 'ticket-file'; ticketKey: string; fileId: string; name: string }
+  | { view: 'ticket-file'; ticketKey: string; fileId: string; name: string; sha256?: string; mime?: string }
   /** The diff of a ticket's changes; `scope` and `commit` pick what it opens on, all changes by default. */
   | { view: 'ticket-diff'; ticketKey: string; scope?: 'uncommitted' | 'commit'; commit?: string; file?: string }
   /** A folded thread record (a retired repair report) shown in full. */

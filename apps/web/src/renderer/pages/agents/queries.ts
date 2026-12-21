@@ -1,6 +1,7 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type { BotActivity } from '@wrenyard/protocol/common';
+import type { RoutineSchedule } from '@wrenyard/protocol/routine';
 import type { LedgerEvent } from '@wrenyard/protocol/session';
 import { agentRequest } from '@/renderer/lib/desktop';
 import { settingsQuery } from '@/renderer/lib/queries';
@@ -28,7 +29,7 @@ export function useAgentsQuery(active = true) {
   return useQuery({
     queryKey: agentKeys.list,
     queryFn: () => agentRequest('agent.list'),
-    refetchInterval: 3000,
+    refetchInterval: 30_000,
     enabled: active,
   });
 }
@@ -104,12 +105,12 @@ export function useWakeMutation() {
 /* Shared group transcript                                             */
 /* ------------------------------------------------------------------ */
 
-/** One catch-up page; the daemon caps the page size at 500 entries. */
-const GROUP_PAGE_LIMIT = 200;
+/** One catch-up page; keep the cold-load request bounded for the first screen. */
+const GROUP_PAGE_LIMIT = 80;
 /** Bounded catch-up burst: a long absence appends at most this many pages per tick. */
 const GROUP_CATCH_UP_PAGES = 5;
-/** Cold-load/resnapshot tail window; the contract caps a request at 500 entries. */
-const GROUP_SNAPSHOT_LIMIT = 500;
+/** Cold-load/resnapshot tail window; older entries are fetched by `loadOlder`. */
+const GROUP_SNAPSHOT_LIMIT = 80;
 /** Transcript entries retained per endpoint identity; older ones are trimmed. */
 const GROUP_CACHE_MESSAGES = 1000;
 /** The transcript poll; replies land through the daemon, never by local replay. */
@@ -759,11 +760,21 @@ export const ROUTINE_STATE_VIEW: Record<RoutineState, { label: string; tone: 'id
   paused: { label: '已暂停', tone: 'muted' },
 };
 
-/** `每 N 分钟` for a routine. */
-export function frequencyText(intervalMinutes: number): string {
+export const WEEKDAYS: Record<string, string> = {
+  mon: '周一', tue: '周二', wed: '周三', thu: '周四', fri: '周五', sat: '周六', sun: '周日',
+};
+
+export function frequencyText({ intervalMinutes, window, days, at, cron }: RoutineSchedule): string {
+  if (cron !== undefined) return `Cron ${cron}`;
+  const selected = Object.keys(WEEKDAYS).filter(day => days?.includes(day));
+  const dayText = selected.length === 7 ? '每天'
+    : selected.join(',') === 'mon,tue,wed,thu,fri' ? '工作日'
+      : selected.map(day => WEEKDAYS[day]).join('、');
+  if (at !== undefined) return `${dayText || '每天'} ${[at].flat().join('、')}`;
+  if (intervalMinutes === undefined) return '—';
   const unit = intervalMinutes % 1440 === 0 ? `${intervalMinutes / 1440} 天`
     : intervalMinutes % 60 === 0 ? `${intervalMinutes / 60} 小时`
       : `${intervalMinutes} 分钟`;
-  return `每 ${unit}`;
+  return [dayText, window?.replace('-', '–'), `每 ${unit}`].filter(Boolean).join(' ');
 }
 

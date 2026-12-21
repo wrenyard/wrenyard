@@ -5,12 +5,38 @@ import { Agent } from 'node:https'
 import { join } from 'node:path'
 import webpush from 'web-push'
 import { isSavedNotificationKinds, isTaskFlowKind, notificationFiltersVersion, taskFlowLabels, notificationTestBody, notificationTestTitle, upgradeNotificationFilters, type NotificationKind, type WebNotification, type WebPushDelivery, type WebPushStatus } from '@wrenyard/protocol/web-push'
+import { MIN_ADMISSION_DISK_GB } from '@wrenyard/protocol/workspace'
 import type { WrenyardEvent } from '../events/event-types.mts'
 import { alertPreview } from '../daemon/services/bot-agents/alerts.mts'
 
 const labels = { ...taskFlowLabels, 'ticket.escalated': '需要处理', 'rsi_update.failed': '更新失败' }
 
-export function eventNotification({ kind, id, data = {} }: WrenyardEvent): WebNotification | undefined {
+function systemSummary(kind: string, data: Record<string, unknown>) {
+  if (kind === 'workspace_sync.failed') {
+    if (data.status === 'conflict') return { title: '工作区同步冲突', body: '工作区变基已中止，请处理文件冲突以恢复多设备同步。' }
+    if (data.category === 'push') return { title: '工作区同步失败', body: '本地更改未能推送到远端，请检查网络和仓库权限。' }
+    return { title: '工作区同步失败', body: '请检查工作区同步状态，其他设备可能未收到最新更改。' }
+  }
+  if (kind === 'system.resource_brake' && data.reason === 'disk') {
+    return { title: '磁盘空间不足', body: `可用磁盘空间低于 ${MIN_ADMISSION_DISK_GB} GB，已暂停启动新任务。` }
+  }
+  let reason = '系统资源紧张'
+  if (data.reason === 'swap') reason = '交换空间用量增长过快'
+  if (data.reason === 'memory') reason = '内存占用过高'
+  if (data.reason === 'cpu') reason = 'CPU 负载过高'
+  if (data.reason === 'sampler') reason = '资源采样连续失败'
+  if (kind === 'system.resource_brake') return { title: '新任务启动已暂停', body: `暂停已超过 10 分钟，当前原因是${reason}。` }
+  return { title: '系统性能瓶颈', body: `${reason}，已暂停启动新任务。` }
+}
+
+export function eventNotification(event: WrenyardEvent, envName = '啾啾工坊'): WebNotification | undefined {
+  const { id, data = {} } = event
+  const kind: string = event.kind
+  if (kind === 'workspace_sync.failed' || kind === 'system.resource_brake' || kind === 'system.resource_pressure') {
+    const node = /^[\p{L}\p{N}_. -]{1,48}$/u.test(envName) ? envName : '啾啾工坊'
+    const { title, body } = systemSummary(kind, data)
+    return { id, kind, title: `${node} · ${title}`, body, tag: id, url: '/settings' }
+  }
   if (kind === 'bot.alert') {
     const { botId, title, detail, app } = data
     if (app === false || typeof botId !== 'string' || typeof title !== 'string' || typeof detail !== 'string') return

@@ -54,6 +54,17 @@ function firstShowing(notification: { kind: string; tag: string; title: string }
   return true;
 }
 
+export function routeWorkspaceEvent(kind: string, data: Record<string, unknown> | undefined, source: string | undefined, publish: typeof emit = emit) {
+  if (kind === 'ticket.board_changed' || kind === 'ticket.decision_changed') {
+    publish('ticket-data-changed', data?.key);
+    if (kind === 'ticket.decision_changed') publish('channel-data-changed', { channelId: data?.channelId });
+    if (kind === 'ticket.board_changed' && source === 'ticket-board') return;
+  }
+  if (kind.startsWith('channel.')) publish('channel-data-changed', { channelId: data?.channelId });
+  if (kind.startsWith('router.')) publish('router-data-changed');
+  if (/^(workspace|session)\./.test(kind)) publish('web-workspace');
+}
+
 export function createWebBridge(): WrenyardShellApi {
   const workspace = ({ path, generation }: { path?: string; generation: number }): WorkspaceConfigurationSnapshot => ({
     path, generation, status: path ? 'configured' : 'missing', source: path ? 'user-config' : 'none', readOnly: false,
@@ -80,11 +91,7 @@ export function createWebBridge(): WrenyardShellApi {
       });
       return;
     }
-    if (kind === 'ticket.board_changed' || kind === 'ticket.decision_changed') {
-      emit('ticket-data-changed', data?.key);
-      if (kind === 'ticket.board_changed' && source === 'ticket-board') return;
-    }
-    if (/^(workspace|ticket|channel|router|session)\./.test(kind)) emit('web-workspace');
+    routeWorkspaceEvent(kind, data, source);
   }
   // Every online node streams its own events; the merged streams drive the same window events as before.
   transport.events(onMessage, eventsUrl);

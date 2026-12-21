@@ -132,6 +132,7 @@ describe('Story and Epic planning lifecycle', () => {
     await mount();
     await openDetail(ticket);
     expect(panel().querySelector('[aria-label="单据摘要"]')).toBeTruthy();
+    expect(button(panel().querySelector('[aria-label="相关单据"]')!, `在 ${ticket.key} 下新建子单`)).toBeTruthy();
     expect(panel().querySelector('[role="progressbar"]')).toBeNull();
     for (const text of ['完成进度', '0/0', '执行单已完成', '待确认关闭']) {
       expect(panel().textContent).not.toContain(text);
@@ -216,11 +217,13 @@ describe('Story and Epic planning lifecycle', () => {
     expect(panel().querySelector('[data-property="cancelled"]')?.textContent).toBe('超出本期范围');
     await click(button(document, '显示已归档')!);
     await wait(() => expect(row(story)?.textContent).toContain('超出本期范围'));
-    // A cancelled row reserves the Sync column to keep progress aligned.
+    // Cancelled rows reserve both action columns to keep progress aligned.
     expect(status(panel(), story, '已取消')).toBeTruthy();
-    expect(columns(story).children).toHaveLength(2);
-    const [, sync] = Array.from(columns(story).children);
+    expect(columns(story).children).toHaveLength(3);
+    const [, sync, create] = Array.from(columns(story).children);
     expect(sync?.getAttribute('aria-hidden')).toBe('true');
+    expect(create?.getAttribute('aria-hidden')).toBe('true');
+    expect(button(document, `在 ${story.key} 下新建子单`)).toBeUndefined();
     expect(button(row(story)!, `同步 ${story.key}`)).toBeUndefined();
     await action(panel(), story, '已取消', '重新打开');
     await wait(() => expect(status(panel(), story, '进行中')).toBeTruthy());

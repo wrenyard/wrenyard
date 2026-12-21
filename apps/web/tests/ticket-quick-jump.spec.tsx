@@ -140,6 +140,7 @@ describe('Quick jump in the Web shell', () => {
     vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
     vi.stubGlobal('fetch', async () => new Response(null, { status: 503 }));
     notifyManager.setScheduler(queueMicrotask);
+    sessionStorage.removeItem(`wrenyard.work.selection:${generation}`);
     localStorage.removeItem('wrenyard.quickJump.recent');
     localStorage.removeItem(webPreferencesKey);
     getTicket.mockReset();
@@ -400,8 +401,9 @@ describe('Quick jump in the Web shell', () => {
       await choose('data intake', 'project:reports/ingest');
       expect(location.pathname).toBe('/projects');
       expect(group().getAttribute('aria-expanded')).toBe('true');
-      expect(group().parentElement?.textContent).toContain(story.title);
-      expect(scrolled.mock.contexts).toContain(group().parentElement);
+      const groupItem = group().closest('li');
+      expect(groupItem?.textContent).toContain(story.title);
+      expect(scrolled.mock.contexts).toContain(groupItem);
     } finally {
       scrolled.mockRestore();
     }
@@ -421,6 +423,57 @@ describe('Quick jump in the Web shell', () => {
     expect(host.querySelector('[data-page="dm"] [data-column-header]')?.textContent).toContain('Designer');
   });
 
+  it('anchors compact creation to the moving visual viewport with actions outside the scroller', async ({ onTestFinished }) => {
+    const viewport = Object.assign(new EventTarget(), { height: 800, offsetTop: 0 });
+    vi.stubGlobal('visualViewport', viewport);
+    const story = ticket('TKT-30', 'Export formats', { type: 'story', status: 'backlog' });
+    const other = ticket('TKT-2', 'Other work', { type: 'story', status: 'backlog' });
+    cache.setQueryData(ticketSummaryKey(generation), [other, story, csv].map(summary));
+    cache.setQueryData(['workspace', generation, 'intent-tree', { includeArchived: false }], {
+      roots: [{ ...story, children: [{ ...csv, children: [] }] }, { ...other, children: [] }], bugs: [],
+    });
+    await navigate('work');
+    await renderShell('compact');
+    await act(() => host.querySelector<HTMLButtonElement>('button[aria-label="新建单据"]')!.click());
+    const dialog = popup()!;
+    expect(dialog.querySelector<HTMLInputElement>('input[name="project"]')?.value).toBe('reports');
+    expect([...dialog.querySelectorAll('input[name="parent"] + datalist option')].map(row => row.textContent)).toEqual([story.title, other.title]);
+    expect(dialog.className).toContain('var(--vv-top,0px)');
+    expect(dialog.className).toContain('var(--vv-height,100dvh)');
+    expect(dialog.className).not.toMatch(/top-1\/2|-translate-y-1\/2/);
+    const scroller = dialog.querySelector('.overflow-y-auto')!;
+    expect(scroller.contains(dialog.querySelector('textarea'))).toBe(true);
+    const submit = dialog.querySelector('button[type="submit"]');
+    expect(submit?.closest('[data-slot="dialog-footer"]')).toBeTruthy();
+    expect(scroller.contains(submit)).toBe(false);
+    vi.useFakeTimers({ toFake: ['requestAnimationFrame', 'cancelAnimationFrame'] });
+    onTestFinished(() => vi.useRealTimers());
+    const update = (event: string) => act(() => {
+      viewport.dispatchEvent(new Event(event));
+      vi.advanceTimersToNextFrame();
+    });
+    viewport.height = 328;
+    await update('resize');
+    expect(document.documentElement.style.getPropertyValue('--vv-height')).toBe('328px');
+    viewport.offsetTop = 37;
+    await update('scroll');
+    expect(document.documentElement.style.getPropertyValue('--vv-top')).toBe('37px');
+    const input = dialog.querySelector<HTMLInputElement>('input[name="parent"]')!;
+    await act(() => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(input, story.key);
+      input.dispatchEvent(new InputEvent('input', { bubbles: true, data: '0' }));
+    });
+    expect(input.isConnected).toBe(true);
+    await type(input, csv.key);
+    expect(dialog.textContent).toContain(`父单 ${csv.key}`);
+    const select = dialog.querySelector('select')!;
+    await act(() => {
+      select.value = 'story';
+      select.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+    expect(dialog.querySelector('input[name="parent"]')).toBeTruthy();
+  });
+
   it('opens the settings dialog, toggles theme and the left column, and opens creation globally', async () => {
     await shell.setPreference('appearance.colorMode', 'light');
     await renderShell();
@@ -428,6 +481,7 @@ describe('Quick jump in the Web shell', () => {
     await act(() => createButton.click());
     expect(popup()?.querySelector<HTMLSelectElement>('select')?.value).toBe('story');
     expect(popup()?.querySelector<HTMLInputElement>('input[name="project"]')?.value).toBe('');
+    expect(popup()?.className).toContain('-translate-y-1/2');
     expect(popup()?.querySelector('datalist option[value="reports"]')).not.toBeNull();
     const cancel = () => act(() => [...popup()!.querySelectorAll('button')].find(button => button.textContent === '取消')!.click());
     await cancel();
@@ -454,7 +508,7 @@ describe('Quick jump in the Web shell', () => {
     expect(words).toBeTruthy();
     await vi.waitFor(() => expect(document.activeElement).toBe(words));
     expect(popup()?.querySelector<HTMLSelectElement>('select')?.value).toBe('task');
-    expect(popup()?.querySelector<HTMLInputElement>('input[name="project"]')?.value).toBe('');
+    expect(popup()?.querySelector<HTMLInputElement>('input[name="project"]')?.value).toBe(csv.project);
     expect(location.pathname).toBe('/work');
     await cancel();
     await expectClosed();

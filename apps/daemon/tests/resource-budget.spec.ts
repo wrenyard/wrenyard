@@ -2,7 +2,8 @@ import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir, type CpuInfo } from 'node:os'
 import { join } from 'node:path'
 import { describe, expect, it, vi } from 'vitest'
-import { ResourceBudgetManager } from '../lib/core/resources/budget-manager.mts'
+import { ResourceBudgetManager, type Lease } from '../lib/core/resources/budget-manager.mts'
+import { classifyBashCommand } from '../lib/core/resources/managed-bash/gateway.mts'
 import { initialMachine, parseLinuxMemory, parseMacSwap, SystemResourceSampler, type ResourceSample, type ResourceSensors } from '../lib/core/resources/sampler.mts'
 import { fixedMachine } from './resource-fixtures.ts'
 
@@ -146,6 +147,177 @@ describe('resource sampling and budget leases', () => {
       expect(budget.tryAcquire('bash', router)?.active).toBe(true)
       held.release()
     } finally { budget.close() }
+  })
+
+  it('DRC-CPU-BRAKE keeps two bash places for running workers and blocks new worker admission', async () => {
+    let cpuBusyPct = 50
+    const budget = new ResourceBudgetManager({ sample: async () => sample(50, cpuBusyPct) }, undefined, { initialLimit: 4 })
+    try {
+      await budget.sample()
+      const firstWorker = budget.tryAcquire('pi-worker', worker)!
+      const secondWorker = budget.tryAcquire('pi-worker', worker)!
+      cpuBusyPct = 90
+      await budget.sample()
+      expect(budget.admission()).toMatchObject({ open: false, zone: 'brake', reason: 'cpu', limit: 2 })
+      expect(budget.tryAcquire('pi-worker', worker)).toBeUndefined()
+      const regular = budget.tryAcquire('bash', worker, 'regular')
+      const quick = budget.tryAcquire('bash', worker, 'quick')
+      expect(regular?.active).toBe(true)
+      expect(quick?.active).toBe(true)
+      expect(budget.snapshot().pools.bash.active).toBe(2)
+      firstWorker.release()
+      secondWorker.release()
+    } finally { await budget.close() }
+  })
+
+  it('DRC-CPU-BRAKE skips a blocked long command for the quick bash lane', async () => {
+    let cpuBusyPct = 50
+    const budget = new ResourceBudgetManager({ sample: async () => sample(50, cpuBusyPct) }, undefined, { initialLimit: 4 })
+    const workers: Lease[] = []
+    try {
+      await budget.sample()
+      workers.push(budget.tryAcquire('pi-worker', worker)!, budget.tryAcquire('pi-worker', worker)!)
+      cpuBusyPct = 90
+      await budget.sample()
+      const regular = budget.tryAcquire('bash', worker, 'regular')!
+      const quick = budget.tryAcquire('bash', worker, 'quick')!
+      const longWait = budget.acquire('bash', worker, { bashClass: 'regular' })
+      const quickWait = budget.acquire('bash', worker, { bashClass: 'quick' })
+      quick.release()
+      const admittedQuick = await quickWait
+      expect(admittedQuick.active).toBe(true)
+      expect(budget.snapshot().pools.bash).toMatchObject({ active: 2, queued: 1 })
+      admittedQuick.release()
+      regular.release()
+      expect((await longWait).active).toBe(true)
+    } finally {
+      workers.forEach(lease => lease.release())
+      await budget.close()
+    }
+  })
+
+  it('DRC-CPU-BRAKE limits regular commands even with spare aggregate capacity', async () => {
+    let cpuBusyPct = 50
+    const budget = new ResourceBudgetManager({ sample: async () => sample(50, cpuBusyPct) }, undefined, { initialLimit: 8, parallelism: 8 })
+    const workers: Lease[] = []
+    try {
+      await budget.sample()
+      workers.push(budget.tryAcquire('pi-worker', worker)!, budget.tryAcquire('pi-worker', worker)!)
+      cpuBusyPct = 90
+      await budget.sample()
+      expect(budget.admission()).toMatchObject({ open: false, zone: 'brake', reason: 'cpu', limit: 4 })
+      const regular = budget.tryAcquire('bash', worker, 'regular')
+      const secondRegular = budget.tryAcquire('bash', worker, 'regular')
+      const quick = budget.tryAcquire('bash', worker, 'quick')
+      expect(regular?.active).toBe(true)
+      expect(secondRegular).toBeUndefined()
+      expect(quick?.active).toBe(true)
+      expect(budget.snapshot().pools.bash.active).toBe(2)
+      regular?.release()
+      quick?.release()
+    } finally {
+      workers.forEach(lease => lease.release())
+      await budget.close()
+    }
+  })
+
+  it('DRC-QUICK-LANE allows multiple quick commands when normal budget is available', async () => {
+    const budget = new ResourceBudgetManager({ sample: async () => sample() }, undefined, { initialLimit: 8, parallelism: 8 })
+    const workers: Lease[] = []
+    const quick: Lease[] = []
+    try {
+      await budget.sample()
+      workers.push(budget.tryAcquire('pi-worker', worker)!, budget.tryAcquire('pi-worker', worker)!)
+      quick.push(
+        budget.tryAcquire('bash', worker, 'quick')!,
+        budget.tryAcquire('bash', worker, 'quick')!,
+        budget.tryAcquire('bash', worker, 'quick')!,
+      )
+      expect(quick.every(lease => lease.active)).toBe(true)
+      expect(budget.snapshot().pools.bash.active).toBe(3)
+    } finally {
+      quick.forEach(lease => lease.release())
+      workers.forEach(lease => lease.release())
+      await budget.close()
+    }
+  })
+  it('DRC-CPU-RECOVERY keeps the quick lane after brake returns to open hold', async () => {
+    let cpuBusyPct = 50
+    const budget = new ResourceBudgetManager({ sample: async () => sample(50, cpuBusyPct) }, undefined, { initialLimit: 8, parallelism: 8 })
+    const workers = Array.from({ length: 8 }, () => budget.tryAcquire('pi-worker', worker)!)
+    try {
+      await budget.sample()
+      cpuBusyPct = 90
+      await budget.sample()
+      expect(budget.admission()).toMatchObject({ open: false, zone: 'brake', reason: 'cpu', limit: 4 })
+      const regular = budget.tryAcquire('bash', worker, 'regular')!
+      cpuBusyPct = 70
+      await budget.sample()
+      expect(budget.admission()).toMatchObject({ open: true, zone: 'hold', limit: 4 })
+      const quick = budget.tryAcquire('bash', worker, 'quick')
+      expect(quick?.active).toBe(true)
+      const blockedController = new AbortController()
+      const blockedRegular = budget.acquire('bash', worker, { bashClass: 'regular', signal: blockedController.signal })
+      expect(budget.snapshot().pools.bash.queued).toBe(1)
+      blockedController.abort()
+      await expect(blockedRegular).rejects.toMatchObject({ name: 'AbortError' })
+      regular.release()
+      quick?.release()
+    } finally {
+      workers.forEach(lease => lease.release())
+      await budget.close()
+    }
+  })
+
+  it('DRC-QUICK-LANE remains bounded at normal full load', async () => {
+    const budget = new ResourceBudgetManager({ sample: async () => sample() }, undefined, { initialLimit: 8, parallelism: 8 })
+    try {
+      await budget.sample()
+      const workers = Array.from({ length: 8 }, () => budget.tryAcquire('pi-worker', worker)!)
+      const regular = Array.from({ length: 4 }, () => budget.tryAcquire('bash', worker, 'regular')!)
+      expect(regular.every(lease => lease.active)).toBe(true)
+      const quick = budget.tryAcquire('bash', worker, 'quick')
+      expect(quick?.active).toBe(true)
+      expect(budget.snapshot().pools.bash.active).toBe(5)
+      const blockedRegularController = new AbortController()
+      const blockedQuickController = new AbortController()
+      const blockedRegular = budget.acquire('bash', worker, { bashClass: 'regular', signal: blockedRegularController.signal })
+      const blockedQuick = budget.acquire('bash', worker, { bashClass: 'quick', signal: blockedQuickController.signal })
+      expect(budget.snapshot().pools.bash.queued).toBe(2)
+      blockedRegularController.abort()
+      blockedQuickController.abort()
+      await expect(blockedRegular).rejects.toMatchObject({ name: 'AbortError' })
+      await expect(blockedQuick).rejects.toMatchObject({ name: 'AbortError' })
+      quick?.release()
+      regular.forEach(lease => lease.release())
+      workers.forEach(lease => lease.release())
+    } finally { await budget.close() }
+  })
+
+  it('DRC-NON-CPU-BRAKE keeps strict bash protection', async () => {
+    let memory = 50
+    const budget = new ResourceBudgetManager({ sample: async () => sample(memory, 50) }, undefined, { initialLimit: 4 })
+    try {
+      await budget.sample()
+      memory = 90
+      await budget.sample()
+      expect(budget.admission()).toMatchObject({ open: false, zone: 'brake', reason: 'memory', limit: 2 })
+      const first = budget.tryAcquire('bash', worker, 'regular')
+      expect(first?.active).toBe(true)
+      expect(budget.tryAcquire('bash', worker, 'quick')).toBeUndefined()
+      expect(budget.tryAcquire('bash', worker, 'regular')).toBeUndefined()
+      first?.release()
+    } finally { await budget.close() }
+  })
+
+  it.each([
+    ['git status --short', 'quick'],
+    ['ls -la', 'quick'],
+    ['rg TODO apps', 'quick'],
+    ['git commit -am save', 'regular'],
+    ['ls; sleep 60', 'regular'],
+  ] as const)('classifies %s as a %s bash request', (command, expected) => {
+    expect(classifyBashCommand(command)).toBe(expected)
   })
 
   // Dynamic compute resource control spec, §5.5 revision of 2026-12-09: the budget redline follows the memory brake line.

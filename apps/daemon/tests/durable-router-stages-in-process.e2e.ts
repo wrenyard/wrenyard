@@ -77,6 +77,7 @@ describe.skipIf(process.platform === 'win32')('Durable Router review, instructio
     const child = await start({ TEST_HOLD: 'instruction' })
     const { key } = create()
     await rpc('ticket.instruct', { key, kind: 'follow_up', text: 'Check the candidate' })
+    await expect.poll(async () => (await view(key)).meta?.pending_instruction?.id, poll).toBeTruthy()
     const id = (await view(key)).meta!.pending_instruction!.id
     await expect.poll(() => launches('instruction').length, poll).toBe(1)
     await expect.poll(async () => (await registry().read(workspace, launches('instruction')[0].runId))?.session.id, poll).toBeTruthy()

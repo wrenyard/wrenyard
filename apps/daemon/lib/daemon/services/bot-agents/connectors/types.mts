@@ -75,8 +75,9 @@ export interface ExternalOutgoingMessage {
   deliveryId: string
   chatType: ExternalChatType
   chatId: string
-  /** The text still to send; a redelivery carries the unsent remainder only. */
+  /** Keep the source intact when a connector needs the full markup to resume. */
   text: string
+  sentTextParts?: number
   /** The ticket cards still to send, after the text and before the attachments. */
   cards?: TicketCardPayload[]
   /** The attachments still to send, after the text and cards. */
@@ -112,6 +113,8 @@ export interface ExternalConnectorHandlers {
   onCallback?(callback: ExternalCallbackQuery): Promise<void>
 }
 
+export type SendProgress = (text: string, sentAttachments: number, sentCards?: number, sentTextParts?: number) => Promise<void>
+
 /** The narrow transport boundary implemented by each external platform adapter. */
 export interface ExternalConnector {
   start(handlers: ExternalConnectorHandlers): Promise<void>
@@ -119,11 +122,11 @@ export interface ExternalConnector {
   status(): ExternalConnectorStatusSnapshot
   /**
    * Send the text in parts, then each ticket card, then each attachment. After each acknowledged step
-   * `onProgress` receives the unsent text and counts sent during this call, so redelivery repeats none of them.
+   * `onProgress` receives the remaining text or the full source with its acknowledged part count.
    */
-  send(message: ExternalOutgoingMessage, onProgress?: (remaining: string, sentAttachments: number, sentCards?: number) => Promise<void>): Promise<void>
-  /** Send plain text to a listed member without an inbound reply token. */
-  sendProactive(chatId: string, text: string): Promise<void>
+  send(message: ExternalOutgoingMessage, onProgress?: SendProgress): Promise<void>
+  /** Send a message to a listed member without an inbound reply token. */
+  sendProactive(chatId: string, text: string, sentTextParts?: number, onProgress?: SendProgress): Promise<void>
   /** Show the platform's typing indicator in one conversation. Optional: platforms without one leave it out. */
   typing?(chatType: ExternalChatType, chatId: string): Promise<void>
   /** Send a text with one button per row into a private chat and return the platform's `<chat id>:<message id>` of it. */
@@ -212,6 +215,7 @@ export interface ExternalReplyRecord {
 }
 
 export interface OutboxEntry extends ExternalReplyRecord {
+  sentTextParts?: number
   status: 'pending' | 'sent' | 'expired'
   /** How many of `cards` the platform acknowledged. */
   sentCards?: number
@@ -245,6 +249,7 @@ export interface DecisionPushRecord {
 }
 
 export interface AlertPushRecord {
+  sentTextParts?: number
   ref: string
   connectorId: string
   botId: string

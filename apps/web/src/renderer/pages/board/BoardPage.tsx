@@ -8,6 +8,7 @@ import { shell } from '../../lib/desktop';
 import { useShellLayout } from '../../lib/layout';
 import { useDevices, usePendingTicketPatch } from '../../lib/queries';
 import { patchTree } from '../../lib/workspace-writes';
+import { ticketTreeQuery } from '../../lib/ticket-queries';
 import { CreateTicketButton } from './CreateTicketButton';
 import { IntentTree } from './IntentTree';
 import { useIntentTreeCollapse } from './intent-tree-collapse';
@@ -27,8 +28,7 @@ export function BoardPage({ tickets, generation, projectJump, api = shell, regis
     if (projectJump.archived) setIncludeArchived(true);
   }
   const pendingPatch = usePendingTicketPatch();
-  const tree = useQuery({ queryKey: ['workspace', generation, 'intent-tree', { includeArchived }],
-    queryFn: () => api.ticket.tree({ includeArchived }), refetchInterval: 3000,
+  const tree = useQuery({ ...ticketTreeQuery(api.ticket, generation, includeArchived),
     select: data => patchTree(data, pendingPatch),
     placeholderData: (previous, query) => query?.queryKey[1] === generation ? previous : undefined });
   const collapse = useIntentTreeCollapse(includeArchived);

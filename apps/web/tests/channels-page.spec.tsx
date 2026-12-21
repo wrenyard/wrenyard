@@ -217,7 +217,7 @@ describe('Channel timeline and drawer', () => {
     expect(message.attachments?.map(image => image.name)).toEqual(['capture.png']);
     await React.act(() => thumbnail()!.click());
     const src = channelAttachmentUrl(channel.id, message.id, message.attachments![0].sha256);
-    expect(lightboxState()?.items).toEqual([{ name: 'capture.png', src, localUrl: src }]);
+    expect(lightboxState()?.items).toEqual([{ name: 'capture.png', src: `${src}?w=320`, originalPath: src, localUrl: src }]);
   });
 
   // Source: Channel image uploads, desktop paste and drop acceptance.
@@ -267,7 +267,7 @@ describe('Channel timeline and drawer', () => {
     for (const [id, row] of [['bot', rows[0]], ['me', rows[1]]] as const) {
       expect(row).toContain('aria-label="附件"');
       const media = `/api/channel-media/${channel.id}/${id}`;
-      expect(row).toMatch(new RegExp(`<button type="button" aria-label="放大图片 · capture.png"[^>]*><img src="${media}/${shot.sha256}"`));
+      expect(row).toMatch(new RegExp(`<button type="button" aria-label="放大图片 · capture.png"[^>]*><img src="${media}/${shot.sha256}\\?w=320"`));
       const video = row.match(/<video[^>]*>/)![0];
       expect(video).toContain('controls');
       expect(video).toContain(`src="${media}/${clip.sha256}"`);
@@ -313,7 +313,7 @@ describe('Channel timeline and drawer', () => {
     const link = () => container.querySelector<HTMLAnchorElement>('a[download="release-notes.md"]');
     await React.act(async () => { await vi.waitFor(() => expect(link()?.textContent).toContain('16 B')); });
     expect(link()!.getAttribute('href')).toBe(channelAttachmentUrl(channel.id, message.id, stored.sha256));
-    expect(container.querySelector('button[aria-label="放大图片 · capture.png"] img')?.getAttribute('src')).toBe(channelAttachmentUrl(channel.id, message.id, image.sha256));
+    expect(container.querySelector('button[aria-label="放大图片 · capture.png"] img')?.getAttribute('src')).toBe(`${channelAttachmentUrl(channel.id, message.id, image.sha256)}?w=320`);
     expect(tray.isConnected).toBe(false);
     // The daemon serves the document as an attachment that keeps its name.
     const served = await store.resolveAttachment(channel.id, message.id, stored.sha256);
@@ -656,7 +656,7 @@ describe('Channel timeline and drawer', () => {
     const src = `/api/evidence/${key}/${artifact.sha256}`;
     let served: Buffer | null = null;
     await React.act(async () => {
-      const media = await resolveWebEvidence(src, () => dir, <T,>(method: string, params: unknown) => rpc.invoke(method, params) as Promise<T>);
+      const media = await resolveWebEvidence(src, () => dir);
       if (media) served = await readFile(media.path);
     });
     if (verification !== 'current') {
@@ -668,7 +668,7 @@ describe('Channel timeline and drawer', () => {
     expect(review.querySelectorAll('img')).toHaveLength(1);
     expect(review.querySelector('video')).toBeNull();
     const preview = review.querySelector<HTMLButtonElement>('button[aria-label="放大截图 · preview.png"]')!;
-    expect(preview.querySelector('img')?.getAttribute('src')).toBe(src);
+    expect(preview.querySelector('img')?.getAttribute('src')).toBe(`${src}?w=320`);
     await React.act(() => preview.click());
     expect(review.querySelector('dialog[open] img')?.getAttribute('src')).toBe(src);
   });

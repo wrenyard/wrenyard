@@ -26,6 +26,7 @@ import { TicketBoard } from '../ticket/store.mts'
 import { persist } from '../ticket/persistence.mts'
 import { TicketError } from '../ticket/types.mts'
 import { GitCommandError } from './git-failure.mts'
+import { cleanupWorktreeProcesses } from '../resources/worktree-processes.mts'
 import { cowWorktreeAdd, defaultCowRuntime, finishCowCheckout, planCowCheckout, prewarmCaches, type CheckoutTarget, type CowCheckoutPlan, type CowRuntime } from './worktree-cow.mts'
 import type {
   ProjectDetail,
@@ -709,6 +710,7 @@ export class ProjectManager {
     if (!path || await worktreeEntryAsync(path) && !await this.isSafeManagedDirectoryAsync(path, roots)) throw mismatch()
     const registrations = (await this.registeredWorktrees(checkout)).filter(entry => managedPath(entry.path))
     if (registrations.length > 1 || registrations.some(entry => managedPath(entry.path) !== path)) throw mismatch()
+    if (path) await cleanupWorktreeProcesses(path)
     if (registrations.length && await worktreeEntryAsync(path)) {
       if (!await this.isSafeManagedDirectoryAsync(path, roots)) throw mismatch()
       await this.gitAsync(checkout, ['worktree', 'remove', '--force', registrations[0].path], { work: 'git' })
@@ -802,6 +804,7 @@ export class ProjectManager {
       if (!sameMetadata(await this.readWorktreeMetadataAsync(id, canonicalRoot), metadata) ||
           !await this.isSafeManagedDirectoryAsync(managedPath, roots)) throw new Error('Worktree changed during removal validation')
       signal?.throwIfAborted()
+      await cleanupWorktreeProcesses(managedPath)
       await this.gitAsync(project.path, ['worktree', 'remove', '--force', managedPath], { work: 'git' })
     } catch (e) {
       return {
@@ -903,8 +906,9 @@ export class ProjectManager {
     }
     const branch = expectedBranch ?? registered?.branch ?? `${MANAGED_WORKTREE_BRANCH_PREFIX}${id}`
     if (!branch.startsWith(MANAGED_WORKTREE_BRANCH_PREFIX)) throw new TicketError('worktree_mismatch', 'Expected a managed worktree branch.')
+    if (registered && registered.branch !== branch) throw new TicketError('worktree_mismatch', 'The managed worktree branch changed before cleanup.')
+    if (path) await cleanupWorktreeProcesses(path)
     if (registered) {
-      if (registered.branch !== branch) throw new TicketError('worktree_mismatch', 'The managed worktree branch changed before cleanup.')
       // Git allows force for initialized submodules, generated bootstrap files and missing directories.
       // For ordinary worktrees let Git enforce cleanliness again when removal starts.
       let force = !hasPath

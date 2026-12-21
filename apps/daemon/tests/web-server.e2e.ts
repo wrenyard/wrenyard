@@ -134,7 +134,7 @@ it('accepts staged images through HTTP and IPC and serves only intact message at
   const image = await get(postedReply.id)
   expect(image.status).toBe(200)
   expect(image.headers.get('Content-Type')).toBe('image/png')
-  expect(image.headers.get('Cache-Control')).toBe('no-store')
+  expect(image.headers.get('Cache-Control')).toBe('private, max-age=31536000, immutable')
   expect(Buffer.from(await image.arrayBuffer())).toEqual(bytes)
   expect((await get(message.id, channel.id, digest, { method: 'HEAD' })).status).toBe(200)
   expect((await get('missing')).status).toBe(404)

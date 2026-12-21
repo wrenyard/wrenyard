@@ -45,7 +45,9 @@ describe('Desktop context drawer', () => {
     const target = { channelId: channel.id, threadRootId: message.id };
     await api.channel.thread.reply({ ...author, ...target, text: 'Align the legend' });
     const data = await api.channel.thread.list(target);
-    cache.setQueryData(['workspace', generation, 'thread', channel.id, message.id], data);
+    cache.setQueryData(['workspace', generation, 'messages', channel.id, message.id], {
+      messages: [data.root, ...data.replies], threads: [], hasMore: data.hasMore, totalReplies: data.totalReplies,
+    });
     openSidePanel({ view: 'thread', generation, ...target });
     const html = renderPanel();
     expect(html).toContain('Review this diagram');

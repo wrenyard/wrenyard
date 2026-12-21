@@ -12,6 +12,8 @@ import { registerProjectHandlers } from '../lib/server/handlers/project.mts'
 import { RpcRouter } from '../lib/server/rpc-router.mts'
 import { registerProject } from './worktree-git-fixture.ts'
 
+const cleanupWorktreeProcesses = vi.hoisted(() => vi.fn(async () => undefined))
+vi.mock('../lib/core/resources/worktree-processes.mts', () => ({ cleanupWorktreeProcesses }))
 vi.mock('../lib/core/vcs/git.mts', () => ({
   runGit: vi.fn(),
   runGitSync: () => { throw new Error('Unexpected synchronous Git call') },
@@ -239,6 +241,25 @@ it('forwards cancellation to Git during removal and retains the worktree and its
   expect(await readFile(metadataPath(second), 'utf-8')).toBe(before)
   expect(await readFile(join(treePath(second), '.git'), 'utf-8')).toBe('gitdir: fixture\n')
   expect(vi.mocked(runGit)).toHaveBeenCalledTimes(1)
+})
+
+it('cleans matching processes before removing a validated worktree', async () => {
+  const cwd = treePath(first)
+  await writeFile(join(cwd, '.git'), 'gitdir: fixture\n')
+  cleanupWorktreeProcesses.mockClear()
+  const git = vi.mocked(runGit).mockImplementation(async (current, args) => {
+    if (args.includes('status')) return success()
+    if (args.join(' ') === `worktree remove --force ${cwd}`) {
+      expect(current).toBe(checkout)
+      await rm(cwd, { recursive: true, force: true })
+    }
+    return success()
+  })
+
+  await expect(rpc.invoke('project.worktree.remove', { worktree_id: first })).resolves.toMatchObject({ removed: true })
+  expect(cleanupWorktreeProcesses).toHaveBeenCalledWith(cwd)
+  const removal = git.mock.calls.findIndex(([, args]) => args.join(' ') === `worktree remove --force ${cwd}`)
+  expect(cleanupWorktreeProcesses.mock.invocationCallOrder[0]).toBeLessThan(git.mock.invocationCallOrder[removal])
 })
 
 it('rejects pure group worktree commands while its project overview remains empty', async () => {

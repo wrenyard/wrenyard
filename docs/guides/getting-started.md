@@ -25,11 +25,10 @@ session, run `wrenyard daemon run` and leave that terminal open. Open
    Check the Base URL and enter the Bearer Token. Click **测试连接** to fetch
    the catalog, then **保存** to save the endpoint. Under **默认**, select a
    chat model with tool support and click **保存模型配置**. Check **生效模型**.
-3. **Add your first Git project** (添加第一个 Git 项目). Enter the absolute
-   path to the repository root on that node. Review the project name, existing
-   local branch and suggested CI commands. Wrenyard runs these commands before
-   merging. Enter one per line or leave the field empty to skip project CI.
-   Click **确认添加**. For later repositories, use **项目 → 添加项目**.
+3. **Add your first Git project** (添加第一个 Git 项目). On the device that
+   holds your code, open a terminal in the Git checkout and run
+   `wrenyard project add`. Repeat this command in each checkout you want to
+   register. Return to the Web app and refresh the page.
 
 Run `wrenyard doctor` to check readiness. On the completed checklist, click
 **创建你的第一张任务单**, select your project and keep **Task** (任务). Ask for

@@ -113,8 +113,9 @@ export function registerChannelHandlers(router: RpcRouter, service?: ChannelHand
   router.register('channel.thread.reply', params => call(async () => ({ message: displayAuthor(await service.getChannel(params.channelId), await service.replyInThread(params)) })))
   router.register('channel.thread.list', params => call(async () => {
     const channel = await service.getChannel(params.channelId)
-    const { root, replies } = await service.listThread(params)
-    return { root: displayAuthor(channel, root), replies: replies.map(message => displayAuthor(channel, message)), activeRuns: channelActivity?.(params.channelId, params.threadRootId) }
+    const { root, replies, hasMore, totalReplies } = await service.listThread(params)
+    return { root: displayAuthor(channel, root), replies: replies.map(message => displayAuthor(channel, message)), hasMore, totalReplies,
+      activeRuns: channelActivity?.(params.channelId, params.threadRootId) }
   }))
   router.register('channel.card.action', params => call(async () => {
     if (!bridge) throw new ProtocolError(INVALID_PARAMS, { service: 'channel', code: 'channel_unavailable' })

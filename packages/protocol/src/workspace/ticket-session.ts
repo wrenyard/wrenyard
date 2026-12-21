@@ -4,6 +4,7 @@ import type { TicketReviewFocus, TicketSessionLink, TicketThreadEvent } from '..
 import type { AcceptanceArtifactMeta, ExternalSessionRole, SyncTaskLists, TicketMessageAttachments, TicketSessionRef } from './ticket-types.ts'
 
 interface TicketTarget { key: string; workspace?: string }
+interface TicketChatListTarget extends TicketTarget { limit?: number; before?: string }
 interface SessionTarget extends TicketTarget { sessionId: string }
 
 /**
@@ -36,7 +37,7 @@ export interface TicketSessionEventOptions {
   view?: 'raw' | 'transcript'
 }
 export interface TicketSessionParams {
-  'ticket.chat.list': TicketTarget
+  'ticket.chat.list': TicketChatListTarget
   'ticket.chat.send': TicketTarget & TicketMessageAttachments & { message: string }
   /** `role` selects the external Pi session: a person's working session (`manual`), a coding Worker or a read-only reviewer. */
   'ticket.session.start': TicketTarget & { message: string; role?: ExternalSessionRole; focus?: TicketReviewFocus }
@@ -61,6 +62,8 @@ export interface TicketChatListResult {
   messages: TicketThreadMessage[]
   /** At most one: the ticket Bot (`ticket-bot`) while one of its turns runs. */
   activeRuns: BotActivity[]
+  hasMore: boolean
+  totalCount: number
 }
 /** List-only statistics are omitted when the native session record is unavailable. */
 export interface TicketSessionSummary extends TicketSessionRef {

@@ -12,7 +12,17 @@
 /** Lifecycle of one routine. */
 export type RoutineState = 'active' | 'paused'
 
-export interface RoutineRecord {
+/** Exactly one of intervalMinutes, at and cron. Times use the device's local time zone. */
+export interface RoutineSchedule {
+  /** Whole minutes between runs, 1..10080 (7 days). */
+  intervalMinutes?: number
+  window?: string
+  days?: string[]
+  at?: string | string[]
+  cron?: string
+}
+
+export interface RoutineRecord extends RoutineSchedule {
   /** 8 lowercase hex characters; unique among every stored routine. */
   id: string
   /** The bot this routine wakes when it fires. */
@@ -21,8 +31,6 @@ export interface RoutineRecord {
   name?: string
   /** 1..4000 characters; used verbatim as the wake text when it fires. */
   prompt: string
-  /** Whole minutes between runs; 1..10080 (7 days). */
-  intervalMinutes: number
   state: RoutineState
   /** ISO timestamp of creation. */
   createdAt: string
@@ -38,19 +46,18 @@ export interface RoutineRecord {
 
 export interface RoutineListParams { botId?: string }
 export interface RoutineListResult { routines: RoutineRecord[] }
-export interface RoutineCreateParams {
+export interface RoutineCreateParams extends RoutineSchedule {
   botId: string
   prompt: string
-  intervalMinutes: number
   name?: string
 }
 export interface RoutineCreateResult { routine: RoutineRecord }
-export interface RoutineUpdateParams {
+export interface RoutineUpdateParams extends Omit<RoutineSchedule, 'days'> {
   id: string
   state?: 'active' | 'paused'
   prompt?: string
   name?: string
-  intervalMinutes?: number
+  days?: string[] | ''
 }
 export interface RoutineUpdateResult { routine: RoutineRecord }
 export interface RoutineRunParams { id: string }

@@ -124,24 +124,14 @@ afterEach(async () => {
   vi.unstubAllEnvs();
 });
 
-it.each(['regular', 'compact'] as const)('explains the active brake above the %s queue and clears it on recovery', async layout => {
-  const key = ['workspace', generation, 'router'];
+it.each(['regular', 'compact'] as const)('keeps the %s work queue free of banners during a swap brake', async layout => {
   const status = await api.router.status();
-  const { controller, machine } = status.resources;
-  const update = (reason?: 'disk' | 'cpu' | 'memory') => cache.setQueryData(key, { ...status, resources: { ...status.resources,
-    controller: { ...controller, zone: reason ? 'brake' : 'hold', reason },
-    machine: { ...machine, diskFreeGB: reason === 'disk' ? 19.3 : 20, cpuBusyPct: reason === 'cpu' ? 90 : 10, memUsedPct: reason === 'memory' ? 85 : 30 },
+  cache.setQueryData(['workspace', generation, 'router'], { ...status, resources: { ...status.resources,
+    controller: { ...status.resources.controller, zone: 'brake', reason: 'swap' },
   } });
-  update('disk');
   await mount('/work', layout);
-  const banner = () => host.querySelector('[data-page="work"] > [role="status"]');
-  expect(banner()?.textContent).toMatch(/已暂停.*新任务.*19\.3 GB.*20 GB.*清理.*自动恢复/);
-  await act(async () => { update('cpu'); });
-  expect(banner()?.textContent).toMatch(/CPU.*90%.*自动恢复/);
-  await act(async () => { update('memory'); });
-  expect(banner()?.textContent).toMatch(/内存.*85%.*自动恢复/);
-  await act(async () => { update(); });
-  expect(banner()).toBeNull();
+  expect(queue()).toBeTruthy();
+  expect(host.querySelector('[data-page="work"] > :is([role="status"], [role="alert"])')).toBeNull();
 });
 
 // Source: work queue status spec, section 3.2.

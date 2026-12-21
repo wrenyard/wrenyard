@@ -89,6 +89,7 @@ export const CHANNEL_MESSAGE_TEXT_MAX_LENGTH = 40_000
 export const CHANNEL_MESSAGE_MAX_CARDS = 20
 export const CHANNEL_MESSAGE_LIST_DEFAULT_LIMIT = 50
 export const CHANNEL_MESSAGE_LIST_MAX_LIMIT = 1000
+export const CHANNEL_THREAD_LIST_MAX_LIMIT = 200
 
 // These pre-binding channel IDs own the original project feeds.
 const ORIGINAL_PROJECT_CHANNELS = new Map([
@@ -105,6 +106,8 @@ const POST_FIELDS = new Set(['channelId', 'authorId', 'authorKind', 'text', 'car
 const REPLY_FIELDS = new Set([...POST_FIELDS, 'threadRootId'])
 const CARD_POST_FIELDS = new Set(['channelId', 'authorId', 'authorKind', 'text', 'card', 'threadRootId'])
 
+type PrivateChannelVisibility = { kind: 'dm' } | { kind: 'ticket'; rootProject: string | null }
+
 interface ChannelFeed {
   /** A torn append must end on its own line before the next record is written. */
   needsNewline: boolean
@@ -119,6 +122,7 @@ interface ChannelFeed {
   readonly roots: string[]
   readonly threads: Map<string, string[]>
   readonly pendingTicketReplies: Map<string, string>
+  readonly privateVisibility: Map<string, PrivateChannelVisibility>
 }
 
 interface ChannelsFile {
@@ -571,8 +575,11 @@ export class ChannelStore {
   }
 
   /** DMs and ticket conversations have their own histories. Keep their media references out of the channel directory. */
-  async storePrivateMessage(target: string, id: string, authorId: string, text: string, paths: string[], scope?: MessageAttachmentScope): Promise<ChannelMessage> {
+  async storePrivateMessage(target: string, id: string, authorId: string, text: string, paths: string[], scope?: MessageAttachmentScope, rootProject?: string | null): Promise<ChannelMessage> {
     const channelId = `private-${createHash('sha256').update(target).digest('hex').slice(0, 32)}`
+    const visibility: PrivateChannelVisibility = target.startsWith('@')
+      ? { kind: 'dm' }
+      : { kind: 'ticket', rootProject: rootProject ? rootProjectOf(rootProject) ?? null : null }
     const attachments = await this.storeBotAttachments(channelId, paths, scope)
     return this.#exclusive(async () => {
       const feed = await this.#loadFeed(channelId)
@@ -580,16 +587,28 @@ export class ChannelStore {
       if (existing) return existing
       const message: ChannelMessage = { channelId, id, authorKind: 'bot', authorId, text, attachments, createdAt: this.#now().toISOString() }
       await mkdir(join(this.dir, 'messages'), { recursive: true })
-      await this.#appendRecord(channelId, feed, message)
+      await this.#appendRecord(channelId, feed, { ...message, privateVisibility: visibility })
       indexMessage(feed, message)
+      feed.privateVisibility.set(message.id, visibility)
       return message
     })
   }
 
   async resolveAttachment(channelId: string, messageId: string, sha256: string) {
     if (!channelPathId.test(channelId) || !attachmentDigest.test(sha256)) return null
-    const message = /^private-[a-f0-9]{32}$/.test(channelId) ? (await this.#loadFeed(channelId)).byId.get(messageId)
-      : await this.getMessage(channelId, messageId)
+    let message: ChannelMessage | undefined
+    if (/^private-[a-f0-9]{32}$/.test(channelId)) {
+      const feed = await this.#loadFeed(channelId)
+      const visibility = feed.privateVisibility.get(messageId)
+      if (!visibility) return null
+      if (visibility.kind === 'ticket' && visibility.rootProject !== null) {
+        const projects = resolveHostVisibleProjects(this.#workspace) ?? this.#localProjectRoots ?? null
+        if (visibility.rootProject.toLowerCase() === 'workspace' || !isProjectVisible(visibility.rootProject, projects)) return null
+      }
+      message = feed.byId.get(messageId)
+    } else {
+      message = await this.getMessage(channelId, messageId)
+    }
     const file = message?.attachments?.find(attachment => attachment.sha256 === sha256)
     return file ? this.#attachmentFiles.resolve(channelId, file) : null
   }
@@ -705,7 +724,7 @@ export class ChannelStore {
           if (!ticketKey && visibleMessage(feed, message)) rows.push({
             channelId: channel.id, channelName: channel.name, messageId: message.id,
             threadRootId: message.threadRootId ?? message.id, text: message.text,
-            cardIndex, card, evidence: message.cards!.filter(item => item.kind === 'evidence'),
+            cardIndex, card, createdAt: message.createdAt, evidence: message.cards!.filter(item => item.kind === 'evidence'),
           })
         }
         return rows
@@ -819,12 +838,20 @@ export class ChannelStore {
     return { messages, threads, hasMore: start > 0 }
   }
 
-  /** One thread: its main-feed root and every reply, oldest first. */
+  /** One page of a thread, with its main-feed root and the newest replies, oldest first. */
   async listThread(params: ChannelThreadListParams): Promise<ChannelThreadListResult> {
     const channel = await this.getChannel(params?.channelId)
+    const limit = parseLimit(params.limit, CHANNEL_THREAD_LIST_MAX_LIMIT)
+    if (params.before !== undefined && typeof params.before !== 'string') {
+      throw new ChannelStoreError('channel_field_invalid', 'before must be the id of a reply in this thread')
+    }
     const feed = await this.#loadFeed(channel.id)
     const root = resolveThreadRoot(feed, params.threadRootId)
-    return { root, replies: (feed.threads.get(root.id) ?? []).map(id => feed.byId.get(id)!) }
+    const ids = feed.threads.get(root.id) ?? []
+    const cursor = params.before === undefined ? ids.length : ids.lastIndexOf(params.before)
+    const end = cursor < 0 ? 0 : cursor
+    const start = Math.max(0, end - limit)
+    return { root, replies: ids.slice(start, end).map(id => feed.byId.get(id)!), hasMore: start > 0, totalReplies: ids.length }
   }
 
   /** History for one conversation, including earlier Bot answers delivered while this input waited. */
@@ -1053,7 +1080,7 @@ export class ChannelStore {
     if (!feed) {
       feed = (async () => {
         const loaded: ChannelFeed = { needsNewline: false, byId: new Map(), order: new Map(), decisionMessages: new Set(),
-          resolvedEscalations: new Set(), roots: [], threads: new Map(), pendingTicketReplies: new Map() }
+          resolvedEscalations: new Set(), roots: [], threads: new Map(), pendingTicketReplies: new Map(), privateVisibility: new Map() }
         let raw = ''
         try {
           raw = await readFile(this.#messagesPath(channelId), 'utf8')
@@ -1093,6 +1120,12 @@ export class ChannelStore {
           if (message.threadRootId !== undefined && !loaded.byId.get(message.threadRootId)) continue
           indexMessage(loaded, message)
           if (isRecord(entry) && typeof entry.ticketReplyTo === 'string') loaded.pendingTicketReplies.set(message.id, entry.ticketReplyTo)
+          if (isRecord(entry) && isRecord(entry.privateVisibility)) {
+            if (entry.privateVisibility.kind === 'dm') loaded.privateVisibility.set(message.id, { kind: 'dm' })
+            else if (entry.privateVisibility.kind === 'ticket' && (typeof entry.privateVisibility.rootProject === 'string' || entry.privateVisibility.rootProject === null)) {
+              loaded.privateVisibility.set(message.id, { kind: 'ticket', rootProject: entry.privateVisibility.rootProject })
+            }
+          }
         }
         return loaded
       })()
@@ -1422,10 +1455,10 @@ function parseUploads(value: unknown): string[] {
   return value
 }
 
-function parseLimit(value: unknown): number {
+function parseLimit(value: unknown, maximum = CHANNEL_MESSAGE_LIST_MAX_LIMIT): number {
   if (value === undefined) return CHANNEL_MESSAGE_LIST_DEFAULT_LIMIT
-  if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 1 || value > CHANNEL_MESSAGE_LIST_MAX_LIMIT) {
-    throw new ChannelStoreError('channel_field_invalid', `limit must be an integer from 1 to ${CHANNEL_MESSAGE_LIST_MAX_LIMIT}`)
+  if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 1 || value > maximum) {
+    throw new ChannelStoreError('channel_field_invalid', `limit must be an integer from 1 to ${maximum}`)
   }
   return value
 }

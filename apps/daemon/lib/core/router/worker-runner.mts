@@ -20,6 +20,7 @@ import { ticketThreadBrief } from '../ticket/thread-brief.mts'
 import { pidIsAlive, workerEventsCopy, workerFiles } from './state-store.mts'
 import type { RuntimeTodoRecord } from './types.mts'
 import { resolveWorkspaceSpecPath } from '../workspace/doc-paths.mts'
+import { cleanupWorktreeProcesses } from '../resources/worktree-processes.mts'
 
 export function workerEvidenceDir(todo: RuntimeTodoRecord): string {
   return dirname(todo.worker.result_file)
@@ -187,7 +188,7 @@ export async function startWorker(workspace: string, ticket: Ticket, todo: Runti
     managedBash = { extension, owner: { ticketKey: ticket.key, todoId: todo.id } }
   }
   const spec: PiLaunchSpec = { runId, workspace, priority: ticket.priority, owner: { kind: 'worker', ref: todo.id }, role: 'worker', env: context.env, cwd: worktree,
-    systemPrompt, prompt, workerPromptPath: resume?.sessionId ? undefined : promptPath, instructions: context.skills, upstreamPauses: todo.worker.upstream_pauses,
+    worktreePath: worktree, systemPrompt, prompt, workerPromptPath: resume?.sessionId ? undefined : promptPath, instructions: context.skills, upstreamPauses: todo.worker.upstream_pauses,
     ...(managedBash ? { managedBash } : {}),
     ...(resume?.sessionId ? { resumeSessionId: resume.sessionId, sessionDirectory: resume.sessionDir } : {}),
     modelOverride: runtime ? modelOverride : todo.worker.model, reasoningEffortOverride: effort, timeoutMs: runtime ? timeoutMs : undefined,
@@ -337,6 +338,7 @@ export async function stopWorker(workspace: string, todo: RuntimeTodoRecord, run
   const { pid, run_id, result_file } = todo.worker
   const result = await readOptionalText(result_file)
   if (result !== null || (pid && run_id && await new RunRegistry().stop(workspace, run_id, pid))) await recordWorkerExit(todo)
+  if (todo.worktree_path) await cleanupWorktreeProcesses(todo.worktree_path)
 }
 
 export async function workerFinished(workspace: string, todo: RuntimeTodoRecord, timeoutMs: number, runtime?: PiRuntimeService): Promise<boolean> {
@@ -355,6 +357,7 @@ export async function workerFinished(workspace: string, todo: RuntimeTodoRecord,
   // A detached host can publish its result between the file and process checks.
   const result = await recordWorkerExit(todo)
   const code = todo.worker.exit_code
+  if (!runtime && todo.worktree_path) await cleanupWorktreeProcesses(todo.worktree_path)
   if (code === null) {
     throw new TicketError('worker_crashed', result || observed !== null ? 'Worker result has no valid exit code.' : 'Worker exited without a result.')
   }

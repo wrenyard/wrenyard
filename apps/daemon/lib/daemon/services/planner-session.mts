@@ -1,6 +1,6 @@
 import { mkdir, readFile, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
-import type { PlannerState, TicketSessionRef, TicketSummary, UpstreamPause, WorkspaceDocListResult } from '@wrenyard/protocol/workspace'
+import type { PlannerState, SyncTaskLists, TicketSessionRef, UpstreamPause, WorkspaceDocListResult } from '@wrenyard/protocol/workspace'
 import { parseDatedSlug } from '../../core/workspace/doc-paths.mts'
 import type { ProjectManager } from '../../core/project/manager.mts'
 import { TicketBoard } from '../../core/ticket/store.mts'
@@ -27,31 +27,23 @@ export function decidePlannerOutcome(result: Pick<Result, 'exitCode' | 'timedOut
   return state.reminded ? 'failed' : 'remind'
 }
 
-export function formatSyncSummary(target: Pick<TicketSummary, 'type' | 'key' | 'title'>, state: PlannerState,
-  tasks: Pick<TicketSummary, 'key' | 'title' | 'blocked_by' | 'spec_paths'>[], outcome: Exclude<Outcome, 'remind'>, exitCode?: number) {
-  const pending = state.stories.filter(key => !state.plans[key])
-  const heading = { completed: '同步完成', timed_out: '同步超时', interrupted: '同步中断', failed: '同步失败' }[outcome]
-  const title = `${heading} · ${target.type === 'epic' ? 'Epic' : 'Story'} ${target.key}「${target.title}」`
-  const specs = state.specs.map(item => `${item.path}（${item.change === 'created' ? '新建' : '更新'}）`)
-  if (!specs.length) specs.push(...new Set(tasks.flatMap(task => task.spec_paths)))
-  const failure = outcome === 'completed' ? '' : [exitCode ? `规划员退出码 ${exitCode}` : heading,
-    pending.length && `未计划 ${pending.join('、')}`, '可再次点击同步重试'].filter(Boolean).join('，')
-  const lines = [title, failure, `Spec：${specs.join('、') || '无变更'}`]
-  for (const key of state.stories) {
-    const plan = state.plans[key]
-    if (!plan) continue
-    if (target.type === 'epic' || state.stories.length > 1) lines.push(`Story ${key}`)
-    lines.push(`新建执行单（按依赖顺序）：${plan.tasks.length ? '' : '无'}`)
-    plan.tasks.forEach((id, index) => {
-      const task = tasks.find(item => item.key === id)
-      lines.push(`${index + 1}. ${id} ${task?.title ?? ''}${task?.blocked_by.length ? `（依赖 ${task.blocked_by.join('、')}）` : ''}`)
-    })
-    lines.push(`已由未完成单据覆盖：${plan.covered.join('、') || '无'}`)
+export function formatSyncSummary(state: PlannerState, lists: SyncTaskLists, outcome: Exclude<Outcome, 'remind'>, exitCode?: number) {
+  let summary: string
+  if (outcome === 'completed') {
+    const created = lists.created_tasks.length
+    const covered = lists.covered_tasks.length
+    const counts = [created && `新建 ${created} 个任务`, covered && `关联 ${covered} 个任务`].filter(Boolean)
+    summary = `同步完成 · ${counts.join('，') || '当前无需新建任务'}`
+  } else {
+    const heading = { timed_out: '同步超时', interrupted: '同步中断', failed: '同步失败' }[outcome]
+    const pending = state.stories.filter(key => !state.plans[key])
+    const reason = exitCode ? `${heading} · 规划员退出码 ${exitCode}` : heading
+    summary = `${reason}，可再次点击同步重试`
+    if (pending.length) summary += `\n未计划 ${pending.join('、')}`
   }
-  const text = lines.filter(Boolean).join('\n')
-  if (text.length <= 2000) return text
-  const compact = state.stories.map(key => `Story ${key} → ${state.plans[key]?.tasks.join('、') || '无新单'}`)
-  return [heading, failure, '详见各 Story', ...compact, ...lines.slice(2)].filter(Boolean).join('\n').slice(0, 1999) + '…'
+  const specs = state.specs.map(item => `${item.path}（${item.change === 'created' ? '新建' : '更新'}）`)
+  const text = specs.length ? `${summary}\n规格：${specs.join('、')}` : summary
+  return text.length <= 2000 ? text : text.slice(0, 1999) + '…'
 }
 
 function reference(board: TicketBoard, key: string, id: string) {
@@ -142,12 +134,12 @@ export class PlannerSessions {
       const plans = state.stories.flatMap(story => state.plans[story] ?? [])
       const created = new Set(plans.flatMap(plan => plan.tasks))
       const covered = new Set(plans.flatMap(plan => plan.covered))
-      const tasks = board.list({}, created)
-      const text = formatSyncSummary(target, state, tasks, outcome, result?.exitCode)
+      const lists = { created_tasks: [...created], covered_tasks: [...covered].filter(id => !created.has(id)) }
+      const text = formatSyncSummary(state, lists, outcome, result?.exitCode)
       const planner = target.sync_thread ? { ...state, pendingSummary: { thread: target.sync_thread, text } } : state
       board.updateSession(key, { sessionId: id, status: outcome === 'timed_out' ? 'failed' : outcome, planner,
         piSessionId: result?.piSessionId, model: result?.model }, 'session')
-      board.syncComment(key, text, `planner:${key}`, { created_tasks: [...created], covered_tasks: [...covered].filter(id => !created.has(id)) })
+      board.syncComment(key, text, `planner:${key}`, lists)
       return planner
     })
     if (state) await this.deliver(key, id, state)
