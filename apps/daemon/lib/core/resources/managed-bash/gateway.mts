@@ -7,7 +7,7 @@ import { boundWindowsOutputDrain, childHasExited } from '../../../adapters/shell
 import { spawnCommand } from '../../../adapters/shell/shell.mts'
 import type { RunRecord, RunRegistry } from '../../../daemon/execution/run-registry.mts'
 import { ToolEffects } from '../../../daemon/execution/tool-effects.mts'
-import { groupExists, type Lease, type LeaseOwner, type ResourceBudgetManager } from '../budget-manager.mts'
+import { groupExists, type BashRequestClass, type Lease, type LeaseOwner, type ResourceBudgetManager } from '../budget-manager.mts'
 import { signalChildGroup } from './process-groups.mts'
 
 const HOST = '127.0.0.1'
@@ -16,6 +16,32 @@ const MAX_TIMEOUT_SECONDS = 2_147_483.647
 // Match pi's model-facing bash output limits in the durable result.
 const MAX_OUTPUT_BYTES = 50 * 1024
 const MAX_OUTPUT_LINES = 2_000
+const QUICK_COMMANDS = new Set(['basename', 'cat', 'dirname', 'file', 'find', 'grep', 'head', 'ls', 'pwd', 'realpath', 'rg', 'stat', 'tail', 'type', 'wc', 'which'])
+const QUICK_GIT_COMMANDS = new Set(['branch', 'config', 'describe', 'diff', 'grep', 'log', 'ls-files', 'remote', 'rev-parse', 'show', 'status', 'symbolic-ref', 'tag'])
+
+export function classifyBashCommand(command: string): BashRequestClass {
+  if (!command.trim() || /[;&|`$()<>\n\r]/.test(command)) return 'regular'
+  const tokens = command.trim().split(/\s+/)
+  let index = 0
+  while (index < tokens.length && /^[A-Za-z_][A-Za-z0-9_]*=/.test(tokens[index])) index++
+  if (index >= tokens.length) return 'regular'
+  const executable = tokens[index].split('/').pop()
+  if (executable === 'git') {
+    index++
+    while (index < tokens.length) {
+      const option = tokens[index]
+      if (option === '-C' || option === '-c' || option === '--git-dir' || option === '--work-tree') index += 2
+      else if (option.startsWith('--git-dir=') || option.startsWith('--work-tree=')) index++
+      else if (option.startsWith('-')) index++
+      else break
+    }
+    return QUICK_GIT_COMMANDS.has(tokens[index] ?? '') ? 'quick' : 'regular'
+  }
+  if (!executable || !QUICK_COMMANDS.has(executable)) return 'regular'
+  if (executable === 'find' && tokens.some(token => token === '-exec' || token === '-execdir')) return 'regular'
+  if (executable === 'rg' && tokens.some(token => token === '--pre' || token === '--hostname-bin')) return 'regular'
+  return 'quick'
+}
 export const BASH_URL = 'WRENYARD_BASH_URL'
 export const BASH_TOKEN = 'WRENYARD_BASH_TOKEN'
 export const PI_SESSION_ENV = ['PI_SESSION_ID', 'PI_SESSION_FILE', 'PI_PROVIDER', 'PI_MODEL', 'PI_REASONING_LEVEL'] as const
@@ -357,7 +383,7 @@ export class ManagedBashGateway {
     const { signal } = job.controller
     const previous = (await run.effects.read()).get(run.effects.key(params.callId))
     if (previous) return this.replay(res, previous)
-    const lease = await this.budget.acquire('bash', run.owner, { signal, onQueued: () => {
+    const lease = await this.budget.acquire('bash', run.owner, { signal, bashClass: classifyBashCommand(params.command), onQueued: () => {
       job.state = 'queued'
       this.updateQueue(run)
     } })

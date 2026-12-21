@@ -2,6 +2,7 @@ import { ticketElapsedLabel, ticketSessionStatuses, type TicketSessionLink } fro
 import { cn } from 'cn';
 import { StatusDot, type StatusTone } from '../../components/status-label';
 import { formatElapsedMs } from '../../lib/format';
+import { useNow } from '../../hooks/use-now';
 import { DEVICE_OFFLINE_NOTICE } from '../../lib/offline-owner';
 
 const sessionTones: Record<TicketSessionLink['status'], StatusTone> = {
@@ -13,15 +14,21 @@ export function sessionTone(status: TicketSessionLink['status'], offline: boolea
 }
 
 /** A session entry in the thread that opens its transcript while the owner is online. */
-export function TicketSessionCard({ session, compact, offline = false, onOpen }: {
+export function TicketSessionCard({ session, compact, offline = false, runningSince, onOpen }: {
   session: TicketSessionLink; compact: boolean;
   offline?: boolean;
+  /** The live stage start time keeps the running card aligned with the activity row. */
+  runningSince?: string;
   onOpen: (id: string) => void;
 }) {
+  const now = useNow();
+  const started = runningSince ? Date.parse(runningSince) : NaN;
+  const liveElapsed = session.status === 'running' && Number.isFinite(started) ? Math.max(0, now - started) : undefined;
+  const elapsedMs = liveElapsed ?? session.elapsedMs;
   const status = ticketSessionStatuses[session.status];
   const title = session.title === 'Worker' ? '编码实施' : session.title;
   const detail = [session.title, status, session.model];
-  if (session.elapsedMs !== undefined) detail.push(ticketElapsedLabel(session.elapsedMs));
+  if (elapsedMs !== undefined) detail.push(ticketElapsedLabel(elapsedMs));
   return <button type="button" aria-label={`${title} · ${status}`} title={offline ? DEVICE_OFFLINE_NOTICE : detail.join(' · ')} disabled={offline}
     className={cn('group/session inline-flex min-w-0 max-w-full items-center rounded-full text-xs focus-visible:outline-ring enabled:cursor-pointer disabled:opacity-60 pointer-coarse:min-h-11', compact && 'min-h-11')}
     onClick={() => onOpen(session.sessionId)}>
@@ -30,7 +37,7 @@ export function TicketSessionCard({ session, compact, offline = false, onOpen }:
       <StatusDot tone={sessionTone(session.status, offline)} />
       <span className="shrink-0 font-medium text-foreground">{title}</span>
       <span className="truncate">{session.model}</span>
-      {session.elapsedMs !== undefined && <span className="truncate tabular-nums">{formatElapsedMs(session.elapsedMs)}</span>}
+      {elapsedMs !== undefined && <span className="truncate tabular-nums">{liveElapsed !== undefined ? ticketElapsedLabel(elapsedMs) : formatElapsedMs(elapsedMs)}</span>}
     </span>
   </button>;
 }

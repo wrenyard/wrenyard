@@ -66,6 +66,7 @@ import {
   type BotProjects,
 } from './config.mts'
 import type { RoutineDefinition } from './routine-files.mts'
+import { scheduleSummary } from './routine-schedule.mts'
 import {
   GROUP_PROMPT_GUIDANCE,
   channelTargets,
@@ -421,7 +422,7 @@ function botSystemPrompt(entry: BotAgentEntry, all: Iterable<BotAgentEntry>, pro
       '## Your routines on this device',
       'Each fires on its schedule as a [wake:routine <id>] message with its text. Change them only through the routine tool.',
       ...entry.routines.map(routine =>
-        `- ${routine.id}${routine.name === undefined ? '' : ` (${routine.name})`}, every ${routine.intervalMinutes} min, ${routine.state}: ${routine.prompt.split('\n')[0]}`),
+        `- ${routine.id}${routine.name === undefined ? '' : ` (${routine.name})`}, ${scheduleSummary(routine)}, ${routine.state}: ${routine.prompt.split('\n')[0]}`),
     ].join('\n'))
   }
   parts.push(roster)
@@ -767,7 +768,7 @@ export function createBotAgentKernel(options: CreateBotAgentKernelOptions): BotA
         '## routines',
         ...entry.routines.map(routine => {
           const lastRun = lastRunAt?.get(routine.id)
-          return `- ${routine.id}${routine.name === undefined ? '' : ` (${routine.name})`}: every ${routine.intervalMinutes} min; last run ${lastRun ?? 'unavailable'}`
+          return `- ${routine.id}${routine.name === undefined ? '' : ` (${routine.name})`}: ${scheduleSummary(routine)}; last run ${lastRun ?? 'unavailable'}`
         }),
       ].join('\n'))
     }
@@ -1239,7 +1240,7 @@ export function createBotAgentKernel(options: CreateBotAgentKernelOptions): BotA
       if (sender.kind === 'project' && rootProjectOf(ticket.project) !== sender.root) throw await notAllowed()
       if (!options.deliverTicketMessage) throw new Error('The ticket conversation service is unavailable.')
       if (state.messageIds.includes(id)) return persist()
-      const message = attachmentPaths && await options.channels.storePrivateMessage(`#${ticket.key}`, id, messageAuthor(sender), text, attachmentPaths, await attachmentScope(sender, ticket.project))
+      const message = attachmentPaths && await options.channels.storePrivateMessage(`#${ticket.key}`, id, messageAuthor(sender), text, attachmentPaths, await attachmentScope(sender, ticket.project), rootProjectOf(ticket.project) ?? null)
       if (state.messageIds.includes(id)) return persist()
       const attachments = message && channelImageContext(message)?.map(file => file.id)
       await options.deliverTicketMessage(ticket, { id, address, text, attachments }, messageAuthor(sender))

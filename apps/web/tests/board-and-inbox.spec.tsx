@@ -218,13 +218,13 @@ describe('Ticket evidence', () => {
     const artifact = (await ticketArtifacts(await ticket.get({ key }), id => api.ticket.runtime.get({ id }))).at(-1)!;
     expect(artifact.sha256).toBe(meta!.acceptance_evidence[1].sha256);
     const src = ticketPreviewUrl(key, artifact);
-    const preview = await resolveWebEvidence(src, () => dir, request);
+    const preview = await resolveWebEvidence(src, () => dir);
     expect(preview?.mime).toBe('image/png');
     expect(await readFile(preview!.path)).toEqual(bytes);
-    expect(await resolveWebEvidence(src, () => '', request)).toBeNull();
+    expect(await resolveWebEvidence(src, () => '')).toBeNull();
     expect(preview?.isCurrent()).toBe(true);
     await ticket.reopen({ key });
-    expect(await resolveWebEvidence(src, () => dir, request)).toBeNull();
+    expect(await resolveWebEvidence(src, () => dir)).toBeNull();
     await symlink(first, join(folder, 'alias.png'));
     for (const uri of [`state://evidence/${key}/../first.png`, `state://evidence/${key}/alias.png`, 'file:///first.png']) {
       expect(await evidencePath(dir, key, uri)).toBeNull();

@@ -2,10 +2,9 @@ import type { ShellPage } from '@/shell-contract';
 import { DEFAULT_SHELL_PAGE, isShellPage } from '@/shell-contract';
 import { onViewChanged, shell } from '@/renderer/lib/desktop';
 import { interceptSettingsNavigation, TOGGLE_ACTIVITY, TOGGLE_LEFT_COLUMN } from '@/renderer/lib/navigation';
-import { emit } from './window-events';
+import { CREATE_TICKET, emit } from './window-events';
 import { toggleTicketQuickJump } from '@/renderer/lib/ticket-quick-jump';
 
-export const CREATE_TICKET = 'shell-create-ticket';
 export const TOGGLE_COLOR_MODE = 'shell-toggle-color-mode';
 
 export interface CommandDefinition {

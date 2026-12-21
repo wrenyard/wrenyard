@@ -158,6 +158,10 @@ function memberAuthorized(entry: LoadedConnectorEntry, memberId: string): boolea
   return entry.members.length === 0 || entry.members.some(member => member.id === memberId)
 }
 
+function readTextProgress(value: unknown): number | undefined {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value > 0 ? value : undefined
+}
+
 function readOutboxEntry(value: unknown): OutboxEntry | undefined {
   if (!isPlainObject(value)) return undefined
   const { deliveryId, connectorId, channelId, replyMessageId, chatType, chatId, text, createdAt, status } = value
@@ -183,6 +187,7 @@ function readOutboxEntry(value: unknown): OutboxEntry | undefined {
     chatType,
     chatId,
     text,
+    sentTextParts: readTextProgress(value.sentTextParts),
     ...(cards.length > 0 && { cards }),
     ...(sentCards > 0 && { sentCards }),
     ...(attachments.length > 0 && { attachments }),
@@ -230,7 +235,8 @@ function parsePersistedState(raw: string): PersistedConnectorState {
         typeof entry.connectorId === 'string' && typeof entry.chatId === 'string' && typeof entry.text === 'string' &&
         typeof entry.createdAt === 'string' && (entry.status === 'pending' || entry.status === 'collapsed' || entry.status === 'failed')) {
         state.decisionPushes.push({ botId: entry.botId, ref: entry.ref, connectorId: entry.connectorId,
-          chatId: entry.chatId, text: entry.text, createdAt: entry.createdAt, status: entry.status })
+          chatId: entry.chatId, text: entry.text, sentTextParts: readTextProgress(entry.sentTextParts),
+          createdAt: entry.createdAt, status: entry.status })
       }
     }
   }
@@ -470,12 +476,14 @@ export function createConnectorManager(options: CreateConnectorManagerOptions): 
           chatType: item.chatType,
           chatId: item.chatId,
           text: item.text,
+          ...(item.sentTextParts && { sentTextParts: item.sentTextParts }),
           ...(item.cards?.length && { cards: item.cards.slice(cardsSentBefore) }),
           ...(attachments.length > 0 && { attachments }),
           ...(item.replyToMessageId ? { replyToMessageId: item.replyToMessageId } : {}),
           ...(item.replyContext ? { replyContext: item.replyContext } : {}),
-        }, (remaining, sent, sentCards = 0) => {
+        }, (remaining, sent, sentCards = 0, sentTextParts) => {
           item.text = remaining
+          item.sentTextParts = sentTextParts
           item.sentAttachments = sentBefore + sent
           item.sentCards = cardsSentBefore + sentCards
           return persist()
@@ -642,9 +650,15 @@ export function createConnectorManager(options: CreateConnectorManagerOptions): 
         if ('options' in push && live.connector.sendButtons && options.actOnCard) {
           push.platformMessageId = await live.connector.sendButtons(push.chatId, push.text, decisionButtons(push))
           push.status = 'delivered'
+        } else if ('options' in push) {
+          await live.connector.sendProactive(push.chatId, `${push.text}\n可选操作：${push.options.join(' / ')}\n请在工坊的「待我拍板」中处理。`)
+          push.status = 'collapsed'
         } else {
-          const text = 'options' in push ? `${push.text}\n可选操作：${push.options.join(' / ')}\n请在工坊的「待我拍板」中处理。` : push.text
-          await live.connector.sendProactive(push.chatId, text)
+          await live.connector.sendProactive(push.chatId, push.text, push.sentTextParts, (text, _sent, _cards, sentTextParts) => {
+            push.text = text
+            push.sentTextParts = sentTextParts
+            return persist()
+          })
           push.status = 'collapsed'
         }
         push.sentAt = new Date(now()).toISOString()

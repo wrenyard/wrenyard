@@ -22,6 +22,7 @@ import { completedWorkerTurn, findPiSession, piSessionContainsUserPrompt, repair
 import { ToolEffects } from './tool-effects.mts'
 import { workerCompactionExtension } from './worker-compaction.mts'
 import { instructionExtension } from './instruction-extension.mts'
+import { cleanupWorktreeProcesses } from '../../core/resources/worktree-processes.mts'
 
 /**
  * Unified pi execution for Bot turns, Router workers and Ticket working
@@ -49,6 +50,8 @@ export interface PiLaunchSpec {
   readonly role?: ModelRoleSlot
   readonly work?: ProcessWork
   readonly cwd: string
+  /** Explicitly marks a run whose cwd is an independently bound managed worktree. */
+  readonly worktreePath?: string
   readonly priority?: LeaseOwner['priority']
   readonly prompt: string
   readonly readOnly?: boolean
@@ -842,6 +845,7 @@ export class PiRuntimeService {
   private readonly runs = new Map<string, PiRun>()
   private readonly opening = new Map<string, { stop: () => void; done: Promise<void> }>()
   private readonly settlements = new Set<Promise<unknown>>()
+  private readonly runSettlements = new Map<string, Promise<void>>()
   private readonly registry: RunRegistry
   private readonly listeners = new Set<PiRuntimeListener>()
   private readonly env: NodeJS.ProcessEnv
@@ -990,9 +994,10 @@ export class PiRuntimeService {
         session?.lease.release()
         this.runs.delete(spec.runId)
       }
-      void run.wait().then(release, error => {
-        release()
-        this.log('warn', 'pi settlement failed', error)
+      const settle = settlePiRun(run.wait(), () => cleanupRunWorktree(spec, this.log, () => this.activePids()), release, this.log, spec.runId)
+      this.runSettlements.set(spec.runId, settle)
+      void settle.finally(() => {
+        if (this.runSettlements.get(spec.runId) === settle) this.runSettlements.delete(spec.runId)
       })
       return run
     } catch (error) {
@@ -1035,7 +1040,8 @@ export class PiRuntimeService {
   async cancel(runId: string, reason: PiCancelReason): Promise<void> {
     const opening = this.opening.get(runId)
     opening?.stop()
-    await Promise.all([opening?.done, this.runs.get(runId)?.kill(reason)])
+    const settlement = this.runSettlements.get(runId)
+    await Promise.all([opening?.done, this.runs.get(runId)?.kill(reason), settlement])
   }
 
   /** Keep a ticket session's admission or final board write within the runtime's shutdown boundary. */
@@ -1053,11 +1059,17 @@ export class PiRuntimeService {
       const openings = [...this.opening.values()]
       for (const opening of openings) opening.stop()
       const runs = [...this.runs.values()]
-      await Promise.allSettled([...openings.map(opening => opening.done), ...runs.map(run => run.kill('shutdown'))])
+      await Promise.allSettled([...openings.map(opening => opening.done), ...runs.map(run => run.kill('shutdown')), ...this.runSettlements.values()])
       while (this.settlements.size) await Promise.allSettled(this.settlements)
       await this.bashGateway?.close()
     })()
     return this.shutdownPromise
+  }
+
+  private activePids(): Set<number> {
+    const pids = new Set<number>()
+    for (const run of this.runs.values()) if (run.pid > 0) pids.add(run.pid)
+    return pids
   }
 
   private broadcast(event: PiRuntimeEvent): void {
@@ -1065,6 +1077,40 @@ export class PiRuntimeService {
       try { listener(event) } catch (error) { this.log('warn', 'pi runtime subscriber failed', error) }
     }
   }
+}
+
+export function shouldCleanupWorktree(spec: Pick<PiLaunchSpec, 'worktreePath' | 'role' | 'owner'>): boolean {
+  return !!spec.worktreePath?.trim() && spec.role === 'worker' &&
+    (spec.owner?.kind === 'worker' || spec.owner?.kind === 'session')
+}
+
+async function cleanupRunWorktree(spec: PiLaunchSpec, log: NonNullable<PiRuntimeServiceOptions['log']>,
+  activePids: () => ReadonlySet<number> = () => new Set()): Promise<void> {
+  if (!shouldCleanupWorktree(spec)) return
+  try {
+    await cleanupWorktreeProcesses(spec.worktreePath!, { excludePids: activePids() })
+  } catch (error) {
+    log('warn', 'worktree process cleanup failed', { runId: spec.runId, worktree: spec.worktreePath, error: String(error) })
+  }
+}
+
+export async function settlePiRun(wait: Promise<unknown>, cleanup: () => Promise<void>, release: () => void,
+  log: NonNullable<PiRuntimeServiceOptions['log']>, runId: string): Promise<void> {
+  let failed = false
+  let failure: unknown
+  try {
+    await wait
+  } catch (error) {
+    failed = true
+    failure = error
+  }
+  release()
+  try {
+    await cleanup()
+  } catch (error) {
+    log('warn', 'worktree process cleanup failed', { runId, error: String(error) })
+  }
+  if (failed) log('warn', 'pi settlement failed', { runId, error: String(failure) })
 }
 
 function interruptedLaunch(cause?: unknown): PiRuntimeError {

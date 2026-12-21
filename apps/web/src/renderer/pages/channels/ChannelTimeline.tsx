@@ -175,9 +175,9 @@ function ThreadRootText({ text, muted = false, ticketLinks }: { text: string; mu
     {long && <button type="button" className="min-h-11 text-primary" aria-expanded={expanded} onClick={() => setExpanded(!expanded)}>{expanded ? '收起全文' : '展开全文'}</button>}</>;
 }
 function ChannelImage({ label, source }: { label: string; source: string }) {
-  const { src, localUrl, failed } = useVerifiedMedia(source);
+  const { src, originalPath, localUrl, failed } = useVerifiedMedia(source, 320);
   const [broken, setBroken] = useState(false);
-  const ref = useLightboxItem(src && !broken ? { src, localUrl, name: label } : undefined);
+  const ref = useLightboxItem(src && !broken ? { src, originalPath, localUrl, name: label } : undefined);
   if (broken || failed) return <p role="status" className="text-xs text-muted-foreground">图片无法读取 · {label}</p>;
   if (!src) return <span role="status" className="grid h-28 w-36 max-w-full place-items-center rounded-lg bg-surface-container text-xs text-muted-foreground">正在读取图片…</span>;
   return <button ref={ref} type="button" aria-label={`放大图片 · ${label}`} onClick={event => openLightbox(event.currentTarget)}

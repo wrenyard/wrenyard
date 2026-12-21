@@ -1,7 +1,7 @@
 import type { ActivityItem } from '@wrenyard/protocol/daemon';
 import { useEffect, useRef, useSyncExternalStore } from 'react';
 import { makeDetailEntry, openSidePanel, restoreDetail, type DetailEntry } from '../lib/side-panel';
-import { useQueries, useQuery, useQueryClient } from '@tanstack/react-query';
+import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { canPlanTicket, type TicketType } from '@wrenyard/protocol/common';
 import { normalizeWorkspaceAddress, readWorkspaceRoute } from '../lib/detail-route';
 import { seedDetailHistory, type ConversationLocation } from '../lib/mobile-stack';
@@ -67,7 +67,8 @@ export function useWorkspace(enabled: boolean) {
     void cache.fetchQuery(ticketDetailQuery(shell.ticket, generation, ticketKey)).then(ticket => open(ticket.type), () => open());
     return () => { cancelled = true; };
   }, [cache, generation, compact]);
-  const polling = { enabled: enabled && (Boolean(generation) || settings.isError), refetchInterval: 3000 };
+  // SSE events invalidate the channel and router snapshots. Keep a slow recovery read for stream outages.
+  const polling = { enabled: enabled && (Boolean(generation) || settings.isError), refetchInterval: 30_000 };
   const root = ['workspace', generation];
   const channels = useQuery({ ...polling, queryKey: workspaceChannelsKey(generation), queryFn: ({ signal }) => shell.channel.list({ includeDecisions: true }, signal) });
   // Every primary page keeps the lightweight summaries, so the Work entry counts unfinished tasks everywhere.
@@ -84,37 +85,12 @@ export function useWorkspace(enabled: boolean) {
   }
   const devices = useDevices();
   const decisions = channels.data?.decisions ?? [];
-  // Decision list rows carry message references. Read the original thread for its immutable timestamps.
-  const decisionsByThread = new Map<string, typeof decisions>();
-  for (const decision of decisions) {
-    const key = `${decision.channelId}:${decision.threadRootId}`;
-    const existing = decisionsByThread.get(key);
-    if (existing) existing.push(decision);
-    else decisionsByThread.set(key, [decision]);
-  }
-  const threads = [...decisionsByThread.values()];
-  const threadQueries = useQueries({ queries: threads.map(rows => {
-    const { channelId, threadRootId } = rows[0];
-    return { queryKey: [...root, 'work-decision-dates', channelId, threadRootId, [...new Set(rows.map(row => row.messageId))].sort()],
-      queryFn: () => shell.channel.thread.list({ channelId, threadRootId }), enabled, staleTime: Infinity, retry: false };
-  }) });
-  const datesByMessage = new Map<string, string>();
-  threads.forEach(([{ channelId }], index) => {
-    const thread = threadQueries[index].data;
-    if (thread) for (const message of [thread.root, ...thread.replies]) {
-      datesByMessage.set(`${channelId}:${message.id}`, message.createdAt);
-    }
-  });
-  const decisionDates = new Map(decisions.flatMap(decision => {
-    const date = datesByMessage.get(`${decision.channelId}:${decision.messageId}`);
-    return date ? [[workDecisionKey(decision), date] as const] : [];
-  }));
+  const decisionDates = new Map(decisions.map(decision => [workDecisionKey(decision), decision.createdAt] as const));
   const counted = tickets.data;
   // Recent completions age out of the queue on their own, so the groups follow the clock between list refreshes.
   const now = useNowMinute();
   const work = groupWork(counted ?? [], decisions, devices, decisionDates, now);
-  const workReady = (!tickets.isPending || tickets.fetchStatus === 'paused') && (!channels.isPending || channels.fetchStatus === 'paused') &&
-    !threadQueries.some(query => query.isPending && query.isFetching);
+  const workReady = (!tickets.isPending || tickets.fetchStatus === 'paused') && (!channels.isPending || channels.fetchStatus === 'paused');
   function openTicket(key: string, type?: ActivityItem['ticketType']) {
     const knownType = type ?? counted?.find(ticket => ticket.key === key)?.type;
     function open(ticketType?: TicketType) {

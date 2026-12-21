@@ -1,6 +1,5 @@
 import { useState, type ReactNode } from 'react';
-import { PanelLeftClose, TriangleAlert } from 'lucide-react';
-import { MIN_ADMISSION_DISK_GB, type AdmissionStatus } from '@wrenyard/protocol/workspace';
+import { PanelLeftClose } from 'lucide-react';
 import { cn } from 'cn';
 import type { ChannelRecord } from '@wrenyard/protocol/channel';
 import type { WorkspaceBridge } from '../../../workspace-bridge';
@@ -22,22 +21,7 @@ function OfflineText({ owner }: { owner: OfflineOwner }) {
   return <span className="truncate" title={label}>{label}</span>;
 }
 
-function brakeMessage({ reason, diskFreeGB, memUsedPct, cpuBusyPct }: AdmissionStatus) {
-  switch (reason) {
-    case 'disk': {
-      const free = diskFreeGB === null ? '' : ` ${Math.floor(diskFreeGB * 10) / 10} GB`;
-      return `磁盘可用空间${free}，低于 ${MIN_ADMISSION_DISK_GB} GB。请清理磁盘，空间充足后自动恢复。`;
-    }
-    case 'cpu': return `CPU 负载过高${cpuBusyPct === null ? '' : `（${Math.round(cpuBusyPct)}%）`}。负载降低后自动恢复。`;
-    case 'memory': return `内存占用过高${memUsedPct === null ? '' : `（${Math.round(memUsedPct)}%）`}。释放内存后自动恢复。`;
-    case 'swap': return '交换空间用量增长过快。请释放内存，压力缓解后自动恢复。';
-    case 'sampler': return '无法读取系统资源。采样恢复正常后自动恢复。';
-    default: return '系统资源紧张，压力缓解后自动恢复。';
-  }
-}
-
-export function WorkQueue({ work, tickets, admission, channels = [], devices = NO_DEVICES, selected, generation, api = shell, onCollapse, emptyState }: {
-  admission?: AdmissionStatus;
+export function WorkQueue({ work, tickets, channels = [], devices = NO_DEVICES, selected, generation, api = shell, onCollapse, emptyState }: {
   work: ReturnType<typeof groupWork>; tickets: readonly WorkTicket[]; channels?: readonly ChannelRecord[]; devices?: Devices;
   selected?: string; generation: number; api?: WorkspaceBridge; onCollapse?: () => void; emptyState?: ReactNode;
 }) {
@@ -67,10 +51,6 @@ export function WorkQueue({ work, tickets, admission, channels = [], devices = N
         <PanelLeftClose />
       </Button>}
     </header>}
-    {admission?.zone === 'brake' && <div role="status" className="flex shrink-0 gap-2 border-b border-warning/30 bg-warning/10 px-4 py-2 text-sm">
-      <TriangleAlert aria-hidden="true" className="mt-0.5 size-4 shrink-0 text-warning" />
-      <p><strong>已暂停启动新任务。</strong>{brakeMessage(admission)}</p>
-    </div>}
     <PageContent flush aria-label="工作队列" className="bg-surface-shell">
       {emptyState && Object.values(work).every(group => !group.length) ? emptyState : <>
         {compact && !work.attention.length && !work.working.length && !work.queued.length &&

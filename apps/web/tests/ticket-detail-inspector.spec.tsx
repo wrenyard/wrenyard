@@ -8,6 +8,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { TicketSubtitle } from '../src/renderer/pages/tickets/TicketSubtitle';
 import { TicketWorkbench } from '../src/renderer/pages/tickets/TicketWorkbench';
 import { createWorkspaceBridge, type WorkspaceResult } from '../src/workspace-bridge';
+import { renderPanelContent } from '../src/renderer/app/side-panel/views';
 import { getSidePanelState, closeSidePanel } from '../src/renderer/lib/side-panel';
 
 type Ticket = WorkspaceResult<'ticket.get'>;
@@ -192,13 +193,22 @@ describe('Ticket detail canvas', () => {
     const scroll = vi.spyOn(event.parentElement!, 'scrollIntoView');
     await click(event.querySelector('button')!);
     expect(scroll).toHaveBeenCalledWith({ block: 'start' });
-    detail = ticket({ live_stage: { kind: 'worker', label: 'Worker 正在执行', inspect: { kind: 'session', sessionId: session.sessionId } } });
+    const started_at = new Date(Date.now() - 5000).toISOString();
+    detail = ticket({ live_stage: { kind: 'worker', label: 'Worker 正在执行', started_at, inspect: { kind: 'session', sessionId: session.sessionId } } });
     await render(1200, api);
-    expect(event.textContent).toContain('Worker 正在执行');
-    expect(event.querySelector('button')?.textContent).toBe('查看会话');
-    expect(article.querySelector('[role="complementary"] [data-session-running]')).toBeTruthy();
-    await click(event.querySelector('button')!);
+    expect(article.querySelector('ol > li[data-event="live"]')).toBeNull();
+    const card = article.querySelector<HTMLButtonElement>('ol button[aria-label="编码实施 · 运行中"]')!;
+    expect(card.textContent).toContain('5 秒');
+    await act(async () => { await vi.advanceTimersByTimeAsync(1000); });
+    expect(card.textContent).toContain('6 秒');
+    await click(card);
     expect(getSidePanelState()).toMatchObject({ view: 'transcript', sessionId: session.sessionId });
+
+    const chat = await api.ticket.chat.list({ key: detail.key });
+    vi.spyOn(api.ticket.chat, 'list').mockResolvedValue({ ...chat, messages: [...chat.messages,
+      { id: 'reply', authorId: 'local', authorKind: 'user', authorName: 'You', text: 'I have another update.', createdAt: at }], });
+    await render(1200, api);
+    expect(article.querySelector('ol > li[data-event="live"]')?.textContent).toContain('Worker 正在执行');
   });
   it('keeps one Bot status above the sticky composer while other work stays in the thread', async () => {
     detail = ticket({ live_stage: { kind: 'ticket_bot', label: '单据助手正在处理' } });
@@ -251,43 +261,79 @@ describe('Ticket detail canvas', () => {
     expect(host.querySelector<HTMLDetailsElement>('[role="complementary"] [aria-label="会话"]')?.open).toBe(false);
   });
 
-  // Related tickets keep the work queue's icon slot and two-line layout as summaries arrive.
-  it('aligns live work icons and keeps the key and relation below the full-width title', async () => {
+  it('groups unique children by role and reorders execution tickets when live summaries arrive', async () => {
     const base: TicketQueueRow = { key: 'DEM-0', title: 'Plan', type: 'epic', status: 'backlog', project: 'demo',
       env: 'local', priority: 'high', labels: [], updated_at: at, activeSessions: 0 };
     const rows: TicketQueueRow[] = [base,
       { ...base, key: 'DEM-2', title: 'Draw the canvas', type: 'task', status: 'in_progress', activeKind: 'agent' },
-      { ...base, key: 'DEM-3', title: 'Verify', type: 'task', status: 'in_review', activeKind: 'ci' },
-      { ...base, key: 'DEM-4', title: 'Save', type: 'task', status: 'done', activeKind: 'bot' },
+      { ...base, key: 'DEM-3', title: 'Verify', type: 'bug', status: 'in_review', activeKind: 'ci' },
+      { ...base, key: 'DEM-4', title: 'Save', type: 'subtask', status: 'done', activeKind: 'bot' },
       { ...base, key: 'DEM-5', title: 'Print', type: 'task', status: 'cancelled' },
       { ...base, key: 'DEM-6', title: 'Share', type: 'task', status: 'blocked' },
       { ...base, key: 'DEM-7', title: 'Export', type: 'task', status: 'todo' },
+      { ...base, key: 'DEM-8', title: 'Approve', type: 'task', status: 'in_progress', reviewNeeded: true },
+      { ...base, key: 'DEM-9', title: 'More formats', type: 'story', status: 'done' },
+      { ...base, key: 'DEM-10', title: 'Prepare', type: 'task', status: 'done' },
     ];
-    detail = ticket({ type: 'story', story_tasks: rows.slice(1).map(row => ({ ...row, parent: 'DEM-1', description: '', status: 'todo' })) });
+    const [epic, draw, verify, save, print, share, exportTask, approve, formats, prepare] = rows;
+    const story = ticket(formats);
+    detail = ticket({ type: 'story', blocked_by: [prepare.key], children: [story, ticket(draw), story, ticket(approve)],
+      story_tasks: [draw, verify, save, print, share, exportTask].map(row => ({ ...row, parent: 'DEM-1', description: '', status: 'todo' })) });
     const api = bridge();
     const pending = Promise.withResolvers<TicketQueueRow[]>();
     vi.spyOn(api.ticket, 'summaries').mockReturnValue(pending.promise);
     const { article } = await render(1200, api);
-    const buttons = [...article.querySelectorAll('[aria-label="相关单据列表"] button')];
-    expect(buttons).toHaveLength(rows.length);
-    expect(buttons[1].textContent).toContain(rows[1].title);
-    for (const button of buttons) expect(button.firstElementChild?.className).toContain('size-5 shrink-0');
+    const related = article.querySelector('[data-section="相关单据"]')!;
+    const buttons = () => [...related.querySelectorAll('li > button:first-child')];
+    expect([...related.querySelectorAll('h4')].map(el => el.textContent)).toEqual(['执行任务7', '子 Story1', '父单与依赖2']);
+    expect(related.querySelector('details')).toBeNull();
+    expect(buttons()).toHaveLength(rows.length);
+    expect(buttons()[0].textContent).toContain(draw.title);
+    expect(buttons()[0].querySelector('svg[aria-label="任务"]')).toBeTruthy();
+    for (const button of buttons()) expect(button.firstElementChild?.className).toContain('size-5 shrink-0');
     pending.resolve(rows);
-    await act(async () => vi.waitFor(() => expect(buttons[0].querySelector('svg')).toBeTruthy()));
-    expect(buttons.map(button => button.firstElementChild?.getAttribute('aria-label'))).toEqual([
-      '未启动', 'Agent 正在干活', 'CI / 门禁执行中', '已完成', '已取消', '已受阻', '排队中',
+    await act(async () => vi.waitFor(() => expect(buttons()[0].textContent).toContain('待验收')));
+    expect(buttons().map(button => button.firstElementChild?.getAttribute('aria-label'))).toEqual([
+      '等待我决策', 'Agent 正在干活', 'CI / 门禁执行中', '已受阻', '已完成', '排队中', '已取消', '已完成', '未启动', '已完成',
     ]);
-    buttons.forEach((button, index) => {
+    const ordered = [approve, draw, verify, share, save, exportTask, print, formats, epic, prepare];
+    const labels = { epic: '史诗', story: 'Story', task: '任务', bug: '缺陷', subtask: '子任务' };
+    buttons().forEach((button, index) => {
+      const row = ordered[index];
       expect(button.children).toHaveLength(2);
       const [icon, text] = button.children;
       expect(icon.className).toContain('grid size-5 shrink-0 place-items-center');
-      expect(button.querySelectorAll('svg')).toHaveLength(1);
       expect(icon.querySelector('svg')?.getAttribute('width')).toBe('17');
       const [title, subtitle] = text.children;
-      expect(title.getAttribute('title')).toBe(rows[index].title);
+      expect(title.getAttribute('title')).toBe(row.title);
       expect(title.classList).toContain('truncate');
-      expect([...subtitle.children].map(child => child.textContent)).toEqual([rows[index].key, index === 0 ? '父单' : '子单']);
+      expect(subtitle.querySelector('svg')?.getAttribute('aria-label')).toBe(row.type === 'story' ? '故事' : labels[row.type]);
+      expect(subtitle.children[1].textContent).toBe(labels[row.type]);
+      expect(subtitle.textContent).toContain(`${labels[row.type]}·${row.key}`);
+      expect(subtitle.textContent).not.toContain('子单');
     });
+    expect(related.querySelector('[aria-label="父单与依赖"]')?.textContent).toMatch(/父单.*被阻塞/);
+    expect([...related.querySelectorAll('li > button[aria-label]')].map(button => button.getAttribute('aria-label'))).toEqual([
+      '查看 DEM-8 的测试与证据', '查看 DEM-3 的测试与证据', '查看 DEM-4 的测试与证据',
+    ]);
+  });
+
+  it.each([false, true])('opens a related task on the requested narrow tab with shortcut=%s', async shortcut => {
+    const task = ticket({ key: 'DEM-2', status: 'done', title: 'Export' });
+    detail = ticket({ type: 'story', parent: null, children: [task] });
+    const { article, api } = await render(390);
+    const related = article.querySelector('[data-section="相关单据"]')!;
+    expect(related.querySelectorAll('h4')).toHaveLength(1);
+    const evidence = related.querySelector('[aria-label="查看 DEM-2 的测试与证据"]')!;
+    expect(evidence.classList).toContain('size-11');
+    await click(shortcut ? evidence : related.querySelector('li > button')!);
+    const target = getSidePanelState().stack.at(-1)!.target!;
+    expect(target).toMatchObject({ view: 'ticket', ticketKey: task.key, generation: 1 });
+    cache.setQueryData(['workspace', 1, 'ticket', task.key], task);
+    await act(() => root.render(<QueryClientProvider client={cache}>{renderPanelContent(target, api)}</QueryClientProvider>));
+    await act(() => resize(390));
+    expect(host.querySelector('[role="tab"][aria-selected="true"]')?.textContent).toMatch(shortcut ? /^测试与证据/ : /^讨论/);
+    if (shortcut) expect(host.querySelector('[role="tabpanel"][id$="-verification-panel"]')?.textContent).toContain('验收证据');
   });
 
   it('shows unfinished prerequisites from the open ticket and other summaries in the waiting icon', async () => {
@@ -298,12 +344,12 @@ describe('Ticket detail canvas', () => {
     let other: TicketQueueRow = { ...row, key: 'DEM-3', status: 'in_progress', blockedBy: [] };
     vi.spyOn(api.ticket, 'summaries').mockImplementation(async filter => [row, other].filter(item => filter?.keys?.includes(item.key)));
     const { article } = await render(1200, api);
-    const button = article.querySelector('[aria-label="相关单据列表"] button')!;
+    const button = article.querySelector('[aria-label="父单与依赖"] button')!;
     await act(async () => vi.waitFor(() => expect(button.firstElementChild?.getAttribute('aria-label')).toBe('等待 DEM-1、DEM-3')));
     other = { ...other, status: 'done' };
     await act(async () => cache.invalidateQueries({ queryKey: ['workspace', 1, 'ticket-summaries'] }));
     await act(async () => vi.waitFor(() => expect(button.firstElementChild?.getAttribute('aria-label')).toBe('等待 DEM-1')));
-    expect(button.textContent).toBe('ExportDEM-2阻塞');
+    expect(button.textContent).toContain('任务·DEM-2· 阻塞');
     await click(button);
     expect(getSidePanelState()).toMatchObject({ view: 'ticket', ticketKey: row.key });
   });

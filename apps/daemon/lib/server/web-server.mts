@@ -1,6 +1,6 @@
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http'
 import { open, realpath, stat } from 'node:fs/promises'
-import { extname, join, resolve, sep } from 'node:path'
+import { basename, extname, join, resolve, sep } from 'node:path'
 import type { Duplex } from 'node:stream'
 import { Readable } from 'node:stream'
 import { pipeline } from 'node:stream/promises'
@@ -8,12 +8,11 @@ import { WrenyardIpcClient, WrenyardRpcError } from '@wrenyard/control'
 import { refuseUpgrade } from '@wrenyard/mesh'
 import { resolveWrenyardStateRoot } from '@wrenyard/paths'
 import { createVerifiedEvidenceHandler, evidenceMime, evidencePath, ticketAttachmentPath } from '@wrenyard/paths/evidence'
-import { INTERNAL_ERROR, INVALID_REQUEST, PARSE_ERROR, isTicketDeliveryRequest, verifiedTicketArtifacts } from '@wrenyard/protocol/common'
+import { INTERNAL_ERROR, INVALID_REQUEST, PARSE_ERROR, isTicketDeliveryRequest } from '@wrenyard/protocol/common'
 import { MAX_CHANNEL_VIDEO_BYTES } from '@wrenyard/protocol/channel'
 import { isNodeId, MESH_CALL_PATH, type MeshHealth, type MeshReach } from '@wrenyard/protocol/mesh'
 import { MESH_CONNECT_PATH, MESH_REQUEST_HOST } from '@wrenyard/protocol/relay'
 import type { DaemonStatusResult } from '../protocol/methods/daemon.mts'
-import type { TicketResults } from '../protocol/methods/ticket.mts'
 import { getWrenyardEventBus } from '../events/event-bus.mts'
 import type { NodeRegistryConfig, WebConfig } from '../config/types.mts'
 import { assertRealInside } from '../daemon/services/bot-agents/config.mts'
@@ -26,6 +25,8 @@ import { WebPushStore, endpointHost, parseDevice, eventNotification, pushErrorCo
 import { bundledSuiteRoot, bundledSuiteVersion, runningFromBundle } from '../layout/suite-root.mts'
 import { resolveEnvName } from '../config/env-name.mts'
 import { isProjectVisible, resolveHostVisibleProjects } from '../core/project/visibility.mts'
+import { htmlFile } from '../core/ticket/attachments.mts'
+import { specFileId } from '../core/ticket/files.mts'
 import { TicketBoard } from '../core/ticket/store.mts'
 import { isTicketNotificationVisible } from '../core/ticket/visibility.mts'
 
@@ -124,29 +125,29 @@ async function jsonBody(req: IncomingMessage, res: ServerResponse, limit: number
   catch { json(res, 400, { error: PARSE_ERROR }) }
 }
 
-export async function resolveWebEvidence(url: string, currentWorkspace: () => string, request: <T>(method: string, params: unknown) => Promise<T>) {
+export async function resolveWebEvidence(url: string, currentWorkspace: () => string) {
   const match = /^\/api\/evidence\/([A-Z][A-Z0-9]+-\d+)\/([a-f0-9]{64}|spec:[a-f0-9]{8})$/.exec(new URL(url, 'http://localhost').pathname)
   if (!match) return null
   const [, key, digest] = match
   const workspace = currentWorkspace()
   if (!workspace) return null
   const isCurrent = () => currentWorkspace() === workspace
-  const ticket = await request<TicketResults['ticket.get']>('ticket.get', { key, workspace })
-  if (digest.startsWith('spec:')) {
-    const spec = ticket.files.find(file => file.id === digest && file.kind === 'spec' && file.mime === 'text/html')
-    if (spec?.bytes === undefined) return null
-    const path = await realpath(resolve(workspace, spec.uri.slice('workspace://'.length)))
+  const media = await TicketBoard.readMedia(workspace, key, digest)
+  if (!media) return null
+  if (media.specPaths) {
+    const spec = media.specPaths.find(path => htmlFile.test(path) && specFileId(path) === digest)
+    if (!spec) return null
+    const path = await realpath(resolve(workspace, spec))
     await assertRealInside(workspace, path)
-    return { path, mime: 'text/html' as const, digest: null, bytes: spec.bytes, downloadName: spec.name, isCurrent }
+    const info = await stat(path)
+    if (!info.isFile()) return null
+    return { path, mime: 'text/html' as const, digest: null, bytes: info.size, downloadName: basename(spec), isCurrent }
   }
-  const attachment = ticket.attachments?.find(entry => entry.sha256 === digest)
+  const { attachment, artifact } = media
   if (attachment) {
     const path = ticketAttachmentPath(workspace, key, attachment.path)
     return path ? { path, mime: attachment.mime, digest, isCurrent } : null
   }
-  const artifact = ticket.comments?.flatMap(comment => comment.evidence ?? []).find(entry => entry.sha256 === digest && entry.uri.startsWith(`state://evidence/${key}/`))
-    ?? (await verifiedTicketArtifacts(ticket, id => request<TicketResults['ticket.runtime.get']>('ticket.runtime.get', { id, workspace }))).find(entry => entry.sha256 === digest)
-  if (!artifact) return null
   const path = await evidencePath(resolveWrenyardStateRoot(), key, artifact.uri)
   const mime = path && evidenceMime(path, artifact.kind)
   return path && mime ? { path, mime, digest, isCurrent } : null
@@ -191,7 +192,7 @@ export async function startWebServer(options: { web?: WebConfig; nodes?: NodeReg
     const frame = `data: ${JSON.stringify(event)}\n\n`
     for (const client of clients.keys()) if (!client.write(frame)) client.destroy()
   }
-  // Each HTTP request owns an IPC connection. Closing the browser request also cancels daemon long polls.
+  // Each RPC request owns an IPC connection. Closing the browser request also cancels daemon long polls.
   async function request<T>(res: ServerResponse, method: string, params: unknown): Promise<T> {
     const client = new WrenyardIpcClient({ path: options.ipcPath })
     const close = () => client.close()
@@ -199,11 +200,7 @@ export async function startWebServer(options: { web?: WebConfig; nodes?: NodeReg
     const waitsForWork = method === 'ticket.chat.send' || isTicketDeliveryRequest(method, params) || method === 'channel.attachment.upload'
     try { return await client.request<T>(method, params, waitsForWork ? { timeoutMs: null } : undefined) } finally { res.off('close', close); close() }
   }
-  const evidence = createVerifiedEvidenceHandler(async url => {
-    const client = new WrenyardIpcClient({ path: options.ipcPath })
-    try { return await resolveWebEvidence(url, options.workspace, (method, params) => client.request(method, params)) }
-    finally { client.close() }
-  })
+  const evidence = createVerifiedEvidenceHandler(url => resolveWebEvidence(url, options.workspace))
   const channelMedia = createVerifiedEvidenceHandler(async url => {
     const target = parseChannelAttachmentUrl(new URL(url).pathname)
     const channels = options.channels?.()
@@ -385,7 +382,7 @@ export async function startWebServer(options: { web?: WebConfig; nodes?: NodeReg
       const abort = new AbortController()
       res.once('close', () => { if (!res.writableFinished) abort.abort() })
       const handler = path.startsWith('/api/channel-media/') ? channelMedia : evidence
-      const response = await handler(new Request(origin + path, { method: req.method, signal: abort.signal,
+      const response = await handler(new Request(origin + req.url, { method: req.method, signal: abort.signal,
         headers: req.headers.range ? { range: req.headers.range } : {} }))
       if (res.destroyed) { await response.body?.cancel(); return }
       res.writeHead(response.status, Object.fromEntries(response.headers))
@@ -447,7 +444,7 @@ export async function startWebServer(options: { web?: WebConfig; nodes?: NodeReg
     }
     if (pushClosed) return
     broadcast(event)
-    const notification = eventNotification(event)
+    const notification = eventNotification(event, options.currentEnvName?.() ?? envName)
     if (notification) {
       broadcast({ kind: 'web.notification', data: notification })
       const online = new Set([...clients].filter(([client]) => !client.destroyed).map(([, device]) => device))

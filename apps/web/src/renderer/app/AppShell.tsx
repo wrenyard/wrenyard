@@ -17,13 +17,11 @@ import { backSidePanel, closeSidePanel, getSidePanelState, openSidePanel, toggle
 import { useTicketQuickJumpOpen } from '../lib/ticket-quick-jump';
 import { listen } from '../lib/window-events';
 import { AgentsPage } from '../pages/agents';
-import { AddProjectDialog } from '../pages/board/AddProjectDialog';
 import { BoardPage } from '../pages/board/BoardPage';
 import { Onboarding } from '../pages/board/Onboarding';
 import { CreateTicketHost } from '../pages/board/CreateTicketButton';
 import { WorkEmpty, WorkQueue } from '../pages/board/WorkQueue';
 import { workDecisionKey, type ProjectJump } from '../pages/board/model';
-import { admissionStatus } from '@wrenyard/protocol/workspace';
 import { ChannelsPage } from '../pages/channels/ChannelsPage';
 import { RoutinesPage } from '../pages/routines/RoutinesPage';
 import { SettingsDialog, SettingsPage } from '../pages/settings';
@@ -112,7 +110,6 @@ export function AppShell() {
   const [visited, setVisited] = useState<ReadonlySet<ShellPage>>(() => new Set([activePage]));
   const [queueOpen, setQueueOpen] = useState(true);
   const [channelDirectoryOpen, setChannelDirectoryOpen] = useState(true);
-  const [addingProject, setAddingProject] = useState<number>();
   const [projectJump, setProjectJump] = useState<ProjectJump & { generation: number }>();
   const afterDetail = useRef<{ page: ShellPage; generation: number; run: () => void }>(undefined);
   const { dark } = useAppearance();
@@ -340,19 +337,15 @@ export function AppShell() {
   const workspaceReady = workspace.workspaceStatus === 'configured';
   const endpointReady = workspace.models.data?.endpointConfigured === true;
   const projects = Array.isArray(workspace.projects.data) ? workspace.projects.data.map(project => project.name) : [];
-  function addProject() {
-    setAddingProject(generation);
-  }
   const showSetup = workspace.workspaceStatus && (!workspaceReady || !projects.length || !endpointReady || !workspace.tickets.data?.length);
   const onboarding = showSetup && <Onboarding generation={generation} workspaceReady={workspaceReady} endpointReady={endpointReady}
-    projects={projects} onWorkspace={() => openSetup('session')} onModels={() => openSetup('models')} onAdd={addProject} />;
+    projects={projects} onWorkspace={() => openSetup('session')} onModels={() => openSetup('models')} />;
 
   function renderPage(id: ShellPage) {
     if (id === 'settings') return <SettingsPage />;
     if (id === 'channel' || id === 'dm') return <ConversationPage page={id} workspace={workspace}
       actions={!compact && !channelDirectoryOpen && <ExpandDirectory label="展开频道目录" onClick={() => setChannelDirectoryOpen(true)} />} />;
-    if (id === 'projects') return <WorkspacePage page={id} workspace={workspace}
-      actions={<Button size="sm" variant="outline" onClick={addProject}>添加项目</Button>}>
+    if (id === 'projects') return <WorkspacePage page={id} workspace={workspace}>
       {workspace.tickets.data ? <BoardPage tickets={workspace.tickets.data} generation={generation} registered={projects} onboarding={onboarding}
         projectJump={projectJump?.generation === generation ? projectJump : undefined} /> : !workspaceReady && onboarding}
     </WorkspacePage>;
@@ -364,9 +357,7 @@ export function AppShell() {
         {channels.isError && <p>读取频道决策失败 · {channels.error.message}</p>}
         {loading && <p>正在读取工作队列…</p>}
       </div>;
-      const resources = workspace.router.data?.resources;
       return <WorkQueue key={generation} work={work} tickets={tickets.data ?? []} channels={channels.data?.channels} devices={devices}
-        admission={resources && admissionStatus(resources)}
         generation={generation} selected={activePage === id ? panel.stack[0]?.id : undefined} emptyState={emptyState || (compact && onboarding)} onCollapse={() => setQueueOpen(false)} />;
     }
     return id === 'agents' ? <AgentsPage /> : <RoutinesPage />;
@@ -424,14 +415,11 @@ export function AppShell() {
       <MobileTopBar canBack slots={false} title="动态" onBack={() => activityOverlay.close()} />
       <div className="min-h-0 flex-1 overflow-auto pb-(--safe-bottom)">{activityFeed}</div>
     </section>}
-    {addingProject === generation && <AddProjectDialog generation={generation} onClose={() => setAddingProject(undefined)}
-      selectWorkspace={workspaceReady ? undefined : () => { setAddingProject(undefined); openSetup('session'); }}
-      onAdded={group => { setAddingProject(undefined); openProject({ group }); }} />}
     {!compact && <SettingsDialog open={settingsDialogOpen} requestToken={settingsModal.requestToken}
       target={settingsModal.target} onClose={closeSettingsModal} />}
     <TicketQuickJump generation={generation} channels={workspace.channels} bots={workspace.bots} dark={dark} leftOpen={leftOpen}
       onProjectTicket={activePage === 'projects' ? revealProjectNode : undefined}
       onPage={openSearchPage} onProject={group => openProject({ group })} onConversation={openSearchConversation} />
   </div>;
-  return <CreateTicketHost api={shell} generation={generation}>{content}</CreateTicketHost>;
+  return <CreateTicketHost api={shell} generation={generation} workspaceScope={workspace.path}>{content}</CreateTicketHost>;
 }

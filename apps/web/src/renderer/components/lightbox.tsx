@@ -12,13 +12,15 @@ import { Button } from '@/renderer/components/ui/button';
 import { Spinner } from '@/renderer/components/ui/spinner';
 import { toast } from '@/renderer/lib/notify';
 import { getSessionBridge } from '@/renderer/lib/session';
+import { useVerifiedMedia } from '@/renderer/lib/use-evidence-source';
 import { LocalMediaLink } from './local-media-link';
 import { lightboxState, setLightboxState, subscribeLightbox, type LightboxItem, type LightboxState } from './lightbox-store';
 
 const REVEAL_LABEL = navigator.userAgent.includes('Mac') ? '在访达中显示' : '在文件管理器中显示';
 
-/** The original image of a session file; the preview until it loads. */
+/** Keep the preview visible while fetching the selected original. */
 function useOriginal(item: LightboxItem): { src: string; loading: boolean } {
+  const verified = useVerifiedMedia(item.originalPath);
   const [original, setOriginal] = useState<{ key: string; src?: string }>({ key: '' });
   const key = item.media === undefined ? '' : `${item.media.sessionId}\u0000${item.media.path}`;
   useEffect(() => {
@@ -30,7 +32,7 @@ function useOriginal(item: LightboxItem): { src: string; loading: boolean } {
     );
     return () => { cancelled = true; };
   }, [key]);
-  if (item.media === undefined) return { src: item.src, loading: false };
+  if (item.media === undefined) return { src: verified.src ?? item.src, loading: verified.loading };
   if (original.key !== key) return { src: item.src, loading: true };
   return { src: original.src ?? item.src, loading: false };
 }

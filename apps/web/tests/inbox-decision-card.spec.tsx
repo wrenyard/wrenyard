@@ -109,7 +109,7 @@ describe('Inbox decision card', () => {
     ]);
     expect(card.querySelector('h3 button > span:last-child')?.textContent).toBe(`${key} · ${verdict.headline}`);
     expect(card.querySelector('[aria-label="验收问题"]')?.textContent).toBe(verdict.question);
-    expect(card.querySelector('[aria-label="验收证据"] img')?.getAttribute('src')).toBe(`/api/evidence/${key}/${'b'.repeat(64)}`);
+    expect(card.querySelector('[aria-label="验收证据"] img')?.getAttribute('src')).toBe(`/api/evidence/${key}/${'b'.repeat(64)}?w=320`);
     expect(card.querySelector('details, select, table, [aria-label="验收门禁"], .truncate, [class*="line-clamp"]')).toBeNull();
     expect(card.textContent).not.toMatch(/交付到|技术细节|会话记录|FF-Merge|通过 → Done|Full (change|verification|review)/);
   });

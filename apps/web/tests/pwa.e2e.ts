@@ -22,6 +22,9 @@ async function verifyManifest() {
     expect(defaultShell).toBe('#fafafa');
     expect(manifest).toMatchObject({ theme_color: defaultShell, background_color: defaultShell });
     expect(html).toContain(`<meta name="theme-color" content="${defaultShell}">`);
+    expect(html).toMatch(/<meta name="viewport" content="[^"]*viewport-fit=cover/);
+    expect(html).toMatch(/<meta name="apple-mobile-web-app-capable" content="yes"/);
+    expect(html).toMatch(/<meta name="mobile-web-app-capable" content="yes"/);
     expect(html).toMatch(/<meta name="apple-mobile-web-app-status-bar-style" content="default"/);
     for (const icon of manifest.icons) {
       const bytes = Buffer.from(await (await fetch(new URL(icon.src, base))).arrayBuffer());
@@ -47,7 +50,7 @@ async function verifyControls() {
     expect(html).not.toContain('开始执行');
     expect(html).not.toContain('算力告警');
     expect(html).not.toContain('<legend');
-    for (const label of ['决策卡弹出、单据升级需拍板或系统异常需处理时提醒', '单据完成、进入待验收或阻塞时提醒', '频道中 Bot 回复或汇报进展时提醒', '浏览器权限', 'Daemon 订阅', '最近投递', '发送测试通知']) expect(html).toContain(label);
+    for (const label of ['出现决策卡、单据升级或需要我验收时提醒', '系统严重故障', '系统性能瓶颈', '单据完成、进入待验收或阻塞时提醒', '频道中 Bot 回复或汇报进展时提醒', '浏览器权限', 'Daemon 订阅', '最近投递', '发送测试通知']) expect(html).toContain(label);
   } finally { vi.unstubAllGlobals(); }
 }
 

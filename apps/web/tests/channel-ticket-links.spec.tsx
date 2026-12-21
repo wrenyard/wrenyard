@@ -301,7 +301,7 @@ describe('channel ticket links', () => {
     const cards = () => [...container.querySelectorAll<HTMLElement>('[data-card-kind="ticket"]')];
     await settle(cards, value => expect(value).toHaveLength(2));
     const [withThumbnail, withoutThumbnail] = cards() as [HTMLElement, HTMLElement];
-    await settle(() => withThumbnail.querySelector('[data-card-thumbnail] img')?.getAttribute('src'), value => expect(value).toBe(`/api/evidence/WY-1/${latest.sha256}`));
+    await settle(() => withThumbnail.querySelector('[data-card-thumbnail] img')?.getAttribute('src'), value => expect(value).toBe(`/api/evidence/${delivered.key}/${latest.sha256}?w=320`));
     expect(withThumbnail.querySelector('[data-card-thumbnail] img')?.className).toContain('h-12 w-16');
     expect(withThumbnail.querySelector('[data-card-thumbnail] video')).toBeNull();
     expect(withoutThumbnail.querySelector('[data-card-thumbnail]')).toBeNull();

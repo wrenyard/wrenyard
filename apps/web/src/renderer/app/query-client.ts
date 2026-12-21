@@ -1,4 +1,5 @@
 import { QueryClient } from '@tanstack/react-query';
+import type { ChannelMessage } from '@wrenyard/protocol/channel';
 import type { WorkspaceResult } from '../../workspace-bridge';
 import { listen, transport } from '../lib/web-transport';
 import type { ListPublication, WritePublication } from '../lib/node-transport';
@@ -24,10 +25,25 @@ export const queryClient = new QueryClient({
   },
 });
 
+export function shouldInvalidateChannelQuery(queryKey: readonly unknown[], channelId?: string) {
+  return queryKey[2] === 'channels' ||
+    (queryKey[2] === 'channel' || queryKey[2] === 'messages') && (!channelId || queryKey[3] === channelId);
+}
+
+export function shouldInvalidateRouterQuery(queryKey: readonly unknown[]) {
+  return queryKey[2] === 'router';
+}
+
 if (typeof window !== 'undefined') {
   installTicketRefresh(queryClient, transport.ticketStreamsReady);
   listen('web-workspace', () => void queryClient.invalidateQueries({
     queryKey: ['workspace'], predicate: query => !isOnDemandTicketQuery(query.queryKey),
+  }, { cancelRefetch: false }));
+  listen<{ channelId?: string }>('channel-data-changed', detail => void queryClient.invalidateQueries({
+    queryKey: ['workspace'], predicate: ({ queryKey }) => shouldInvalidateChannelQuery(queryKey, detail?.channelId),
+  }, { cancelRefetch: false }));
+  listen('router-data-changed', () => void queryClient.invalidateQueries({
+    queryKey: ['workspace'], predicate: ({ queryKey }) => shouldInvalidateRouterQuery(queryKey),
   }, { cancelRefetch: false }));
   listen('web-workspace-identity', () => {
     const generation = transport.workspaceGeneration();
@@ -56,12 +72,16 @@ if (typeof window !== 'undefined') {
     const { message } = receipt;
     const feed = [...scope, 'messages', message.channelId];
     if (message.threadRootId) {
-      feed.push(message.threadRootId);
-      queryClient.setQueryData<WorkspaceResult<'channel.thread.list'>>([...scope, 'thread', message.channelId, message.threadRootId], thread =>
-        thread && ({ ...thread, replies: mergeMessages(thread.replies, [message]) }));
+      const threadKey = [...feed, message.threadRootId];
+      queryClient.setQueryData<{ messages: ChannelMessage[]; totalReplies?: number }>(threadKey, thread => {
+        if (!thread) return undefined;
+        const messages = mergeMessages(thread.messages, [message]);
+        return { ...thread, messages, totalReplies: (thread.totalReplies ?? Math.max(0, thread.messages.length - 1)) + (messages.length - thread.messages.length) };
+      });
+      return;
     }
     queryClient.setQueryData<WorkspaceResult<'channel.message.list'>>(feed, current => current ?
-      { ...current, messages: mergeMessages(current.messages, [message]) } : message.threadRootId ? undefined : { messages: [message], threads: [], hasMore: false });
+      { ...current, messages: mergeMessages(current.messages, [message]) } : { messages: [message], threads: [], hasMore: false });
   });
 }
 

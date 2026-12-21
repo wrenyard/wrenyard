@@ -58,7 +58,7 @@ beforeEach(async () => {
   ticket = await api.ticket.get({ key });
   activeWorkspace = dir;
   url = `/api/evidence/${key}/${sha}`;
-  serve = createVerifiedEvidenceHandler(url => resolveWebEvidence(url, () => activeWorkspace, call));
+  serve = createVerifiedEvidenceHandler(url => resolveWebEvidence(url, () => activeWorkspace));
 });
 afterEach(async () => {
   vi.unstubAllEnvs();

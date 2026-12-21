@@ -2,7 +2,7 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import type { ChannelCardActionParams } from '@wrenyard/protocol/channel';
 import { Activity, Fragment, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
 import { copyToClipboard } from '../channels/shell-actions';
-import { Pencil } from 'lucide-react';
+import { Pencil, User } from 'lucide-react';
 import { canPlanTicket } from '@wrenyard/protocol/common';
 import { cn } from 'cn';
 import { uploadTicketFiles } from './TicketFilePicker';
@@ -15,12 +15,13 @@ import { useIntentMutation } from './IntentControls';
 import { OfflineOwnerNotice } from './OfflineOwnerNotice';
 import { TicketReviewCard } from './TicketReviewCard';
 import { ProposalDetails } from './ProposalReview';
+import { CreateTicketShortcut } from '../board/CreateTicketButton';
 import { hasInboxDecision, needsReview } from '../board/model';
 import { DetailSyncButton } from './SyncDialog';
 import { AncestorPreview } from './AncestorPreview';
 import { TicketSubtitle } from './TicketSubtitle';
-import { ciRunning, TicketDetailTabs, TicketDescriptionSection, TicketInspector, type SessionReveal } from './TicketDetailTabs';
-import { TicketThread, type CiReveal } from './TicketThread';
+import { ciRunning, TicketDetailTabs, TicketDescriptionSection, TicketInspector, useTicketThumbnailPrefetch, type SessionReveal } from './TicketDetailTabs';
+import { TicketThread, type CiReveal, type ThreadMessage } from './TicketThread';
 import { TicketThreadComposer } from './TicketThreadComposer';
 import { recordedComments, recordedThread } from './recorded-thread';
 import { useDevices, useOfflineOwner, usePendingTicketPatch } from '../../lib/queries';
@@ -31,6 +32,12 @@ import { isMissingTicket, ticketDetailQuery, useTicketSummaries } from '../../li
 import { ticketViewState, type DetailTab } from './workbench-state';
 
 type Ticket = WorkspaceResult<'ticket.get'>;
+
+function mergeThreadMessages(existing: readonly ThreadMessage[], incoming: readonly ThreadMessage[]) {
+  const messages = new Map(existing.map(message => [message.id, message]));
+  for (const message of incoming) messages.set(message.id, message);
+  return [...messages.values()].sort((a, b) => Date.parse(a.createdAt) - Date.parse(b.createdAt));
+}
 type Props = { api: WorkspaceBridge; generation: number; ticketKey: string; target?: object; children?: ReactNode };
 
 export function TicketBreadcrumb({ api, generation, ticketKey }: Props) {
@@ -110,13 +117,14 @@ function TicketHumanInput({ api, generation, ticketKey, words, offline }: Props 
   const [draft, setDraft] = useState<string | null>(null);
   const update = useIntentMutation(generation, ticketKey);
   const canSave = !offline && !update.isPending && !!draft?.trim() && draft !== words;
-  return <section aria-label="原话" className="mt-4 rounded-md border-l-2 border-primary/40 bg-surface-container-low px-3 py-2">
-    <div className="mb-1 flex items-center justify-between text-muted-foreground">
-      <h4 className="text-xs font-medium">原话</h4>
-      {draft === null && !offline && <Button type="button" variant="ghost" size="icon-sm" aria-label="编辑原话"
-        onClick={() => setDraft(words)}><Pencil /></Button>}
+  return <section aria-label="原话" className="group/original mt-4 rounded-xl border border-border/70 bg-surface-container-low/60 px-4 py-3">
+    <div className="mb-2 flex items-center justify-between">
+      <h4 className="inline-flex items-center gap-1.5 text-xs font-medium text-muted-foreground"><User className="size-3.5" aria-hidden="true" />原话</h4>
+      {draft === null && !offline && <Button type="button" variant="ghost" size="sm" aria-label="编辑原话"
+        className="text-muted-foreground opacity-60 transition-opacity group-hover/original:opacity-100 group-focus-within/original:opacity-100 pointer-coarse:min-h-11 pointer-coarse:opacity-100"
+        onClick={() => setDraft(words)}><Pencil className="size-3.5" aria-hidden="true" /><span>编辑原话</span></Button>}
     </div>
-    {draft === null ? <p className="select-text whitespace-pre-wrap leading-6">{words}</p> :
+    {draft === null ? <p className="select-text whitespace-pre-wrap text-[15px] leading-7 text-foreground">{words}</p> :
       <form className="space-y-2" onSubmit={event => {
         event.preventDefault();
         if (!canSave) return;
@@ -155,6 +163,7 @@ function WorkbenchContent({ api, ticket, generation, target, children }: Omit<Pr
   const [expanded, setExpanded] = useState(() => typeof window === 'undefined');
   const wide = expanded && !compact;
   const offline = useOfflineOwner(ticket);
+  useTicketThumbnailPrefetch(ticket, !!offline);
   useLayoutEffect(() => {
     const element = article.current;
     if (!element) return;
@@ -171,11 +180,40 @@ function WorkbenchContent({ api, ticket, generation, target, children }: Omit<Pr
   const live = !storyKey && !offline && (!planning || !!ticket.sessions?.length);
   // Only an execution ticket talks with the ticket Bot. A Story or Epic shows the comments on its record, where the planner files its sync summary.
   const chatLive = live && !planning;
-  const list = useQuery({ queryKey: listKey, queryFn: () => api.ticket.session.list({ key }), enabled: live, refetchInterval: 2000 });
-  const chat = useQuery({ queryKey: chatKey, queryFn: () => api.ticket.chat.list({ key }), enabled: chatLive,
-    refetchInterval: offline ? false : query => query.state.data?.activeRuns.some(run => run.status !== 'failed') ? 1000 : 2000 });
+  const activeSession = (refs: WorkspaceResult<'ticket.session.list'> | undefined) => refs?.some(ref => ref.status === 'running' || ref.status === 'queued') ?? false;
+  const list = useQuery({ queryKey: listKey, queryFn: () => api.ticket.session.list({ key }), enabled: live,
+    refetchInterval: query => ticket.live_stage || ticket.status === 'in_progress' || activeSession(query.state.data ?? ticket.sessions) ? 2000 : false });
+  const chat = useQuery({ queryKey: chatKey, queryFn: () => api.ticket.chat.list({ key, limit: 50 }), enabled: chatLive,
+    refetchInterval: query => {
+      const activeRuns = query.state.data?.activeRuns.some(run => run.status !== 'failed') ?? false;
+      if (offline || (!ticket.live_stage && ticket.status !== 'in_progress' && !activeRuns && !activeSession(list.data ?? ticket.sessions))) return false;
+      return activeRuns ? 1000 : 2000;
+    } });
+  const [olderMessages, setOlderMessages] = useState<ThreadMessage[]>([]);
+  const [olderHasMore, setOlderHasMore] = useState<boolean>();
+  const [olderPending, setOlderPending] = useState(false);
+  const [olderError, setOlderError] = useState(false);
+  const messages = planning ? recordedComments(ticket)
+    : chat.data ? (olderMessages.length ? mergeThreadMessages(olderMessages, chat.data.messages) : chat.data.messages)
+    : (offline || isNodeOffline(chat.error) ? recordedThread(ticket) : []);
+  const discussionTotalCount = chat.data?.totalCount ?? messages.length;
+  const discussionHasMore = !planning && (olderHasMore ?? chat.data?.hasMore ?? false) && messages.length < discussionTotalCount;
+  async function loadOlder() {
+    const before = messages[0]?.id;
+    if (!before || olderPending || !discussionHasMore) return;
+    setOlderPending(true);
+    setOlderError(false);
+    try {
+      const page = await api.ticket.chat.list({ key, limit: 50, before });
+      setOlderMessages(previous => mergeThreadMessages(page.messages, previous));
+      setOlderHasMore(page.hasMore);
+    } catch {
+      setOlderError(true);
+    } finally {
+      setOlderPending(false);
+    }
+  }
   const sessions = storyKey ? [] : list.data ?? ticket.sessions ?? [];
-  const messages = planning ? recordedComments(ticket) : chat.data?.messages ?? (offline || isNodeOffline(chat.error) ? recordedThread(ticket) : []);
   const activity = offline ? undefined : chat.data?.activeRuns[0];
   const stage = offline ? undefined : ticket.live_stage;
   // A planner can be working before the first recorded comment.
@@ -210,6 +248,7 @@ function WorkbenchContent({ api, ticket, generation, target, children }: Omit<Pr
   const syncTasks = useTicketSummaries(api.ticket, generation, { keys: syncKeys }, syncKeys.length > 0);
   const discussion = showDiscussion && <TicketThread ticket={ticket} runtime={api.ticket.runtime} messages={messages} syncTasks={syncTasks.data} attachments={ticket.attachments} generation={generation}
     activity={activity} pending={chatLive && chat.isPending} error={chatLive && chat.isError ? requestFailure(chat.error, '读取讨论串失败：') : undefined} offline={offline}
+    hasMore={!planning && discussionHasMore} totalCount={discussionTotalCount} olderPending={olderPending} olderError={olderError} onLoadOlder={loadOlder}
     onRevealCi={target => { if (!wide) setCurrent('verification'); setReveal({ ...target }); }}
     onRevealSession={sessionId => {
       if (!sessions.some(session => session.sessionId === sessionId)) void list.refetch();
@@ -238,7 +277,10 @@ function WorkbenchContent({ api, ticket, generation, target, children }: Omit<Pr
           <TicketTitle api={api} generation={generation} ticket={ticket} />
           {canRetry && <Button type="button" size="sm" variant="outline" disabled={!!offline || retryDelivery.isPending}
             title="保留候选提交，重验门禁并交付，不启动 Worker" onClick={() => retryDelivery.mutate()}>重试交付</Button>}
-          {planning && ticket.status !== 'cancelled' && <DetailSyncButton api={api} generation={generation} ticket={ticket} />}
+          {planning && ticket.status !== 'cancelled' && <>
+            <DetailSyncButton api={api} generation={generation} ticket={ticket} />
+            <CreateTicketShortcut api={api} generation={generation} parent={ticket} project={ticket.project} />
+          </>}
         </header>
         {retryDelivery.error && <p role="alert" className="text-sm text-destructive">{requestFailure(retryDelivery.error, '重试交付失败：')}</p>}
         <TicketSubtitle ticket={ticket} api={api} generation={generation} />

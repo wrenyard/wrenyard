@@ -17,7 +17,7 @@ export function MobileTopBar({ page, canBack, title, action, leading, onBack = (
   page?: ShellPage; canBack: boolean; title?: ReactNode; action?: ReactNode; leading?: ReactNode; onBack?: () => void; slots?: boolean; scrolled?: boolean;
   unreadActivity?: number; onActivity?: () => void; search?: boolean;
 }) {
-  return <header className={cn('relative shrink-0 bg-surface-shell pt-(--safe-top)', scrolled && 'after:pointer-events-none after:absolute after:inset-x-0 after:bottom-0 after:border-b after:border-border')}>
+  return <header className={cn('mobile-top-bar relative shrink-0 bg-surface-shell pt-(--safe-top)', scrolled && 'after:pointer-events-none after:absolute after:inset-x-0 after:bottom-0 after:border-b after:border-border')}>
     <div className={cn('grid min-h-(--mobile-topbar-height) items-center', search && onActivity
       ? 'grid-cols-[minmax(88px,1fr)_minmax(0,auto)_minmax(88px,1fr)]'
       : 'grid-cols-[minmax(44px,1fr)_minmax(0,auto)_minmax(44px,1fr)]')}>

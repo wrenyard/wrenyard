@@ -36,8 +36,13 @@ export function ticketEvidenceQuery(api: WorkspaceBridge['ticket'] | undefined, 
     queryFn: ({ signal }) => api!.evidence({ key }, signal), enabled: enabled && Boolean(api), retry: false });
 }
 
+export function ticketTreeQuery(api: WorkspaceBridge['ticket'], generation: number, includeArchived: boolean) {
+  return queryOptions({ ...onDemand, queryKey: ['workspace', generation, 'intent-tree', { includeArchived }] as const,
+    queryFn: () => api.tree({ includeArchived }) });
+}
+
 export function isOnDemandTicketQuery(key: QueryKey) {
-  return key[0] === 'workspace' && (key[2] === 'ticket-summaries' || key[2] === 'ticket-evidence-record' || key[2] === 'ticket' && key.length === 4);
+  return key[0] === 'workspace' && (key[2] === 'intent-tree' || key[2] === 'ticket-summaries' || key[2] === 'ticket-evidence-record' || key[2] === 'ticket' && (key.length === 4 || key[4] === 'chat' || key[4] === 'sessions'));
 }
 
 /** Invalidate a burst once. Only observed, enabled queries fetch, including during a stream outage. */
@@ -56,9 +61,8 @@ export function installTicketRefresh(client: QueryClient, streamsReady: () => bo
     keys.clear();
     all = false;
     const filter = { predicate: ({ queryKey }: { queryKey: QueryKey }) => {
-      if (queryKey[0] === 'workspace' && queryKey[2] === 'intent-tree') return true;
       if (!isOnDemandTicketQuery(queryKey)) return false;
-      if (everyTicket) return true;
+      if (everyTicket || queryKey[2] === 'intent-tree') return true;
       if (queryKey[2] !== 'ticket-summaries') return changed.has(String(queryKey[3]));
       const requested = (queryKey[3] as TicketSummaryFilter | undefined)?.keys;
       return !requested || requested.some(key => changed.has(key));

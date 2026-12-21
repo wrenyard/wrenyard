@@ -11,6 +11,8 @@ export interface LightboxItem {
   name: string;
   /** Preview source shown until the original loads, or the only source. */
   src: string;
+  /** Verified media path resolved through the owning node only when opened. */
+  originalPath?: string;
   /** Original HTTP resource on the browser's own device. */
   localUrl?: string;
   /** Ticket evidence can include playable video as well as still images. */
@@ -39,7 +41,7 @@ export function setLightboxState(next: LightboxState | null): void {
 
 /** A ref callback that registers the element's image while it is mounted. */
 export function useLightboxItem(item: LightboxItem | undefined): (element: HTMLElement | null) => void {
-  const { name, src, localUrl, media, mediaType } = item ?? { name: '', src: '' };
+  const { name, src, originalPath, localUrl, media, mediaType } = item ?? { name: '', src: '' };
   const sessionId = media?.sessionId;
   const path = media?.path;
   return useCallback((element: HTMLElement | null) => {
@@ -47,12 +49,13 @@ export function useLightboxItem(item: LightboxItem | undefined): (element: HTMLE
     ITEMS.set(element, {
       name,
       src,
+      ...(originalPath && { originalPath }),
       ...(localUrl && { localUrl }),
       ...(mediaType === undefined ? {} : { mediaType }),
       ...(sessionId === undefined || path === undefined ? {} : { media: { sessionId, path } }),
     });
     element.dataset.lightboxItem = '';
-  }, [name, src, localUrl, mediaType, sessionId, path]);
+  }, [name, src, originalPath, localUrl, mediaType, sessionId, path]);
 }
 
 /** Open the lightbox on a registered thumbnail, with its turn's images as the set. */

@@ -19,8 +19,8 @@ const sevenDaysMs = 7 * dayMs
 const textReadLimit = 256 * 1024
 const htmlReadLimit = 2 * 1024 * 1024
 
-function shortHash(value: string): string {
-  return createHash('sha256').update(value).digest('hex').slice(0, 8)
+export function specFileId(path: string): string {
+  return `spec:${createHash('sha256').update(path).digest('hex').slice(0, 8)}`
 }
 
 function specMime(path: string): string {
@@ -54,7 +54,7 @@ export async function ticketFiles(workspace: string, ticket: TicketView): Promis
     const file = resolve(workspace, (await resolveWorkspaceSpecPath(workspace, path)).path)
     let info: Awaited<ReturnType<typeof fileTime>>
     try { await assertRealInside(workspace, file); info = await fileTime(file) } catch { info = undefined }
-    return { id: `spec:${shortHash(path)}`, kind: 'spec' as const, name: basename(path), uri: `workspace://${path}`,
+    return { id: specFileId(path), kind: 'spec' as const, name: basename(path), uri: `workspace://${path}`,
       mime: specMime(path), bytes: info?.bytes, added_by: 'workspace', added_at: info?.added_at ?? ticket.created_at }
   }))
   const uploads = (ticket.attachments ?? []).map(item => ({

@@ -261,11 +261,40 @@ async function syncWorkspace(workspace: string, envName: string, log: WorkspaceS
   return outcome
 }
 
+const failureCooldownMs = 60 * 60_000
+
+// Only classify the operation. Details can include paths, stash hashes and changing file lists.
+function failureCategory({ result, reason }: Outcome) {
+  if (result === 'conflict') return 'rebase'
+  if (result === 'push_rejected') return 'push'
+  if (result !== 'failed') return
+  if (/restoring local changes|^local changes were stashed/i.test(reason)) return 'restore'
+  return reason.match(/\b(stash|rebase|fast-forward|commit|stage|unstage|inspect|compare|list)\b/i)?.[0].toLowerCase() ?? 'other'
+}
+
+export class WorkspaceSyncFailures {
+  private readonly lastSent = new Map<string, number>()
+
+  observe(outcome: Outcome, now: number): void {
+    if (outcome.result === 'synced' || outcome.result === 'up_to_date') this.lastSent.clear()
+    const category = failureCategory(outcome)
+    if (!category) return
+    const status = outcome.result === 'conflict' ? 'conflict' : 'error'
+    const signature = `${status}:${category}`
+    const previous = this.lastSent.get(signature)
+    if (previous !== undefined && now - previous < failureCooldownMs) return
+    this.lastSent.set(signature, now)
+    void publishWrenyardEvent({ id: randomUUID(), kind: 'workspace_sync.failed', source: 'workspace-sync', severity: 'error',
+      refs: {}, data: { status, category }, occurredAt: new Date(now).toISOString() })
+  }
+}
+
 export interface WorkspaceSyncOptions {
   log?: WorkspaceSyncLog
 }
 
 export class WorkspaceSync {
+  private readonly failures = new WorkspaceSyncFailures()
   private lastRun?: Outcome & { lastRunAt: string }
   private timer?: NodeJS.Timeout
   private pending?: Promise<void>
@@ -299,7 +328,9 @@ export class WorkspaceSync {
     const config = this.readConfig()
     if (!config.workspaceSync?.enabled) return
     this.pending ??= this.sync(resolveEnvName(config)).then(outcome => {
-      this.lastRun = { ...outcome, lastRunAt: new Date().toISOString() }
+      const now = Date.now()
+      this.lastRun = { ...outcome, lastRunAt: new Date(now).toISOString() }
+      this.failures.observe(outcome, now)
     }).finally(() => { this.pending = undefined })
     return this.pending
   }

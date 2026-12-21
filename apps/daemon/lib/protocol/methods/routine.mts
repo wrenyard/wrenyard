@@ -38,16 +38,30 @@ const routineStateSchema = {
   enum: ['active', 'paused'],
 } as const
 
+const scheduleProperties = {
+  intervalMinutes: { type: 'integer', minimum: 1, maximum: 10080 },
+  window: { type: 'string' },
+  days: { type: 'array', items: { type: 'string' }, minItems: 1 },
+  at: { anyOf: [{ type: 'string' }, { type: 'array', items: { type: 'string' }, minItems: 1, maxItems: 24 }] },
+  cron: { type: 'string' },
+} as const
+const scheduleChoices = [
+  { required: ['intervalMinutes'] },
+  { required: ['at'] },
+  { required: ['cron'] },
+] as const
+
 const routineRecordSchema = {
   type: 'object',
-  required: ['id', 'botId', 'prompt', 'intervalMinutes', 'state', 'createdAt', 'runCount'],
+  required: ['id', 'botId', 'prompt', 'state', 'createdAt', 'runCount'],
+  oneOf: scheduleChoices,
   additionalProperties: false,
   properties: {
     id: routineIdSchema,
     botId: botIdSchema,
     name: { type: 'string', minLength: 1, maxLength: 64 },
     prompt: { type: 'string', minLength: 1, maxLength: 4000 },
-    intervalMinutes: { type: 'integer', minimum: 1, maximum: 10080 },
+    ...scheduleProperties,
     state: routineStateSchema,
     createdAt: { type: 'string', minLength: 1 },
     nextRunAt: { type: 'string', minLength: 1 },
@@ -70,11 +84,12 @@ export const routineListResultSchema = {
 
 export const routineCreateParamsSchema = {
   description: 'Create one routine owned by a bot.',
-  type: 'object', required: ['botId', 'prompt', 'intervalMinutes'], additionalProperties: false,
+  type: 'object', required: ['botId', 'prompt'], additionalProperties: false,
+  oneOf: scheduleChoices,
   properties: {
     botId: botIdSchema,
     prompt: { type: 'string', minLength: 1, maxLength: 4000 },
-    intervalMinutes: { type: 'integer', minimum: 1, maximum: 10080 },
+    ...scheduleProperties,
     name: { type: 'string', minLength: 1, maxLength: 64 },
   },
 } as const satisfies JsonSchema
@@ -85,18 +100,20 @@ export const routineCreateResultSchema = {
 } as const satisfies JsonSchema
 
 export const routineUpdateParamsSchema = {
-  description: 'Pause or resume one routine.',
+  description: 'Update a routine. A new intervalMinutes, at or cron replaces the entire schedule.',
   type: 'object', required: ['id'], additionalProperties: false,
+  oneOf: [...scheduleChoices, { not: { anyOf: scheduleChoices } }],
   anyOf: [
     { required: ['state'] }, { required: ['prompt'] }, { required: ['name'] },
-    { required: ['intervalMinutes'] },
+    ...scheduleChoices, { required: ['window'] }, { required: ['days'] },
   ],
   properties: {
     id: routineIdSchema,
     state: { type: 'string', enum: ['active', 'paused'] },
     prompt: { type: 'string', minLength: 1, maxLength: 4000 },
     name: { type: 'string', minLength: 1, maxLength: 64 },
-    intervalMinutes: { type: 'integer', minimum: 1, maximum: 10080 },
+    ...scheduleProperties,
+    days: { anyOf: [{ type: 'array', items: { type: 'string' } }, { const: '' }] },
   },
 } as const satisfies JsonSchema
 export const routineUpdateResultSchema = {

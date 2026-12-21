@@ -2,7 +2,7 @@ import { createHash, randomUUID } from 'node:crypto'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
-import { afterEach, beforeEach, expect, vi } from 'vitest'
+import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { resolveWrenyardRouterDir, resolveWrenyardTodosDir, workspaceHash } from '@wrenyard/paths'
 import type { CleanupPreviewResult } from '@wrenyard/protocol/storage'
 import { defineSpecSuite, example, feature, rule } from '../../../tests/spec/_suite.ts'
@@ -136,6 +136,24 @@ function age(path: string, days: number) {
   const time = new Date(now.getTime() - days * day)
   utimesSync(path, time, time)
 }
+
+it('collects only expired thumbnail variants under the evidence policy', async () => {
+  const dir = join(stateRoot, 'thumbs')
+  const digest = 'a'.repeat(64)
+  const expired = join(dir, `${digest}-320.webp`)
+  const fresh = join(dir, `${digest}-1080.webp`)
+  const unknown = join(dir, `${digest}-640.webp`)
+  for (const file of [expired, fresh, unknown]) put(file, 'cached')
+  age(expired, 8)
+  age(unknown, 8)
+  age(fresh, 1)
+  const preview = await previewManagedCleanup(options())
+  expect(preview.candidates.filter(item => item.eligible)).toMatchObject([{ path: expired, logicalBytes: 6 }])
+  await runManagedCleanup(options())
+  expect(existsSync(expired)).toBe(false)
+  expect(existsSync(fresh)).toBe(true)
+  expect(existsSync(unknown)).toBe(true)
+})
 
 function ticketFile(key: string) { return join(workspaceRoot, 'tickets', `${key}.json`) }
 function stateOptions() { return { now, stateRoot, workspaceRoot } }

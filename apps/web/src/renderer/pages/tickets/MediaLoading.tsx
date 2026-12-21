@@ -30,12 +30,12 @@ export function useMediaLoad(src?: string) {
   return { dimensions: current?.dimensions, failed: !!current && !current.dimensions, onLoad, onError };
 }
 
-export function usePreviewMedia(source?: string) {
-  const { src, localUrl, loading, failed, offline } = useVerifiedMedia(source);
+export function usePreviewMedia(source?: string, width?: 320 | 1080) {
+  const { src, originalPath, localUrl, loading, failed, offline } = useVerifiedMedia(source, width);
   const media = useMediaLoad(src);
   const unavailable = !loading && (failed || !src || media.failed);
   const error = offline ? DEVICE_OFFLINE_NOTICE : unavailable ? '无法加载预览' : undefined;
-  return { ...media, src, localUrl, error, loading: !error && (loading || !media.dimensions) };
+  return { ...media, src, originalPath, localUrl, error, loading: !error && (loading || !media.dimensions) };
 }
 
 export function MediaLoading({ className, label }: { className: string; label?: string }) {

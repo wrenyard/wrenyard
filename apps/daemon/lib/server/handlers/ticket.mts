@@ -42,7 +42,7 @@ export function registerTicketHandlers(router: RpcRouter, service: TicketRouterS
   for (const method of Object.keys(ticketMethods) as TicketMethod[]) if (!isChangesMethod(method)) registerBoard(method)
   register('ticket.changes', (p, context) => changes.changes(p, context?.signal))
   register('ticket.diff', (p, context) => changes.diff(p, context?.signal))
-  register('ticket.chat.list', p => chat.list(p.key))
+  register('ticket.chat.list', p => chat.list(p.key, { limit: p.limit, before: p.before }))
   register('ticket.chat.send', ({ key, message, attachments, uploads }) => chat.send(key, message, { attachments, uploads }))
   register('ticket.session.start', p => sessions.start(p.key, { message: p.message, ...(p.role && { role: p.role }), ...(p.focus && { focus: p.focus }) }))
   register('ticket.session.send', p => sessions.send(p.key, p.sessionId, p.message))

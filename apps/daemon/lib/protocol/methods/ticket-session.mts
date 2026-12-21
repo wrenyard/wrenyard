@@ -61,8 +61,8 @@ const botActivity = { type: 'object', additionalProperties: false, required: ['b
   startedAt: text, updatedAt: text,
 } }
 export const ticketSessionMethods = {
-  'ticket.chat.list': method({}, [], { type: 'object', required: ['messages', 'activeRuns'], additionalProperties: false,
-    properties: { messages: { type: 'array', items: threadMessage }, activeRuns: { type: 'array', maxItems: 1, items: botActivity } } }),
+  'ticket.chat.list': method({ limit: { type: 'integer', minimum: 1, maximum: 200 }, before: text }, [], { type: 'object', required: ['messages', 'activeRuns', 'hasMore', 'totalCount'], additionalProperties: false,
+    properties: { messages: { type: 'array', items: threadMessage }, activeRuns: { type: 'array', maxItems: 1, items: botActivity }, hasMore: { type: 'boolean' }, totalCount: { type: 'integer', minimum: 0 } } }),
   'ticket.chat.send': method({ message: { type: 'string' }, ...messageAttachments }, ['message'], threadMessage),
   'ticket.session.start': method({ message: text, role: { enum: EXTERNAL_SESSION_ROLES }, focus: { enum: TICKET_REVIEW_FOCUSES } }, ['message'], ref),
   'ticket.session.send': method({ sessionId: text, message: text }, ['sessionId', 'message'], ref),

@@ -89,11 +89,11 @@ defineSpecSuite({ name: 'Channel bot activity row', requireItemIds: true, featur
       expect(row.querySelector('[role="alert"]')?.textContent).toBe('回复失败：请求超时');
       expect(view.list()?.lastElementChild).toBe(row);
       // A failure is not work in progress: the conversation keeps its slow poll.
-      await view.pollAfter(2999, 1);
+      await view.pollAfter(29_999, 1);
       await view.pollAfter(1, 2);
       await act(() => row.querySelector<HTMLButtonElement>('button[aria-label="关闭 审阅员 的失败提示"]')!.click());
       expect(view.row()).toBeNull();
-      await view.pollAfter(3000, 3);
+      await view.pollAfter(30_000, 3);
       expect(view.row()).toBeNull();
     } finally { await view.dispose(); }
   },
@@ -121,7 +121,7 @@ async function verifyActivityRow(layout: 'regular' | 'compact') {
     view.setRuns([]);
     await view.pollAfter(1000, 3);
     expect(view.row()).toBeNull();
-    await view.pollAfter(2999, 3);
+    await view.pollAfter(29_999, 3);
     await view.pollAfter(1, 4);
 
     // A send invalidates the idle query immediately, before another timer fires.

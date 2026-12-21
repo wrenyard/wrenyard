@@ -77,7 +77,7 @@ it('ATT_2a attaches local images through create, update and comment, and opens t
     const uri = `state://evidence/${key}/review.webm`
     const sha = createHash('sha256').update(video).digest('hex')
     await client.request('ticket.comment', { key, body: 'Review recording', author: 'ticket-bot', attachments: [uri] })
-    expect(await client.request('ticket.chat.list', { key })).toEqual({ activeRuns: [], messages: expect.arrayContaining([
+    expect(await client.request('ticket.chat.list', { key })).toEqual({ activeRuns: [], hasMore: false, totalCount: 5, messages: expect.arrayContaining([
       expect.objectContaining({ authorKind: 'bot', authorId: 'ticket-bot', cards: [expect.objectContaining({ kind: 'evidence',
         artifacts: [expect.objectContaining({ uri, mediaType: 'video' })] })] }),
     ]) })

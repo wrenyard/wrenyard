@@ -1,25 +1,57 @@
-import { useQuery } from '@tanstack/react-query';
+import { useLayoutEffect, useRef, useState } from 'react';
+import { useQuery, useQueryClient } from '@tanstack/react-query';
 import type { WorkspaceBridge } from '../../../workspace-bridge';
 import { ChannelComposer } from '../../pages/channels/ChannelComposer';
-import { postChannelMessage } from '../../pages/channels/ChannelConversation';
+import { conversationQuery, loadOlderMessages, postChannelMessage } from '../../pages/channels/ChannelConversation';
 import { ChannelMessageBody } from '../ChannelMessageBody';
 import { transport } from '../../lib/node-transport';
 
 type WorkspaceProps = { api: WorkspaceBridge; generation: number };
 
 export function ThreadView({ api, generation, channelId, threadRootId }: WorkspaceProps & { channelId: string; threadRootId: string }) {
-  const params = { channelId, threadRootId };
-  const thread = useQuery({ queryKey: ['workspace', generation, 'thread', channelId, threadRootId],
-    queryFn: () => api.channel.thread.list(params), refetchInterval: 3000 });
-  if (!thread.data) return <p className="px-4 py-3 text-sm text-muted-foreground" role="status">{thread.isError ? '无法读取讨论串' : '正在读取讨论串…'}</p>;
-  const { root, replies } = thread.data;
-  return <section className="flex min-h-full flex-col">
-    <ol className="flex-1 pt-2">
-      <ChannelMessageBody message={root} generation={generation} />
-      <li role="separator" className="mx-5 my-2 flex items-center gap-2 text-[11px] font-medium text-muted-foreground">{replies.length} 条回复<span className="h-px flex-1 bg-border/60" /></li>
-      {replies.map((reply, index) => <ChannelMessageBody key={reply.id} message={reply} generation={generation}
-        continued={index > 0 && replies[index - 1].authorId === reply.authorId} />)}
-    </ol>
+  const query = useQuery(conversationQuery(api.channel, generation, channelId, threadRootId));
+  const cache = useQueryClient();
+  const scroll = useRef<HTMLDivElement>(null);
+  const anchor = useRef<{ node: Element; top: number } | undefined>(undefined);
+  const pendingOlder = useRef(false);
+  const [loadingOlder, setLoadingOlder] = useState(false);
+  const data = query.data;
+  const root = data?.messages[0];
+  const replies = data?.messages.slice(1) ?? [];
+  const oldest = replies[0]?.id;
+  const hasMore = data?.hasMore ?? false;
+  useLayoutEffect(() => {
+    const el = scroll.current;
+    const held = anchor.current;
+    if (!el || !held || held.node.getAttribute('data-message-id') === oldest) return;
+    anchor.current = undefined;
+    el.scrollTop += held.node.getBoundingClientRect().top - held.top;
+  }, [oldest]);
+  async function loadOlder() {
+    if (!oldest || !scroll.current || pendingOlder.current || !hasMore) return;
+    const first = scroll.current.querySelector(`[data-message-id="${CSS.escape(oldest)}"]`);
+    if (!first) return;
+    pendingOlder.current = true;
+    setLoadingOlder(true);
+    anchor.current = { node: first, top: first.getBoundingClientRect().top };
+    const applied = await loadOlderMessages(api.channel, cache, generation, channelId, threadRootId).catch(() => undefined);
+    if (!applied) anchor.current = undefined;
+    pendingOlder.current = false;
+    setLoadingOlder(false);
+  }
+  if (!data || !root) return <p className="px-4 py-3 text-sm text-muted-foreground" role="status">{query.isError ? '无法读取讨论串' : '正在读取讨论串…'}</p>;
+  return <section className="flex min-h-0 min-h-full flex-col">
+    <div ref={scroll} className="min-h-0 flex-1 overflow-y-auto" onScroll={({ currentTarget: el }) => {
+      if (el.scrollTop < 200) void loadOlder();
+    }}>
+      {(loadingOlder || hasMore) && <p role="status" className="h-8 px-4 text-center text-xs leading-8 text-muted-foreground">{loadingOlder ? '正在读取更早的回复…' : ''}</p>}
+      <ol className="pt-2">
+        <ChannelMessageBody message={root} generation={generation} />
+        <li role="separator" className="mx-5 my-2 flex items-center gap-2 text-[11px] font-medium text-muted-foreground">{data.totalReplies ?? replies.length} 条回复<span className="h-px flex-1 bg-border/60" /></li>
+        {replies.map((reply, index) => <ChannelMessageBody key={reply.id} message={reply} generation={generation}
+          continued={index > 0 && replies[index - 1].authorId === reply.authorId} />)}
+      </ol>
+    </div>
     <div className="sticky bottom-0 bg-surface-canvas px-3 pt-1 pb-3">
       <ChannelComposer compact label="回复讨论串" placeholder="回复讨论串…"
         upload={file => {
@@ -28,7 +60,7 @@ export function ThreadView({ api, generation, channelId, threadRootId }: Workspa
         }} onSend={async (text, uploads) => {
           transport.checkWorkspace(generation);
           await postChannelMessage(api.channel, channelId, text, threadRootId, uploads);
-          void thread.refetch({ cancelRefetch: false });
+          void query.refetch({ cancelRefetch: false });
         }} />
     </div>
   </section>;

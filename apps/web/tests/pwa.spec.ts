@@ -1,4 +1,4 @@
-import { defaultNotificationKinds, notificationKindGroups, notificationKinds } from '@wrenyard/protocol/web-push';
+import { defaultNotificationKinds, notificationKindGroups } from '@wrenyard/protocol/web-push';
 import { expect, it, vi } from 'vitest';
 
 it('upgrades each previous browser default and preserves explicit filters after saving', async () => {
@@ -7,7 +7,7 @@ it('upgrades each previous browser default and preserves explicit filters after 
   vi.stubGlobal('localStorage', { getItem: (k: string) => settings.get(k) ?? null, setItem: (k: string, v: string) => settings.set(k, v) });
   try {
     const key = 'wrenyard.web.notificationFilters';
-    const previous = notificationKinds.filter(kind => kind !== 'review');
+    const previous = ['ticket.escalated', 'rsi_update.failed', 'blocked', 'done', 'in_review', 'channel.bot_message'];
     const original = previous.filter(kind => kind !== 'channel.bot_message');
     settings.set(key, JSON.stringify(original));
     expect(notificationFilters()).toEqual(defaultNotificationKinds);
@@ -24,10 +24,14 @@ it('upgrades each previous browser default and preserves explicit filters after 
     settings.set(key, JSON.stringify(['in_progress', 'blocked', 'resource.peak']));
     settings.set(`${key}Version`, '5');
     expect(notificationFilters()).toEqual(notificationKindGroups.tickets);
-    settings.set(key, JSON.stringify([...defaultNotificationKinds, 'done']));
+    const v7 = ['review', 'ticket.escalated', 'rsi_update.failed'];
+    settings.set(key, JSON.stringify([...v7, 'done']));
     settings.set(`${key}Version`, '6');
     expect(notificationFilters()).toEqual(defaultNotificationKinds);
-    expect(settings.get(`${key}Version`)).toBe('7');
+    settings.set(key, JSON.stringify(v7));
+    settings.set(`${key}Version`, '7');
+    expect(notificationFilters()).toEqual(defaultNotificationKinds);
+    expect(settings.get(`${key}Version`)).toBe('8');
     expect(JSON.parse(settings.get(key)!)).toEqual(defaultNotificationKinds);
     saveFilters([]);
     expect(notificationFilters()).toEqual([]);

@@ -109,6 +109,6 @@ it.each([false, true])('CLI submits one dependent plan and Spec across a daemon 
   expect(first).toMatchObject({ status: 'todo', blocks: [second.key] })
   expect(second).toMatchObject({ status: 'todo', blocked_by: [first.key] })
   expect(await readFile(join(workspace, first.spec_paths[0]), 'utf8')).toContain('支持合计行和进度')
-  for (const text of ['同步完成', first.spec_paths[0], `依赖 ${first.key}`, second.key]) expect(snapshot.comments[0].body).toContain(text)
-  expect(snapshot.comments[0].body).not.toContain('待拍板')
+  expect(snapshot.comments[0]).toMatchObject({ body: `同步完成 · 新建 2 个任务\n规格：${first.spec_paths[0]}（新建）`,
+    created_tasks: [first.key, second.key], covered_tasks: [] })
 }, 30000)

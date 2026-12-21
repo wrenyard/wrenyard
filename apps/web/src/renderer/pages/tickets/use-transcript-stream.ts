@@ -30,7 +30,8 @@ export function useTranscriptStream(target: TranscriptTarget) {
     queryKey: ['workspace', generation, 'ticket', ticketKey, 'sessions'],
     queryFn: () => api.ticket.session.list({ key: ticketKey }),
     enabled: !offline,
-    refetchInterval: 2000,
+    refetchInterval: query => query.state.data?.find(ref => ref.sessionId === sessionId)?.status === 'running' ||
+      query.state.data?.find(ref => ref.sessionId === sessionId)?.status === 'queued' ? 2000 : false,
   });
   const session = sessions.data?.find(ref => ref.sessionId === sessionId);
   const running = session?.status === 'running';

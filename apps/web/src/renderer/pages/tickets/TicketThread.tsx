@@ -1,6 +1,6 @@
 import { useLayoutEffect, useRef, useState } from 'react';
 import type { ChannelCardActionParams, ChannelMessage } from '@wrenyard/protocol/channel';
-import { ticketElapsedLabel, type BotActivity, type TicketAttachment } from '@wrenyard/protocol/common';
+import { ticketElapsedLabel, type BotActivity, type TicketAttachment, type TicketSessionLink } from '@wrenyard/protocol/common';
 import { Archive, ArrowDown, ArrowRight, CircleCheck, CircleX, FileText, FolderGit2, GitBranch, GitCommitHorizontal, GitMerge, Info, Play, SquareTerminal, Timer, type LucideIcon } from 'lucide-react';
 import type { WorkspaceBridge, WorkspaceResult } from '../../../workspace-bridge';
 import { cn } from 'cn';
@@ -90,11 +90,24 @@ function EventText({ text, onClick, compact }: { text: string; onClick?: () => v
 
 /** Keep session links with a real reply. A dispatch without a reply gets its own event row. */
 function threadRows(message: ThreadMessage): ThreadMessage[] {
+  if ((message.created_tasks || message.covered_tasks) && message.text.includes('新建执行单（按依赖顺序）：')) {
+    const [heading, ...lines] = message.text.split(/\r?\n/);
+    const retry = lines.find(line => line.includes('可再次点击同步重试'));
+    const spec = lines.find(line => line.startsWith('Spec：'))?.slice('Spec：'.length).trim();
+    const text = [heading, retry, spec && spec !== '无变更' && `规格：${spec}`].filter(Boolean).join('\n');
+    return [{ ...message, text }];
+  }
   if (message.text || message.cards?.length || message.attachments?.length || !message.sessions?.length) return [message];
   return message.sessions.map(session => ({
     id: `${message.id}:${session.sessionId}:${session.title}`, createdAt: message.createdAt, authorId: 'system', authorKind: 'system',
     text: `系统派发了${session.title}`, event: { kind: 'session', session },
   }));
+}
+
+function sessionInRow(message: ThreadMessage | undefined, sessionId: string): TicketSessionLink | undefined {
+  const event = message?.event;
+  if ((event?.kind === 'round' || event?.kind === 'session') && event.session.sessionId === sessionId) return event.session;
+  return message?.sessions?.find(session => session.sessionId === sessionId);
 }
 
 const FOLD_THRESHOLD = 4;
@@ -138,6 +151,11 @@ interface Props {
   onRevealCi: (reveal: CiReveal) => void;
   onRevealSession: (id: string) => void;
   onCardAction: (params: ChannelCardActionParams) => Promise<void>;
+  onLoadOlder?: () => void;
+  hasMore?: boolean;
+  totalCount?: number;
+  olderPending?: boolean;
+  olderError?: boolean;
   pending?: boolean;
   /** The text of a failed thread read. */
   error?: string;
@@ -150,7 +168,7 @@ interface Props {
  * dividers, message rows, cards and compact press sheet as a channel Thread.
  * System events share the message gutter and never open a nested Thread.
  */
-export function TicketThread({ split = false, ticket, runtime, messages, syncTasks, activity, attachments = [], generation, onRevealCi, onRevealSession, onCardAction, pending, error, offline }: Props) {
+export function TicketThread({ split = false, ticket, runtime, messages, syncTasks, activity, attachments = [], generation, onRevealCi, onRevealSession, onCardAction, onLoadOlder, hasMore = false, totalCount = messages.length, olderPending = false, olderError = false, pending, error, offline }: Props) {
   const devices = useDevices();
   const tasks = new Map(syncTasks?.map(row => [row.key, row]));
   const key = ticket.key;
@@ -167,6 +185,9 @@ export function TicketThread({ split = false, ticket, runtime, messages, syncTas
   const failure = activity?.status === 'failed' && !dismissed.includes(failureKey(activity)) ? activity : undefined;
   const dismiss = (run: BotActivity) => setDismissed([failureKey(run)]);
   const rows = messages.flatMap(threadRows);
+  const liveSessionId = stage?.inspect?.kind === 'session' ? stage.inspect.sessionId : undefined;
+  const tailSession = liveSessionId ? sessionInRow(rows.at(-1), liveSessionId) : undefined;
+  const hideLiveEvent = tailSession?.status === 'running';
   const originals = new Map(rows.map(message => [message.id, message]));
   // The channel timeline names a `ticket-bot` author after its ticket; this ticket supplies the key.
   const channelMessages: ChannelMessage[] = rows.map(message => ({
@@ -174,6 +195,11 @@ export function TicketThread({ split = false, ticket, runtime, messages, syncTas
     cards: message.cards, createdAt: message.createdAt, ...(message.authorId === 'ticket-bot' && { ticketKey: key }),
   }));
   const entries = timelineEntries(channelMessages).map(entry => entry.message.cards?.length ? { ...entry, continued: false } : entry);
+
+  function runningSince(session: TicketSessionLink): string | undefined {
+    if (session.status !== 'running' || stage?.inspect?.kind !== 'session' || stage.inspect.sessionId !== session.sessionId) return undefined;
+    return stage.started_at;
+  }
 
   function updatePosition(parent: HTMLElement) {
     atEnd.current = nearBottom(parent);
@@ -252,7 +278,7 @@ export function TicketThread({ split = false, ticket, runtime, messages, syncTas
         </span>
         {event.kind === 'round' || event.kind === 'session' ? <div className="flex min-w-0 items-center gap-1.5">
           <span className="shrink-0">{dispatch}</span>
-          <TicketSessionCard session={event.session} compact={compact} offline={!!offline} onOpen={onRevealSession} />
+          <TicketSessionCard session={event.session} compact={compact} offline={!!offline} runningSince={runningSince(event.session)} onOpen={onRevealSession} />
           {event.kind === 'round' && <span className="sr-only">{event.absorbed.join('，')}</span>}
         </div> : <EventText text={message.text} onClick={onClick} compact={compact} />}
         <TimelineTime createdAt={message.createdAt} />
@@ -275,7 +301,8 @@ export function TicketThread({ split = false, ticket, runtime, messages, syncTas
       </div>}
       {original.attachments?.length ? <TicketMessageMedia message={original} ticketKey={key} generation={generation} attachments={[...attachments]} /> : null}
       {!!original.sessions?.length && <div className="mt-1.5 flex flex-wrap gap-1.5">
-        {original.sessions.map(session => <TicketSessionCard key={`${session.sessionId}:${session.title}`} session={session} compact={compact} offline={!!offline} onOpen={onRevealSession} />)}
+        {original.sessions.map(session => <TicketSessionCard key={`${session.sessionId}:${session.title}`} session={session} compact={compact} offline={!!offline}
+          runningSince={runningSince(session)} onOpen={onRevealSession} />)}
       </div>}
     </MessageRow>;
   }
@@ -285,6 +312,12 @@ export function TicketThread({ split = false, ticket, runtime, messages, syncTas
     return !!event && event.kind !== 'round' && event.kind !== 'session';
   });
   return <section aria-label="Thread" className="flex min-w-0 flex-1 flex-col">
+    {hasMore && <div className={cn('px-5 py-2 text-xs text-muted-foreground', compact && 'px-4')}>
+      <button type="button" className="min-h-8 text-primary hover:underline" disabled={olderPending} onClick={onLoadOlder}>
+        {olderPending ? '正在加载更早记录…' : `加载更早记录${totalCount > messages.length ? `（剩余 ${totalCount - messages.length} 条）` : ''}`}
+      </button>
+      {olderError && <span role="alert" className="ml-2 text-destructive">加载失败</span>}
+    </div>}
     {pending && <p role="status" className={cn('text-xs text-muted-foreground', compact ? 'px-4' : 'px-5')}>正在读取讨论串…</p>}
     {error && <p role="alert" className={cn('text-xs text-destructive', compact ? 'px-4' : 'px-5')}>{error}</p>}
     <ol aria-label="讨论串消息" className="flex-1 pb-3">
@@ -304,7 +337,7 @@ export function TicketThread({ split = false, ticket, runtime, messages, syncTas
             onClick={() => setUnfolded(ids => ids.filter(id => id !== first.message.id))}>收起系统事件</button></li>];
       })}
       {failure && <BotActivityRow run={failure} name="单据助手" onDismiss={dismiss} />}
-      {stage && <LiveEvent stage={stage} compact={compact} inspect={inspect} />}
+      {stage && !hideLiveEvent && <LiveEvent stage={stage} compact={compact} inspect={inspect} />}
       <li ref={end} aria-hidden="true" className="h-px" />
     </ol>
     {unseen > 0 && <div className="sticky bottom-3 h-0">

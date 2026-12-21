@@ -758,6 +758,24 @@ async function assessEvidence(stateRoot: string, workspace: string | undefined, 
   return { ...candidate, stats, safe: true, safeReason: 'completed ticket and todo with no slot lease', ageDays: (now.getTime() - measure.newestMtimeMs) / DAY_MS }
 }
 
+async function collectThumbnails(stateRoot: string, now: Date): Promise<RawCandidate[]> {
+  const dir = join(stateRoot, 'thumbs')
+  const listing = await listDirectory(stateRoot, dir)
+  if (listing.symlinkReason) return [await assessSymlinkedPath(stateRoot, 'evidence', dir, listing.symlinkReason)]
+  const candidates: RawCandidate[] = []
+  for (const name of listing.names) {
+    if (!/^[a-f0-9]{64}-(320|1080)\.webp$/.test(name)) continue
+    const path = join(dir, name)
+    const { stats, error } = await inspectPath(stateRoot, path)
+    if (error || !stats?.isFile()) continue
+    const id = `thumbs/${name}`
+    candidates.push({ id, category: 'evidence', path, ownership: id, stats, isDir: false, safe: true,
+      safeReason: 'regenerable media thumbnail', ageDays: (now.getTime() - stats.mtimeMs) / DAY_MS,
+      logicalBytes: stats.size, allocatedBytes: stats.blocks * 512 })
+  }
+  return candidates
+}
+
 async function collectEvidence(stateRoot: string, workspace: string | undefined, now: Date): Promise<RawCandidate[]> {
   const dir = join(stateRoot, 'evidence')
   const tickets = await listDirectory(stateRoot, dir)
@@ -1454,6 +1472,7 @@ async function collectRawCandidates(
   }
 
   if (selected.has('evidence')) {
+    raw.push(...await collectThumbnails(stateRoot, now))
     raw.push(...await collectEvidence(stateRoot, pm?.workspaceRoot, now))
   }
 
@@ -2113,6 +2132,7 @@ async function removeEligible(
         if (candidate.selectedThreshold === undefined || now.getTime() - measure.newestMtimeMs < candidate.selectedThreshold * DAY_MS) {
           return protectedOutcome('evidence changed within the retention window; protected')
         }
+        if (key === 'thumbs') return await removePath(stats, measure, 'removed expired media thumbnail')
         const block = await evidenceBlockReason(stateRoot, pm?.workspaceRoot, key, todoId)
         if (block) return protectedOutcome(block)
         return await removePath(stats, measure, 'removed expired acceptance evidence')

@@ -1,6 +1,6 @@
 {
   "name": "wrenyard",
-  "version": "2.0.292",
+  "version": "2.0.322",
   "description": "Wrenyard — source-development preview suite for task orchestration, runtime, and Web visualization",
   "private": true,
   "license": "MIT",

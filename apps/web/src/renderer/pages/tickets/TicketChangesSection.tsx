@@ -12,7 +12,7 @@ export type TicketChanges = WorkspaceResult<'ticket.changes'>;
 export type DiffSelection = { scope: TicketDiffScope; commit?: string };
 
 const refreshMs = 10_000;
-const filesPerGroup = 5;
+const fileLimit = 10;
 
 /** The changes of an execution ticket, read on its owning device. A ticket in progress is read again every 10 seconds. */
 export function ticketChangesQuery(api: WorkspaceBridge['ticket'], generation: number, ticketKey: string, live: boolean) {
@@ -71,7 +71,7 @@ export function ReadError({ error, fallback, onRetry }: { error: unknown; fallba
   </p>;
 }
 
-/** Each group opens its own diff. File links keep the full path even when two names look alike. */
+/** File links open the full ticket diff at the repository-relative path. */
 export function TicketChangesSection({ tabbed, ticket, api, generation, offline }: {
   tabbed: boolean; ticket: Ticket; api: WorkspaceBridge; generation: number; offline?: OfflineOwner;
 }) {
@@ -97,44 +97,45 @@ export function TicketChangesSection({ tabbed, ticket, api, generation, offline 
       {recorded && <p className="wrap-anywhere font-mono text-[11px] text-muted-foreground">{recorded}</p>}
     </InspectorSection>;
   }
-  const empty = canShowDiff(data) && !data.worktree && data.totals.files === 0 && data.commits.length === 0;
+  const dirty = data.worktree?.state === 'dirty';
+  const files = dirty && !data.commits.length && !data.files.length ? data.uncommittedFiles ?? [] : data.files;
+  const fileCount = data.totals.files || files.length;
+  const empty = canShowDiff(data) && !data.worktree && !fileCount && !data.commits.length;
   const notice = changeSourceNotice(data);
   if (data.source === 'none' || empty) return null;
   if (notice || !canShowDiff(data)) {
-    return <InspectorSection {...section} count={data.commits.length}><p role="status" className="text-xs text-muted-foreground">{notice}</p></InspectorSection>;
+    return <InspectorSection {...section} count={fileCount}><p role="status" className="text-xs text-muted-foreground">{notice}</p></InspectorSection>;
   }
-  const dirty = data.worktree?.state === 'dirty';
-  const fallback = (dirty && !data.uncommittedFiles) || data.commits.some(commit => !commit.changedFiles) || (!dirty && !data.commits.length);
-  function group(selection: DiffSelection, label: string, files: TicketChanges['files'] = []) {
-    const short = selection.commit?.slice(0, 7);
-    const openGroup = () => openTicketDiff(ticket.key, generation, selection);
-    return <li key={selection.commit ?? selection.scope}>
-      <button type="button" title={label} aria-label={short ? `查看提交 ${short} 的 Diff` : undefined}
-        className="flex min-h-8 w-full items-center gap-2 px-1 text-left text-xs font-medium pointer-coarse:min-h-11"
-        onClick={openGroup}>
-        <span className="flex-1 truncate">{label}</span>
-        {short && <span className="font-mono text-[11px] text-muted-foreground">{short}</span>}
-      </button>
-      {files.slice(0, filesPerGroup).map(file => <button type="button" key={file.path} title={file.path}
-        className="flex min-h-7 w-full items-center gap-2 pr-1 pl-4 text-left text-xs pointer-coarse:min-h-11"
-        onClick={() => openTicketDiff(ticket.key, generation, { ...selection, file: file.path })}>
-        <span className="flex-1 truncate">{file.path.slice(file.path.lastIndexOf('/') + 1)}</span>
-        <DiffStat additions={file.additions} deletions={file.deletions} />
-      </button>)}
-      {files.length > filesPerGroup && <button type="button" onClick={openGroup}
-        className="min-h-7 w-full pl-4 text-left text-xs text-primary hover:underline pointer-coarse:min-h-11">
-        还有 {files.length - filesPerGroup} 个文件
-      </button>}
-    </li>;
-  }
-  return <InspectorSection {...section} count={data.commits.length + Number(dirty)}>
+  const visibleFiles = files.slice(0, fileLimit);
+  const remaining = fileCount - visibleFiles.length;
+  const { additions, deletions } = data.totals;
+  const totals = (additions > 0 || deletions > 0) && <button type="button" aria-label="查看全部变更的 Diff"
+    className="flex min-h-7 items-center rounded-sm px-1 hover:bg-surface-container"
+    onClickCapture={event => {
+      event.preventDefault();
+      event.stopPropagation();
+      openTicketDiff(ticket.key, generation, { scope: 'all' });
+    }}>
+    <DiffStat additions={additions} deletions={deletions} />
+  </button>;
+  return <InspectorSection {...section} count={fileCount} action={totals}>
     {data.notice === 'legacy_delivery' && <p className="pt-1 text-xs text-muted-foreground">此单据合入时没有记录基准，只显示最后一个提交。</p>}
-    {!dirty && !data.commits.length && !data.files.length && <p className="text-xs text-muted-foreground">工作树干净</p>}
-    <InspectorRows label="变更分组">
-      {dirty && group({ scope: 'uncommitted' }, '未提交', data.uncommittedFiles)}
-      {fallback && data.files.length > 0 && group({ scope: 'all' }, '全部变更', data.files)}
-      {data.commits.map(commit => group({ scope: 'commit', commit: commit.sha }, commit.subject, commit.changedFiles))}
+    {!dirty && !data.commits.length && !fileCount && <p className="text-xs text-muted-foreground">工作树干净</p>}
+    <InspectorRows label="变更文件">
+      {visibleFiles.map(file => <li key={file.path}>
+        <button type="button" title={file.path}
+          className="flex min-h-7 w-full items-center gap-2 px-1 text-left text-xs pointer-coarse:min-h-11"
+          onClick={() => openTicketDiff(ticket.key, generation, { scope: 'all', file: file.path })}>
+          <span className="flex-1 truncate">{file.path.slice(file.path.lastIndexOf('/') + 1)}</span>
+          <DiffStat additions={file.additions} deletions={file.deletions} />
+        </button>
+      </li>)}
+      {remaining > 0 && <li>
+        <button type="button" onClick={() => openTicketDiff(ticket.key, generation)}
+          className="min-h-7 w-full px-1 text-left text-xs text-primary hover:underline pointer-coarse:min-h-11">
+          还有 {remaining} 个文件
+        </button>
+      </li>}
     </InspectorRows>
-    {data.commitsTruncated && <p className="pt-0.5 text-[11px] text-muted-foreground">另有 {data.commitsTruncated} 个提交未列出</p>}
   </InspectorSection>;
 }

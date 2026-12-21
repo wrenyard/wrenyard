@@ -5,7 +5,7 @@ import type { ProjectMethods } from '@wrenyard/protocol/project';
 import type { TicketParams, TicketQueueRow, TicketResults, TicketSessionParams, TicketSessionResults, TicketSummaryResult, WorkspaceMethods } from '@wrenyard/protocol/workspace';
 
 // Only wire types cross the application boundary. The daemon owns validation and execution.
-type SharedMethods = ChannelMethods & ModelSettingsMethods & Pick<WorkspaceMethods, 'workspace.doc.list'> & Pick<ProjectMethods, 'project.catalog' | 'project.deliverySettings' | 'project.probe' | 'project.add'>;
+type SharedMethods = ChannelMethods & ModelSettingsMethods & Pick<WorkspaceMethods, 'workspace.doc.list'> & Pick<ProjectMethods, 'project.catalog' | 'project.deliverySettings'>;
 type Params = TicketParams & TicketSessionParams & {
   [M in Exclude<keyof SharedMethods, keyof ModelSettingsMethods>]: SharedMethods[M]['params']
 } & {
@@ -21,7 +21,7 @@ type Results = Omit<TicketResults, 'ticket.summaries'> & { 'ticket.summaries': T
 
 export const WORKSPACE_METHODS = [
   'config.models.endpoint.get', 'config.models.endpoint.test', 'config.models.endpoint.set',
-  'config.models.get', 'config.models.set', 'project.catalog', 'project.deliverySettings', 'project.probe', 'project.add', 'workspace.doc.list',
+  'config.models.get', 'config.models.set', 'project.catalog', 'project.deliverySettings', 'workspace.doc.list',
   'channel.create', 'channel.list', 'channel.get', 'channel.update', 'channel.read.mark',
   'channel.attachment.upload', 'channel.message.post', 'channel.message.list', 'channel.thread.reply', 'channel.thread.list',
   'channel.card.post', 'channel.card.action',
@@ -52,7 +52,7 @@ export function createWorkspaceBridge(invoke: <M extends WorkspaceMethod>(method
       },
     } },
     workspace: { doc: { list: bind('workspace.doc.list') } },
-    project: { catalog: bind('project.catalog'), deliverySettings: bind('project.deliverySettings'), probe: bind('project.probe'), add: bind('project.add') },
+    project: { catalog: bind('project.catalog'), deliverySettings: bind('project.deliverySettings') },
     channel: {
       create: bind('channel.create'), list: (params?: Params['channel.list'], signal?: AbortSignal) => read('channel.list', params, signal),
       get: bind('channel.get'), update: bind('channel.update'),

@@ -274,6 +274,7 @@ export interface ChannelDecision {
   cardIndex: number
   card: DecisionCardPayload
   text: string
+  createdAt: string
   evidence: EvidenceCardPayload[]
 }
 
@@ -378,11 +379,15 @@ export interface ChannelMessageListResult {
 export interface ChannelThreadListParams {
   channelId: string
   threadRootId: string
+  limit?: number
+  before?: string
 }
 export interface ChannelThreadListResult {
   activeRuns?: ChannelBotActivity[]
   root: ChannelMessage
   replies: ChannelMessage[]
+  hasMore: boolean
+  totalReplies: number
 }
 
 /** Stable refusal codes surfaced as error data `{ service: 'channel', code }`. */

@@ -5,7 +5,8 @@ import type { ChannelListResult, ChannelMessageListResult } from '@wrenyard/prot
 import { chmod, lstat, mkdir, mkdtemp, readFile, rename, rm, writeFile } from 'node:fs/promises'
 import { hostname, tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { setImmediate } from 'node:timers/promises'
+import { afterEach, beforeEach, describe, expect, it, type TestContext, vi } from 'vitest'
 import { normalizeWrenyardServiceConfig } from '../lib/config/normalize.mts'
 import { PiRuntimeService, type PiLaunchSpec } from '../lib/daemon/execution/pi-runtime-service.mts'
 import { createBotDirectory } from '../lib/daemon/services/bot-agents/config.mts'
@@ -51,7 +52,7 @@ interface Harness {
   idle: () => Promise<void>
 }
 
-async function createHarness(onFinished: (fn: () => Promise<void>) => void): Promise<Harness> {
+async function createHarness({ onTestFinished, signal }: TestContext): Promise<Harness> {
   const root = await mkdtemp(join(tmpdir(), 'external-connector-'))
   const workspaceRoot = join(root, 'workspace')
   const configDir = join(root, 'config')
@@ -181,11 +182,14 @@ async function createHarness(onFinished: (fn: () => Promise<void>) => void): Pro
       harness.connectors = next.connectors
     },
     idle: async () => {
-      await expect.poll(() => harness.kernel.busy || harness.kernel.list().some(bot => bot.queued > 0)).toBe(false)
+      // Let tool calls and file I/O finish within the test deadline.
+      while (harness.kernel.busy || harness.kernel.list().some(bot => bot.queued > 0)) {
+        await setImmediate(undefined, { signal })
+      }
     },
   }
 
-  onFinished(async () => {
+  onTestFinished(async () => {
     await harness.connectors.stop()
     await harness.kernel.stop()
     await tickets.stop()
@@ -232,8 +236,8 @@ async function externalFeed(harness: Harness, chatType: 'dm' | 'group', chatId?:
 describe('external connector contract', () => {
   let harness: Harness
 
-  beforeEach(async ({ onTestFinished }) => {
-    harness = await createHarness(onTestFinished)
+  beforeEach(async context => {
+    harness = await createHarness(context)
   })
 
   afterEach(() => {

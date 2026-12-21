@@ -120,7 +120,7 @@ describe('Ticket screenshots in the workbench', () => {
     const gallery = createRoot(panel);
     try {
       await React.act(() => gallery.render(<QueryClientProvider client={cache}>{renderPanelContent({ ...target, generation }, api, null)}</QueryClientProvider>));
-      await React.act(async () => vi.waitFor(() => expect(panel.querySelector('img[alt="review.png"]')?.getAttribute('src')).toBe(`/api/evidence/${key}/${artifacts[0].sha256}`)));
+      await React.act(async () => vi.waitFor(() => expect(panel.querySelector('img[alt="review.png"]')?.getAttribute('src')).toBe(`/api/evidence/${key}/${artifacts[0].sha256}?w=1080`)));
       const player = panel.querySelector('video[controls]')!;
       expect(player.getAttribute('src')).toBe(`/api/evidence/${key}/${artifacts[1].sha256}`);
       expect(player.getAttribute('aria-label')).toBe('review.webm');

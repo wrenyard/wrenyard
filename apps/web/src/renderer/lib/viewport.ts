@@ -1,16 +1,11 @@
 import { useLayoutEffect, useState } from 'react';
 
-// Safari exposes navigator.standalone on iOS. Keep its installed web app
-// within the system viewport so the status bar's scroll-edge effect stays above the shell.
+// Only iOS exposes navigator.standalone, even when other platforms match the display mode.
 export function bootViewport() {
   const { standalone } = window.navigator as Navigator & { standalone?: boolean };
   if (standalone || (standalone === false && window.matchMedia('(display-mode: standalone)').matches)) {
     document.documentElement.dataset.iosStandalone = '';
-    return;
   }
-
-  const viewport = document.querySelector<HTMLMetaElement>('meta[name="viewport"]');
-  if (viewport) viewport.content = viewport.content.replace('viewport-fit=contain', 'viewport-fit=cover');
 }
 
 export const KEYBOARD_THRESHOLD = 120;
@@ -40,6 +35,10 @@ export function useVisualViewport(enabled: boolean) {
       const { appHeight, keyboardInset, keyboardOpen: overlayKeyboard } = viewportMetrics(window);
       // Chromium can resize both viewports equally. Compare against the unfocused layout in that mode.
       const keyboardOpen = overlayKeyboard || Boolean(editing && restingHeight - window.innerHeight >= KEYBOARD_THRESHOLD);
+      if (vv) {
+        root.style.setProperty('--vv-top', `${vv.offsetTop}px`);
+        root.style.setProperty('--vv-height', `${vv.height}px`);
+      }
       root.style.setProperty('--app-height', `${appHeight}px`);
       root.style.setProperty('--keyboard-inset', `${keyboardInset}px`);
       if (keyboardOpen) root.dataset.keyboard = 'open';
@@ -61,6 +60,8 @@ export function useVisualViewport(enabled: boolean) {
       document.removeEventListener('focusout', schedule);
       vv?.removeEventListener('resize', schedule);
       vv?.removeEventListener('scroll', schedule);
+      root.style.removeProperty('--vv-top');
+      root.style.removeProperty('--vv-height');
       root.style.removeProperty('--app-height');
       root.style.removeProperty('--keyboard-inset');
       delete root.dataset.keyboard;

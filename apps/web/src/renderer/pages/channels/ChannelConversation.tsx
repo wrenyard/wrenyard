@@ -1,7 +1,7 @@
 import { useLayoutEffect, useRef, useState } from 'react';
 import { useShellLayout } from '../../lib/layout';
-import { queryOptions, replaceEqualDeep, useQuery, useQueryClient, type QueryClient, type QueryOptions } from '@tanstack/react-query';
-import type { ChannelBotActivity, ChannelCardActionParams, ChannelMessageListResult, ChannelRecord } from '@wrenyard/protocol/channel';
+import { queryOptions, replaceEqualDeep, useQuery, useQueryClient, type QueryClient } from '@tanstack/react-query';
+import type { ChannelBotActivity, ChannelCardActionParams, ChannelMessageListResult, ChannelRecord, ChannelThreadListResult } from '@wrenyard/protocol/channel';
 import type { WorkspaceBridge } from '../../../workspace-bridge';
 import { externalChatTypeLabel, platformLabel } from '../../lib/connector-labels';
 import { requestFailure } from '../../lib/offline-owner';
@@ -41,13 +41,14 @@ function feedKey(generation: number, channelId: string) {
 
 /** Scrolling above this distance from the top reads the earlier page. */
 const OLDER_PAGE_MARGIN = 200;
+export type ConversationResult = ChannelMessageListResult & { totalReplies?: number };
 
 /**
  * Commit `next` over the feed shown so far. A result that already holds every message shown, such as a page read
  * with `before` or a sent message, passes as it is. A newest page keeps the history paged in before it when it reaches
  * back to that history. When it does not, the history is dropped and read again on demand, as on a first entry.
  */
-export function withNewestPage(loaded: ChannelMessageListResult | undefined, next: ChannelMessageListResult): ChannelMessageListResult {
+export function withNewestPage(loaded: ConversationResult | undefined, next: ConversationResult): ConversationResult {
   if (!loaded) return next;
   const covered = new Set(next.messages.map(message => message.id));
   const kept = loaded.messages.filter(message => !covered.has(message.id));
@@ -76,39 +77,45 @@ export function withNewestPage(loaded: ChannelMessageListResult | undefined, nex
  * the default sharing. The sharing hook is typed for any query; this one always caches a feed.
  */
 function commitNewestPage(loaded: unknown, page: unknown): unknown {
-  return replaceEqualDeep(loaded, withNewestPage(loaded as ChannelMessageListResult | undefined, page as ChannelMessageListResult));
+  return replaceEqualDeep(loaded, withNewestPage(loaded as ConversationResult | undefined, page as ConversationResult));
 }
 
 /** A page read with `before` extends the feed upwards. It comes first in append order, so it also comes first among messages of one instant. */
-export function withOlderPage(loaded: ChannelMessageListResult, page: ChannelMessageListResult): ChannelMessageListResult {
+export function withOlderPage(loaded: ConversationResult, page: ConversationResult): ConversationResult {
   return { ...loaded, hasMore: page.hasMore, messages: mergeMessages(page.messages, loaded.messages), threads: [...page.threads, ...loaded.threads] };
 }
 
 /** Read the page before the oldest message shown and add it to the feed. Resolves to the feed, or to nothing when no earlier page remains. */
-export async function loadOlderMessages(api: ConversationProps['api'], client: QueryClient, generation: number, channelId: string) {
+export async function loadOlderMessages(api: ConversationProps['api'], client: QueryClient, generation: number, channelId: string, threadRootId?: string) {
   const key = feedKey(generation, channelId);
-  const loaded = client.getQueryData<ChannelMessageListResult>(key);
-  const before = loaded?.messages[0]?.id;
+  const queryKey = threadRootId ? [...key, threadRootId] : key;
+  const loaded = client.getQueryData<ConversationResult>(queryKey);
+  const before = threadRootId ? loaded?.messages[1]?.id : loaded?.messages[0]?.id;
   if (!loaded || !before || !loaded.hasMore) return undefined;
-  const page = await api.message.list({ channelId, before });
-  return client.setQueryData<ChannelMessageListResult>(key, feed => feed && withOlderPage(feed, page));
+  let normalized: ConversationResult;
+  if (threadRootId) {
+    const page = await api.thread.list({ channelId, threadRootId, before }) as ChannelThreadListResult;
+    normalized = { messages: [page.root, ...page.replies], threads: [], hasMore: page.hasMore, totalReplies: page.totalReplies, activeRuns: page.activeRuns };
+  } else {
+    normalized = await api.message.list({ channelId, before });
+  }
+  return client.setQueryData<ConversationResult>(queryKey, feed => feed && withOlderPage(feed, normalized));
 }
 
 export function conversationQuery(api: ConversationProps['api'], generation: number, channelId: string, threadRootId?: string) {
   const key = feedKey(generation, channelId);
   // Each read returns the newest page alone. It is committed over the feed shown so far, which keeps the history paged in.
-  const commit: Pick<QueryOptions<ChannelMessageListResult>, 'structuralSharing'> = threadRootId ? {} : { structuralSharing: commitNewestPage };
-  return queryOptions<ChannelMessageListResult>({
+  return queryOptions<ConversationResult>({
     queryKey: threadRootId ? [...key, threadRootId] : key,
-    ...commit,
-    queryFn: async (): Promise<ChannelMessageListResult> => {
+    structuralSharing: commitNewestPage,
+    queryFn: async (): Promise<ConversationResult> => {
       if (threadRootId) {
-        const thread = await api.thread.list({ channelId, threadRootId });
-        return { messages: [thread.root, ...thread.replies], threads: [], hasMore: false, activeRuns: thread.activeRuns };
+        const thread = await api.thread.list({ channelId, threadRootId }) as ChannelThreadListResult;
+        return { messages: [thread.root, ...thread.replies], threads: [], hasMore: thread.hasMore, totalReplies: thread.totalReplies, activeRuns: thread.activeRuns };
       }
       return api.message.list({ channelId });
     },
-    refetchInterval: query => query.state.data?.activeRuns?.some(run => run.status !== 'failed') ? 1000 : 3000,
+    refetchInterval: query => query.state.data?.activeRuns?.some(run => run.status !== 'failed') ? 1000 : 30_000,
   });
 }
 
@@ -148,7 +155,7 @@ export function ChannelConversation({ api, ticketApi, ticketRuntime, generation,
     if (atEnd.current) el.scrollTop = el.scrollHeight;
     else if (compact && latest) setUnseen(true);
   }, [latest, compact]);
-  const oldest = query.data?.messages[0]?.id;
+  const oldest = threadRootId ? query.data?.messages[1]?.id ?? query.data?.messages[0]?.id : query.data?.messages[0]?.id;
   const hasMore = query.data?.hasMore ?? false;
   /** The first row on screen when an earlier page was requested. It stays in place once that page lands above it. */
   const anchor = useRef<{ node: Element; top: number } | undefined>(undefined);
@@ -170,12 +177,12 @@ export function ChannelConversation({ api, ticketApi, ticketRuntime, generation,
     if (el?.clientHeight && el.scrollHeight <= el.clientHeight) void loadOlder();
   }, [oldest, latest, hasMore]);
   async function loadOlder() {
-    const first = scroll.current?.querySelector('[data-message-id]');
+    const first = oldest ? scroll.current?.querySelector(`[data-message-id="${CSS.escape(oldest)}"]`) : undefined;
     if (!first || pendingOlder.current || !hasMore) return;
     pendingOlder.current = true;
     setLoadingOlder(true);
     anchor.current = { node: first, top: first.getBoundingClientRect().top };
-    const applied = await loadOlderMessages(api, cache, generation, channelId).catch(() => undefined);
+    const applied = await loadOlderMessages(api, cache, generation, channelId, threadRootId).catch(() => undefined);
     if (!applied) anchor.current = undefined;
     pendingOlder.current = false;
     setLoadingOlder(false);
@@ -222,7 +229,7 @@ export function ChannelConversation({ api, ticketApi, ticketRuntime, generation,
       else if (el.scrollTop < OLDER_PAGE_MARGIN) void loadOlder();
     }}>
       {/* The slot keeps its height whether or not a page is being read, so asking for one moves nothing the reader sees. */}
-      {!threadRootId && (loadingOlder || hasMore) && <p role="status" className="h-8 px-5 text-center text-xs leading-8 text-muted-foreground">{loadingOlder ? '正在读取更早的消息…' : ''}</p>}
+      {loadingOlder || hasMore ? <p role="status" className="h-8 px-5 text-center text-xs leading-8 text-muted-foreground">{loadingOlder ? '正在读取更早的消息…' : ''}</p> : null}
       {query.isPending && <div role="status" className="space-y-4 px-5 py-6" aria-label="正在读取消息…">
         {[0, 1, 2].map(row => <div key={row} className="flex gap-3">
           <span className="size-8 rounded-lg bg-surface-container" />

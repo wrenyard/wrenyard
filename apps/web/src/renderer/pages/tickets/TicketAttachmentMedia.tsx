@@ -24,8 +24,8 @@ export async function downloadTicketFile(path: string, name: string) {
 export function InlineTicketMedia({ source, label, video, thumbnail, fileActions }: {
   source: string; label: string; video?: boolean; thumbnail?: boolean; fileActions?: HTMLElement | null;
 }) {
-  const { src, localUrl, loading, error, onLoad, onError } = usePreviewMedia(source);
-  const ref = useLightboxItem(src && !video && !error ? { src, localUrl, name: label } : undefined);
+  const { src, originalPath, localUrl, loading, error, onLoad, onError } = usePreviewMedia(source, video ? undefined : thumbnail ? 320 : 1080);
+  const ref = useLightboxItem(src && !video && !error ? { src, originalPath, localUrl, name: label } : undefined);
   if (error) return <span className="text-xs text-muted-foreground" role="status">{error}</span>;
   const placeholder = loading && <MediaLoading label={thumbnail ? undefined : '正在加载预览…'}
     className={cn('max-w-full rounded-lg', thumbnail ? 'h-16 w-24' : 'h-32 w-56')} />;

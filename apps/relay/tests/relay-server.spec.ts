@@ -153,8 +153,8 @@ describe('Tunnel forwarding', () => {
     expect(req).toMatchObject({ type: 'req', method, path: '/api/evidence/WY-1/0f3b?download=1', body: body !== undefined })
     expect(Object.fromEntries(req.headers)).toMatchObject({ accept: 'application/json', origin: allowedOrigin,
       'cf-access-jwt-assertion': 'jwt-header.payload.signature', cookie: 'CF_Authorization=opaque-cookie', ...lower(preflight) })
-    if (body) expect(device.body(req.id)).toEqual(body)
     expect(await device.waitFor('end', frame => frame.id === req.id)).toEqual({ type: 'end', id: req.id })
+    if (body) expect(device.body(req.id)).toEqual(body)
 
     const headers: Record<string, string> = method === 'OPTIONS'
       ? { 'Access-Control-Allow-Methods': 'GET, HEAD, POST, DELETE, OPTIONS', 'Access-Control-Allow-Credentials': 'true' }

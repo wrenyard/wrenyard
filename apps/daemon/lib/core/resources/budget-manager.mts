@@ -32,11 +32,15 @@ export interface Lease {
 interface ActiveLease {
   lease: Lease
   pgid?: number
+  bashClass: BashRequestClass
 }
+
+export type BashRequestClass = 'quick' | 'regular'
 
 interface Request {
   sequence: number
   owner: LeaseOwner
+  bashClass: BashRequestClass
   requestedAt: number
   resolve: (lease: Lease) => void
   reject: (error: unknown) => void
@@ -337,12 +341,26 @@ export class ResourceBudgetManager {
     return lease?.active ? this.admission().open && this.activePi <= this.controller.limit : this.availableWorkerSlots() > 0
   }
 
-  private canGrant(pool: PoolName, owner: LeaseOwner): boolean {
+  private canGrant(pool: PoolName, owner: LeaseOwner, bashClass: BashRequestClass = 'regular'): boolean {
     const shell = pool === 'bash'
     const router = owner.class === 'router'
     // One child can always drain its parent, even after a multiplicative decrease.
     if (shell && !this.leases.bash.size) return !router || this.admission().open
-    const { open, limit } = this.admission()
+    const { open, limit, zone, reason } = this.admission()
+    // CPU pressure blocks new workers, while an open admission window and CPU recovery
+    // retain command places for running sessions. Keep one bounded quick lane so a long
+    // command cannot occupy every place needed by read-only queries.
+    if (shell && !router && (open || zone === 'brake' && reason === 'cpu')) {
+      const active = this.leases.bash.size
+      const hasQuick = [...this.leases.bash.values()].some(entry => entry.bashClass === 'quick')
+      const hasRegular = [...this.leases.bash.values()].some(entry => entry.bashClass === 'regular')
+      const cost = units(pool)
+      const withinBudget = open && this.activePi + 2 * active + cost <= 2 * limit
+      if (withinBudget) return true
+      const capacity = Math.min(2, Math.floor(limit))
+      if (bashClass === 'quick') return capacity >= 2 && !hasQuick
+      return active < capacity && !hasRegular
+    }
     // Sessions use one scheduling unit and commands two. Idle sessions
     // leave room for their commands without estimating shell resource peaks.
     const cost = units(pool)
@@ -351,18 +369,19 @@ export class ResourceBudgetManager {
     return !router || ![...this.leases.bash.values()].some(entry => entry.lease.owner.class === 'router')
   }
 
-  tryAcquire(pool: PoolName, owner: LeaseOwner): Lease | undefined {
+  tryAcquire(pool: PoolName, owner: LeaseOwner, bashClass: BashRequestClass = 'regular'): Lease | undefined {
     if (this.closed) return undefined
-    if (this.canGrant(pool, owner)) return this.grant(pool, owner, Date.now())
+    if (this.canGrant(pool, owner, bashClass)) return this.grant(pool, owner, Date.now(), bashClass)
     if (owner.class === 'router' || pool !== 'bash' && owner.todoId) this.routerWaiting = pool
     return undefined
   }
 
-  acquire(pool: PoolName, owner: LeaseOwner, opts?: { signal?: AbortSignal; onQueued?: () => void }): Promise<Lease> {
+  acquire(pool: PoolName, owner: LeaseOwner, opts?: { signal?: AbortSignal; bashClass?: BashRequestClass; onQueued?: () => void }): Promise<Lease> {
     const signal = opts?.signal
+    const bashClass = pool === 'bash' ? opts?.bashClass ?? 'regular' : 'regular'
     if (signal?.aborted) return Promise.reject(abortError())
     if (this.closed) return Promise.reject(new Error('Resource budget is closed'))
-    const immediate = this.tryAcquire(pool, owner)
+    const immediate = this.tryAcquire(pool, owner, bashClass)
     if (immediate) return Promise.resolve(immediate)
     if (pool === 'bash' && owner.class === 'router') return Promise.reject(new Error('Router resource requests must be nonblocking'))
     return new Promise((resolve, reject) => {
@@ -375,7 +394,7 @@ export class ResourceBudgetManager {
         reject(abortError())
         this.drainQueues()
       }
-      const request = { sequence: this.sequence++, owner: { ...owner }, requestedAt: Date.now(), resolve, reject,
+      const request = { sequence: this.sequence++, owner: { ...owner }, bashClass, requestedAt: Date.now(), resolve, reject,
         detachAbort: () => signal?.removeEventListener('abort', abort) }
       queue.push(request)
       signal?.addEventListener('abort', abort, { once: true })
@@ -394,7 +413,7 @@ export class ResourceBudgetManager {
     return lease
   }
 
-  private grant(pool: PoolName, owner: LeaseOwner, requestedAt: number): Lease {
+  private grant(pool: PoolName, owner: LeaseOwner, requestedAt: number, bashClass: BashRequestClass = 'regular'): Lease {
     const id = randomUUID()
     const grantedAt = Date.now()
     const leases = this.leases[pool]
@@ -412,7 +431,7 @@ export class ResourceBudgetManager {
       },
       release: () => { if (this.release(entry)) this.drainQueues() },
     }
-    const entry: ActiveLease = { lease }
+    const entry: ActiveLease = { lease, bashClass }
     leases.set(id, entry)
     return lease
   }
@@ -427,11 +446,11 @@ export class ResourceBudgetManager {
     const waiting = POOLS.flatMap(pool => this.queues[pool].map(request => ({ pool, request })))
     waiting.sort(({ request: a }, { request: b }) => rank(a, now) - rank(b, now) || a.sequence - b.sequence)
     for (const { pool, request } of waiting) {
-      if (!this.canGrant(pool, request.owner)) continue
+      if (!this.canGrant(pool, request.owner, request.bashClass)) continue
       const queue = this.queues[pool]
       queue.splice(queue.indexOf(request), 1)
       request.detachAbort()
-      request.resolve(this.grant(pool, request.owner, request.requestedAt))
+      request.resolve(this.grant(pool, request.owner, request.requestedAt, request.bashClass))
     }
   }
 

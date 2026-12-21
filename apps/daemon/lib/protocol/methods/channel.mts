@@ -293,9 +293,9 @@ export const channelListResultSchema = {
   type: 'object',
   required: ['channels'],
   properties: { channels: { type: 'array', items: channelRecordSchema }, unreadChannelIds: { type: 'array', items: idString }, decisions: { type: 'array', items: {
-    type: 'object', required: ['channelName', 'channelId', 'messageId', 'threadRootId', 'cardIndex', 'card', 'text', 'evidence'], additionalProperties: false,
+    type: 'object', required: ['channelName', 'channelId', 'messageId', 'threadRootId', 'cardIndex', 'card', 'text', 'createdAt', 'evidence'], additionalProperties: false,
     properties: { channelName: { type: 'string' }, channelId: idString, messageId: idString, threadRootId: idString, cardIndex: count, card: decisionCardSchema,
-      text: { type: 'string' }, evidence: { type: 'array', items: evidenceCardSchema } },
+      text: { type: 'string' }, createdAt: { type: 'string', minLength: 1 }, evidence: { type: 'array', items: evidenceCardSchema } },
   } } },
   additionalProperties: false,
 } as const satisfies JsonSchema
@@ -449,16 +449,23 @@ export const channelMessageListResultSchema = {
 export const channelThreadListParamsSchema = {
   type: 'object',
   required: ['channelId', 'threadRootId'],
-  properties: { channelId: idString, threadRootId: idString },
+  properties: {
+    channelId: idString,
+    threadRootId: idString,
+    limit: { type: 'integer', minimum: 1, maximum: 200 },
+    before: idString,
+  },
   additionalProperties: false,
 } as const satisfies JsonSchema
 export const channelThreadListResultSchema = {
   type: 'object',
-  required: ['root', 'replies'],
+  required: ['root', 'replies', 'hasMore', 'totalReplies'],
   properties: {
     activeRuns: activeRunsSchema,
     root: channelMessageSchema,
     replies: { type: 'array', items: channelMessageSchema },
+    hasMore: { type: 'boolean' },
+    totalReplies: { type: 'integer', minimum: 0 },
   },
   additionalProperties: false,
 } as const satisfies JsonSchema

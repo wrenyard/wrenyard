@@ -248,7 +248,8 @@ function categorizeSegment(segment: string): StorageCategoryId {
     case 'sessions':
     case 'artifacts':
     case 'attachments':
-      // Session attachments, ticket attachments and the artifacts directory.
+    case 'thumbs':
+      // Session and ticket attachments, artifacts and cached thumbnails.
       return 'files'
     case 'worktrees':
       return 'worktrees'

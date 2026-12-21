@@ -1,15 +1,19 @@
 const v3Defaults = ['blocked', 'ticket.escalated', 'rsi_update.failed', 'done', 'in_progress', 'in_review', 'channel.bot_message'] as const
+const v7Decisions = ['review', 'ticket.escalated', 'rsi_update.failed'] as const
 export const notificationKindGroups = {
-  decisions: ['review', 'ticket.escalated', 'rsi_update.failed'],
+  decisions: ['review', 'ticket.escalated'],
+  system_critical: ['workspace_sync.failed', 'system.resource_brake', 'rsi_update.failed'],
+  system_performance: ['system.resource_pressure'],
   tickets: ['done', 'in_review', 'blocked'],
   channel: ['channel.bot_message'],
 } as const
-export const notificationKinds = [...notificationKindGroups.decisions, ...notificationKindGroups.tickets, ...notificationKindGroups.channel] as const
+export const defaultNotificationKinds = [...notificationKindGroups.decisions, ...notificationKindGroups.system_critical] as const
+export const notificationKinds = [...defaultNotificationKinds, ...notificationKindGroups.system_performance,
+  ...notificationKindGroups.tickets, ...notificationKindGroups.channel] as const
 export type NotificationKind = typeof notificationKinds[number]
 // Older clients can still save retired kinds; reading them drops these entries.
 type SavedNotificationKind = NotificationKind | 'in_progress' | 'resource.peak'
-export const defaultNotificationKinds = notificationKindGroups.decisions
-export const notificationFiltersVersion = 7
+export const notificationFiltersVersion = 8
 
 export function isNotificationKinds(value: unknown): value is NotificationKind[] {
   return Array.isArray(value) && value.every(kind => notificationKinds.includes(kind))
@@ -35,8 +39,12 @@ export function upgradeNotificationFilters(filters?: readonly SavedNotificationK
     if (saved.size === previousDefault.length && previousDefault.every(kind => saved.has(kind))) return [...defaultNotificationKinds]
     if (saved.has('channel.bot_message')) saved.add('review')
   }
-  // v4/v5 defaults already map to decisions. In v6, adding channel messages alone did not opt into ticket updates.
-  if (version === 6 && notificationKindGroups.decisions.every(kind => saved.has(kind))) saved.delete('done')
+  // In v6, adding channel messages alone did not opt into ticket updates.
+  if (version === 6 && v7Decisions.every(kind => saved.has(kind))) saved.delete('done')
+  // Previously one switch controlled both decisions and critical system failures.
+  if (version < 8 && v7Decisions.some(kind => saved.has(kind))) {
+    for (const kind of defaultNotificationKinds) saved.add(kind)
+  }
   return Object.values(notificationKindGroups).flatMap(kinds => kinds.some(kind => saved.has(kind)) ? kinds : [])
 }
 

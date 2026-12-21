@@ -19,30 +19,31 @@
  * in the bot's memory.
  */
 
+import type { RoutineSchedule } from '@wrenyard/protocol/routine'
 import { randomBytes, randomUUID } from 'node:crypto'
 import { lstat, mkdir, readdir, rename, unlink, writeFile } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
 import { parse as parseYaml, stringify as stringifyYaml } from 'yaml'
 import { readRegularText } from '../../../core/workspace/file-io.mts'
 import { botDirectoryExists } from './bot-files.mts'
+import { parseSchedule, scheduleKeys } from './routine-schedule.mts'
+
+export { MIN_INTERVAL_MINUTES, MAX_INTERVAL_MINUTES } from './routine-schedule.mts'
 
 /** One routine as its file defines it. */
-export interface RoutineDefinition {
+export interface RoutineDefinition extends RoutineSchedule {
   /** 8 lowercase hex characters, the file name without `.md`. */
   id: string
   name?: string
-  intervalMinutes: number
   state: 'active' | 'paused'
   prompt: string
 }
 
 export const ROUTINE_ID_PATTERN = /^[0-9a-f]{8}$/
-export const MIN_INTERVAL_MINUTES = 1
-export const MAX_INTERVAL_MINUTES = 10_080
 export const MAX_PROMPT_LENGTH = 4_000
 const MAX_NAME_LENGTH = 64
 const FRONT_MATTER = /^---\n([\s\S]*?)\n---\n?([\s\S]*)$/
-const KEYS = new Set(['name', 'intervalMinutes', 'on', 'match', 'state'])
+const KEYS = new Set(['name', ...scheduleKeys, 'on', 'match', 'state'])
 
 /** Validate one definition; throws naming the first problem. */
 export function validateRoutine(definition: RoutineDefinition): RoutineDefinition {
@@ -50,10 +51,6 @@ export function validateRoutine(definition: RoutineDefinition): RoutineDefinitio
   const prompt = definition.prompt.trim()
   if (prompt === '') throw new Error('routine prompt must not be empty')
   if (prompt.length > MAX_PROMPT_LENGTH) throw new Error(`routine prompt must be at most ${MAX_PROMPT_LENGTH} characters`)
-  if (!Number.isInteger(definition.intervalMinutes)
-    || definition.intervalMinutes < MIN_INTERVAL_MINUTES || definition.intervalMinutes > MAX_INTERVAL_MINUTES) {
-    throw new Error(`intervalMinutes must be an integer between ${MIN_INTERVAL_MINUTES} and ${MAX_INTERVAL_MINUTES}`)
-  }
   if (definition.state !== 'active' && definition.state !== 'paused') throw new Error('state must be active or paused')
   const name = definition.name?.trim()
   if (name !== undefined && (name === '' || name.length > MAX_NAME_LENGTH || name.includes('\n'))) {
@@ -62,7 +59,7 @@ export function validateRoutine(definition: RoutineDefinition): RoutineDefinitio
   return {
     id: definition.id,
     ...(name === undefined ? {} : { name }),
-    intervalMinutes: definition.intervalMinutes,
+    ...parseSchedule(definition),
     state: definition.state,
     prompt,
   }
@@ -82,9 +79,8 @@ export function parseRoutine(id: string, text: string): RoutineDefinition | unde
   if (record.name !== undefined && typeof record.name !== 'string') throw new Error('routine name must be a string')
   if (record.on !== undefined) throw new Error('unknown routine trigger')
   return validateRoutine({
+    ...record,
     id,
-    ...(typeof record.name === 'string' ? { name: record.name } : {}),
-    intervalMinutes: record.intervalMinutes as number,
     state: (record.state ?? 'active') as RoutineDefinition['state'],
     prompt: match[2]!,
   })
@@ -94,7 +90,9 @@ export function parseRoutine(id: string, text: string): RoutineDefinition | unde
 export function formatRoutine(definition: RoutineDefinition): string {
   const data: Record<string, unknown> = {}
   if (definition.name !== undefined) data.name = definition.name
-  data.intervalMinutes = definition.intervalMinutes
+  for (const key of scheduleKeys) {
+    if (definition[key] !== undefined) data[key] = definition[key]
+  }
   data.state = definition.state
   return `---\n${stringifyYaml(data).trimEnd()}\n---\n\n${definition.prompt.trim()}\n`
 }
