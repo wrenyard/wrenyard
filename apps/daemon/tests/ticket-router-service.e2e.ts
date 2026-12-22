@@ -94,7 +94,7 @@ it('serves the active workspace, advances eligible tickets automatically and del
         await expect(rpc(method, {})).rejects.toThrow('report through their ticket conversation')
       }
     } finally { vi.stubEnv('WRENYARD_SCOPE', undefined) }
-    const { key } = cli('ticket', 'create', '--title', 'Integrate local change', '--project', 'app', '--type', 'epic', '--source-channel', channel.id)
+    const { key } = cli('ticket', 'create', '--title', 'Integrate local change', '--project', 'app', '--type', 'epic', '--description', 'Integrate local change', '--source-channel', channel.id)
     expect(await rpc<TicketView>('ticket.get', { key })).toMatchObject({ project: 'app', status: 'backlog' })
     await expect(rpc('ticket.create', { title: 'Wrong root', workspace: checkout })).rejects.toThrow()
     await expect(rpc('ticket.update', { key, priority: 'unknown' })).rejects.toThrow()

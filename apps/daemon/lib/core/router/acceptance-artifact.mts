@@ -26,6 +26,25 @@ function sameFile(first: BigIntStats, second: BigIntStats): boolean {
   return sameIdentity(first, second) && first.size === second.size && first.ctimeNs === second.ctimeNs && first.mtimeNs === second.mtimeNs
 }
 
+function inside(root: string, path: string): boolean {
+  const name = relative(root, path)
+  return !!name && name !== '..' && !name.startsWith(`..${sep}`) && !isAbsolute(name)
+}
+
+export async function verifyEvidenceSourcePath(file: string, allowedRoots: readonly string[]): Promise<string> {
+  try {
+    const path = await realpath(file)
+    const roots = await Promise.all(allowedRoots.map(root => realpath(root)))
+    if (!roots.some(root => inside(root, path))) {
+      invalidEvidence('证据源文件必须位于 Worker 工作树或单据 evidence 目录内。')
+    }
+    return path
+  } catch (error) {
+    if (error instanceof TicketError) throw error
+    return invalidEvidence('无法规范化证据源文件路径。')
+  }
+}
+
 // Traverse top-level boxes so a marker embedded in a payload cannot identify a video.
 async function isIsoVideo(file: FileHandle, bytes: number, signal?: AbortSignal): Promise<boolean> {
   const header = Buffer.alloc(16)
@@ -105,6 +124,7 @@ interface VerificationOptions {
   directory?: string
   path?: string
   captureFingerprint?: string
+  allowedRoots?: readonly string[]
   signal?: AbortSignal
 }
 
@@ -115,7 +135,7 @@ export async function verifyAcceptanceArtifact(file: string, evidenceDir: string
     const directory = await realpath(evidenceDir)
     if (options.directory !== undefined && directory !== options.directory) invalidEvidence('Evidence directory resolves outside its designated location.')
     const root = await lstat(directory, { bigint: true })
-    const path = await realpath(file)
+    const path = options.allowedRoots === undefined ? await realpath(file) : await verifyEvidenceSourcePath(file, options.allowedRoots)
     const name = relative(directory, path)
     if (!name || name === '..' || name.startsWith(`..${sep}`) || isAbsolute(name)) invalidEvidence('Evidence must be inside the ticket evidence directory.')
     if (expectedPath !== undefined && path !== expectedPath) invalidEvidence('Media must be a file in this capture directory.')

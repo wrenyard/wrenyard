@@ -1,14 +1,11 @@
 import { TICKET_STATUS_LABELS, type TicketType } from '../common/index.ts'
-import type { StorySyncState, TicketQueueRow } from './ticket-types.ts'
+import type { TicketQueueRow } from './ticket-types.ts'
 
-export const STORY_SYNC_LABELS = {
-  syncing: '同步中', failed: '同步失败', timed_out: '同步超时',
-} as const satisfies Record<StorySyncState, string>
 export const TICKET_TYPE_LABELS = { epic: 'Epic', story: 'Story', task: '任务', bug: '缺陷', subtask: '子任务' } as const satisfies Record<TicketType, string>
 
 export const ticketSearchDimension = /^(project|p|项目|status|s|状态|type|类型):(.*)$/
 
-type SearchableTicket = Pick<TicketQueueRow, 'key' | 'title' | 'project' | 'status' | 'type' | 'syncState' | 'labels'>
+type SearchableTicket = Pick<TicketQueueRow, 'key' | 'title' | 'project' | 'status' | 'type' | 'labels'>
 
 export function matchesTicketSearch(ticket: SearchableTicket, tokens: readonly string[]) {
   const key = ticket.key.toLowerCase()
@@ -16,8 +13,6 @@ export function matchesTicketSearch(ticket: SearchableTicket, tokens: readonly s
   const project = (ticket.project ?? '无项目').toLowerCase()
   const status: string[] = [ticket.status, TICKET_STATUS_LABELS[ticket.status]]
   if (ticket.status === 'todo') status.push('未启动')
-  const { syncState } = ticket
-  if (syncState && STORY_SYNC_LABELS[syncState]) status.push(syncState, STORY_SYNC_LABELS[syncState])
   const type = [ticket.type, TICKET_TYPE_LABELS[ticket.type].toLowerCase()]
   if (ticket.type === 'epic') type.push('史诗')
   if (ticket.type === 'story') type.push('故事')

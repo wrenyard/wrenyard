@@ -15,7 +15,7 @@ export function ticketQueueActivity(kind: TicketLiveStage['kind']): QueueActivit
 
 /** The fields the queue uses, shared by daemon reads and confirmed Web writes. */
 export function ticketQueueRow(ticket: TicketSummary & QueueActivity): TicketQueueRow {
-  const { key, title, project, type, status, priority, env, updated_at, completed_at, labels, syncState, inboxVisible, meta, decisionCard } = ticket
+  const { key, title, project, type, status, priority, env, parent, updated_at, completed_at, labels, syncState, inboxVisible, meta, decisionCard } = ticket
   const activeSessions = ticket.sessions?.filter(session => session.status === 'running' &&
     (session.kind === 'router-worker' || session.kind === 'worker' || session.kind === 'reviewer' || session.kind === 'planner')).length ?? 0
   const automation = !activeSessions && status === 'in_progress' && (meta?.todo_id || meta?.pending_instruction?.kind === 'approve')
@@ -27,6 +27,7 @@ export function ticketQueueRow(ticket: TicketSummary & QueueActivity): TicketQue
   const attentionSince = pending ?? meta?.escalation?.escalatedAt
   return {
     key, title, project, type, status, priority, env, updated_at, labels, syncState, inboxVisible, activeSessions,
+    ...(parent && { parent }),
     ...(activeKind && { activeKind }),
     ...(ticket.activeStage && { activeStage: ticket.activeStage }),
     ...(automation && { automation: true }),

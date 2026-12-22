@@ -1,11 +1,11 @@
 import { isIPv4 } from 'node:net'
 import { isAbsolute, resolve } from 'node:path'
-import { DEFAULT_REASONING_EFFORT, isReasoningEffort } from '@wrenyard/models'
+import { isReasoningEffort } from '@wrenyard/models'
 import { MODEL_CONFIG_SLOTS, type LegacyBotSlot } from '@wrenyard/protocol'
 import { RELAY_MIN_TOKEN_LENGTH } from '@wrenyard/protocol/relay'
 import { MESH_DEFAULT_LAN_PORT, MESH_MIN_TOKEN_LENGTH, isExactHttpsOrigin } from '@wrenyard/protocol/mesh'
 import { normalizeWorktreeRootConfig } from './worktree-roots.mts'
-import { MIN_WORKSPACE_SYNC_INTERVAL_MS, type ConfigRecord, type MeshConfig, type ModelChoice, type ModelSlotConfig, type NodePeerConfig, type NodeRegistryConfig, type WrenyardEndpointConfig, type WrenyardModelsConfig, type WrenyardServiceConfig } from './types.mts'
+import { MIN_WORKSPACE_SYNC_INTERVAL_MS, type ConfigRecord, type MeshConfig, type ModelSlotConfig, type NodePeerConfig, type NodeRegistryConfig, type WrenyardEndpointConfig, type WrenyardModelsConfig, type WrenyardServiceConfig } from './types.mts'
 
 export interface NormalizeWrenyardConfigOptions {
   configDir: string
@@ -253,12 +253,11 @@ export function legacyBotSlot(raw: ConfigRecord, warn?: (message: string) => voi
   return undefined
 }
 
-function normalizeDeterminedModelConfig(value: unknown): ModelChoice | undefined {
+function normalizeDeterminedModelConfig(value: unknown): ModelSlotConfig | undefined {
   const raw = record(value)
   const model = stringValue(raw.model, '')
-  const reasoningEffort = raw.reasoningEffort === undefined ? DEFAULT_REASONING_EFFORT : raw.reasoningEffort
-  if (!model || !isReasoningEffort(reasoningEffort)) return undefined
-  return { model, reasoningEffort, ...(typeof raw.vision === 'boolean' ? { vision: raw.vision } : {}) }
+  if (!model || (raw.reasoningEffort !== undefined && !isReasoningEffort(raw.reasoningEffort))) return undefined
+  return { model, ...(isReasoningEffort(raw.reasoningEffort) ? { reasoningEffort: raw.reasoningEffort } : {}), ...(typeof raw.vision === 'boolean' ? { vision: raw.vision } : {}) }
 }
 
 function normalizeServiceIpcConfig(raw: ConfigRecord): WrenyardServiceConfig['service']['ipc'] | undefined {

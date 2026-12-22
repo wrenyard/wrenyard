@@ -1,6 +1,6 @@
 import { isDeepStrictEqual } from 'node:util'
 import { DECISION_PROMPT_MAX_LENGTH, PROPOSAL_DECISIONS, PROPOSAL_LABELS, proposalImpact, proposalSummary, type DecisionCardPayload } from '@wrenyard/protocol/channel'
-import { checkTicketDescription, checkTicketTitle } from './authoring.mts'
+import { checkTicketDescription, checkTicketTitle, normalizeStoryFields, projectStoryDescription } from './authoring.mts'
 import { editSpecs, specInput } from './spec-items.mts'
 import { isHumanActor } from './intent.mts'
 import { TicketError, type IntentChanges, type IntentChangeProposal, type ProposalCopy, type ProposalSpec, type SpecTestItem, type Ticket } from './types.mts'
@@ -32,12 +32,16 @@ export function proposalSpecs(ticket: Ticket, specs: ProposalSpec[], now: string
 }
 
 export function proposalFields(ticket: Ticket, changes: IntentChanges, now: string) {
-  if (!changes || Object.keys(changes).some(field => !['title', 'description', 'spec_tests'].includes(field))) throw new TicketError('invalid_argument', '提案只能包含需求字段。')
+  if (!changes || Object.keys(changes).some(field => !['title', 'description', 'spec_tests', 'story_fields'].includes(field))) throw new TicketError('invalid_argument', '提案只能包含需求字段。')
   const original: IntentChanges = {}, normalized: IntentChanges = {}
   if (changes.title !== undefined) {
     if (!changes.title.trim()) throw new TicketError('invalid_argument', '请填写标题。')
     checkTicketTitle(changes.title)
     if (changes.title !== ticket.title) { original.title = ticket.title; normalized.title = changes.title }
+  }
+  if (ticket.type === 'story' && changes.description !== undefined &&
+      (ticket.story_fields !== undefined || changes.story_fields !== undefined)) {
+    throw new TicketError('invalid_argument', 'Story 提案请使用 story_fields，不要提交自由描述。')
   }
   if (changes.description !== undefined) {
     checkTicketDescription(changes.description, ticket.type)
@@ -49,6 +53,18 @@ export function proposalFields(ticket: Ticket, changes: IntentChanges, now: stri
     if (!isDeepStrictEqual([...before].sort(byId), [...after].sort(byId))) {
       original.spec_tests = before
       normalized.spec_tests = after
+    }
+  }
+  if (changes.story_fields !== undefined) {
+    if (ticket.type !== 'story') throw new TicketError('invalid_argument', '结构化 Story 字段只能修改 Story。')
+    const next = normalizeStoryFields(changes.story_fields, ticket.story_fields)
+    const criteria = next.acceptance_criteria.map(({ given, when, then }) => ({ given, when, then }))
+    const fields = { user_value: next.user_value, acceptance_criteria: criteria, ...(next.notes ? { notes: next.notes } : {}) }
+    if (!isDeepStrictEqual(ticket.story_fields, next)) {
+      original.story_fields = ticket.story_fields
+      original.description = ticket.description
+      normalized.story_fields = fields
+      normalized.description = projectStoryDescription(next)
     }
   }
   if (!Object.keys(normalized).length) throw new TicketError('invalid_argument', '提案至少需要修改一个需求字段。')

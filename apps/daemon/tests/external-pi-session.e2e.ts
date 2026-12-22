@@ -217,7 +217,7 @@ describe('External Pi sessions', () => {
     // A coding session runs its shell through the managed bash gateway, with the same tool set as the Router's Worker.
     expect(flag(workerLaunch.argv, '--tools')).toBe('read,bash,edit,write,grep,find,ls,instruction')
     expect(workerLaunch.argv.some(arg => arg.endsWith('managed-bash.mjs'))).toBe(true)
-    const index = '## Instructions\nCall the `instruction` tool with the instruction name only when its description matches the current task.\n- release (Release): How to release'
+    const index = '## Instructions\nCall the `instruction` tool with the instruction name only when its description matches the current task.\n(none)'
     expect(flag(workerLaunch.argv, '--append-system-prompt')).toContain(index)
     expect(workerLaunch.argv.at(-1)).not.toContain('## Instructions')
     expect(workerLaunch.argv.join('\n')).not.toContain('Never shown.')
@@ -233,7 +233,8 @@ describe('External Pi sessions', () => {
     expect(flag(reviewerLaunch.argv, '--thinking')).toBe('low')
     expect(flag(reviewerLaunch.argv, '--tools')).toBe('read,grep,find,ls,instruction')
     expect(reviewerLaunch.argv.some(arg => arg.endsWith('.instructions.mjs'))).toBe(true)
-    expect(flag(reviewerLaunch.argv, '--append-system-prompt')).toContain(index)
+    expect(flag(reviewerLaunch.argv, '--append-system-prompt')).toContain('about 40 tool calls')
+    expect(flag(reviewerLaunch.argv, '--append-system-prompt')).toContain('hard limit for this review is 200 tool calls')
     expect(reviewerLaunch.argv).toEqual(expect.arrayContaining(['--no-extensions', '--no-mcp', '--no-skills', '--no-context-files']))
     expect(reviewerLaunch.argv.some(arg => arg.endsWith('.budget.mjs'))).toBe(true)
     expect(reviewerLaunch.argv.some(arg => arg.endsWith('managed-bash.mjs'))).toBe(false)
@@ -249,8 +250,8 @@ describe('External Pi sessions', () => {
     // The board stores only the original session fields.
     expect((await call('ticket.get', { key })).sessions).toEqual((await list(key)).map(({ round, toolCalls, elapsedMs, ...ref }) => ref))
     expect(lines('instruction.jsonl')).toEqual(expect.arrayContaining([
-      { release: '# Release\nCopy release.txt to published.txt.\n', other: 'error: Unknown or unapproved instruction. Use a name from the instruction index.' },
-      { release: '# Release\nCopy release.txt to published.txt.\n', other: 'error: Unknown or unapproved instruction. Use a name from the instruction index.' },
+      { release: 'error: Unknown or unapproved instruction. Use a name from the instruction index.', other: 'error: Unknown or unapproved instruction. Use a name from the instruction index.' },
+      { release: 'error: Unknown or unapproved instruction. Use a name from the instruction index.', other: 'error: Unknown or unapproved instruction. Use a name from the instruction index.' },
     ]))
 
     release = true
@@ -429,7 +430,7 @@ describe('External Pi sessions', () => {
     expect(await sessions.reviewReport(key, ref.sessionId)).toBeUndefined()
   })
 
-  it('keeps the reviewer tool-call budget and an independent lease while the Router worker pool is occupied', async () => {
+  it('gracefully wraps up a reviewer when a parallel batch exceeds its tool-call budget', async () => {
     config = normalizeWrenyardServiceConfig({ router: { reviewerMaxToolCalls: 2 }, models: { default: { model: 'ok/default' }, reviewer: { model: 'hold/reviewer' } } }, { configDir: root })
     writeFileSync(join(root, 'calls'), '12')
     const { key } = await ticket()
@@ -438,20 +439,21 @@ describe('External Pi sessions', () => {
       const ref = await start(key, 'Verify the caption export.', 'reviewer', 'code')
       await running(key, ref.sessionId)
       expect(budget.snapshot().pools).toMatchObject({ 'pi-worker': { active: 1 }, reviewer: { active: 1 } })
+      const reviewerLaunch = argv().find(launch => flag(launch.argv, '--model') === 'hold/reviewer')!
+      expect(flag(reviewerLaunch.argv, '--append-system-prompt')).toContain('about 40 tool calls')
+      expect(flag(reviewerLaunch.argv, '--append-system-prompt')).toContain('hard limit for this review is 2 tool calls')
       release = true
       writeFileSync(join(root, 'release'), '')
-      // The budget extension terminates the run after the limit and its grace calls. No final report came back, so the
-      // session is interrupted rather than completed, and the report names the budget instead of passing the
-      // reviewer's unfinished text off as a verdict (Unified Bot, Worker, Messaging and Review Architecture §3.1:
-      // a budget stop never poses as a completed empty report).
-      await expect.poll(async () => (await refOf(key, ref.sessionId)).status, poll).toBe('interrupted')
-      expect(lines('reads.jsonl').map(row => row.read)).toEqual([1, 2, 3, 4, 5, 6, 7])
+      // The extension blocks the excess calls and steers the reviewer to its final report. Pi stays alive
+      // so the reviewer can finish the report after the parallel batch has been rejected.
+      await expect.poll(async () => (await refOf(key, ref.sessionId)).status, poll).toBe('completed')
+      expect(lines('reads.jsonl').map(row => row.read)).toEqual([1, 2])
       expect(lines('steer.jsonl')).toEqual([{ value: expect.stringContaining('final report immediately'), options: { deliverAs: 'steer' } }])
-      expect(await sessions.reviewReport(key, ref.sessionId)).toMatchObject({ error: expect.stringContaining('2 次工具调用预算'),
-        report: { focus: 'code', verdict: 'concerns', findings: [], summary: expect.stringContaining('2 次工具调用预算') } })
-      // The ticket channel hears that explicit notice, not an empty concerns report.
+      expect(await sessions.reviewReport(key, ref.sessionId)).toMatchObject({
+        report: { focus: 'code', verdict: 'concerns', findings: [], summary: 'hello from hold/reviewer' },
+      })
       await expect.poll(() => reported().length, poll).toBe(1)
-      expect(reported()[0].report).toMatchObject({ focus: 'code', verdict: 'concerns', summary: expect.stringContaining('工具调用预算') })
+      expect(reported()[0].report).toMatchObject({ focus: 'code', verdict: 'concerns', summary: 'hello from hold/reviewer' })
       await expect.poll(() => budget.snapshot().pools.reviewer.active, poll).toBe(0)
     } finally { slot.release() }
   })

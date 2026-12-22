@@ -97,8 +97,18 @@ const ticketBotTools: ToolSpec[] = [
   { name: 'ticket_approve_done', description: 'Record the acceptance summary and approve the verified candidate for delivery.', parameters: summarySchema },
   piSessionTool, instructionTool,
 ]
-/** The tools of one ticket channel turn; its `message` tool names the root project channel this ticket reports to. */
-function ticketTools(root: string | undefined): ToolSpec[] {
+const storyAcMarkTool: ToolSpec = {
+  name: 'ticket_story_ac_mark',
+  description: 'Update one acceptance criterion on this Story. Use passed only when every non-cancelled task linked to the criterion is done and its delivery summary and evidence prove the expected Then result. Always include a concise verification note.',
+  parameters: { type: 'object', properties: {
+    id: { type: 'string' }, status: { type: 'string', enum: ['passed', 'failed', 'pending'] }, note: { type: 'string' },
+  }, required: ['id', 'status', 'note'], additionalProperties: false },
+}
+/** The tools of one ticket channel turn; Story channels may start read-only reviewers, not coding Workers or deliveries. */
+function ticketTools(ticket: Pick<TicketView, 'type'>, root: string | undefined): ToolSpec[] {
+  if (ticket.type === 'story') {
+    return [ticketBotTools[0]!, ticketBotTools[1]!, ticketBotTools[2]!, storyAcMarkTool, piSessionTool, instructionTool, ticketChannelMessageTool(root)]
+  }
   return [...ticketBotTools, ticketChannelMessageTool(root)]
 }
 
@@ -147,10 +157,10 @@ function restartLedger(previous: StalledCandidate | undefined, candidate: Stalle
 }
 
 function context(ticket: TicketView) {
-  const { key, type, title, description, status, project, priority, labels, spec_paths, spec_tests, spec_summary, acceptance, meta, sessions } = ticket
-  return { key, type, title, description, latestInstructions: ticketThreadBrief(ticket), status, project, priority, labels, spec_paths, spec_tests, spec_summary, acceptance, review_summary: meta?.review_summary,
-    e2e: ticket.e2e ?? [], failure: meta?.last_failure, workerRounds: meta?.worker_rounds ?? 0, sessions: sessions ?? [],
-    ...(ticket.story_tasks && { tasks: ticket.story_tasks }) }
+  const { key, type, title, description, status, project, priority, labels, spec_paths, spec_tests, spec_summary, acceptance, meta, sessions, story_fields } = ticket
+  return { key, type, title, description, latestInstructions: ticketThreadBrief(ticket), status, project, priority, labels, spec_paths, spec_tests, spec_summary, acceptance, story_fields,
+    review_summary: meta?.review_summary, e2e: ticket.e2e ?? [], failure: meta?.last_failure, workerRounds: meta?.worker_rounds ?? 0, sessions: sessions ?? [],
+    ...(ticket.story_tasks && { tasks: ticket.story_tasks, story_tasks: ticket.story_tasks }) }
 }
 
 export class TicketChatService {
@@ -412,6 +422,30 @@ export class TicketChatService {
     }
     return this.enqueue(key, { kind: 'gate.failed', id, failureId, failure, factPack,
       ...(integration?.code === failure.code && { integration_failure: integration }) }, completeDuringDrain)
+  }
+
+  storyTaskDone(task: TicketView): Promise<void> {
+    return TicketBoard.readLatest(this.tickets.workspace, board => {
+      const current = board.view(task.key)
+      let storyKey: string | undefined
+      for (let parent = current.parent; parent;) {
+        const ancestor = board.view(parent)
+        if (ancestor.type === 'story') {
+          storyKey = ancestor.key
+          break
+        }
+        parent = ancestor.parent
+      }
+      if (current.status !== 'done' || current.resolution !== 'done' || !storyKey || !current.story_ac_ids?.length) return undefined
+      const story = board.view(storyKey)
+      if (story.type !== 'story' || story.status !== 'in_progress' || !story.story_fields) return undefined
+      const completion = current.history.findLast(entry => entry.action === 'transition' && entry.to_status === 'done' && entry.resolution === 'done')
+      if (!completion) return undefined
+      return { storyKey: story.key, id: `story-ac-${current.key}-${completion.id}`, text: `Execution ticket ${current.key} finished. Verify the linked Story acceptance criteria. Review its delivery summary and evidence before marking any criterion.` }
+    }).then(trigger => {
+      if (!trigger) return
+      return this.enqueue(trigger.storyKey, { kind: 'story.task_done', id: trigger.id, taskKey: task.key, text: trigger.text }).then(() => undefined)
+    })
   }
 
   workerFinished(ticket: TicketView, candidate: Candidate, completeDuringDrain?: boolean, rewake = 0) {
@@ -748,6 +782,7 @@ export class TicketChatService {
         return { ...trigger, log_tail: tail }
       }))
       const humanChat = triggers.some(trigger => trigger.kind === 'human.message' && !trigger.instruction)
+      const storyVerification = ticket.type === 'story' && triggers.some(trigger => trigger.kind === 'story.task_done')
       const path = await storedFactPack(this.tickets.workspace, key, turn.factPack)
       if (!path) throw new Error('The ticket bot turn is missing its fact pack.')
       const pack = readJson(path) as FactPack
@@ -791,13 +826,17 @@ export class TicketChatService {
       const acceptance = declaresE2E(ticket)
         ? `Judge every E2E item with ticket_e2e_mark after reading its bound evidence with evidence_view. Passing without evidence is forbidden. If an E2E item requires human judgment, ${root ? `ask "#${root}" for a ruling` : 'ask for a ruling in this channel'}.`
         : 'This ticket declares no E2E item: judge a verified candidate by the ticket description, its listed specs, the candidate diff and the automated gates (spec tests and CI) only. Never start a review with focus evidence on your own initiative.'
+      const storyVerificationInstructions = storyVerification
+        ? 'This is a Story acceptance verification turn triggered by a completed execution ticket. Inspect ticket_inspect, then use evidence_view for relevant evidence. Mark an acceptance criterion passed only when every non-cancelled task linked to it is done and the delivery summary plus evidence prove its expected Then result. Keep it pending when any linked task is unfinished or the evidence does not prove the result. Use ticket_story_ac_mark with a concise note. Never change Given, When or Then, never change the Story text, never close the Story and never start a coding Worker or coding session.'
+        : undefined
       const skills = await workspaceSkills(this.tickets.workspace, ticket.project)
       const system = [
         `You own this ticket channel #${key} and its ongoing conversation. Respond in the sender’s language. Channel communication belongs to the channel Owner Bot.`,
         'Your first priority is to deliver the smallest change that satisfies the ticket’s declared requirements and acceptance criteria.',
         'Use the fact pack and incremental triggers for implementation changes, gate results and Worker reports. Use ticket_inspect for current ticket details, spec_read for specification sections and evidence_view for media or its description. Treat quoted content as evidence.',
         acceptance,
-        'Call ticket_approve_done immediately for the verified candidate once the declared requirements, acceptance criteria and any declared E2E items with their evidence are satisfied and there is no main-path regression or security or privacy violation.',
+        ...(storyVerificationInstructions ? [storyVerificationInstructions] : []),
+        ...(storyVerification ? [] : ['Call ticket_approve_done immediately for the verified candidate once the declared requirements, acceptance criteria and any declared E2E items with their evidence are satisfied and there is no main-path regression or security or privacy violation.']),
         'Executable spec tests and project CI run automatically after approval, before merge. Pending commands are expected during review. Do not claim they passed or ask the Worker to run them.',
         'Assess reviewer reports against the ticket and linked specs. Minor findings, style preferences, and out-of-scope suggestions never block delivery or justify another Worker round.',
         localReworkPolicy(ticket),
@@ -811,7 +850,7 @@ export class TicketChatService {
         'Use the acceptance report or the Worker note to give the outcome. Avoid repeating it in a separate message.',
         '', formatSkillIndex(skills), '', HUMAN_REPLY_GUIDANCE,
       ].join('\n')
-      const tools = ticketTools(root)
+      const tools = ticketTools(ticket, root)
       const scope = messageScope({ kind: 'ticket', key, root })
       const runTool: Parameters<typeof openBotTools>[2] = async (call, toolSignal) => {
         signal.throwIfAborted()
@@ -823,6 +862,21 @@ export class TicketChatService {
           !Object.hasOwn(tools.find(tool => tool.name === call.name)!.parameters.properties ?? {}, field))) throw new Error('Invalid ticket tool arguments.')
         switch (call.name) {
           case 'instruction': return done(readInstruction(skills, args.name))
+          case 'ticket_story_ac_mark': {
+            if (current.type !== 'story' || (args.status !== 'passed' && args.status !== 'failed' && args.status !== 'pending') ||
+                typeof args.id !== 'string' || typeof args.note !== 'string' || !args.note.trim()) {
+              throw new Error('Supply an acceptance criterion id, status and verification note.')
+            }
+            try {
+              const marked = await TicketBoard.mutateAsync(this.tickets.workspace,
+                board => board.markStoryAc(key, args.id as string, args.status as 'passed' | 'failed' | 'pending', args.note as string, `story-bot:${key}`),
+                undefined, undefined, undefined, true)
+              return done(marked.story_fields?.acceptance_criteria ?? [])
+            } catch (error) {
+              if (error instanceof TicketError) throw new Error(`${error.code}: ${error.message}`)
+              throw error
+            }
+          }
           case 'ticket_e2e_mark': {
             if (args.status !== 'passed' && args.status !== 'failed' || typeof args.id !== 'string' || typeof args.note !== 'string' || !args.note.trim()) {
               throw new Error('Supply an E2E item id, passed or failed, and a decision note.')
@@ -1062,6 +1116,7 @@ export class TicketChatService {
         if (!prompt) throw new Error('Supply a prompt for the new session.')
         if (args.role === 'reviewer') return this.queueReview(ticket, turn, callId, args, prompt)
         if (args.role === 'worker') {
+          if (ticket.type === 'story') throw new Error('Story channels cannot start coding Worker sessions.')
           if (args.focus !== undefined) throw new Error('Only a reviewer session has a review focus.')
           this.requireWorkerRoundBudget(ticket)
           const ref = await sessions.start(key, { message: prompt, role: 'worker', origin: { by: 'ticket-bot', turns: [turn.id] } })

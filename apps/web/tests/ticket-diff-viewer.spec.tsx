@@ -236,7 +236,7 @@ describe('Ticket change section', () => {
     summary = summaryOf({ totals: { files: 5, additions, deletions } });
     const section = await openTicket(bridge().api);
     await work(() => resizeCanvas(600));
-    await click(host.querySelector('[role="tab"][id$="-relations"]'));
+    await click(host.querySelector('[role="tab"][id$="-changes"]'));
     const header = section()!.querySelector('header')!;
     expect(header.querySelector('button')?.textContent).toBe(expected);
   });

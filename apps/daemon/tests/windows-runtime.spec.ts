@@ -1,4 +1,4 @@
-import { execFile, spawn } from 'node:child_process'
+import { spawn } from 'node:child_process'
 import { EventEmitter } from 'node:events'
 import { mkdtempSync, rmSync, statSync } from 'node:fs'
 import { constants, getPriority, setPriority, tmpdir } from 'node:os'
@@ -9,11 +9,11 @@ import { afterEach, expect, it, vi } from 'vitest'
 import { resolveCommandShell } from '../lib/adapters/shell/shell.mts'
 import { runCommand } from '../lib/core/router/acceptance.mts'
 import { PiRuntimeService } from '../lib/daemon/execution/pi-runtime-service.mts'
-import { ownerAlive, RunRegistry } from '../lib/daemon/execution/run-registry.mts'
+import { closeWindowsProcessProbe, ownerAlive, processIdentity, PROBE_TIMEOUT_MS, RunRegistry } from '../lib/daemon/execution/run-registry.mts'
 
 vi.mock('node:child_process', async importOriginal => ({
   ...await importOriginal<typeof import('node:child_process')>(),
-  execFile: vi.fn(), spawn: vi.fn(),
+  spawn: vi.fn(),
 }))
 vi.mock('node:sea', () => ({ isSea: vi.fn(() => false) }))
 vi.mock('node:os', async importOriginal => ({
@@ -34,7 +34,8 @@ function installed(...files: string[]) {
 const platform = Object.getOwnPropertyDescriptor(process, 'platform')!
 function useWindows() { Object.defineProperty(process, 'platform', { ...platform, value: 'win32' }) }
 
-afterEach(() => {
+afterEach(async () => {
+  await closeWindowsProcessProbe()
   Object.defineProperty(process, 'platform', platform)
   vi.useRealTimers()
   vi.unstubAllEnvs()
@@ -76,6 +77,17 @@ it('passes the complete command to cmd.exe and reports its nonzero exit status w
     { argv0: `"${cmd}"`, windowsVerbatimArguments: true }, {}])
 })
 
+let probeChild: ReturnType<typeof probeProcess> | undefined
+
+function probeProcess(ticks: string, error: Error | null, respond = true) {
+  const child = Object.assign(new EventEmitter(), { stdin: new PassThrough(), stdout: new PassThrough(), stderr: null,
+    exitCode: null as number | null, signalCode: null, kill: vi.fn(() => true) })
+  child.stdin.setEncoding('utf8')
+  if (respond) child.stdin.on('data', () => child.stdout.write(error ? '\n' : `${ticks}\n`))
+  child.stdin.once('finish', () => child.emit('close', 0, null))
+  return child
+}
+
 function childWithInheritedPipes() {
   const child = Object.assign(new EventEmitter(), {
     pid: 4321, stdin: new PassThrough(), stdout: new PassThrough(), stderr: new PassThrough(),
@@ -87,7 +99,8 @@ function childWithInheritedPipes() {
       if (--openPipes === 0) child.emit('close', child.exitCode, child.signalCode)
     })
   }
-  vi.mocked(spawn).mockImplementation(() => {
+  vi.mocked(spawn).mockImplementation((file) => {
+    if (file === 'powershell.exe') return probeChild as unknown as ReturnType<typeof spawn>
     queueMicrotask(() => {
       child.emit('spawn')
       child.emit('message', 'ready')
@@ -99,10 +112,12 @@ function childWithInheritedPipes() {
 }
 
 function mockIdentity(ticks: string, error: Error | null = null) {
-  return vi.mocked(execFile).mockImplementation((_file, _args, _options, callback) => {
-    callback?.(error, ticks, '')
-    return new EventEmitter() as ReturnType<typeof execFile>
+  probeChild = probeProcess(ticks, error)
+  vi.mocked(spawn).mockImplementation(file => {
+    if (file === 'powershell.exe') return probeChild as unknown as ReturnType<typeof spawn>
+    throw new Error(`Unexpected spawn: ${file}`)
   })
+  return vi.mocked(spawn)
 }
 
 function useWindowsLifecycle() {
@@ -112,6 +127,41 @@ function useWindowsLifecycle() {
   return vi.spyOn(process, 'kill').mockReturnValue(true)
 }
 
+it('rebuilds the Windows process probe after an unexpected exit', async () => {
+  useWindows()
+  vi.spyOn(process, 'kill').mockReturnValue(true)
+  const first = probeProcess('638000000000000001', null)
+  const second = probeProcess('638000000000000001', null)
+  const children = [first, second]
+  vi.mocked(spawn).mockImplementation(file => {
+    if (file === 'powershell.exe') return children.shift() as unknown as ReturnType<typeof spawn>
+    throw new Error(`Unexpected spawn: ${file}`)
+  })
+  const record = { daemon: { pid: 2345, started_at: '638000000000000001' } }
+  await expect(ownerAlive(record)).resolves.toBe(true)
+  first.emit('error', new Error('Probe failed'))
+  await expect(ownerAlive(record)).resolves.toBe(true)
+  expect(vi.mocked(spawn).mock.calls.filter(([file]) => file === 'powershell.exe')).toHaveLength(2)
+})
+
+it('kills and rebuilds the Windows process probe after its timeout', async () => {
+  useWindows()
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+  vi.spyOn(process, 'kill').mockReturnValue(true)
+  const first = probeProcess('', null, false)
+  const second = probeProcess('638000000000000001', null)
+  const children = [first, second]
+  vi.mocked(spawn).mockImplementation(file => {
+    if (file === 'powershell.exe') return children.shift() as unknown as ReturnType<typeof spawn>
+    throw new Error(`Unexpected spawn: ${file}`)
+  })
+  const pending = processIdentity(2345)
+  await vi.advanceTimersByTimeAsync(PROBE_TIMEOUT_MS)
+  await expect(pending).resolves.toMatchObject({ pid: 2345, started_at: '' })
+  expect(first.kill).toHaveBeenCalledWith('SIGKILL')
+  await expect(processIdentity(2345)).resolves.toMatchObject({ pid: 2345, started_at: '638000000000000001' })
+  expect(vi.mocked(spawn).mock.calls.filter(([file]) => file === 'powershell.exe')).toHaveLength(2)
+})
 it('tries bundled Node from a SEA host and starts the direct command once if Node is unavailable', async () => {
   const root = mkdtempSync(join(tmpdir(), 'acceptance-fallback-'))
   vi.stubEnv('WRENYARD_STATE_HOME', root)
@@ -120,13 +170,14 @@ it('tries bundled Node from a SEA host and starts the direct command once if Nod
   const { child, exit } = childWithInheritedPipes()
   const launcher = Object.assign(new EventEmitter(), { stdin: new PassThrough(), pid: undefined })
   const calledDirectly = new Promise<void>(resolve => {
-    vi.mocked(spawn).mockImplementationOnce(() => {
-      queueMicrotask(() => launcher.emit('error', Object.assign(new Error('Missing Node'), { code: 'ENOENT' })))
-      return launcher as unknown as ReturnType<typeof spawn>
-    }).mockImplementationOnce(() => {
-      setImmediate(resolve)
-      return child as unknown as ReturnType<typeof spawn>
-    })
+    vi.mocked(spawn).mockImplementationOnce(() => probeChild as unknown as ReturnType<typeof spawn>)
+      .mockImplementationOnce(() => {
+        queueMicrotask(() => launcher.emit('error', Object.assign(new Error('Missing Node'), { code: 'ENOENT' })))
+        return launcher as unknown as ReturnType<typeof spawn>
+      }).mockImplementationOnce(() => {
+        setImmediate(resolve)
+        return child as unknown as ReturnType<typeof spawn>
+      })
   })
   try {
     const result = runCommand(root, 'echo hello', ['hello'], { ComSpec: cmd }, undefined, undefined,
@@ -138,9 +189,8 @@ it('tries bundled Node from a SEA host and starts the direct command once if Nod
     await expect(result).resolves.toMatchObject({ exit: '0', passed: true, matched: true, output: 'hello\r\n' })
     expect(launcher.stdin.destroyed).toBe(true)
     expect(launcher.stdin.writableFinished).toBe(false)
-    expect(spawn).toHaveBeenCalledTimes(2)
-    expect(spawn).toHaveBeenNthCalledWith(1, expect.stringMatching(/[/\\]runtime[/\\]node\.exe$/),
-      ['-e', expect.any(String)], expect.any(Object))
+    expect(spawn).toHaveBeenCalledTimes(3)
+    expect(spawn).toHaveBeenNthCalledWith(1, 'powershell.exe', expect.any(Array), expect.objectContaining({ windowsHide: true }))
     expect(spawn).toHaveBeenLastCalledWith(cmd, ['/d', '/s', '/v:off', '/c', '"echo hello"'],
       expect.objectContaining({ windowsVerbatimArguments: true, stdio: ['ignore', 'pipe', 'pipe'] }))
   } finally { rmSync(root, { recursive: true, force: true }) }
@@ -234,7 +284,7 @@ it('recovers an interrupted record without signaling a recycled PID', async () =
     expect((await registry.read(root, 'worker'))?.state).toBe('interrupted')
     expect(kill.mock.calls).toEqual(expect.arrayContaining([[owner, 0], [reservedPid, 0]]))
     expect(kill.mock.calls.every(([, signal]) => signal === 0)).toBe(true)
-    expect(query.mock.calls.map(([file]) => file)).toEqual(['powershell.exe', 'powershell.exe', 'powershell.exe'])
+    expect(query.mock.calls.filter(([file]) => file === 'powershell.exe')).toHaveLength(1)
   } finally { rmSync(root, { recursive: true, force: true }) }
 })
 

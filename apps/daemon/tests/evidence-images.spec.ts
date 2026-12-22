@@ -89,6 +89,13 @@ it('falls back to a complete PNG within 4 MiB if JPEG encoding fails', async () 
   expect(await uploadedEvidenceImage(bytes.subarray(0, 40))).toBeUndefined()
 })
 
+it('lists verified evidence ids when evidence_view misses an artifact', async () => {
+  const { save } = archive()
+  const artifact = save('preview.png', screenshot('png'))
+  await expect(viewEvidence(key, [artifact], { id: 'ev:missing' }, false)).rejects.toThrow(`Available evidence ids: ${artifact.uri && hash(artifact.uri).slice(0, 8).replace(/^/, 'ev:')}`)
+  await expect(viewEvidence(key, [], { id: 'ev:missing' }, false)).rejects.toThrow('This ticket has no verified evidence.')
+})
+
 it('degrades only video in a mixed batch when both video tools are missing', async () => {
   const { root, save } = archive()
   const video = save('clip.webm', Buffer.from('video without a decoder'), 'video')

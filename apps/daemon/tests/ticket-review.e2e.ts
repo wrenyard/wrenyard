@@ -42,7 +42,7 @@ async function visualReview() {
   execFileSync('git', ['-c', 'user.name=Fixture', '-c', 'user.email=noreply@example.org', 'commit', '-qm', 'feat: add gallery screenshot'], { cwd: checkout })
   await call('project.register', { project, description: 'Product gallery', checkout_path: checkout, git_remote: checkout })
   await mkdir(join(box.workspace, 'instructions'), { recursive: true })
-  await writeFile(join(box.workspace, 'instructions', 'gallery.md'), 'For the gallery project, copy gallery.png to the evidence directory as preview.png. Record the first ticket label verbatim in caption.txt followed by a newline.')
+  await writeFile(join(box.workspace, 'instructions', 'gallery.md'), '---\nprojects: [gallery]\n---\nFor the gallery project, copy gallery.png to the evidence directory as preview.png. Record the first ticket label verbatim in caption.txt followed by a newline.')
   const label = randomUUID()
   const { key } = await call('ticket.create', { project, status: 'todo', labels: [label], sourceChannelId: channelId, title: 'Prepare the gallery for visual sign-off',
     description: 'Apply the workspace gallery instructions and commit the caption. The project owner must obtain human visual approval of the gallery screenshot before delivery.',

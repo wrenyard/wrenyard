@@ -20,8 +20,12 @@ export function exceptionalClose(resolution: TicketResolution | null | undefined
 
 export function transition(ticket: Ticket, to: TicketStatus, lookup: (key: string) => Ticket, resolution?: TicketResolution, reason?: string, close = false, delivering = false): void {
   guardBacklog(ticket.type, to)
+  const destinations = ticketStatusDestinations(ticket.type, ticket.status)
+  if (ticket.type === 'story' && (ticket.status === to || !destinations.includes(to))) {
+    throw new TicketError('invalid_transition', `Story 流转为强制单向，${ticket.status} 不可流转到 ${to}。允许目标：${destinations.join('、') || '无'}。`)
+  }
   if (ticket.type === 'story' && to === 'in_review') {
-    throw new TicketError('invalid_transition', 'A Story cannot move to in_review. Use Story sync to check alignment.')
+    throw new TicketError('invalid_transition', 'Story 流转为强制单向，不能流转到待审核。')
   }
   if (resolution && to !== 'done' && !(to === 'cancelled' && exceptionalClose(resolution))) {
     throw new TicketError('invalid_resolution', 'A resolution requires a transition to done.')
@@ -33,7 +37,6 @@ export function transition(ticket: Ticket, to: TicketStatus, lookup: (key: strin
       !(ticket.status === 'in_progress' ? delivering : close && exceptional)) {
     throw new TicketError('delivery_gate_unmet', 'Complete the managed ticket through its delivery gate.')
   }
-  const destinations = ticketStatusDestinations(ticket.type, ticket.status)
   const legacyClose = !canPlanTicket(ticket.type) && close && exceptional && to === 'done' && ticket.status !== 'cancelled'
   if (ticket.status === to || (!legacyClose && !destinations.includes(to))) {
     throw new TicketError('invalid_transition', `Cannot move ${ticket.key} from ${ticket.status} to ${to}. Allowed destinations: ${destinations.join(', ')}.`)
@@ -62,6 +65,9 @@ export function transition(ticket: Ticket, to: TicketStatus, lookup: (key: strin
  * delivery bindings (todo, worktree, branch) for the caller to keep.
  */
 export function reopen(ticket: Ticket, to: ReopenTarget): void {
+  if (ticket.type === 'story') {
+    throw new TicketError('invalid_transition', 'Story 流转为强制单向，已关闭的 Story 不可重新打开；如需变更需求，请新建 Story 并通过 supersedes 取代旧 Story。')
+  }
   guardBacklog(ticket.type, to)
   if (!(REOPEN_SOURCES as readonly TicketStatus[]).includes(ticket.status)) {
     throw new TicketError('invalid_transition', `Cannot reopen ${ticket.key} from ${ticket.status}. Reopen a ticket from ${REOPEN_SOURCES.join(', ')}.`)

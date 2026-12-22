@@ -184,7 +184,7 @@ it('rejects hidden targets and references as missing without writing to them', a
   const path = join(root, 'tickets', `${other.key}.json`), before = await readFile(path, 'utf8')
   // A hidden ticket and a missing ticket under a board prefix produce the same failure, whichever ticket tool is used.
   const missing = other.key.replace(/\d+$/, '999')
-  for (const name of ['ticket_show', 'ticket_update', 'ticket_comment', 'ticket_transition', 'evidence_inspect', 'intent_sync_start']) {
+  for (const name of ['ticket_show', 'ticket_update', 'ticket_comment', 'ticket_transition', 'evidence_inspect']) {
     const args = name === 'ticket_update' ? { title: 'Changed' } : name === 'ticket_comment' ? { body: 'Changed' } : name === 'ticket_transition' ? { to: 'in_progress' } : {}
     for (const key of [other.key, missing]) await expect(call(name, { ...args, key })).rejects.toThrow('Ticket [hidden] does not exist.')
   }
@@ -253,9 +253,9 @@ it('supports ticket and document writes and starts scoped Story sync in the root
   const read = await call('workspace_doc_read', doc)
   await call('workspace_doc_update', { ...doc, base_version: read.version, content: read.content.replace('Scoped write', 'Updated') })
   expect((await call('workspace_doc_read', doc)).content).toContain('# Updated')
-  const dispatch = await call('intent_sync_start', { key: story.key })
-  expect(dispatch).toMatchObject({ channelId, ticket: { key: story.key }, stories: [story.key], threadRootId: expect.any(String) })
-  expect((await channels.listThread({ channelId, threadRootId: dispatch.threadRootId })).root.channelId).toBe(channelId)
+  const started = await call('ticket_transition', { key: story.key, to: 'in_progress' })
+  expect(started).toMatchObject({ status: 'in_progress', sync_thread: { channel_id: channelId, thread_root_id: expect.any(String) } })
+  expect((await channels.listThread({ channelId, threadRootId: started.sync_thread.thread_root_id })).root.channelId).toBe(channelId)
   expect(await rpc.invoke('ticket.get', { key: sibling.key })).toMatchObject({ status: 'backlog' })
 })
 

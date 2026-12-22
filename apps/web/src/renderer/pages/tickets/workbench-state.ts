@@ -1,6 +1,6 @@
 import type { TicketDiffScope } from '@wrenyard/protocol/workspace';
 
-export type DetailTab = 'discussion' | 'sessions' | 'verification' | 'relations';
+export type DetailTab = 'discussion' | 'sessions' | 'verification' | 'changes' | 'attachments' | 'related';
 
 export interface TicketViewState {
   draft: string;

@@ -26,7 +26,7 @@ export const WORKSPACE_METHODS = [
   'channel.attachment.upload', 'channel.message.post', 'channel.message.list', 'channel.thread.reply', 'channel.thread.list',
   'channel.card.post', 'channel.card.action',
   'ticket.proposal.resolve',
-  'ticket.tree', 'ticket.startSync', 'ticket.botReply', 'ticket.instruct', 'ticket.list', 'ticket.summaries', 'ticket.get', 'ticket.evidence', 'ticket.create', 'ticket.comment', 'ticket.update', 'ticket.transition', 'ticket.reopen', 'ticket.deliver', 'ticket.retryDelivery',
+  'ticket.tree', 'ticket.storyAc.mark', 'ticket.botReply', 'ticket.instruct', 'ticket.list', 'ticket.summaries', 'ticket.get', 'ticket.evidence', 'ticket.create', 'ticket.comment', 'ticket.update', 'ticket.transition', 'ticket.reopen', 'ticket.deliver', 'ticket.retryDelivery',
   'ticket.runtime.get', 'ticket.ci.log', 'ticket.file.read', 'ticket.changes', 'ticket.diff', 'ticket.attachment.upload', 'router.status', 'ticket.activity', 'ticket.activity.markRead', 'update.status',
   'ticket.chat.list', 'ticket.chat.send',
   'ticket.session.start', 'ticket.session.send', 'ticket.session.list', 'ticket.session.events', 'ticket.session.interrupt',
@@ -64,7 +64,7 @@ export function createWorkspaceBridge(invoke: <M extends WorkspaceMethod>(method
     },
     ticket: {
       proposal: { resolve: bind('ticket.proposal.resolve') },
-      tree: bind('ticket.tree'), startSync: bind('ticket.startSync'), botReply: bind('ticket.botReply'), instruct: bind('ticket.instruct'),
+      tree: bind('ticket.tree'), storyAc: { mark: bind('ticket.storyAc.mark') }, botReply: bind('ticket.botReply'), instruct: bind('ticket.instruct'),
       activity,
       list: (params?: Params['ticket.list'], signal?: AbortSignal) => read('ticket.list', params, signal),
       summaries: async (params?: Omit<Params['ticket.summaries'], 'revision' | 'ownerOnly'>, signal?: AbortSignal) => {

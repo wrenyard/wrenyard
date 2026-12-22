@@ -9,6 +9,7 @@ import { canPlanTicket, TICKET_TYPES, type TicketType } from '@wrenyard/protocol
 import { STORAGE_CLEANUP_CATEGORIES } from '@wrenyard/protocol/storage'
 import { KEY_PATTERN } from '../ticket/persistence.mts'
 import { ticketAttachmentRetentionDays } from '../ticket/attachments.mts'
+import { DAEMON_LOG_ARCHIVE_RE } from '../../daemon/daemon-log.mts'
 import { loadWorktreeRootConfig } from '../../config/reader.mts'
 import { managedWorktreeRoots, matchesWorktreePath, type ManagedWorktreeRoot } from '../../config/worktree-roots.mts'
 import { getDb, runIncrementalVacuum } from '../../db/connection.mts'
@@ -32,7 +33,7 @@ import type {
  * Filesystem cleanup removes only entries whose ownership and
  * inactivity are proven from durable evidence: an owned
  * `.wrenyard-artifact.json` closed-log or debug marker whose writer/owner is
- * gone, a terminal `.wrenyard-run.json` run home whose recorded child
+ * gone, a rotated or inactive top-level log, or a terminal `.wrenyard-run.json` run home whose recorded child
  * processes are gone. Acceptance evidence requires a completed ticket and
  * todo with no router slot lease. Ticket attachments require the ticket record
  * of the served workspace and an age past the window of the ticket type;
@@ -50,12 +51,8 @@ const DAY_MS = 86_400_000
 const CLEANUP_INTERVAL_MS = 6 * 60 * 60_000
 const PI_RUN_ID_RE = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/u
 
-/** Daemon-owned log files. Logs from other writers stay protected. */
-const MANAGED_LOG_FILES: readonly string[] = [
-  'daemon.log',
-  'wrenyard-error.log',
-  'wrenyard-out.log',
-]
+const ACTIVE_LOG_FILES = new Set(['daemon.log', 'daemon.stdout.log', 'daemon.stderr.log', 'cloudflared.log'])
+const SLOT_LOG_RE = /^daemon[.-](red|green|blue)(?:[.-](?:stdout|stderr))?\.log$/u
 
 /** Client families recognized by managed cleanup of historical run homes. */
 const RUN_HOME_FAMILIES = ['opencode', 'codebuddy', 'pi', 'grok', 'kimi'] as const
@@ -149,7 +146,7 @@ export interface ManagedCleanupOptions {
  * marker-owned debug directory from unrecognized siblings, so the removal path
  * can pick the right proof and never treats a lookalike entry as owned.
  */
-type CleanupSubtype = 'run-home' | 'closed-log' | 'debug-dir' | 'ticket-attachments' | 'archive-entry'
+type CleanupSubtype = 'run-home' | 'closed-log' | 'log-file' | 'debug-dir' | 'ticket-attachments' | 'archive-entry'
 
 interface RawCandidate {
   id: string
@@ -1080,8 +1077,20 @@ async function assessArtifact(stateRoot: string, id: string): Promise<RawCandida
     measure ?? { logicalBytes: 0, allocatedBytes: 0 }, { isDir: stats?.isDirectory() })
 }
 
-async function assessLog(stateRoot: string, id: string, _now: Date): Promise<RawCandidate | undefined> {
-  if (id.startsWith('.') || !MANAGED_LOG_FILES.includes(id)) return undefined
+async function isActiveLog(stateRoot: string, name: string): Promise<boolean> {
+  if (ACTIVE_LOG_FILES.has(name)) return true
+  const slot = SLOT_LOG_RE.exec(name)?.[1]
+  if (!slot) return false
+  // Protect every slot if the deployment marker is missing or unreadable.
+  let marker = await readMarker(stateRoot, join(stateRoot, 'slots', 'active-slot.json'))
+  if (marker.status === 'absent') marker = await readMarker(stateRoot, join(stateRoot, 'active-slot.json'))
+  const active = marker.status === 'ok' ? (marker.value as { slot?: unknown } | null)?.slot : undefined
+  return active === slot || (active !== 'red' && active !== 'green' && active !== 'blue')
+}
+
+async function assessLog(stateRoot: string, id: string, now: Date): Promise<RawCandidate | undefined> {
+  const name = id.toLowerCase()
+  if (id.startsWith('.') || !name.endsWith('.log')) return undefined
   const path = join(stateRoot, 'logs', id)
   const ownership = `logs/${id}`
   const inspected = await inspectAndMeasure(stateRoot, path)
@@ -1090,17 +1099,21 @@ async function assessLog(stateRoot: string, id: string, _now: Date): Promise<Raw
   if (inspected.reason !== undefined) {
     return protectedCandidate(id, 'logs', path, ownership, `${inspected.reason}; protected`, measure)
   }
-  const isRegular = inspected.stats?.isFile() === true
-  return protectedCandidate(
-    id,
-    'logs',
-    path,
-    ownership,
-    isRegular
-      ? 'active writer log; closure is not proven, so it is protected regardless of age'
-      : 'managed log is not a regular file; protected',
-    measure,
-  )
+  const { stats } = inspected
+  if (!stats?.isFile() || stats.nlink !== 1) {
+    return protectedCandidate(id, 'logs', path, ownership, 'not a standalone log file; protected', measure)
+  }
+  if (await isActiveLog(stateRoot, name)) {
+    return protectedCandidate(id, 'logs', path, ownership, 'active writer log; protected regardless of age', measure)
+  }
+  const archive = DAEMON_LOG_ARCHIVE_RE.test(id)
+  return {
+    id, category: 'logs', path, ownership, stats, ...measure, isDir: false, subtype: 'log-file', safe: true,
+    safeReason: archive ? 'rotated daemon log' : 'historical log',
+    ageDays: (now.getTime() - stats.mtimeMs) / DAY_MS,
+    // Only known archives may use the shorter retention floor under capacity pressure.
+    ...(!archive && { retentionDays: CLEANUP_CATEGORY_POLICIES.logs.retentionDays }),
+  }
 }
 
 /**
@@ -2155,18 +2168,18 @@ async function removeEligible(
         return await removePath(stats, measure, candidate.subtype === 'archive-entry' ? 'removed expired archived binary' : 'removed expired ticket attachments')
       }
       case 'logs': {
-        if (candidate.subtype !== 'closed-log') {
-          return protectedOutcome('log entry is not a proven closed log directory; protected')
-        }
         const prefix = `${CLOSED_LOG_DIRECTORY}/`
-        const closedId = candidate.id.startsWith(prefix) ? candidate.id.slice(prefix.length) : ''
-        if (closedId === '') return protectedOutcome('closed log identity is invalid; protected')
-        const refreshed = await assessClosedLog(stateRoot, closedId, now)
+        const refreshed = candidate.subtype === 'log-file'
+          ? await assessLog(stateRoot, candidate.id, now)
+          : candidate.subtype === 'closed-log' && candidate.id.startsWith(prefix) && candidate.id.length > prefix.length
+            ? await assessClosedLog(stateRoot, candidate.id.slice(prefix.length), now)
+            : undefined
         if (stopped()) return interrupted()
+        if (!refreshed || refreshed.path !== candidate.path) return protectedOutcome('log identity is invalid; protected')
         if (!refreshed.safe || candidate.selectedThreshold === undefined || refreshed.ageDays === undefined || refreshed.ageDays < candidate.selectedThreshold) {
           return protectedOutcome(`revalidation failed: ${refreshed.safeReason}`)
         }
-        return await removePath(refreshed.stats, refreshed, 'removed closed log directory with proven writer closure')
+        return await removePath(refreshed.stats, refreshed, `removed ${refreshed.safeReason}`)
       }
       case 'clients': {
         if (candidate.subtype !== 'run-home') {

@@ -1,7 +1,7 @@
 import { randomBytes } from 'node:crypto'
-import { existsSync, mkdirSync, readdirSync } from 'node:fs'
+import { existsSync, mkdirSync, readdirSync, readFileSync } from 'node:fs'
 import { access, mkdir, readdir, rm, unlink } from 'node:fs/promises'
-import { join } from 'node:path'
+import { join, resolve } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
 import { resolveWrenyardEvidenceDir, resolveWrenyardRouterDir, resolveWrenyardStateRoot, resolveWrenyardTodosDir } from '@wrenyard/paths'
 import { loadWorktreeRootConfig } from '../../config/reader.mts'
@@ -116,6 +116,57 @@ async function tryLock(dir: string, name: string) {
   }, true)
 }
 
+const activeWorktreeReservations = new Map<string, symbol>()
+
+function worktreeReservationKey(workspace: string, id: string): string {
+  return `${resolve(workspace)}\0${id}`
+}
+
+export interface WorktreeReservation {
+  readonly token: symbol
+  readonly [Symbol.asyncDispose]: () => Promise<void>
+}
+
+// The project lock serializes Git. Board writers also need to know which binding is in use.
+function reservationName(id: string) { return `worktree-${encodeURIComponent(id)}.lock` }
+
+export async function reserveWorktree(workspace: string, id: string): Promise<WorktreeReservation> {
+  const lock = await tryLock(resolveWrenyardRouterDir(workspace), reservationName(id))
+  if (!lock) throw new TicketError('worktree_busy', 'Another operation is using this worktree.')
+  const token = Symbol(`worktree:${id}`)
+  const key = worktreeReservationKey(workspace, id)
+  activeWorktreeReservations.set(key, token)
+  return {
+    token,
+    async [Symbol.asyncDispose]() {
+      try { await lock.release() }
+      finally {
+        if (activeWorktreeReservations.get(key) === token) activeWorktreeReservations.delete(key)
+      }
+    },
+  }
+}
+
+export function assertWorktreeAvailable(workspace: string, id: string | null | undefined, token?: symbol): void {
+  if (!id) return
+  const active = activeWorktreeReservations.get(worktreeReservationKey(workspace, id))
+  if (active && active !== token) throw new TicketError('cleanup_pending', 'Wait for worktree delivery or cleanup to finish.')
+  if (active === token) return
+  const path = join(resolveWrenyardRouterDir(workspace), reservationName(id))
+  if (!existsSync(path)) return
+  try {
+    const owner = JSON.parse(readFileSync(path, 'utf8')) as { pid?: number }
+    if (owner.pid === process.pid) {
+      throw new TicketError('cleanup_pending', 'Wait for worktree delivery or cleanup to finish.')
+    }
+    if (typeof owner.pid === 'number' && pidIsAlive(owner.pid)) {
+      throw new TicketError('cleanup_pending', 'Wait for worktree delivery or cleanup to finish.')
+    }
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
+  }
+}
+
 // Project commands, automatic rebases and delivery share the same write lock across manager instances.
 const worktreeRevisions = new Map<string, number>()
 
@@ -128,12 +179,17 @@ export function invalidateWorktreeReads(workspace: string, project: string): voi
 }
 
 const recordWrites = new FileMutationQueue()
+const runtimeRevisions = new Map<string, number>()
 
 export class RouterStateStore {
   readonly todosDir: string
   readonly routerDir: string
   readonly slotsDir: string
   private readonly manualDeliveriesDir: string
+
+  get runtimeRevision() { return runtimeRevisions.get(this.todosDir) ?? 0 }
+
+  private runtimeChanged() { runtimeRevisions.set(this.todosDir, this.runtimeRevision + 1) }
 
   private readonly stages = new Map<string, Set<TicketLiveStage>>()
 
@@ -143,7 +199,7 @@ export class RouterStateStore {
     this.stages.set(key, active)
     const stage: TicketLiveStage = { kind, label, detail, started_at: new Date().toISOString(), inspect: { kind: 'discussion' } }
     active.add(stage)
-    const notify = () => void publishTicketBoardChanged(this.workspace, key)
+    const notify = () => { this.runtimeChanged(); void publishTicketBoardChanged(this.workspace, key) }
     notify()
     return {
       move(kind: TicketLiveStage['kind'], label: string, detail?: string) {
@@ -221,6 +277,7 @@ export class RouterStateStore {
   writeTodo(todo: RuntimeTodoRecord): void {
     mkdirSync(this.todosDir, { recursive: true })
     persist(this.todosDir, { [todoFileName(todo.id)]: todo })
+    this.runtimeChanged()
   }
 
   writeTodoAsync(todo: RuntimeTodoRecord): Promise<void> {
@@ -234,12 +291,16 @@ export class RouterStateStore {
         throw new TicketError('candidate_changed', 'A later execution owns this record.')
       }
       await persistAsync(this.todosDir, { [file]: snapshot })
+      this.runtimeChanged()
     })
   }
 
   removeTodo(id: string): Promise<void> {
     const path = join(this.todosDir, todoFileName(id))
-    return recordWrites.run(path, () => rm(path, { force: true }))
+    return recordWrites.run(path, async () => {
+      await rm(path, { force: true })
+      this.runtimeChanged()
+    })
   }
 
   private changeTodo(id: string, change: (todo: RuntimeTodoRecord) => boolean, requireRecord = false): Promise<void> {
@@ -247,7 +308,10 @@ export class RouterStateStore {
     return recordWrites.run(join(this.todosDir, file), async () => {
       const todo = await this.readTodoIfPresent(id)
       if (!todo && requireRecord) throw new TicketError('candidate_changed', 'The delivery attempt is unavailable.')
-      if (todo && change(todo)) await persistAsync(this.todosDir, { [file]: todo })
+      if (todo && change(todo)) {
+        await persistAsync(this.todosDir, { [file]: todo })
+        this.runtimeChanged()
+      }
     })
   }
 
@@ -261,17 +325,22 @@ export class RouterStateStore {
   writeSlot(slot: SlotLease): void {
     mkdirSync(this.slotsDir, { recursive: true })
     persist(this.slotsDir, { [todoFileName(slot.todo_id)]: slot })
+    this.runtimeChanged()
   }
 
-  writeSlotAsync(slot: SlotLease): Promise<void> {
-    return persistAsync(this.slotsDir, { [todoFileName(slot.todo_id)]: slot })
+  async writeSlotAsync(slot: SlotLease): Promise<void> {
+    await persistAsync(this.slotsDir, { [todoFileName(slot.todo_id)]: slot })
+    this.runtimeChanged()
   }
 
   async readSlot(id: string): Promise<SlotLease | undefined> {
     return await readJsonIfPresent(join(this.slotsDir, todoFileName(id))) as SlotLease | undefined
   }
 
-  removeSlot(id: string): Promise<void> { return rm(join(this.slotsDir, todoFileName(id)), { force: true }) }
+  async removeSlot(id: string): Promise<void> {
+    await rm(join(this.slotsDir, todoFileName(id)), { force: true })
+    this.runtimeChanged()
+  }
 
   async tryRouterLock(): Promise<(() => Promise<void>) | null> { return (await tryLock(this.routerDir, 'router.lock'))?.release ?? null }
 
@@ -336,6 +405,7 @@ export class RouterStateStore {
       if (!todo || typeof expected !== 'string' && !sameExecution(todo, expected)) throw new TicketError('candidate_changed', 'The execution record is no longer available.')
       mutate(todo)
       await persistAsync(this.todosDir, { [file]: todo })
+      this.runtimeChanged()
       return todo
     })
   }
@@ -374,7 +444,11 @@ export class RouterStateStore {
     if (intent) {
       await mkdir(this.manualDeliveriesDir, { recursive: true, mode: 0o700 })
       await persistAsync(this.manualDeliveriesDir, { [file]: intent })
-    } else await rm(join(this.manualDeliveriesDir, file), { force: true })
+      this.runtimeChanged()
+    } else {
+      await rm(join(this.manualDeliveriesDir, file), { force: true })
+      this.runtimeChanged()
+    }
   }
 
   async writeHeartbeat(limit: number, active: number): Promise<void> {

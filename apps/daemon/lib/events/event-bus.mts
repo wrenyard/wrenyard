@@ -30,17 +30,32 @@ export class WrenyardEventBus {
 }
 
 const defaultWrenyardEventBus = new WrenyardEventBus()
+const ticketReadRevisions = new Map<string, number>()
+const readInvalidatingEvents = new Set(['ticket.board_changed', 'ticket.decision_changed', 'bot.alert', 'ticket.activity_read'])
+
+export function ticketReadRevision(workspace: string): number {
+  return ticketReadRevisions.get(workspace) ?? 0
+}
+
+function recordTicketReadRevision(event: WrenyardEvent): void {
+  const workspace = event.data?.workspace
+  if (typeof workspace === 'string' && readInvalidatingEvents.has(event.kind)) {
+    ticketReadRevisions.set(workspace, ticketReadRevision(workspace) + 1)
+  }
+}
 
 export function getWrenyardEventBus(): WrenyardEventBus {
   return defaultWrenyardEventBus
 }
 
 export async function publishWrenyardEvent(event: WrenyardEvent): Promise<void> {
+  recordTicketReadRevision(event)
   await defaultWrenyardEventBus.publish(event)
 }
 
 export function resetWrenyardEventBusForTest(): void {
   defaultWrenyardEventBus.clear()
+  ticketReadRevisions.clear()
 }
 
 /** Tells the Web App to read a workspace's tickets again; with a key, only the reads of that ticket. */

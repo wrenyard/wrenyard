@@ -9,7 +9,7 @@ import { PiRuntimeService } from '../lib/daemon/execution/pi-runtime-service.mts
 import { ChannelStore } from '../lib/daemon/services/channel-store.mts'
 import { ChannelTicketBridge } from '../lib/daemon/services/channel-ticket-bridge.mts'
 import { TicketRouterService } from '../lib/daemon/services/ticket-router-service.mts'
-import type { SyncDispatch } from '../lib/protocol/methods/ticket.mts'
+import type { TicketView } from '../lib/core/ticket/types.mts'
 import { registerChannelHandlers } from '../lib/server/handlers/channel.mts'
 import { registerProjectHandlers } from '../lib/server/handlers/project.mts'
 import { registerTicketHandlers } from '../lib/server/handlers/ticket.mts'
@@ -19,7 +19,7 @@ import { fixedBudget } from './resource-fixtures.ts'
 import { HUMAN_REPLY_GUIDANCE } from '../lib/daemon/services/bot-agents/human-replies.mts'
 import { createBotAgentKernel } from '../lib/daemon/services/bot-agents/kernel.mts'
 
-describe('planner sync failures', () => {
+describe('planner failures after Story transition', () => {
   let cleanup: (() => Promise<void>) | undefined
 
   afterEach(async () => {
@@ -68,8 +68,12 @@ describe('planner sync failures', () => {
     bridge.botRunnable = kernel.runnable
     beforeSync?.(channels)
     const story = await service.operations['ticket.create']({ title: 'Export report', type: 'story', project: 'reports' })
-    const { channelId, threadRootId } = await rpc.invoke('ticket.startSync', { key: story.key }) as SyncDispatch
-    const thread = { channelId: channelId!, threadRootId: threadRootId! }
+    const started = await rpc.invoke('ticket.transition', { key: story.key, to: 'in_progress' }) as TicketView
+    const planner = started.sessions?.find(session => session.kind === 'planner' && session.status === 'queued') ?? started.sessions?.find(session => session.kind === 'planner')
+    if (!planner) throw new Error(`No planner session for ${story.key}`)
+    const syncThread = started.sync_thread
+    if (!syncThread) throw new Error(`No planner thread for ${story.key}`)
+    const thread = { channelId: syncThread.channel_id, threadRootId: syncThread.thread_root_id }
     return { channels, kernel, pidFile, argvFile, root, stateRoot, thread, story, rpc }
   }
 
@@ -79,12 +83,12 @@ describe('planner sync failures', () => {
     await vi.waitFor(async () => {
       expect((await channels.listThread(thread)).replies).toMatchObject([{
         authorKind: 'system', threadRootId: thread.threadRootId,
-        text: expect.stringContaining('可再次点击同步重试'),
+        text: expect.stringContaining('可退回未启动后重新开始进行以重试'),
       }])
     }, { timeout: 4000 })
     expect(kernel.channelActivity(thread.channelId, thread.threadRootId)).toEqual([])
     const reopenedStore = new ChannelStore({ workspaceRoot: root, stateRoot })
-    expect((await reopenedStore.listThread(thread)).replies).toMatchObject([{ authorKind: 'system', text: expect.stringContaining('同步失败') }])
+    expect((await reopenedStore.listThread(thread)).replies).toMatchObject([{ authorKind: 'system', text: expect.stringContaining('拆单失败') }])
     expect(await rpc.invoke('ticket.tree', {})).toMatchObject({ roots: [{ key: story.key, syncing: false, syncIssue: 'failed' }] })
   })
 
@@ -148,7 +152,7 @@ describe('planner sync failures', () => {
     const childPid = Number(readFileSync(pidFile, 'utf8'))
     await vi.waitFor(async () => {
       expect((await channels.listThread(thread)).replies).toMatchObject([{
-        authorKind: 'system', text: expect.stringContaining('同步超时'),
+        authorKind: 'system', text: expect.stringContaining('拆单超时'),
       }])
     }, { timeout: 4000 })
     expect(await waitFor(() => !processAlive(childPid))).toBe(true)

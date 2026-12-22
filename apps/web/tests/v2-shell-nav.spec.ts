@@ -27,6 +27,7 @@ import { openWorkspaceDeepLink } from '../src/renderer/app/useWorkspace';
 import { closeSidePanel, getSidePanelState } from '../src/renderer/lib/side-panel';
 import { PRIMARY_NAV } from '../src/renderer/app/nav';
 import { ChannelDirectory } from '../src/renderer/app/ChannelDirectory';
+import { setAllNodes } from '../src/renderer/pages/board/intent-tree-collapse';
 
 vi.mock('../src/renderer/lib/desktop', async original => ({
   ...await original<object>(), onViewChanged: vi.fn(), onCommandAction: vi.fn(), onNotificationShow: vi.fn(),
@@ -138,23 +139,23 @@ describe('Web workspace bridge', () => {
       expect(review).not.toContain('需要关注');
       expect(review).toContain('Review the design');
       expect(review).not.toContain('Clarify the scope');
+      setAllNodes(false);
       cache.setQueryData(['workspace', 0, 'intent-tree', { includeArchived: false }], await api.ticket.tree({ includeArchived: false }));
       const tree = renderToStaticMarkup(createElement(QueryClientProvider, { client: cache },
         createElement(BoardPage, { tickets: board, generation: 0, api })));
       expect(tree).toContain('<ul aria-label="项目页面"');
-      // Story lifecycle spec §3.2 item 2.1: the Sync control of the row is an icon button. It keeps its name for
-      // readers, shows no text, and a data attribute names its state.
-      expect(tree).toMatch(/Clarify the scope[^]*?aria-label="同步 TKT-2"[^>]*data-sync-state="idle"[^>]*><svg[^]*?<\/svg><\/button>/);
+      expect(tree).not.toMatch(/aria-label="同步 TKT-2"|data-sync-state/);
       expect(tree).not.toMatch(/未同步|已同步|已漂移/);
       cache.clear();
       await api.ticket.transition({ key: other.key, to: 'cancelled', reason: 'Scope changed' });
-      expect(await api.ticket.reopen({ key: other.key })).toMatchObject({ status: 'in_progress' });
+      await expect(api.ticket.reopen({ key: other.key })).rejects.toThrow('Story 流转为强制单向');
       await api.ticket.reopen({ key });
       expect((await api.ticket.list()).filter(needsReview)).toEqual([]);
       expect(await api.router.status()).toMatchObject({ active: 0, limit: 3, max: 8, controller: { open: true } });
       expect(await api.ticket.session.list({ key })).toEqual([]);
       await expect(api.ticket.session.events({ key, sessionId: 'missing' })).rejects.toThrow();
     } finally {
+      setAllNodes(true);
       vi.unstubAllEnvs();
       await rm(dir, { recursive: true, force: true });
     }

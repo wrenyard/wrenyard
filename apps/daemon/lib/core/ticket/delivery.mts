@@ -17,7 +17,7 @@ import { classifyTransientGateRun, DEFAULT_TRANSIENT_RETRY_BACKOFF_MS, doneBlock
 import type { Lease, ResourceBudgetManager } from '../resources/budget-manager.mts'
 import { ownsAttempt, sameExecution } from '../router/progression.mts'
 import { nextRouterRetry } from '../router/router-failure.mts'
-import { GitProcessUnavailable, RouterStateStore } from '../router/state-store.mts'
+import { GitProcessUnavailable, reserveWorktree, RouterStateStore } from '../router/state-store.mts'
 import { infrastructureFault } from '../router/infrastructure-retry.mts'
 import { invalidEvidence, verifyAcceptanceArtifact } from '../router/acceptance-artifact.mts'
 import { ensureEvidenceDirectoryAsync } from '../router/worker-context.mts'
@@ -123,9 +123,9 @@ export class TicketDelivery {
     try { return await delivery } finally { this.pending.delete(delivery) }
   }
 
-  private mutateBoard<T>(action: (board: TicketBoard) => T | Promise<T>, events?: TicketEventBus): Promise<T> {
+  private mutateBoard<T>(action: (board: TicketBoard) => T | Promise<T>, events?: TicketEventBus, reservationToken?: symbol): Promise<T> {
     // Each delivery checkpoint opens its own transaction while the project delivery lock serializes Git.
-    return TicketBoard.mutateAsync(this.workspace, action, events, undefined, undefined, true)
+    return TicketBoard.mutateAsync(this.workspace, action, events, undefined, undefined, true, reservationToken)
   }
 
   private async performDelivery(inputKey: string, input: DeliveryInput, options: DeliveryOptions): Promise<TicketView> {
@@ -140,10 +140,11 @@ export class TicketDelivery {
     let recoverMissingTarget: (() => Promise<void>) | undefined
     try {
       options.signal?.throwIfAborted()
-      const readDelivery = (board: TicketBoard) => board.deliveryAsync(key, input, options.allowManualCompletion, options.allowActiveDelivery)
+      let ticket = await TicketBoard.readLatest(this.workspace, board => board.deliverySnapshot(key))
+      const readDelivery = (board: TicketBoard, beforeCi = false) =>
+        board.delivery(key, input, options.allowManualCompletion, options.allowActiveDelivery, beforeCi, ticket)
       // Evidence is read and hashed outside the board transaction.
       const verifyEvidence = (current: TicketView) => deliveryEvidence(current, input.evidence, options)
-      let ticket = await TicketBoard.readLatest(this.workspace, board => board.view(key))
       if (ticket.project !== project) throw stageInterrupted()
       deliveryTicket = ticket
       if (ticket.status === 'in_progress' && !options.allowActiveDelivery) await this.mutateBoard(readDelivery)
@@ -189,7 +190,7 @@ export class TicketDelivery {
                 latest.candidate_commit !== todo.candidate_commit) throw stageInterrupted()
             board.retryRouterDelivery(key, todo.candidate_commit, retryHead)
           }
-          return board.deliveryAsync(key, input, options.allowManualCompletion, options.allowActiveDelivery, true)
+          return readDelivery(board, true)
         })
         await verifyEvidence(checked)
         if (retryHead) {
@@ -505,18 +506,29 @@ export class TicketDelivery {
         await verifyTarget()
         const verified = await verifyEvidence(ticket)
         options.signal?.throwIfAborted()
-        outcome = await this.mutateBoard(async board => {
+        const checkDelivery = (board: TicketBoard) => {
           options.signal?.throwIfAborted()
-          const current = await readDelivery(board)
+          const current = readDelivery(board)
           checkSnapshot(current)
-          if (!integration && worktree && target) await requireLocalBranchAsync(worktree, target.branch)
-          if (integration && intent && commit) {
-            if (todo && !sameExecution(this.state.readTodo(todo.id), todo)) throw stageInterrupted()
-            if (!alreadyApplied) await integration.apply(commit, intent.target_before, intent.branch)
-            operation.stage = 'delivery_receipt'
-            intent.step = 'applied'
-            await writeIntent(intent)
-          } else if (worktree && commit && !alreadyApplied) await assertCandidate(worktree, commit, branch)
+          if (integration && todo && !sameExecution(this.state.readTodo(todo.id), todo)) throw stageInterrupted()
+          return current
+        }
+        // Keep the verified intent recoverable until Git succeeds. Only an applied commit can enter cleanup.
+        await using reservation = integration && id ? await reserveWorktree(this.workspace, id) : undefined
+        const reservationToken = reservation?.token
+        if (integration && intent && commit) {
+          await this.mutateBoard(checkDelivery, undefined, reservationToken)
+          options.signal?.throwIfAborted()
+          if (!alreadyApplied) await integration.apply(commit, intent.target_before, intent.branch)
+          operation.stage = 'delivery_receipt'
+          intent.step = 'applied'
+          await writeIntent(intent)
+        } else if (worktree) {
+          if (target) await requireLocalBranchAsync(worktree, target.branch)
+          if (commit && !alreadyApplied) await assertCandidate(worktree, commit, branch)
+        }
+        outcome = await this.mutateBoard(board => {
+          const current = checkDelivery(board)
           const evidence = retainBoundEvidence(current, verified ?? current.meta?.acceptance_evidence ?? [])
           verifiedEvidence = evidence
           const result: DeliveryResult = { commit: unchanged ? null : commit, candidate: unchanged ? null : candidate ?? (worktree ? head : null),
@@ -529,7 +541,7 @@ export class TicketDelivery {
             return board.view(key)
           }
           return board.completeDelivery(key, input, result)
-        }, this.events)
+        }, this.events, reservationToken)
       } catch (error) {
         options.signal?.throwIfAborted()
         if (error instanceof GitProcessUnavailable && intent) {
@@ -620,7 +632,7 @@ export class TicketDelivery {
     } finally { await lock.release() }
   }
 
-  private async finishCleanup(ticket: TicketView, readDelivery: (board: TicketBoard) => Promise<TicketView>,
+  private async finishCleanup(ticket: TicketView, readDelivery: (board: TicketBoard) => TicketView,
     verifyEvidence: (ticket: TicketView) => Promise<AcceptanceArtifactMeta[] | undefined>, options: DeliveryOptions,
     verifiedEvidence?: AcceptanceArtifactMeta[]) {
     const id = ticket.meta?.worktree_id
@@ -633,20 +645,26 @@ export class TicketDelivery {
       verified = await verifyEvidence(ticket)
       options.signal?.throwIfAborted()
     }
-    return this.mutateBoard(async board => {
-      const current = await readDelivery(board)
+    await using reservation = await reserveWorktree(this.workspace, id)
+    const checkCleanup = (board: TicketBoard) => {
+      const current = readDelivery(board)
       options.validate?.(current)
       if (current.project !== project || binding(current) !== binding(ticket) ||
           current.status !== ticket.status || JSON.stringify(current.meta?.pending_cleanup) !== JSON.stringify(pending)) {
-        throw new TicketError('candidate_changed', 'The ticket changed before worktree cleanup.')
+        throw new TicketError('candidate_changed', 'The ticket changed during worktree cleanup.')
       }
-      options.signal?.throwIfAborted()
-      const retained = await cleanupWorktree(this.projects, project, id, { branch: pending.branch,
-        head: pending.head ?? pending.result.commit ?? undefined, mergedBranch: pending.result.mergedBranch })
-      await this.state.clearWorktreePath(current.meta?.todo_id, id)
+      return current
+    }
+    await this.mutateBoard(checkCleanup, undefined, reservation.token)
+    options.signal?.throwIfAborted()
+    const retained = await cleanupWorktree(this.projects, project, id, { branch: pending.branch,
+      head: pending.head ?? pending.result.commit ?? undefined, mergedBranch: pending.result.mergedBranch })
+    await this.state.clearWorktreePath(ticket.meta?.todo_id, id)
+    return this.mutateBoard(board => {
+      const current = checkCleanup(board)
       if (retained && !pending.result.mergedBranch) board.recordRetainedBranch(ticket.key, retained)
       const evidence = verified !== undefined ? retainBoundEvidence(current, verified) : pending.result.evidence
       return board.completeDelivery(ticket.key, pending.completion, { ...pending.result, evidence })
-    }, this.events)
+    }, this.events, reservation.token)
   }
 }

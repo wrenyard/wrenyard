@@ -209,6 +209,7 @@ export interface ProjectManagerOptions {
   workspaceRoot?: string
   stateRoot?: string
   readWorktreeConfig?: () => WorktreeRootConfig | undefined
+  isRetiring?: (id: string) => boolean
   hostname?: string
   idGenerator?: () => string
   gitBin?: string

@@ -34,8 +34,8 @@ function LocateTicket({ api, generation, ticketKey, workspace, onLocate }: {
   </IntentIconButton>;
 }
 
-export function SidePanel({ api, workspace, overlay = false, workCanvas = false, actions, onLocateTicket }: {
-  api: WorkspaceBridge; workspace?: Workspace; overlay?: boolean; workCanvas?: boolean; actions?: ReactNode;
+export function SidePanel({ api, workspace, overlay = false, narrow = false, workCanvas = false, actions, onLocateTicket }: {
+  api: WorkspaceBridge; workspace?: Workspace; overlay?: boolean; narrow?: boolean; workCanvas?: boolean; actions?: ReactNode;
   onLocateTicket?: (jump: ProjectJump) => void;
 }) {
   const panel = useSidePanelState();
@@ -53,7 +53,7 @@ export function SidePanel({ api, workspace, overlay = false, workCanvas = false,
   function ticketKeyOf(entry: DetailEntry): string | undefined {
     const target = entry.target ?? entry.channelPanel;
     if (target.view === 'ticket') return 'ticketKey' in target ? target.ticketKey : target.card.ticketKey;
-    return target.view === 'ticket-diff' ? target.ticketKey : undefined;
+    return target.view === 'ticket-diff' || target.view === 'ticket-evidence-detail' ? target.ticketKey : undefined;
   }
   function headerAction(entry: DetailEntry) {
     const target = entry.target ?? entry.channelPanel;
@@ -82,7 +82,8 @@ export function SidePanel({ api, workspace, overlay = false, workCanvas = false,
   return <aside aria-label={SIDE_PANEL_TITLES[panel.view]} data-side-panel={panel.view}
     data-panel-fullscreen={overlay || undefined}
     className="flex h-full min-h-0 min-w-0 flex-col overflow-clip bg-surface-canvas">
-    <DetailHeader entry={top} fullscreen={panel.fullscreen} canBack={panel.stack.length > 1 || panel.fullscreen}
+    <DetailHeader entry={top} fullscreen={panel.fullscreen} canBack={panel.stack.length > 1 || panel.fullscreen || narrow}
+      closeOnBack={narrow && panel.stack.length === 1} showFullscreen={!narrow}
       actions={<>{headerAction(top)}{actions}</>} label={breadcrumb(top)}
       workCanvas={workCanvas && (panel.stack[0].target?.view === 'ticket' || panel.stack[0].target?.view === 'work-decision')} />
     {/* The diff view is an editor layout and fills the panel; the other objects read as a centred column. */}

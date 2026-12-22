@@ -87,7 +87,9 @@ export function TicketChangesSection({ tabbed, ticket, api, generation, offline 
     </button>
   </InspectorSection>;
   // While the record is unread the section waits, so that a project without Git never shows it.
-  if (!offline && !changes.isError && !data) return null;
+  if (!offline && !changes.isError && !data) {
+    return tabbed ? <InspectorSection {...section} count={0}><p className="py-8 text-center text-xs text-muted-foreground">暂无变更</p></InspectorSection> : null;
+  }
   if (offline || changes.isError || !data) {
     // The ticket record still names the branch and the final commit it was left with.
     const recorded = [ticket.meta?.branch, ticket.meta?.commit?.slice(0, 7)].filter(Boolean).join(' · ');
@@ -102,7 +104,9 @@ export function TicketChangesSection({ tabbed, ticket, api, generation, offline 
   const fileCount = data.totals.files || files.length;
   const empty = canShowDiff(data) && !data.worktree && !fileCount && !data.commits.length;
   const notice = changeSourceNotice(data);
-  if (data.source === 'none' || empty) return null;
+  if (data.source === 'none' || empty) {
+    return tabbed ? <InspectorSection {...section} count={0}><p className="py-8 text-center text-xs text-muted-foreground">暂无变更</p></InspectorSection> : null;
+  }
   if (notice || !canShowDiff(data)) {
     return <InspectorSection {...section} count={fileCount}><p role="status" className="text-xs text-muted-foreground">{notice}</p></InspectorSection>;
   }

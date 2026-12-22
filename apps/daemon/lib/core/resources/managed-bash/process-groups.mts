@@ -40,7 +40,10 @@ export function processGroupExists(pgid: number): boolean {
 export async function signalGroup(pgid: number, signal: NodeJS.Signals,
   fallback?: () => boolean | Promise<boolean>): Promise<boolean> {
   if (!hasPid(pgid) || pgid <= 1 || pgid === process.pid) throw new Error('Invalid managed process group')
-  if (signal === 'SIGKILL' && process.platform === 'darwin') signalPid(-pgid, 'SIGSTOP')
+  if (signal === 'SIGKILL' && process.platform === 'darwin') {
+    // Best-effort freeze before SIGKILL; EPERM on an exiting/reaped group must not skip termination.
+    try { signalPid(-pgid, 'SIGSTOP') } catch { /* fall through to SIGKILL */ }
+  }
   return signalProcessTree(pgid, signal, fallback)
 }
 

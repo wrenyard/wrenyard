@@ -50,13 +50,13 @@ it('SOB_1j redirects subtask session commands to their task and lists planned ta
   try {
     await render(leaf.key);
     expect(page.querySelector('[id$="-discussion-panel"]')?.textContent).toContain(`打开执行父单 ${child.key}`);
-    await React.act(() => page.querySelector<HTMLButtonElement>('[role="tab"][id$="-relations"]')!.click());
+    await React.act(() => page.querySelector<HTMLButtonElement>('[role="tab"][id$="-related"]')!.click());
     const parent = page.querySelector('[aria-label="相关单据"]')!;
     expect(parent.textContent).toContain(child.key);
     expect(parent.textContent).toContain('随父单执行');
     expect(page.textContent).toContain('Include totals');
     // Source: three-column workbench spec §7. Subtasks access shared discussion and sessions through their execution parent.
-    expect(Array.from(page.querySelectorAll('[role="tab"]'), tab => tab.textContent)).toEqual(['讨论', '会话', '测试与证据', '变更与关联']);
+    expect(Array.from(page.querySelectorAll('[role="tab"]'), tab => tab.textContent)).toEqual(['讨论', '会话', '测试', '变更', '附件', '相关单据']);
     expect(page.querySelector('[aria-label="Thread"], textarea, [aria-label="单据决策"]')).toBeNull();
     await React.act(() => page.querySelector<HTMLButtonElement>('[role="tab"][id$="-sessions"]')!.click());
     await React.act(() => page.querySelector<HTMLButtonElement>('[id$="-sessions-panel"] button')!.click());

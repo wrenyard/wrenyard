@@ -298,8 +298,10 @@ describe('Ticket follow-up', () => {
     expect(existsSync(join(inbox, 'previous.md'))).toBe(false)
     const system = launch?.systemPrompt
     expect(system).toContain('For media verification, capture fresh product media only if the human rework brief explicitly requests it.')
-    expect(system).toContain('Save any explicitly requested product media directly in $WRENYARD_EVIDENCE_DIR.')
-    expect(system).toContain('write a Markdown description beside it with the same basename')
+    expect(system).toContain('`evidence` tool')
+    expect(system).toContain('Markdown description.')
+    expect(system).toContain('The evidence tool creates the required description file and archive location automatically.')
+    expect(system).not.toContain('Save any explicitly requested product media directly in $WRENYARD_EVIDENCE_DIR.')
     expect(system).not.toContain('/e2e/<id>/')
   })
 

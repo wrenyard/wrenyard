@@ -37,7 +37,11 @@ export function rememberCreation({ project, parent }: Recent, scope?: string) {
 }
 
 export function canParent(type: TicketType, parent: TicketType) {
-  return type !== 'epic' && parent !== 'subtask' && (type !== 'story' || canPlanTicket(parent));
+  return type !== 'epic' && parent !== 'subtask' && (type !== 'story' || parent === 'epic');
+}
+
+export function canSelectParent(type: TicketType, row: Pick<TicketQueueRow, 'type' | 'status'>) {
+  return canParent(type, row.type) && (type !== 'story' || row.type === 'epic' && (row.status === 'backlog' || row.status === 'in_progress'));
 }
 
 export function ticketCreationContext(defaults: CreateDefaults, tickets: readonly TicketQueueRow[], registered: string[],
@@ -47,7 +51,7 @@ export function ticketCreationContext(defaults: CreateDefaults, tickets: readonl
   const type = opened?.type === 'epic' ? 'story' : opened?.type === 'story' ? 'task' : defaults.defaultType;
   const key = defaults.parent ?? (opened && canPlanTicket(opened.type) ? opened.key : opened?.parent);
   const candidate = key && byKey.get(key);
-  const parent = type === 'epic' || (candidate && !canParent(type, candidate.type)) ? undefined : key;
+  const parent = type === 'epic' || (candidate && !canSelectParent(type, candidate)) ? undefined : key;
   const project = defaults.defaultProject ?? opened?.project ?? (parent && byKey.get(parent)?.project);
   const active = tickets.filter(row => row.status === 'in_progress' || row.status === 'in_review' || row.status === 'blocked')
     .sort((a, b) => b.updated_at.localeCompare(a.updated_at));
@@ -81,7 +85,21 @@ export function parentOptions(context: ReturnType<typeof ticketCreationContext>,
   const options = new Set<TicketQueueRow>();
   function add(key: string | null | undefined) {
     const row = key && byKey.get(key);
-    if (row && canParent(type, row.type) && !isArchived(row)) options.add(row);
+    if (row && canSelectParent(type, row) && !isArchived(row)) options.add(row);
+  }
+  if (type === 'story') {
+    const term = search.trim().toLowerCase();
+    const matches = (row: TicketQueueRow) => !term || row.key.toLowerCase().includes(term) || row.title.toLowerCase().includes(term);
+    const addStory = (key: string | null | undefined) => {
+      const row = key && byKey.get(key);
+      if (row && (!project || row.project === project) && matches(row) && canSelectParent(type, row)) options.add(row);
+    };
+    addStory(parent);
+    for (const row of recent) addStory(row.parent);
+    for (const row of [...byKey.values()]
+      .filter(row => (!project || row.project === project) && row.type === 'epic' && (row.status === 'backlog' || row.status === 'in_progress'))
+      .sort((a, b) => a.key.localeCompare(b.key, undefined, { numeric: true, sensitivity: 'base' }))) addStory(row.key);
+    return [...options];
   }
   add(parent);
   for (const row of active) {

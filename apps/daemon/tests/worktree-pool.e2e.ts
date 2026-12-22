@@ -155,7 +155,7 @@ it('synchronizes a borrowed slot to the target and removes old changes before re
   expect(id).not.toBe(firstRun.todoId)
   expect(git(path, 'submodule', 'status', '--recursive').split('\n').every(line => line.startsWith(' '))).toBe(true)
   const listing = await rpc.invoke('project.worktree.list', { project: 'app' })
-  expect(listing).toMatchObject([{ id, pooled: true, state: 'occupied', ticket: first, created_at: expect.any(String), expires_in_days: 6 }])
+  expect(listing).toMatchObject([{ id, pooled: true, state: 'occupied', ticket: first, created_at: expect.any(String), expires_in_days: null }])
   await expect(rpc.invoke('project.worktree.remove', { worktree_id: id })).rejects.toMatchObject({ data: { code: 'pool_slot_occupied' } })
   for (const operation of ['merge', 'rebase']) {
     await expect(rpc.invoke(`project.worktree.${operation}`, { project: 'app', worktree_id: id })).rejects.toMatchObject({ data: { code: 'pool_slot_managed' } })
@@ -288,8 +288,45 @@ it('rolls back a failed board claim and retries with the returned idle slot', as
   expect(bound(second).id).toBe(id)
 })
 
-// Worktree pool and hierarchy spec, sections 3.7 and 3.8 (A7, A8).
-it('returns delivered and closed slots, preserves the closed branch and retires slots at seven days', async () => {
+// Worktree pool and hierarchy spec, sections 3.4, 3.6 and 3.9 (A8, A9).
+it('dispatches another project while a pool slot retires and a worktree initializes', async () => {
+  configurePool(1)
+  const seed = createTicket('Create a slot in the original root')
+  await tick()
+  await close(seed)
+  worktreeConfig = { worktreeRoot: join(root, 'new-worktrees') }
+  registerProject(workspace, 'other', initRepo(root, 'other'))
+
+  let releaseRetirement!: () => void
+  let releaseInitialization!: () => void
+  const retirement = new Promise<void>(resolve => { releaseRetirement = resolve })
+  const initialization = new Promise<void>(resolve => { releaseInitialization = resolve })
+  const destroy = router.projects.destroyPoolSlot.bind(router.projects)
+  vi.spyOn(router.projects, 'destroyPoolSlot').mockImplementation(async (...args) => {
+    await retirement
+    return destroy(...args)
+  })
+  const create = router.projects.createWorktree.bind(router.projects)
+  vi.spyOn(router.projects, 'createWorktree').mockImplementation(async (...args) => {
+    if (args[0] === 'app') await initialization
+    return create(...args)
+  })
+
+  const app = createTicket('Initialize the slow worktree')
+  const other = createTicket('Keep another project moving', 'other')
+  await router.tick({ ...options, backgroundDispatch: true } as RouterOptions & { backgroundDispatch: true })
+
+  expect(view(app)).toMatchObject({ status: 'in_progress', meta: { todo_id: expect.any(String) } })
+  expect(view(other)).toMatchObject({ status: 'in_progress', meta: { todo_id: expect.any(String) } })
+  await expect(router.tick(options)).resolves.not.toMatchObject({ skipped: 'locked' })
+
+  releaseRetirement()
+  releaseInitialization()
+  await router.waitForDispatches()
+  expect(router.dispatching).toBe(false)
+})
+
+it('preserves the closed branch and keeps old slots through a sweep and release', async () => {
   configurePool(2)
   const delivered = createTicket('Commit an accepted change')
   const closed = createTicket('Keep the closed branch')
@@ -323,18 +360,17 @@ it('returns delivered and closed slots, preserves the closed branch and retires 
   age(active.id)
   router.requestWorktreeSweep()
   await tick()
-  await expectDestroyed(idle.id, idle.path)
+  expect(existsSync(idle.path)).toBe(true)
+  expect(slot(idle.id)?.occupied_by).toBeNull()
   expect(existsSync(active.path)).toBe(true)
   expect(slot(active.id)?.occupied_by?.ticket).toBe(activeTicket)
   await close(activeTicket)
-  await expectDestroyed(active.id, active.path)
-  const next = createTicket('Allocate after expiration')
-  expect((await tick()).picked_up).toEqual([next])
-  expect([idle.id, active.id]).not.toContain(bound(next).id)
+  expect(existsSync(active.path)).toBe(true)
+  expect(slot(active.id)?.occupied_by).toBeNull()
 })
 
 // Worktree pool and hierarchy spec, sections 3.4, 3.6 and 3.9 (A8, A9).
-it('replaces expired slots on selection and rebuilds a broken slot under the same ID', async () => {
+it('reuses an old healthy slot and rebuilds a broken slot under the same ID', async () => {
   // Exercise the observed POSIX group EPERM while keeping root-PID signaling real.
   const kill = process.kill.bind(process)
   vi.spyOn(process, 'kill').mockImplementation((pid, signal) => {
@@ -344,14 +380,14 @@ it('replaces expired slots on selection and rebuilds a broken slot under the sam
   configurePool(1)
   const first = createTicket('Initialize a pool slot')
   await tick()
-  const expired = bound(first)
+  const { id, path } = bound(first)
   await close(first)
-  age(expired.id)
-  const second = createTicket('Replace the expired directory')
+  age(id)
+  const { created_at } = slot(id)!
+  const second = createTicket('Reuse the existing directory')
   expect((await tick()).picked_up).toEqual([second])
-  const { id, path } = bound(second)
-  expect(id).not.toBe(expired.id)
-  await expectDestroyed(expired.id, expired.path)
+  expect(bound(second)).toMatchObject({ id, path })
+  expect(slot(id)?.created_at).toBe(created_at)
   await close(second)
 
   // A broken index is a real Git failure while the slot still has a safe directory and a registration.
@@ -359,7 +395,6 @@ it('replaces expired slots on selection and rebuilds a broken slot under the sam
   writeFileSync(join(gitdir, 'index'), 'invalid index')
   mkdirSync(join(path, 'cache'))
   writeFileSync(join(path, 'cache', 'broken'), 'discarded on rebuild\n')
-  age(id, 2)
   const last = createTicket('Rebuild the broken worktree')
   expect((await tick()).picked_up).toEqual([last])
   expect(bound(last)).toMatchObject({ id, path })

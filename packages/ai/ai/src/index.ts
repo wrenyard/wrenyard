@@ -7,7 +7,7 @@ export {
   estimateInputTokens,
   estimateTokens,
   hasSelectableReasoningEfforts,
-  isReasoningEffortSupported,
+  resolveSupportedReasoningEffort,
   type ContextBudget,
   type ContextBudgetFacts,
 } from './budget.ts';

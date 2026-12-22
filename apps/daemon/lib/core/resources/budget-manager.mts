@@ -162,7 +162,8 @@ export class ResourceBudgetManager {
   admission(): AdmissionView {
     const { limit, zone, reason, changedAt } = this.controller
     this.expireEventLoop(performance.now())
-    return { open: !this.closed && zone !== 'brake' && !this.eventLoop.deferred, limit, zone, ...(reason && { reason }), changedAt }
+    const idle = this.activePi === 0 && this.leases.bash.size === 0
+    return { open: !this.closed && zone !== 'brake' && (idle || !this.eventLoop.deferred), limit, zone, ...(reason && { reason }), changedAt }
   }
 
   availableWorkerSlots(running = this.activePi): number {

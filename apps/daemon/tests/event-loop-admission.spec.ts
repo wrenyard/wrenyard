@@ -92,7 +92,7 @@ describe('event-loop admission', () => {
       expect(budget.admission()).toMatchObject({ open: true, limit: 3 })
       expect(onWindow).toHaveBeenLastCalledWith({ sequence: 1, sampledAt: 5_000, count: 1, p99Ms: 210, maxMs: 900, elapsedMs: 5_000, lagMs: 0 })
       vi.advanceTimersByTime(5_000)
-      expect(budget.admission()).toMatchObject({ open: false, limit: 3 })
+      expect(budget.admission()).toMatchObject({ open: true, limit: 3 })
       expect(histogram.reset).toHaveBeenCalledTimes(2)
       vi.advanceTimersByTime(25_000)
       expect(log.mock.calls.filter(([, message]) => message === 'event loop delay high')).toHaveLength(2)
@@ -108,6 +108,7 @@ describe('event-loop admission', () => {
   it('counts consecutive fresh windows and falls back once when samples go missing', async () => {
     const { budget, log, window } = resourceFixture()
     await budget.sample()
+    const running = budget.tryAcquire('pi-worker', worker)!
     try {
       window(210)
       window(15, { maxMs: 900, lagMs: 300 })
@@ -117,7 +118,7 @@ describe('event-loop admission', () => {
       window(200)
       const high = window(210)
       budget.observeEventLoop(high)
-      expect(budget.availableWorkerSlots(0)).toBe(3)
+      expect(budget.availableWorkerSlots(0)).toBe(2)
       window(210)
       expect(budget.snapshot()).toMatchObject({ controller: { open: false, limit: 3 }, eventLoop: { sampleAgeMs: 0, reason: 'event_loop_delay' } })
       window(99)
@@ -130,7 +131,7 @@ describe('event-loop admission', () => {
       window(99)
       expect(budget.availableWorkerSlots(0)).toBe(0)
       window(99)
-      expect(budget.availableWorkerSlots(0)).toBe(3)
+      expect(budget.availableWorkerSlots(0)).toBe(2)
 
       window(210)
       window(210)
@@ -150,7 +151,10 @@ describe('event-loop admission', () => {
       expect(budget.admission().open).toBe(true)
       window(210, { sequence: 102 })
       expect(budget.admission().open).toBe(false)
-    } finally { await budget.close() }
+    } finally {
+      running.release()
+      await budget.close()
+    }
   })
 
   it('preserves leases and queue order, cancels the head, and retains the first managed bash under both pressures', async () => {
@@ -205,6 +209,7 @@ describe('event-loop admission', () => {
     const runtime = new PiRuntimeService({ budget, resolveExecutable: async () => 'fixture-pi',
       readConfig: () => ({ models: { default: { model: 'fixture/model', reasoningEffort: 'low' } } }) })
     await budget.sample()
+    const running = budget.tryAcquire('pi-worker', worker)!
     let started: ReturnType<PiRuntimeService['launch']> | undefined
     try {
       window(210)
@@ -212,7 +217,7 @@ describe('event-loop admission', () => {
       started = runtime.launch({ runId: 'worker', workspace: root, cwd: root, prompt: 'Record output', role: 'worker',
         lease: 'pi-worker', resultFilePath: join(root, 'result.json') })
       void started.catch(() => { /* Cleanup also awaits a launch interrupted by shutdown. */ })
-      await expect.poll(() => budget.snapshot().pools['pi-worker']).toMatchObject({ queued: 1, active: 0 })
+      await expect.poll(() => budget.snapshot().pools['pi-worker']).toMatchObject({ queued: 1, active: 1 })
       expect(children).toHaveLength(0)
       await setDisk(19)
       window(10)
@@ -221,6 +226,7 @@ describe('event-loop admission', () => {
       window(10)
       expect(children).toHaveLength(0)
       expect(budget.snapshot().pools['pi-worker'].queued).toBe(1)
+      running.release()
       await setDisk(40)
       const run = await started
       expect(children).toHaveLength(1)
@@ -232,6 +238,7 @@ describe('event-loop admission', () => {
       expect(budget.snapshot().pools['pi-worker'].active).toBe(0)
     } finally {
       for (const child of children) if (child.exitCode === null) child.finish()
+      running.release()
       await runtime.shutdown()
       await started?.catch(() => undefined)
       await budget.close()
@@ -245,6 +252,7 @@ describe('event-loop admission', () => {
     const children = processFixture()
     const { budget, window, setDisk } = resourceFixture()
     await budget.sample()
+    const running = budget.tryAcquire('pi-worker', worker)!
     const cancel = new AbortController()
     const commands: ReturnType<CiExecution['execute']>[] = []
     try {
@@ -298,6 +306,7 @@ describe('event-loop admission', () => {
       for (const child of children) if (child.exitCode === null) child.finish()
       await Promise.allSettled(commands)
       await budget.close()
+      running.release()
       rmSync(root, { recursive: true, force: true })
     }
   })

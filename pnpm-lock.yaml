@@ -209,9 +209,6 @@ importers:
 
   apps/web:
     dependencies:
-      '@wrenyard/models':
-        specifier: workspace:*
-        version: link:../../packages/ai/models
       '@wrenyard/protocol':
         specifier: workspace:*
         version: link:../../packages/protocol

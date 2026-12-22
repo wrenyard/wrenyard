@@ -34,7 +34,7 @@ import { parsePiEntry, piEntryEvent, piSessionFiles, readResult, workerRunSessio
 import { DEFAULT_REVIEWER_MAX_TOOL_CALLS } from '../execution/reviewer-budget.mts'
 import { ownerAlive } from '../execution/run-registry.mts'
 import { workspaceSkills } from '../../core/workspace/skills.mts'
-import { failedReview, isReviewFocus, parseReviewerReport, readReviewerOutcome, reviewerBudgetError, reviewerPrompt, reviewerSystemPrompt, reviewerTimeoutError,
+import { failedReview, isReviewFocus, parseReviewerReport, readReviewerOutcome, reviewerPrompt, reviewerSystemPrompt, reviewerTimeoutError,
   type ReviewFocus, type ReviewerOutcome } from '../execution/ticket-reviewer.mts'
 import { endedSessionElapsedMs, SessionToolCalls } from './ticket-session-summary.mts'
 
@@ -799,8 +799,9 @@ export class TicketSessionService {
           const cwd = input.cwd ?? worktreePath ?? this.reviewerBaseCwd(ticket)
           const question = factPackPath ? message : [`Ticket ${ticket.key}: ${ticket.title}`, ticket.description,
             'Spec paths:', ...docs, '', message].join('\n')
+          const reviewerMaxToolCalls = this.readConfig().router?.reviewerMaxToolCalls ?? DEFAULT_REVIEWER_MAX_TOOL_CALLS
           spec = { runId: files.runId, priority: ticket.priority, workspace: this.workspace, owner: { kind: 'reviewer', ref: ticket.key }, role: 'reviewer', readOnly: true, cwd,
-            timeoutMs: this.timeoutMs, systemPrompt: reviewerSystemPrompt(), prompt: reviewerPrompt(focus, question, factPackPath),
+            timeoutMs: this.timeoutMs, systemPrompt: reviewerSystemPrompt(reviewerMaxToolCalls), prompt: reviewerPrompt(focus, question, factPackPath),
             instructions: skills,
             env: { WRENYARD_SCOPE: 'ticket', WRENYARD_TICKET_KEY: ticket.key }, resultFilePath: files.result }
         } else {
@@ -916,15 +917,12 @@ export class TicketSessionService {
       const interrupt_reason = status === 'interrupted' ? sessionInterruptReason(result ? result.cancelReason : 'shutdown') : undefined
       const stopped = !!interrupt_reason
       const unfinished = 'Reviewer did not complete its run.'
-      // A reviewer stopped by its tool budget has no final report: the report it files names the budget rather than its unfinished text.
-      const budgeted = result?.cancelReason === 'reviewer_budget'
       const filed: ReviewerOutcome | undefined = !review ? undefined : stopped
         ? { ...failedReview(review.focus, unfinished, run), interrupted: true }
         : result && status === 'completed' ? { report: parseReviewerReport(review.focus, answer), run }
           : failedReview(review.focus, !result ? error instanceof Error ? error.message : unfinished
             : result.timedOut ? reviewerTimeoutError(spec.timeoutMs ?? this.timeoutMs).message
-              : budgeted ? reviewerBudgetError(this.readConfig().router?.reviewerMaxToolCalls ?? DEFAULT_REVIEWER_MAX_TOOL_CALLS).message
-                : result.error || unfinished, run)
+              : result.error || unfinished, run)
       if (filed && !filed.interrupted) this.fileReport(files, filed)
       try {
         const updated = await TicketBoard.mutateAsync(this.workspace, board => board.updateSession(key, {

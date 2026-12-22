@@ -116,13 +116,20 @@ describe('Role model settings', () => {
   it('inherits the default model independently for each role', async () => {
     for (const role of MODEL_ROLE_SLOTS) {
       write({ models: { default: general } })
-      expect((await read()).effective[role]).toEqual({ source: 'default', primary: general })
+      const inherited = { ...general, reasoningEffort: role === 'reviewer' || role === 'planner' ? 'high' : 'medium' } as const
+      expect((await read()).effective[role]).toEqual({ source: 'default', primary: inherited })
       write({ models: { default: general, [role]: worker } })
       expect((await read()).effective[role]).toEqual({ source: role, primary: worker })
       expect(resolveRoleLaunchModel(load(), role)).toEqual(worker)
     }
   })
 
+  it.each([
+    ['default', 'medium'], ['worker', 'medium'], ['reviewer', 'high'], ['planner', 'high'], ['bots', 'medium'],
+  ] as const)('uses the role default reasoning effort for %s when the slot omits it', (role, effort) => {
+    write({ models: { default: { model: 'example/model' } } })
+    expect(resolveRoleModel(load(), role)).toEqual({ model: 'example/model', reasoningEffort: effort })
+  })
   // Model slot settings without a fallback (user decision 2026-12-12): one model per slot, multi-level routing belongs to the endpoint.
   it('ignores the fallback an older file left in a slot and does not write it back', async () => {
     const legacy = { ...general, fallback: { ...backup, extra: 2 } }
@@ -139,15 +146,20 @@ describe('Role model settings', () => {
     expect(JSON.parse(readFileSync(path, 'utf8')).models).toEqual({ default: general, worker: next })
     expect(saved.slots).toEqual({ default: general, worker: next })
     expect(saved.effective.worker).toEqual({ source: 'worker', primary: { ...next, reasoningEffort: DEFAULT_REASONING_EFFORT } })
-    expect(saved.effective.planner).toEqual({ source: 'default', primary: general })
+    expect(saved.effective.planner).toEqual({ source: 'default', primary: { ...general, reasoningEffort: 'high' } })
   })
 
+  it('uses the target role default when an inherited model omits its effort', () => {
+    write({ models: { default: { model: 'example/default' }, bots: { model: 'example/shared' } } })
+    expect(resolveRoleModel(load(), 'reviewer')).toEqual({ model: 'example/shared', reasoningEffort: 'high' })
+    expect(resolveRoleModel(load(), 'bots')).toEqual({ model: 'example/shared', reasoningEffort: 'medium' })
+  })
   // Inheritance table of the planner slot and single Bot slot spec, part 1.
   it.each([
-    ['worker', { bots: bot }, { source: 'default', primary: general }],
-    ['planner', { bots: bot }, { source: 'default', primary: general }],
-    ['reviewer', { bots: bot }, { source: 'bots', primary: bot }],
-    ['bots', { worker }, { source: 'default', primary: general }],
+    ['worker', { bots: bot }, { source: 'default', primary: { ...general, reasoningEffort: 'medium' } }],
+    ['planner', { bots: bot }, { source: 'default', primary: { ...general, reasoningEffort: 'high' } }],
+    ['reviewer', { bots: bot }, { source: 'bots', primary: { ...bot, reasoningEffort: 'high' } }],
+    ['bots', { worker }, { source: 'default', primary: { ...general, reasoningEffort: 'medium' } }],
   ] as const)('%s without its own model resolves to %j', async (role, models, expected) => {
     write({ models: { default: general, ...models } })
     expect((await read()).effective[role]).toEqual(expected)
@@ -162,7 +174,7 @@ describe('Role model settings', () => {
     const config = load()
     expect(resolveRoleModel(config, 'default')).toEqual(general)
     expect(resolveRoleModel(config, 'worker')).toEqual(worker)
-    expect(resolveRoleModel(config, 'reviewer')).toEqual({ ...reviewer, reasoningEffort: DEFAULT_REASONING_EFFORT })
+    expect(resolveRoleModel(config, 'reviewer')).toEqual({ ...reviewer, reasoningEffort: 'high' })
     expect(resolveRoleModel(config, 'planner')).toEqual(planner)
     expect(resolveRoleModel(config, 'bots')).toEqual(ticket)
   })
@@ -182,11 +194,12 @@ describe('Role model settings', () => {
     const before = readFileSync(path, 'utf8')
     const { slots, effective } = await read()
     expect(slots).toEqual(models)
-    expect(effective.planner).toEqual({ source: 'default', primary: general })
+    expect(effective.planner).toEqual({ source: 'default', primary: { ...general, reasoningEffort: 'high' } })
     expect(effective.bots).toEqual(expected)
-    // The reviewer keeps inheriting the Bot slot, merged result included; the worker never does.
-    expect(effective.reviewer).toEqual({ ...effective.bots, source: 'bots' })
-    expect(effective.worker).toEqual({ source: 'default', primary: general })
+    // The reviewer keeps the Bot model but uses the reviewer's own default effort.
+    const botEffective = effective.bots!
+    expect(effective.reviewer).toEqual({ source: 'bots', primary: { ...botEffective.primary, reasoningEffort: 'high' } })
+    expect(effective.worker).toEqual({ source: 'default', primary: { ...general, reasoningEffort: 'medium' } })
     expect(readFileSync(path, 'utf8')).toBe(before)
   })
 
@@ -212,7 +225,10 @@ describe('Role model settings', () => {
     write({ models })
     expect(load().models).toEqual({ default: general })
     expect((await read()).slots.worker).toEqual(models.worker)
-    for (const role of MODEL_ROLE_SLOTS) expect(resolveRoleModel(load(), role)).toEqual(general)
+    for (const role of MODEL_ROLE_SLOTS) {
+      const effort = role === 'reviewer' || role === 'planner' ? 'high' : 'medium'
+      expect(resolveRoleModel(load(), role)).toEqual({ ...general, reasoningEffort: effort })
+    }
   })
 
   // Legacy-retirement spec, R9. Model updates leave retired and future keys intact.

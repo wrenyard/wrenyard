@@ -404,7 +404,8 @@ it.each([false, true])('resumes the same pi session for a follow-up round withou
   // Only this round's instruction follows: the resumed session keeps its own history.
   const lines = resumed.prompt.split('\n')
   expect(lines.slice(advanced ? 1 : 0).join('\n')).toMatch(/^\[worker-round [^\]]+\]\nMake the final follow-up change\.$/)
-  expect(resumed.system).toContain('WRENYARD_EVIDENCE_DIR=')
+  expect(resumed.system).not.toContain('WRENYARD_EVIDENCE_DIR=')
+  expect(resumed.system).toContain('call the `evidence` tool with the captured file and a Markdown description.')
   expect(resumed.system).not.toContain('## Workspace & Worktree Live State')
   expect(lines[0]).toMatch(advanced ? /^\[System: auto-rebased onto main@[0-9a-f]{7} \(1 new commit\)\.\]$/ : /^\[worker-round /)
   for (const detail of [...liveState, 'Spec paths', 'Write the output.']) expect(resumed.prompt).not.toContain(detail)

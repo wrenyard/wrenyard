@@ -60,7 +60,7 @@ defineSpecSuite('ticket router admission', [
     const legacy = await s.create('Historical backlog work item')
     const legacyFile = s.ticketFile(legacy.key)
     writeFileSync(legacyFile, JSON.stringify({ ...JSON.parse(readFileSync(legacyFile, 'utf8')), status: 'backlog' }))
-    await s.ticketJson('create', '--project', 'demo', '--prefix', 'WY', '--type', 'epic', '--status', 'todo', '--title', 'Container epic')
+    await s.ticketJson('create', '--project', 'demo', '--prefix', 'WY', '--type', 'epic', '--status', 'todo', '--title', 'Container epic', '--background', '容器背景', '--goals', '容器目标', '--in-scope', '容器范围', '--out-of-scope', '容器边界', '--milestones', '容器里程碑')
     for (let index = 0; index < 2; index += 1) {
       const result = await s.tick()
       expect(result.picked_up, tag).toEqual([])

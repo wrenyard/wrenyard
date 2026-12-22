@@ -28,7 +28,7 @@ export interface AcceptanceRun {
 
 export type CommandOutput = (stream: 'out' | 'err', text: string) => void
 
-export { verifyAcceptanceArtifact, type VerifiedArtifact } from './acceptance-artifact.mts'
+export { verifyAcceptanceArtifact, verifyEvidenceSourcePath, type VerifiedArtifact } from './acceptance-artifact.mts'
 
 // Printable ASCII in code-point order. Five column masks per 8x16 cell,
 // Low bit at the top. The last scanline is reserved for descenders.
@@ -403,9 +403,9 @@ async function evidenceStat(file: string) {
   })
 }
 
-interface PendingMedia { name: string; fingerprint: string; sha256: string }
+interface PendingMedia { name: string; sourceName: string; fingerprint: string; sha256: string }
 
-async function archiveMedia(inbox: string, archive: string, { name, fingerprint, sha256 }: PendingMedia, signal?: AbortSignal) {
+async function archiveMedia(inbox: string, archive: string, { name, sourceName, fingerprint, sha256 }: PendingMedia, signal?: AbortSignal) {
   const directory = await ensureEvidenceDirectoryAsync(dirname(join(archive, name)))
   const destination = join(directory, basename(name))
   // Publish the media last. Its presence means a retry can reuse the completed pair.
@@ -415,7 +415,7 @@ async function archiveMedia(inbox: string, archive: string, { name, fingerprint,
     return
   }
   const markdown = name.slice(0, -extname(name).length) + '.md'
-  const description = join(inbox, markdown)
+  const description = join(inbox, sourceName.slice(0, -extname(sourceName).length) + '.md')
   const info = await evidenceStat(description)
   if (info) {
     if (!info.isFile() || info.size > 64 * 1024 || await realpath(description) !== description) {
@@ -423,7 +423,7 @@ async function archiveMedia(inbox: string, archive: string, { name, fingerprint,
     }
     await archiveFile(description, join(directory, basename(markdown)), evidenceFingerprint(info))
   }
-  await archiveFile(join(inbox, name), destination, fingerprint)
+  await archiveFile(join(inbox, sourceName), destination, fingerprint)
 }
 
 async function captureBaseline(path: string) {
@@ -434,7 +434,7 @@ async function captureBaseline(path: string) {
 }
 
 interface CaptureInput {
-  ticket: Pick<Ticket, 'key' | 'acceptance'>
+  ticket: Pick<Ticket, 'key' | 'acceptance'> & Partial<Pick<Ticket, 'e2e'>>
   todoId: string
   worktree: string
   attempt: number
@@ -499,6 +499,11 @@ export async function captureAcceptance({ ticket, todoId, worktree, attempt, rou
       }
     }
     const pending: PendingMedia[] = []
+    const e2eIds = new Set((ticket.e2e ?? []).map(item => item.id))
+    const normalizedEvidenceName = (name: string) => {
+      const parts = name.split(sep)
+      return parts.length > 1 && e2eIds.has(parts[0]!) ? join('e2e', parts[0]!, ...parts.slice(1)) : name
+    }
     const collect = async (dir: string, include: (name: string, fingerprint: string) => boolean, terminal?: string) => {
       const media = await checkDirectory(dir)
       const artifacts: AcceptanceArtifactMeta[] = []
@@ -507,10 +512,12 @@ export async function captureAcceptance({ ticket, todoId, worktree, attempt, rou
         if (cliRendering.test(name.split(sep).at(-1) ?? '') && name !== terminal) continue
         if (!include(name, fingerprint)) continue
         const file = join(dir, name)
-        const verified = await verifyAcceptanceArtifact(file, dir, { directory: media, path: join(media, name), captureFingerprint: fingerprint, signal })
+        const allowedRoots = dir === evidenceDir ? [worktree, evidenceDir] : [evidenceRoot]
+        const verified = await verifyAcceptanceArtifact(file, dir, { directory: media, path: join(media, name), captureFingerprint: fingerprint, allowedRoots, signal })
         if (name === terminal && name !== `cli-${verified.sha256}.png`) invalidEvidence('Rendered acceptance evidence has changed.')
-        if (dir === evidenceDir) pending.push({ name, fingerprint, sha256: verified.sha256 })
-        const stored = dir === evidenceDir ? join(archive, name) : file
+        const storedName = dir === evidenceDir ? normalizedEvidenceName(name) : name
+        if (dir === evidenceDir) pending.push({ name: storedName, sourceName: name, fingerprint, sha256: verified.sha256 })
+        const stored = dir === evidenceDir ? join(archive, storedName) : file
         const uri = `state://evidence/${ticket.key}/${todoId}/${relative(evidenceRoot, stored).split(sep).join('/')}`
         artifacts.push({ ...verified, uri })
       }

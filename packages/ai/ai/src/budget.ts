@@ -10,7 +10,7 @@
  */
 import o200k_base from 'gpt-tokenizer/encoding/o200k_base';
 import type { GatewayModel } from '@wrenyard/ai-protocol';
-import { PROVIDER_DEFAULT_REASONING, type ReasoningEffort } from '@wrenyard/models';
+import { PROVIDER_DEFAULT_REASONING, resolveReasoningEffort, type ReasoningEffort } from '@wrenyard/models';
 import { boundedOutputReservation, resolveModelMetadata, type ModelMetadata } from './metadata.ts';
 import type { Message, ModelContentPart } from './transport/index.ts';
 
@@ -197,6 +197,11 @@ export function isReasoningEffortSupported(metadata: ModelMetadata, effort: Reas
   const efforts = metadata.reasoningEfforts;
   if (efforts === undefined || efforts.length === 0 || isProviderDefaultReasoningOnly(metadata)) return true;
   return efforts.includes(effort);
+}
+
+export function resolveSupportedReasoningEffort(metadata: ModelMetadata, expected: ReasoningEffort): ReasoningEffort {
+  if (!hasSelectableReasoningEfforts(metadata)) return expected;
+  return resolveReasoningEffort(expected, metadata.reasoningEfforts!);
 }
 
 /**

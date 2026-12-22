@@ -252,7 +252,7 @@ describe('Model settings', () => {
       expect(JSON.parse(readFileSync(path, 'utf8'))).toEqual(config);
 
       const defaultSelects = selectsOf('默认');
-      for (const name of sections) expect(selectsOf(name!)).toHaveLength(3);
+      for (const name of sections) expect(selectsOf(name!).length).toBe(2);
       expect(win.document.body.textContent).not.toContain('兜底');
       expect(Array.from(defaultSelects[0].options).map(option => [option.value, option.textContent])).toEqual([
         ['', '未配置'],
@@ -266,7 +266,6 @@ describe('Model settings', () => {
       expect(plannerSelects[0].value).toBe('');
       expect(plannerSelects[0].options[0].textContent).toBe('继承默认');
       expect(plannerSelects[1].disabled).toBe(true);
-      expect(plannerSelects[2].disabled).toBe(true);
 
       const botSelects = selectsOf('Bot');
       expect(botSelects[0].value).toBe('example/shared');
@@ -276,19 +275,17 @@ describe('Model settings', () => {
         botSelects[0].dispatchEvent(new win.Event('change', { bubbles: true }));
       });
       await act(async () => {
-        botSelects[1].value = 'xhigh';
+        botSelects[1].value = 'true';
         botSelects[1].dispatchEvent(new win.Event('change', { bubbles: true }));
-        botSelects[2].value = 'true';
-        botSelects[2].dispatchEvent(new win.Event('change', { bubbles: true }));
       });
       await act(async () => { win.document.querySelector<HTMLButtonElement>('button[type="submit"]')!.click(); });
       await act(async () => { await requests.get('config.models.set'); });
 
-      const chosen = { model: 'example/channel', reasoningEffort: 'xhigh', vision: true };
-      expect(sent.get('config.models.set')).toEqual({ models: { default: config.models.default, bots: chosen } });
-      expect(JSON.parse(readFileSync(path, 'utf8')).models).toEqual({ default: config.models.default, bots: chosen });
+      const chosen = { model: 'example/channel', vision: true };
+      expect(sent.get('config.models.set')).toEqual({ models: { default: { model: 'example/general', vision: false }, bots: chosen } });
+      expect(JSON.parse(readFileSync(path, 'utf8')).models).toEqual({ default: { model: 'example/general', vision: false }, bots: chosen });
       expect(field('评审员').textContent).toContain('example/channel · 继承 Bot');
-      expect(field('Bot').textContent).toContain('example/channel · 此槽位配置 · 很高 · 支持图片');
+      expect(field('Bot').textContent).toContain('example/channel · 此槽位配置 · 支持图片');
       expect(selectsOf('Bot')[0].value).toBe('example/channel');
       expect(Array.from(selectsOf('Bot')[0].options).map(option => option.value)).toContain('example/backup');
       expect(win.document.querySelector('[role="status"]')?.textContent).toBe('已保存');
@@ -312,8 +309,8 @@ describe('Model settings', () => {
       await act(async () => { await requests.get('config.models.set'); });
 
       // The request carries the merged Bot slot and no retired key.
-      expect(sent.get('config.models.set')).toEqual({ models: { default: config.models.default, bots: ticket } });
-      expect(JSON.parse(readFileSync(path, 'utf8'))).toEqual({ models: { default: config.models.default, bots: ticket } });
+      expect(sent.get('config.models.set')).toEqual({ models: { default: { model: 'example/general' }, bots: { model: 'example/ticket' } } });
+      expect(JSON.parse(readFileSync(path, 'utf8'))).toEqual({ models: { default: { model: 'example/general' }, bots: { model: 'example/ticket' } } });
       expect(field('Bot').textContent).toContain('example/ticket · 此槽位配置');
       expect(field('Bot').textContent).not.toContain(hint);
       expect(win.document.querySelector<HTMLButtonElement>('button[type="submit"]')!.disabled).toBe(true);
@@ -353,11 +350,11 @@ describe('Model settings', () => {
       await act(async () => { await requests.get('config.models.set'); });
 
       expect(JSON.parse(readFileSync(path, 'utf8')).models).toEqual({
-        default: { model: 'example/legacy-default', reasoningEffort: 'medium' },
+        default: { model: 'example/legacy-default' },
         worker: { model: 'group/coding' },
       });
       expect(selectsOf('默认')[0].value).toBe('example/legacy-default');
-      expect(selectsOf('默认')).toHaveLength(3);
+      expect(selectsOf('默认')).toHaveLength(2);
       expect(field('Worker').textContent).toContain('group/coding · 此槽位配置');
     });
   });

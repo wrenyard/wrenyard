@@ -32,6 +32,7 @@ export interface SyncWorkInput {
   priority?: TicketPriority
   spec_paths?: string[]
   e2e?: TicketE2EInput[]
+  story_ac_ids?: string[]
   blocked_by?: string[]
   attachments?: string[]
   spec_tests?: ProposalSpec[]
@@ -356,8 +357,72 @@ export interface TicketSessionInput {
   continuation?: TicketSessionContinuation
 }
 
+export interface StoryAcEvidence {
+  ticket_key: string
+  kind: 'screenshot' | 'video'
+  uri: string
+  sha256: string
+  bytes: number
+  width?: number
+  height?: number
+  e2e_id?: string
+  captured_at?: string
+}
+
+export interface StoryAcceptanceCriterionInput {
+  given: string
+  when: string
+  then: string
+}
+
+export interface StoryAcceptanceCriterion {
+  id: string
+  given: string
+  when: string
+  then: string
+  status: 'pending' | 'passed' | 'failed'
+  checked_by?: string
+  checked_at?: string
+  note?: string
+  evidence?: StoryAcEvidence[]
+}
+
+export interface EpicFields {
+  background: string
+  goals: string
+  in_scope: string
+  out_of_scope: string
+  milestones: string
+}
+
+export interface StoryFieldsInput {
+  user_value: string
+  acceptance_criteria: StoryAcceptanceCriterionInput[]
+  notes?: string
+}
+
+export interface StoryFields {
+  user_value: string
+  acceptance_criteria: StoryAcceptanceCriterion[]
+  notes?: string
+}
+
+export interface StoryFieldsPatch {
+  user_value?: string
+  acceptance_criteria?: StoryAcceptanceCriterionInput[]
+  notes?: string | null
+}
+
+export interface StoryAcMarkInput {
+  key: string
+  id: string
+  status: StoryAcceptanceCriterion['status']
+  note?: string
+  actor?: string
+}
+
 export type ProposalSpec = Omit<SpecInput, 'status' | 'evidence'> & { status?: 'pending' }
-export interface IntentChanges { title?: string; description?: string; spec_tests?: ProposalSpec[] }
+export interface IntentChanges { title?: string; description?: string; spec_tests?: ProposalSpec[]; epic_fields?: Partial<EpicFields>; story_fields?: StoryFieldsPatch }
 export interface ProposalCopy { summary: string; impact: string[]; reason: string }
 export interface IntentChangeProposal {
   id: string
@@ -423,6 +488,12 @@ export interface Ticket {
   description: string
   /** The person's own plain-text words, kept verbatim and separate from AI-supplied detail. Absent on older records. */
   human_input?: string
+  /** Optional structured fields for Epic records. */
+  epic_fields?: EpicFields
+  /** Optional structured fields for Story records. */
+  story_fields?: StoryFields
+  /** The Story this Story replaces. */
+  supersedes?: string
   status: TicketStatus
   priority: TicketPriority
   labels: string[]
@@ -437,6 +508,8 @@ export interface Ticket {
   spec_tests: SpecTestItem[]
   /** Absent in records written before E2E acceptance existed; the store normalizes it to []. */
   e2e?: TicketE2EItem[]
+  /** Acceptance criteria this execution ticket is responsible for. */
+  story_ac_ids?: string[]
   /** Why an Epic or Story was cancelled; null once it leaves cancelled. */
   cancelled_reason?: string | null
   /** Absent in records written before sessions existed; the store normalizes it to []. */
@@ -464,6 +537,7 @@ export interface TicketSummary extends Omit<Ticket, 'description' | 'reporter' |
   completed_at?: string
 }
 export interface TicketView extends Ticket {
+  readonly superseded_by?: string[]
   readonly live_stage?: TicketLiveStage
   upstream_paused?: TicketSummary['upstream_paused']
   delivery_target: TicketDeliveryTarget | null
@@ -473,7 +547,7 @@ export interface TicketView extends Ticket {
   spec_summary: SpecSummary
   syncState?: StorySyncState
   story_key?: string
-  story_tasks?: Pick<Ticket, 'key' | 'parent' | 'type' | 'title' | 'description' | 'status'>[]
+  story_tasks?: Pick<Ticket, 'key' | 'parent' | 'type' | 'title' | 'description' | 'status' | 'story_ac_ids'>[]
   /** Objective progress of an Epic or Story over its execution tickets. */
   progress?: IntentProgress
 }
@@ -495,6 +569,8 @@ export const TICKET_ACTIVE_KINDS = ['agent', 'bot', 'ci', 'preparing', 'system_w
 export const TICKET_SYSTEM_STAGES = ['preflight', 'rebase', 'merge', 'cleanup', 'waiting_lock', 'waiting_backoff'] as const
 export interface TicketQueueRow extends Pick<TicketSummary, 'key' | 'title' | 'project' | 'type' | 'status' | 'priority' | 'env' |
   'updated_at' | 'completed_at' | 'labels' | 'syncState' | 'inboxVisible' | 'upstream_paused'> {
+  /** Direct parent used to associate execution tickets with an Epic or Story preview. */
+  parent?: TicketSummary['parent']
   activeSessions: number
   activeKind?: typeof TICKET_ACTIVE_KINDS[number]
   activeStage?: typeof TICKET_SYSTEM_STAGES[number]
@@ -539,6 +615,12 @@ export interface CreateInput extends TicketLinks {
   human_input?: string
   /** Ask a channel Bot to complete the ticket even when a description is supplied; false skips the round. */
   enrich?: boolean
+  /** Optional structured fields for Epic records. */
+  epic_fields?: EpicFields
+  /** Optional structured fields for Story records. */
+  story_fields?: StoryFieldsInput
+  /** The Story this Story replaces. */
+  supersedes?: string
   project?: string | null
   prefix?: string
   sourceChannelId?: string
@@ -553,6 +635,7 @@ export interface CreateInput extends TicketLinks {
   spec_paths?: string[]
   spec_tests?: SpecInput[]
   e2e?: TicketE2EInput[]
+  story_ac_ids?: string[]
 }
 export interface UpdateInput {
   env?: string | null
@@ -564,6 +647,12 @@ export interface UpdateInput {
   human_input?: string
   /** Marks a pending enrichment round as finished. */
   enrichment_done?: boolean
+  /** Optional structured fields for an Epic. Updates merge individual fields. */
+  epic_fields?: Partial<EpicFields>
+  /** Optional structured fields for a Story. Updates merge individual fields. */
+  story_fields?: StoryFieldsPatch
+  /** The Story this Story replaces. Pass null to clear the relation. */
+  supersedes?: string | null
   type?: TicketType
   priority?: TicketPriority
   assignee?: string | null

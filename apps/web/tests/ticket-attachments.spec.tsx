@@ -105,7 +105,7 @@ describe('Ticket screenshots in the workbench', () => {
     expect(url).toBe(`${originalPath}?w=1080`);
     await React.act(() => imageButton.click());
     expect(lightboxState()?.items).toEqual([{ name: 'agents.png', src: url, originalPath }]);
-    await React.act(() => element.querySelector<HTMLButtonElement>('[role="tab"][id$="-relations"]')!.click());
+    await React.act(() => element.querySelector<HTMLButtonElement>('[role="tab"][id$="-attachments"]')!.click());
     const attachment = element.querySelector<HTMLButtonElement>('[aria-label="附件文件"] button')!;
     expect(attachment.textContent).toContain('agents.png');
     expect(attachment.querySelector('img')?.getAttribute('src')).toBe(`${originalPath}?w=320`);
@@ -162,13 +162,13 @@ describe('Ticket screenshots in the workbench', () => {
     await React.act(() => root.render(workbench(key)));
     const paths = () => fetch.mock.calls.map(([url]) => url);
     const urls = digests.map(digest => `/api/evidence/${key}/${digest}?w=320`);
-    expect(paths()).toEqual(urls.slice(0, 4));
-    expect(fetch.mock.calls.every(([, options]) => options?.priority === 'low')).toBe(true);
+    expect(paths()).toEqual([`/api/evidence/${key}/${video.sha256}`, ...urls.slice(0, 4)]);
+    expect(fetch.mock.calls).toHaveLength(5);
     await React.act(async () => element.querySelector<HTMLButtonElement>('[id$="-verification"]')!.click());
     await React.act(async () => pending.resolve(new Response('image')));
     expect(element.querySelector('img[alt="shot.png"]')?.getAttribute('src')).toMatch(/^blob:/);
-    await React.act(async () => element.querySelector<HTMLButtonElement>('[id$="-relations"]')!.click());
-    expect(paths()).toEqual([...urls.slice(0, 4), `/api/evidence/${key}/${video.sha256}`, urls[4]]);
+    await React.act(async () => element.querySelector<HTMLButtonElement>('[id$="-attachments"]')!.click());
+    expect(paths()).toEqual([`/api/evidence/${key}/${video.sha256}`, ...urls.slice(0, 4), urls[4]]);
   });
 
   it('opens an interactive HTML sandbox, resizes its viewport and shows the unmodified source', async () => {
@@ -178,7 +178,7 @@ describe('Ticket screenshots in the workbench', () => {
     const { key } = await api.ticket.create({ title: 'Inspect the prototype', uploads: [token] });
     await warm(key);
     await React.act(() => root.render(workbench(key)));
-    await React.act(() => element.querySelector<HTMLButtonElement>('[role="tab"][id$="-relations"]')!.click());
+    await React.act(() => element.querySelector<HTMLButtonElement>('[role="tab"][id$="-attachments"]')!.click());
     await React.act(() => element.querySelector<HTMLButtonElement>('[aria-label="附件文件"] button')!.click());
     const target = getSidePanelState();
     if (target.view !== 'ticket-file') throw new Error('Expected the attachment detail');
@@ -242,7 +242,7 @@ describe('Ticket screenshots in the workbench', () => {
     });
   }
 
-  it.each(['story', 'epic', 'subtask'] as const)('submits the original words for %s with a shortcut outside IME composition', async type => {
+  it.each(['subtask'] as const)('submits the original words for %s with a shortcut outside IME composition', async type => {
     const parent = type === 'subtask' ? (await api.ticket.create({ type: 'task', title: 'Reports' })).key : undefined;
     await React.act(() => root.render(<QueryClientProvider client={cache}>
       <CreateTicketButton api={api} generation={generation} defaultType={type} parent={parent} projects={[]} />

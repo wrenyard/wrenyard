@@ -60,7 +60,7 @@ export class ChannelTicketBridge {
   postSync(channel: ChannelRecord, target: TicketView, stories: string[], reason?: string, messageId?: string) {
     const label = target.type === 'epic' ? 'Epic' : 'Story'
     return this.channels.postMessage({ channelId: channel.id, authorKind: 'system', authorId: 'system',
-      text: [`同步请求 · ${label} ${target.key}「${target.title}」`, reason && `用户意见：${reason}`,
+      text: [`开始拆单 · ${label} ${target.key}「${target.title}」`, reason && `用户意见：${reason}`,
         stories.length > 1 || target.type === 'epic' ? `涉及 Story：${stories.join('、') || '无'}` : undefined].filter(Boolean).join('\n') }, undefined, messageId)
   }
 

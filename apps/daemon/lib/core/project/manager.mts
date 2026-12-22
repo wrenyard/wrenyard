@@ -20,7 +20,7 @@ import {
   type GitDiffOptions,
   type GitStatus,
 } from '../vcs/index.mts'
-import { invalidateWorktreeReads, RouterStateStore, worktreeRevision } from '../router/state-store.mts'
+import { invalidateWorktreeReads, reserveWorktree, RouterStateStore, worktreeRevision } from '../router/state-store.mts'
 import { SingleFlight } from '../vcs/single-flight.mts'
 import { TicketBoard } from '../ticket/store.mts'
 import { persist } from '../ticket/persistence.mts'
@@ -86,13 +86,6 @@ export interface PoolSlot extends Omit<WorktreeMetadata, 'pooled'> {
   root?: string
   released_at?: string
   occupied_by: PoolOccupant | null
-}
-
-const DAY_MS = 24 * 60 * 60 * 1000
-const POOL_LIFETIME_MS = 7 * DAY_MS
-
-export function poolSlotExpired(slot: PoolSlot, now = Date.now()): boolean {
-  return slot.created_at !== null && now - Date.parse(slot.created_at) >= POOL_LIFETIME_MS
 }
 
 export const WORKTREE_ID_RE = /^[A-Za-z0-9_-]{8}$/u
@@ -225,6 +218,7 @@ export class ProjectManager {
   private readonly stateRoot: string
   private readonly readWorktreeConfig: () => WorktreeRootConfig | undefined
   private readonly hostname: string
+  private readonly isRetiring: (id: string) => boolean
   private readonly idGenerator: () => string
   private readonly gitBin: string
   /** Copy-on-write support of new worktrees; the Router's pool synchronization shares it. */
@@ -237,6 +231,7 @@ export class ProjectManager {
     this.workspaceRoot = resolve(workspaceRoot)
     this.stateRoot = resolve(options.stateRoot?.trim() || resolveWrenyardStateRoot())
     this.readWorktreeConfig = options.readWorktreeConfig ?? (() => loadWorktreeRootConfig())
+    this.isRetiring = options.isRetiring ?? (() => false)
     this.hostname = options.hostname?.trim() || osHostname()
     this.idGenerator = options.idGenerator ?? (() => randomBytes(4).toString('hex'))
     this.gitBin = options.gitBin ?? 'git'
@@ -475,110 +470,139 @@ export class ProjectManager {
     if (creatingWorktrees.has(creationKey)) throw new Error(`Worktree '${id}' is already being created`)
     creatingWorktrees.add(creationKey)
     try {
-      return await this.withWorktreeLock(project.name, options.signal, () => this.createWorktreeAtId(project, id, branchName, options))
+      return await this.createWorktreeAtId(project, id, branchName, options)
     } finally { creatingWorktrees.delete(creationKey) }
   }
 
   private async createWorktreeAtId(project: ProjectEntry, id: string, branchName: string, options: CreateWorktreeOptions): Promise<WorktreeCreateResult> {
     const { signal } = options
     const targetPath = this.worktreePath(id, project.name)
-    const metadataPath = this.worktreeMetadataPath(id)
-    const metadata = await this.readWorktreeMetadataAsync(id)
-    const hasMetadata = await worktreeEntryAsync(metadataPath) !== undefined
-    const slot = metadata?.pooled ? metadata : undefined
-    const roots = await this.managedWorktreeRootsAsync()
-    const managed = slot ? this.poolSlotRoots(slot, roots) : roots
-    const managedPath = (path: string) => this.managedWorktreePath(id, path, managed)
-    const paths = this.managedPathsAtId(id, managed)
-    const present: string[] = []
-    for (const path of paths) {
-      if (await worktreeEntryAsync(path)) present.push(path)
-    }
-    const reserved = slot && options.occupant && slot.project === project.name && slot.created_at === null &&
-      slot.occupied_by?.todo_id === options.occupant.todo_id && slot.occupied_by.branch === branchName &&
-      slot.occupied_by.ticket === options.occupant.ticket
-    const conflict = () => new Error(`Worktree '${id}' already exists`)
-    if (hasMetadata && (!metadata || metadata.project !== project.name || slot && !reserved)) throw conflict()
-    const registered = (await this.registeredWorktrees(project.path, signal)).filter(entry => managedPath(entry.path))
-    if (registered.length > 1 || present.length > 1) throw conflict()
-    const [entry] = registered
-    const recorded = present[0]
-    const recoveryPath = recorded ?? (entry && managedPath(entry.path))
-    const recordedMetadataPath = metadata && managedPath(metadata.path)
-    if (hasMetadata && (!recordedMetadataPath || !sameResolvedPath(recordedMetadataPath, recoveryPath || targetPath))) throw conflict()
-    const recovering = options.recover || reserved
-    if ((entry || recorded || hasMetadata && !reserved) && (!recovering ||
-        !entry || entry.branch !== branchName || recorded && (!await this.isSafeManagedDirectoryAsync(recorded, managed) ||
-        !sameResolvedPath(recorded, managedPath(entry.path)!)))) throw conflict()
-    const worktreePath = recoveryPath || (reserved ? slot.path : targetPath)
-    const hadBranch = await this.localBranchExists(project.path, branchName)
-    const attach = (!options.startRef || recovering) && hadBranch
-    const ref = attach ? branchName : options.startRef ?? 'HEAD'
+    let metadata: WorktreeMetadata | PoolSlot | null = null
+    let hasMetadata = false
+    let slot: PoolSlot | undefined
+    let roots: ManagedWorktreeRoot[] = []
+    let managed: ManagedWorktreeRoot[] = []
+    let worktreePath = targetPath
+    let recorded = false
+    let hadBranch = false
     let plan: CowCheckoutPlan | undefined
     let target: CheckoutTarget | undefined
     let prewarmed: string[] = []
     let attemptedAdd = false
     let added = false
-    let branch: string
+    let metadataWritten = false
+    let branch = branchName
+    let checkoutRef = options.startRef ?? 'HEAD'
+
     try {
-      if (!recorded) {
-        const root = dirname(worktreePath)
-        await mkdir(root, { recursive: true })
-        if (!(await lstat(root)).isDirectory()) throw new Error('Managed worktree root is unsafe')
-        const real = await nativeRealpathAsync(root)
-        const rootIndex = managed.findIndex(candidate => sameResolvedPath(candidate.path, root) || sameResolvedPath(candidate.real, root))
-        if (rootIndex >= 0) managed[rootIndex] = { path: managed[rootIndex].path, real }
-        const commonGitDir = async () => (await this.gitAsync(project.path, ['rev-parse', '--path-format=absolute', '--git-common-dir'], { signal })).trimEnd()
-        const commonDir = await commonGitDir()
-        const head = await this.revParse(project.path, ref)
-        target = { checkout: project.path, commonDir, worktreePath, prewarm: project.prewarm }
-        plan = await planCowCheckout(this.cow, target, ref)
-        const checkout = await this.assertWorktreeGitRoot(project.name, signal)
-        if (!sameResolvedPath(checkout.path, project.path) || !sameResolvedPath(await commonGitDir(), commonDir) ||
-            await this.revParse(project.path, ref) !== head || await this.localBranchExists(project.path, branchName) !== hadBranch) {
-          throw new ProjectConfigError('worktree_changed', 'The project checkout changed during worktree creation.')
+      // Only validate the slot and change shared Git registration while the project lock is held.
+      await this.withWorktreeLock(project.name, signal, async () => {
+        metadata = await this.readWorktreeMetadataAsync(id)
+        hasMetadata = await worktreeEntryAsync(this.worktreeMetadataPath(id)) !== undefined
+        slot = metadata?.pooled ? metadata : undefined
+        roots = await this.managedWorktreeRootsAsync()
+        const poolRoots = slot ? this.poolSlotRoots(slot, roots) : roots
+        managed = poolRoots
+        const managedPath = (path: string) => this.managedWorktreePath(id, path, managed)
+        const paths = this.managedPathsAtId(id, managed)
+        const present: string[] = []
+        for (const path of paths) {
+          if (await worktreeEntryAsync(path)) present.push(path)
         }
-        if (await worktreeEntryAsync(worktreePath) || !sameMetadata(await this.readWorktreeMetadataAsync(id), metadata) ||
-            !hasMetadata && await worktreeEntryAsync(metadataPath)) throw conflict()
-        signal?.throwIfAborted()
-        if (entry) await this.gitAsync(project.path, ['worktree', 'prune', '--expire', 'now'], { work: 'git' })
-        const add = cowWorktreeAdd(plan, { attach: Boolean(attach), branch: branchName, path: worktreePath, startRef: options.startRef })
-        // Let an in-flight writer settle before rolling back its Git registration and files.
-        signal?.throwIfAborted()
-        attemptedAdd = true
-        const result = await this.cow.git(project.path, add.args, add.env ? { env: { ...process.env, ...add.env } } : undefined)
-        if (result.code !== 0) throw new Error(result.stderr.trim() || result.stdout.trim() || `git exited with code ${result.code}`)
-        added = true
-        signal?.throwIfAborted()
-        await finishCowCheckout(this.cow, plan, target, ref)
-      }
+        const reserved = slot && options.occupant && slot.project === project.name && slot.created_at === null &&
+          slot.occupied_by?.todo_id === options.occupant.todo_id && slot.occupied_by.branch === branchName &&
+          slot.occupied_by.ticket === options.occupant.ticket
+        const conflict = () => new Error(`Worktree '${id}' already exists`)
+        if (hasMetadata && (!metadata || metadata.project !== project.name || slot && !reserved)) throw conflict()
+        const registered = (await this.registeredWorktrees(project.path, signal)).filter(entry => managedPath(entry.path))
+        if (registered.length > 1 || present.length > 1) throw conflict()
+        const [entry] = registered
+        const diskPath = present[0]
+        const recoveryPath = diskPath ?? (entry && managedPath(entry.path))
+        const recordedMetadataPath = metadata && managedPath(metadata.path)
+        if (hasMetadata && (!recordedMetadataPath || !sameResolvedPath(recordedMetadataPath, recoveryPath || targetPath))) throw conflict()
+        const recovering = options.recover || reserved
+        if ((entry || diskPath || hasMetadata && !reserved) && (!recovering ||
+            !entry || entry.branch !== branchName || diskPath && (!await this.isSafeManagedDirectoryAsync(diskPath, managed) ||
+            !sameResolvedPath(diskPath, managedPath(entry.path)!)))) throw conflict()
+        worktreePath = recoveryPath || (reserved ? slot!.path : targetPath)
+        recorded = Boolean(diskPath)
+        hadBranch = await this.localBranchExists(project.path, branchName)
+        const attach = (!options.startRef || recovering) && hadBranch
+        const ref = attach ? branchName : options.startRef ?? 'HEAD'
+        if (!recorded) {
+          const root = dirname(worktreePath)
+          await mkdir(root, { recursive: true })
+          if (!(await lstat(root)).isDirectory()) throw new Error('Managed worktree root is unsafe')
+          const real = await nativeRealpathAsync(root)
+          const rootIndex = managed.findIndex(candidate => sameResolvedPath(candidate.path, root) || sameResolvedPath(candidate.real, root))
+          if (rootIndex >= 0) managed[rootIndex] = { path: managed[rootIndex]!.path, real }
+          const commonDir = (await this.gitAsync(project.path, ['rev-parse', '--path-format=absolute', '--git-common-dir'], { signal })).trimEnd()
+          const head = await this.revParse(project.path, ref)
+          if (!head) throw new ProjectConfigError('worktree_start_ref_missing', `The worktree start ref '${ref}' could not be resolved.`)
+          checkoutRef = head
+          target = { checkout: project.path, commonDir, worktreePath, prewarm: project.prewarm, fingerprintPath: this.worktreePrewarmFingerprintPath(id) }
+          const checkout = await this.assertWorktreeGitRoot(project.name, signal)
+          if (!sameResolvedPath(checkout.path, project.path) ||
+              (await this.gitAsync(project.path, ['rev-parse', '--path-format=absolute', '--git-common-dir'], { signal })).trimEnd() !== commonDir ||
+              await this.revParse(project.path, ref) !== head || await this.localBranchExists(project.path, branchName) !== hadBranch) {
+            throw new ProjectConfigError('worktree_changed', 'The project checkout changed during worktree creation.')
+          }
+          if (await worktreeEntryAsync(worktreePath) || !sameMetadata(await this.readWorktreeMetadataAsync(id), metadata) ||
+              !hasMetadata && await worktreeEntryAsync(this.worktreeMetadataPath(id))) throw conflict()
+          signal?.throwIfAborted()
+          if (entry) await this.gitAsync(project.path, ['worktree', 'prune', '--expire', 'now'], { work: 'git' })
+          const add = cowWorktreeAdd({ attach: Boolean(attach), branch: branchName, path: worktreePath, startRef: options.startRef })
+          signal?.throwIfAborted()
+          attemptedAdd = true
+          const result = await this.cow.git(project.path, add.args, add.env ? { env: { ...process.env, ...add.env } } : undefined)
+          if (result.code !== 0) throw new Error(result.stderr.trim() || result.stdout.trim() || `git exited with code ${result.code}`)
+          added = true
+          signal?.throwIfAborted()
+          if (options.occupant) {
+            const root = await nativeRealpathAsync(dirname(worktreePath))
+            this.writeWorktreeMetadata({ id, project: project.name, path: worktreePath, pooled: true,
+              root, created_at: new Date().toISOString(), occupied_by: options.occupant })
+            metadataWritten = true
+          } else if (!hasMetadata) {
+            await this.createWorktreeMetadata({ id, project: project.name, path: worktreePath }, signal)
+            metadataWritten = true
+          }
+        }
+        if (options.occupant && !metadataWritten) {
+          const root = await nativeRealpathAsync(dirname(worktreePath))
+          this.writeWorktreeMetadata({ id, project: project.name, path: worktreePath, pooled: true,
+            root, created_at: new Date().toISOString(), occupied_by: options.occupant })
+          metadataWritten = true
+        }
+      })
+
       signal?.throwIfAborted()
-      const createdAt = new Date().toISOString()
+      if (!recorded && target) {
+        plan = await planCowCheckout(this.cow, target, checkoutRef)
+        await finishCowCheckout(this.cow, plan, target, checkoutRef)
+      }
       await this.updateWorktreeSubmodules(worktreePath)
       signal?.throwIfAborted()
       if (plan && target) prewarmed = await prewarmCaches(this.cow, plan.probe, target)
       branch = await this.currentBranch(worktreePath) ?? branchName
-      signal?.throwIfAborted()
-      if (options.occupant) {
-        const root = await nativeRealpathAsync(dirname(worktreePath))
-        signal?.throwIfAborted()
-        // The pool reservation can change while the checkout is running.
-        if (!sameMetadata(this.readWorktreeMetadata(id), metadata)) throw conflict()
-        this.writeWorktreeMetadata({ id, project: project.name, path: worktreePath, pooled: true,
-          root, created_at: createdAt, occupied_by: options.occupant })
-      } else if (!hasMetadata) {
-        await this.createWorktreeMetadata({ id, project: project.name, path: worktreePath }, signal)
-      }
     } catch (error) {
-      // A post-checkout hook can fail after Git registers the new directory.
-      const partial = attemptedAdd && !added && (await this.registeredWorktrees(project.path)).some(entry =>
-        entry.branch === branchName && managedPath(entry.path) === managedPath(worktreePath))
-      if (added || partial) {
-        await this.destroyManagedWorktree(project.path, id, worktreePath, managed)
-        if (!hadBranch && await this.localBranchExists(project.path, branchName)) {
-          await this.gitAsync(project.path, ['branch', '-D', branchName])
+      // The expensive phase runs without the project lock. Reacquire it for Git registration cleanup.
+      await this.withWorktreeLock(project.name, undefined, async () => {
+        const managedPath = (path: string) => this.managedWorktreePath(id, path, managed)
+        const partial = attemptedAdd && !added && (await this.registeredWorktrees(project.path)).some(entry =>
+          entry.branch === branchName && managedPath(entry.path) === managedPath(worktreePath))
+        if (added || partial) {
+          await this.destroyManagedWorktree(project.path, id, worktreePath, managed)
+          if (!hadBranch && await this.localBranchExists(project.path, branchName)) {
+            await this.gitAsync(project.path, ['branch', '-D', branchName])
+          }
         }
-      }
+        if (metadataWritten) {
+          if (metadata?.pooled) this.writeWorktreeMetadata(metadata)
+          else if (existsSync(this.worktreeMetadataPath(id))) unlinkSync(this.worktreeMetadataPath(id))
+        }
+      })
       throw error
     }
 
@@ -616,7 +640,7 @@ export class ProjectManager {
   }
 
   async listPoolSlotsAsync(project?: string): Promise<PoolSlot[]> {
-    return (await this.listWorktreeMetadataAsync(project)).filter((slot): slot is PoolSlot => slot.pooled === true)
+    return (await this.listWorktreeMetadataAsync(project)).filter((slot): slot is PoolSlot => slot.pooled === true && !this.isRetiring(slot.id))
   }
 
   reservePoolSlot(project: string, id: string, occupant: PoolOccupant, slot?: PoolSlot): () => void {
@@ -678,39 +702,53 @@ export class ProjectManager {
 
   async poolSlotShouldRetire(slot: PoolSlot): Promise<boolean> {
     const limit = this.getProject(slot.project, await discoverProjectsAsync(this.workspaceRoot)).worktreePool
-    return !limit || !this.poolSlotInCurrentRoot(slot) || poolSlotExpired(slot) || (await this.listPoolSlotsAsync(slot.project)).length > limit
+    return !limit || !this.poolSlotInCurrentRoot(slot) || (await this.listPoolSlotsAsync(slot.project)).length > limit
   }
 
   releasePoolSlot(slot: PoolSlot): void {
     this.writeWorktreeMetadata({ ...slot, occupied_by: null, released_at: new Date().toISOString() })
   }
 
-  async destroyPoolSlot(slot: PoolSlot, reserveAgain?: PoolOccupant): Promise<void> {
-    const project = await this.assertWorktreeGitRoot(slot.project)
+  async destroyPoolSlot(slot: PoolSlot, reserveAgain?: PoolOccupant, retirement?: AbortSignal): Promise<void> {
+    const project = await this.assertWorktreeGitRoot(slot.project, retirement)
     const roots = this.poolSlotRoots(slot, await this.managedWorktreeRootsAsync())
-    try {
+    // Background retirement owns this idle slot. Keep process cleanup outside the shared Git lock.
+    if (retirement) {
+      if (slot.occupied_by || !sameMetadata(this.readPoolSlot(slot.id), slot) ||
+          await TicketBoard.readLatest(this.workspaceRoot, board => board.list().some(ticket => ticket.meta?.worktree_id === slot.id))) return
+      if (await this.isSafeManagedDirectoryAsync(slot.path, roots)) await cleanupWorktreeProcesses(slot.path)
+    }
+    const destroy = async () => {
       if (!sameMetadata(this.readPoolSlot(slot.id), slot)) {
         throw new TicketError('worktree_mismatch', 'The pool slot changed before removal.')
       }
-      await this.destroyManagedWorktree(project.path, slot.id, slot.path, roots)
+      await this.destroyManagedWorktree(project.path, slot.id, slot.path, roots, !!retirement)
       if (sameMetadata(this.readPoolSlot(slot.id), slot)) {
         if (reserveAgain) this.writeWorktreeMetadata(this.poolReservation(slot.project, slot.id, reserveAgain))
-        else unlinkSync(this.worktreeMetadataPath(slot.id))
+        else {
+          unlinkSync(this.worktreeMetadataPath(slot.id))
+          if (existsSync(this.worktreePrewarmFingerprintPath(slot.id))) unlinkSync(this.worktreePrewarmFingerprintPath(slot.id))
+        }
       }
+    }
+    try {
+      if (retirement) await this.withWorktreeLock(slot.project, retirement, destroy)
+      else await destroy()
     } catch (error) {
+      if (retirement?.aborted) throw retirement.reason
       if (error instanceof TicketError) throw error
       throw new GitCommandError('pool slot removal', errorMessage(error), 'cleanup_failed')
     }
   }
 
-  private async destroyManagedWorktree(checkout: string, id: string, recordedPath: string, roots: ManagedWorktreeRoot[]): Promise<void> {
+  private async destroyManagedWorktree(checkout: string, id: string, recordedPath: string, roots: ManagedWorktreeRoot[], processesCleaned = false): Promise<void> {
     const managedPath = (path: string) => this.managedWorktreePath(id, path, roots)
     const path = managedPath(recordedPath)
     const mismatch = () => new TicketError('worktree_mismatch', 'The worktree does not identify a safe managed directory.')
     if (!path || await worktreeEntryAsync(path) && !await this.isSafeManagedDirectoryAsync(path, roots)) throw mismatch()
     const registrations = (await this.registeredWorktrees(checkout)).filter(entry => managedPath(entry.path))
     if (registrations.length > 1 || registrations.some(entry => managedPath(entry.path) !== path)) throw mismatch()
-    if (path) await cleanupWorktreeProcesses(path)
+    if (path && !processesCleaned) await cleanupWorktreeProcesses(path)
     if (registrations.length && await worktreeEntryAsync(path)) {
       if (!await this.isSafeManagedDirectoryAsync(path, roots)) throw mismatch()
       await this.gitAsync(checkout, ['worktree', 'remove', '--force', registrations[0].path], { work: 'git' })
@@ -729,7 +767,7 @@ export class ProjectManager {
     const metadata = await this.readWorktreeMetadataAsync(id)
     if (!metadata) return this.removeWorktreeAtId(id, null, signal)
     this.assertWorktreeSupported(metadata.project, await discoverProjectsAsync(this.workspaceRoot))
-    if (metadata.pooled && metadata.occupied_by) throw new ProjectConfigError('pool_slot_occupied', '该工作区池槽位正在使用中。')
+    if (this.isRetiring(id) || metadata.pooled && metadata.occupied_by) throw new ProjectConfigError('pool_slot_occupied', '该工作区池槽位正在使用中。')
     const releaseRouter = metadata.pooled ? await new RouterStateStore(this.workspaceRoot).tryRouterLock() : undefined
     if (releaseRouter === null) throw new ProjectConfigError('router_locked', 'Router 正在处理工作区池，请稍后重试。')
     try {
@@ -757,18 +795,22 @@ export class ProjectManager {
     if (metadata) this.assertWorktreeSupported(metadata.project, projects)
     const slot = metadata?.pooled ? metadata : undefined
     if (slot?.occupied_by) throw new ProjectConfigError('pool_slot_occupied', '该工作区池槽位正在使用中。')
-    if (slot) return TicketBoard.mutateAsync(this.workspaceRoot, async board => {
-      const current = this.readPoolSlot(id)
-      if (!current || current.project !== slot.project || current.path !== slot.path) {
-        throw new ProjectConfigError('worktree_mismatch', 'The pool slot changed before removal.')
-      }
-      if (current.occupied_by || board.list().some(ticket => ticket.meta?.worktree_id === id)) {
-        throw new ProjectConfigError('pool_slot_occupied', '该工作区池槽位正在使用中。')
-      }
+    if (slot) {
+      await using reservation = await reserveWorktree(this.workspaceRoot, id)
+      const current = await TicketBoard.mutateAsync(this.workspaceRoot, board => {
+        const latest = this.readPoolSlot(id)
+        if (!latest || latest.project !== slot.project || latest.path !== slot.path) {
+          throw new ProjectConfigError('worktree_mismatch', 'The pool slot changed before removal.')
+        }
+        if (latest.occupied_by || board.list().some(ticket => ticket.meta?.worktree_id === id)) {
+          throw new ProjectConfigError('pool_slot_occupied', '该工作区池槽位正在使用中。')
+        }
+        return latest
+      }, undefined, undefined, undefined, true, reservation.token)
       signal?.throwIfAborted()
       await this.destroyPoolSlot(current)
       return { worktree_id: id, removed: true, project: current.project, path: current.path }
-    })
+    }
     const roots = await this.managedWorktreeRootsAsync()
     const managedPath = metadata === null ? null : this.managedWorktreePath(id, metadata.path, roots)
     if (metadata === null || managedPath === null) {
@@ -1824,7 +1866,7 @@ export class ProjectManager {
       state: slot ? (slot.occupied_by ? 'occupied' : 'idle') : null,
       ticket: slot?.occupied_by?.ticket ?? null,
       created_at: slot?.created_at ?? null,
-      expires_in_days: slot?.created_at ? Math.max(0, Math.floor((Date.parse(slot.created_at) + POOL_LIFETIME_MS - Date.now()) / DAY_MS)) : null,
+      expires_in_days: null,
     }
   }
 
@@ -1938,6 +1980,10 @@ export class ProjectManager {
 
   private worktreeMetadataRoot(): string {
     return join(this.stateRoot, 'worktrees', WORKTREE_METADATA_DIR)
+  }
+
+  worktreePrewarmFingerprintPath(worktreeId: string): string {
+    return join(this.worktreeMetadataRoot(), `${validateWorktreeId(worktreeId)}.prewarm.json`)
   }
 
   private worktreeMetadataPath(worktreeId: string): string {

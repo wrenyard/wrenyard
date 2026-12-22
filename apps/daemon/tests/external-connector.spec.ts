@@ -541,7 +541,7 @@ describe('external connector contract', () => {
     expect(observed.tools).toEqual([...dmTools, 'reply_files', 'reply_tickets', 'evidence_view'])
     expect(dmTools).not.toContain('reply_tickets')
     expect(observed.tools).toEqual(expect.arrayContaining(['message', 'instruction', 'load_tools', 'reply_files', 'ticket_create', 'ticket_update', 'workspace_doc_create',
-      'memory', 'routine', 'agent', 'channel_post_card', 'intent_sync_start', 'workspace_vcs_commit']))
+      'memory', 'routine', 'agent', 'channel_post_card', 'workspace_vcs_commit']))
     expect(dmTools).not.toContain('reply_files')
     for (const [group, status] of Object.entries(observed.loads)) expect(status, group).toBe(200)
     expect(observed.cwd).toBe(harness.workspaceRoot)
@@ -561,7 +561,6 @@ describe('external connector contract', () => {
       '## AGENTS.md\nOWN_BOT_RULES',
       '## memories\n- [style](memory/style.md) — OWN_MEMORY_INDEX',
       'Workspace root:',
-      'AGENTS.md\nOWN_WORKSPACE_RULES',
       '- brief (Brief): How to write a brief',
       'This is a private bot conversation.',
     ]) {
@@ -631,7 +630,11 @@ describe('external connector contract', () => {
       const ownKey = (JSON.parse(createText) as { key: string }).key
       // External user messages still require the Bot to propose Story changes.
       const storyCreate = await callBotTool(spec, 'story', 'ticket_create', { title: 'Story filed from the external conversation', type: 'story', project: 'visible-proj',
-        description: 'Export with a date filter.\n\n## 验收标准\n- [ ] The export can be limited to a date range' })
+        story_fields: {
+          user_value: '用户可以按日期范围导出报表',
+          acceptance_criteria: [{ given: '用户打开报表页', when: '用户选择日期范围并点击导出', then: '系统生成对应范围并包含合计的报表' }],
+          notes: '仅覆盖当前报表导出流程。',
+        } })
       const storyCreateText = await storyCreate.text()
       const storyKey = (JSON.parse(storyCreateText) as { key: string }).key
       const foreignCreate = await callBotTool(spec, 'create-2', 'ticket_create', { title: 'Outside the project', project: 'hidden-proj', type: 'task' })
@@ -670,6 +673,7 @@ describe('external connector contract', () => {
     expect(created).toMatchObject({ project: 'visible-proj', status: 'todo', sourceChannelId: projectChannel.id, reporter: 'bot:visible-proj-bot' })
     const story = JSON.parse(observed.storyCreate) as { key: string; type: string; status: string; sourceChannelId: string }
     expect(story).toMatchObject({ type: 'story', status: 'backlog', sourceChannelId: projectChannel.id })
+    expect(await harness.rpc.invoke('ticket.get', { key: story.key })).toMatchObject({ human_input: '给我建一个任务，再把标题改一下' })
     expect(observed.foreignCreate).toBe("Project 'hidden-proj' is not registered")
     expect(observed.foreignUpdate).toBe('Ticket [hidden] does not exist.')
     expect((JSON.parse(observed.ownUpdate) as { title: string }).title).toBe('Renamed from the external conversation')

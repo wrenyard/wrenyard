@@ -336,7 +336,7 @@ defineSpecSuite('wrenyard ticket CLI specification', TICKET_SPEC, {
 
   async verify_epic_story_subtask_hierarchy_resolves_children(_d, tag) {
     const h = await createWorkspaceHarness()
-    const epic = await h.ticketJson('create', '--project', 'gol', '--type', 'epic', '--title', 'Survival overhaul')
+    const epic = await h.ticketJson('create', '--project', 'gol', '--type', 'epic', '--title', 'Survival overhaul', '--background', '生存背景', '--goals', '完成改造', '--in-scope', '生存系统', '--out-of-scope', '其他系统', '--milestones', '完成阶段')
     const story = await h.ticketJson(
       'create',
       '--project',
@@ -404,7 +404,7 @@ defineSpecSuite('wrenyard ticket CLI specification', TICKET_SPEC, {
 
   async verify_rejects_epic_with_parent(_d, tag) {
     const h = await createWorkspaceHarness()
-    const top = await h.ticketJson('create', '--project', 'gol', '--type', 'epic', '--title', 'Top epic')
+    const top = await h.ticketJson('create', '--project', 'gol', '--type', 'epic', '--title', 'Top epic', '--background', '顶层背景', '--goals', '顶层目标', '--in-scope', '顶层范围', '--out-of-scope', '顶层边界', '--milestones', '顶层里程碑')
     const childEpic = await h.ticket(
       'create',
       '--project',
@@ -599,6 +599,8 @@ defineSpecSuite('wrenyard ticket CLI specification', TICKET_SPEC, {
       'pm,cli',
       '--title',
       'PM Kanban Epic',
+      '--description',
+      'PM Kanban Epic',
     )
     const story1 = await h.ticketJson(
       'create',
@@ -618,6 +620,10 @@ defineSpecSuite('wrenyard ticket CLI specification', TICKET_SPEC, {
       epic.key,
       '--title',
       'Implement ticket store',
+      '--user-value',
+      'Implement ticket store',
+      '--ac',
+      'a workspace exists::tickets are queried::filters match',
     )
     await h.ticketJson('transition', story1.key, 'in_progress', '--actor', 'pi:astra')
 

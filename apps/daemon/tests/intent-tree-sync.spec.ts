@@ -158,19 +158,13 @@ it('SYN_1b opens one round per Story, idempotently, and an Epic opens rounds for
   expect(all.stories.sort()).toEqual([first, second].sort())
   expect(run(b => b.view(synced))).toMatchObject({ status: 'done', syncState: undefined })
   const task = run(b => b.create({ type: 'task', title: 'Add CSV writer', project: 'reports' })).key
-  expect(() => run(b => b.sync(task, 'local'))).toThrow('只能同步 Epic 或 Story')
+  expect(() => run(b => b.sync(task, 'local'))).toThrow('只能对 Epic 或 Story 进行规划拆单')
 })
 
-it('SYN_1c reopens a delivered Story for a new round and detaches its retired router binding', () => {
+it('SYN_1c rejects a delivered Story sync round after the Story is closed', () => {
   const key = story('passed')
   run(b => { const { actor } = openPlanner(b, key); b.syncPlanned(key, '实现已对齐。', actor); b.move(key, 'done', 'local') })
-  const path = join(dir, 'tickets', `${key}.json`)
-  const record = JSON.parse(readFileSync(path, 'utf8'))
-  writeFileSync(path, JSON.stringify({ ...record, meta: { todo_id: 'abcd1234', worktree_id: `report-${key}`, branch: `report-${key}` } }))
-  expect(run(b => b.view(key)).status).toBe('done')
-  const { ticket } = run(b => b.sync(key, 'local', 'Totals are missing'))
-  expect(ticket).toMatchObject({ status: 'in_progress', meta: { todo_id: null, worktree_id: null } })
-  expect(ticket.history.at(-1)).toMatchObject({ field: 'sync_round', reason: 'Totals are missing' })
+  expect(() => run(b => b.sync(key, 'local', 'Totals are missing'))).toThrow('Story 流转为强制单向')
 })
 
 it('SYN_2a never makes an Epic or a Story an execution unit', () => {
@@ -228,7 +222,7 @@ it('SYN_3b keeps sync idle after a no-work plan and later intent edits', () => {
   expect(synced).toMatchObject({ status: 'in_progress', syncState: undefined })
   expect(synced.history.at(-1)).toMatchObject({ field: 'sync_round', reason: '实现与描述一致，无需补齐。' })
   expect(plan(key, 'again')).toEqual(synced)
-  expect(run(b => b.update(key, { description: 'Acceptance criteria: export a filtered report.' }, 'local')).syncState).toBeUndefined()
+  expect(() => run(b => b.update(key, { description: 'Acceptance criteria: export a filtered report.' }, 'local'))).toThrow(expect.objectContaining({ code: 'story_immutable' }))
   expect(node(key)).toMatchObject({ syncing: false, syncState: undefined })
 })
 
@@ -265,15 +259,14 @@ it('keeps nested Stories in their Epic sync round and assigns work to the neares
   expect(node(epic).syncing).toBe(true)
   expect(run(b => b.sync(epic, 'local')).stories.sort()).toEqual([inner, middle, outer].sort())
   for (const parent of [outer, middle, inner]) {
-    expect(() => run(b => b.update(outer, { parent }, 'local'))).toThrow(expect.objectContaining({ code: 'link_cycle' }))
+    expect(() => run(b => b.update(outer, { parent }, 'local'))).toThrow(expect.objectContaining({ code: 'story_immutable' }))
   }
   expect(() => run(b => b.links(outer, { parent: inner }, false, 'local'))).toThrow(expect.objectContaining({ code: 'link_cycle' }))
   expect(run(b => b.view(outer)).parent).toBe(epic)
   expect(() => story(undefined, task)).toThrow(expect.objectContaining({ code: 'invalid_parent' }))
-  expect(() => run(b => b.update(middle, { type: 'task' }, 'local'))).toThrow(expect.objectContaining({ code: 'invalid_parent' }))
-  run(b => b.update(inner, { parent: outer }, 'local'))
-  expect(run(b => b.view(inner)).parent).toBe(outer)
-  expect(run(b => b.view(task)).ancestors).toEqual([epic, outer, inner])
+  expect(() => run(b => b.update(middle, { type: 'task' }, 'local'))).toThrow(expect.objectContaining({ code: 'story_immutable' }))
+  expect(() => run(b => b.update(inner, { parent: outer }, 'local'))).toThrow(expect.objectContaining({ code: 'story_immutable' }))
+  expect(run(b => b.view(inner)).parent).toBe(middle)
 })
 
 it('rejects a cycle in a stored parent chain when building the detail view', () => {

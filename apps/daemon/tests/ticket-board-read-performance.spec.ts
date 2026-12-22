@@ -5,8 +5,10 @@ import { setImmediate as yieldToEventLoop } from 'node:timers/promises'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { normalizeWrenyardServiceConfig } from '../lib/config/normalize.mts'
 import { TicketBoard } from '../lib/core/ticket/store.mts'
+import type { TicketActivityResult } from '@wrenyard/protocol/daemon'
 import type { TicketSummary, TicketView } from '../lib/core/ticket/types.mts'
 import { PiRuntimeService } from '../lib/daemon/execution/pi-runtime-service.mts'
+import { publishWrenyardEvent } from '../lib/events/event-bus.mts'
 import { TicketRouterService } from '../lib/daemon/services/ticket-router-service.mts'
 import { registerTicketHandlers } from '../lib/server/handlers/ticket.mts'
 import { RpcRouter } from '../lib/server/rpc-router.mts'
@@ -72,6 +74,57 @@ afterEach(async () => {
 })
 
 // Source: on-demand ticket loading and daemon performance spec (2026-12-11), ST-1.
+describe('Cached ticket read projections', () => {
+  it('single-flights each projection and keeps request parameters isolated', async () => {
+    seed(2)
+    const boardReads = vi.spyOn(TicketBoard, 'read')
+    const first = view('TKT-1')
+    const second = view('TKT-1')
+    await expect(second).resolves.toEqual(await first)
+    expect(boardReads).toHaveBeenCalledTimes(1)
+
+    await rpc.invoke('ticket.get', { key: 'TKT-1', scope: 'workspace' })
+    expect(boardReads).toHaveBeenCalledTimes(2)
+
+    await Promise.all([rpc.invoke('ticket.summaries', {}), rpc.invoke('ticket.summaries', {})])
+    expect(boardReads).toHaveBeenCalledTimes(3)
+    await rpc.invoke('ticket.activity', { limit: 1 })
+    expect(boardReads).toHaveBeenCalledTimes(4)
+    await rpc.invoke('ticket.activity', { limit: 2 })
+    expect(boardReads).toHaveBeenCalledTimes(5)
+  })
+
+  it('invalidates projections after board, decision, and activity cursor changes', async () => {
+    seed(1)
+    const boardReads = vi.spyOn(TicketBoard, 'read').mockClear()
+    const get = () => view('TKT-1')
+    const summaries = () => rpc.invoke('ticket.summaries', {})
+    const activity = () => rpc.invoke('ticket.activity', {})
+    const event = (kind: string, key?: string) => publishWrenyardEvent({ id: kind, kind, source: 'test', severity: 'info', refs: {},
+      data: { workspace, ...(key && { key }) }, occurredAt: new Date().toISOString() })
+
+    await Promise.all([get(), summaries(), activity()])
+    expect(boardReads).toHaveBeenCalledTimes(3)
+    await rpc.invoke('ticket.update', { key: 'TKT-1', title: 'Updated' })
+    await Promise.all([get(), summaries(), activity()])
+    expect(boardReads).toHaveBeenCalledTimes(6)
+    expect((await get()).title).toBe('Updated')
+
+    await event('ticket.decision_changed', 'TKT-1')
+    await Promise.all([get(), summaries(), activity()])
+    expect(boardReads).toHaveBeenCalledTimes(9)
+
+    const before = await activity()
+    await rpc.invoke('ticket.activity.markRead', { lastReadAt: '2026-01-01T00:00:00.000Z' })
+    const after = await rpc.invoke('ticket.activity', {}) as TicketActivityResult
+    expect(boardReads).toHaveBeenCalledTimes(10)
+    expect(after).not.toEqual(before)
+    expect(after.readState?.lastReadAt).toBe('2026-01-01T00:00:00.000Z')
+    await event('ticket.board_changed', 'TKT-1')
+  })
+})
+
+// Source: on-demand ticket loading and daemon performance spec (2026-12-11), ST-1.
 describe('Committed ticket board reads', () => {
   it('reuses the 600 parsed records across twenty RPC reads and reloads only the changed ticket', async () => {
     seed(600, 160)
@@ -93,6 +146,17 @@ describe('Committed ticket board reads', () => {
     expect(ticketReads()).toBe(601)
   })
 
+  it('yields while loading a cold board snapshot before starting the write', async () => {
+    seed(600, 2)
+    let started = false
+    const mutation = TicketBoard.mutateAsync(workspace, board => {
+      started = true
+      return board.list().length
+    })
+    await yieldToEventLoop()
+    expect(started).toBe(false)
+    await expect(mutation).resolves.toBe(600)
+  })
   it('answers read RPCs while a write is waiting and keeps a failed transaction private', async () => {
     seed(2)
     expect(await list()).toHaveLength(2)

@@ -271,7 +271,7 @@ it.each(['compact', 'narrow', 'fullscreen'] as const)('reveals the project tree 
   if (layout === 'narrow') vi.spyOn(HTMLElement.prototype, 'clientWidth', 'get').mockReturnValue(800);
   cache.setQueryData(['workspace', generation, 'ticket', story], await api.ticket.get({ key: story }));
   await mount(`/projects?ticket=${story}`, compact);
-  if (!compact) await click(button('全屏展开'));
+  if (layout === 'fullscreen') await click(button('全屏展开'));
   const layer = compact ? host.querySelector('.mobile-stack-layer[aria-hidden="false"]') : aside();
   await click(button('在项目页面中查看', layer!.querySelector('header')!));
   expect(location.pathname + location.search).toBe(layout === 'fullscreen' ? `/projects?ticket=${story}` : '/projects');
@@ -325,7 +325,7 @@ it('keeps the outer ticket address while opening related tickets, sessions and a
   expect(aside()?.querySelector('header')?.textContent).toContain('编码 · Write CSV');
   await click(button('返回', aside()!));
   expect(aside()!.querySelector('[role="tab"][aria-selected="true"]')?.textContent).toMatch(/^会话/);
-  await openSection('变更与关联');
+  await openSection('附件');
   await click(aside()!.querySelector<HTMLButtonElement>('[aria-label="附件文件"] button')!);
   await rendered('notes.txt');
   expect(location.search).toBe(`?ticket=${task}`);

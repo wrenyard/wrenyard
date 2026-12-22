@@ -5,7 +5,7 @@ export { TICKET_E2E_STATUSES, TICKET_REVIEW_FOCUSES, TICKET_STATUSES, TICKET_TYP
 export { TICKET_PRIORITIES, TICKET_RESOLUTIONS, SPEC_TEST_STATUSES, TICKET_SESSION_KINDS, TICKET_ENRICHMENT_STATUSES,
   TICKET_SESSION_STATUSES, EXTERNAL_SESSION_ROLES, REOPEN_TARGETS, SYNC_WORK_TYPES, ACCEPTANCE_MODES, TICKET_INSTRUCTION_KINDS } from '@wrenyard/protocol/workspace'
 export type {
-  AcceptanceArtifactMeta, CiItem, CiPhase, CreateInput, DeliveryInput, DeliveryResult, EscalationInput,
+  AcceptanceArtifactMeta, CiItem, CiPhase, CreateInput, DeliveryInput, DeliveryResult, EscalationInput, EpicFields,
   ExternalSessionRole, IntegrationFailure, IntentChangeProposal, IntentChanges,
   PendingDeliveryCleanup, ProposalCopy, ProposalSpec, ReopenTarget, ReworkVerification, SpecEdits, SpecInput,
   SpecSummary, SpecTestItem, SpecTestStatus, StorySyncState, SyncIssue, SyncThread, SyncWorkInput, Ticket,
@@ -14,7 +14,7 @@ export type {
   TicketEscalation, TicketFailure, TicketFile, TicketFilter, TicketHistoryEntry, TicketInstruction,
   TicketInstructionInput, TicketLinks, TicketPriority, TicketResolution, TicketReviewOption,
   TicketReviewSummary, TicketSessionContinuation, TicketSessionInput, TicketSessionKind, TicketSessionOrigin, TicketSessionRef, TicketSessionStatus, TicketSummary,
-  TicketSyncRound, TicketView, UpdateInput,
+  TicketSyncRound, TicketView, UpdateInput, StoryAcceptanceCriterion, StoryFields,
 } from '@wrenyard/protocol/workspace'
 
 /** Statuses a reopen may leave from. */

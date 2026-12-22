@@ -19,6 +19,7 @@ export type TicketTrigger = { id: string } & (
   | { kind: 'reviewer.reported'; sessionId?: string; candidate?: Candidate; report: ReviewerReport }
   | { kind: 'human.message'; message: TicketChatMessage; instruction?: TicketInstruction }
   | { kind: 'ticket.message'; message: TicketChatMessage; failureId?: string }
+  | { kind: 'story.task_done'; taskKey: string; text: string }
   | { kind: 'ticket.reopened' | 'ticket.updated'; changes: Record<string, unknown> }
 )
 

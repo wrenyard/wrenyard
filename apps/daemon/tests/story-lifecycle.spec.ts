@@ -41,27 +41,27 @@ it('starts backlog ancestors when the first task is claimed', () => {
   expect([secondEpic, secondStory].map(key => view(key).status)).toEqual(['in_progress', 'in_progress'])
 })
 
-it('reserves completion, cancellation and reopening of both planning types for human actors', () => {
-  for (const type of ['epic', 'story'] as const) {
-    const key = create(type)
-    const actors = ['system', 'router', 'ticket-bot', 'worker', 'session', 'bot:reports-bot', 'story-bot:other', 'worker:1234abcd', 'registered-bot']
-    for (const actor of actors) {
-      for (const to of ['done', 'cancelled'] as const) {
-        expect(() => run(b => b.move(key, to, actor, '缩小范围'))).toThrow(error('forbidden_actor', '仅允许人工'))
-      }
+it('reserves completion and cancellation of planning tickets for human actors and keeps Story flow one-way', () => {
+  const epic = create('epic')
+  const epicActors = ['system', 'router', 'ticket-bot', 'worker', 'session', 'bot:reports-bot', 'story-bot:other', 'worker:1234abcd', 'registered-bot']
+  for (const actor of epicActors) {
+    for (const to of ['done', 'cancelled'] as const) {
+      expect(() => run(b => b.move(epic, to, actor, '缩小范围'))).toThrow(error('forbidden_actor', '仅允许人工'))
     }
-    expect(() => run(b => b.move(key, 'cancelled', 'local', '  '))).toThrow(error('invalid_argument', '填写取消原因'))
-    run(b => b.move(key, 'done', 'local'))
-    expect(() => run(b => b.move(key, 'in_progress', 'registered-bot'))).toThrow(error('forbidden_actor', '仅允许人工'))
-    expect(() => run(b => b.reopen(key, 'in_progress', 'router'))).toThrow(error('forbidden_actor', '仅允许人工'))
-    expect(() => run(b => b.reopen(key, 'todo', 'local'))).toThrow(error('invalid_transition', 'Choose one of'))
-    run(b => b.reopen(key, 'backlog', 'local'))
-    run(b => b.move(key, 'cancelled', 'local', '  缩小范围  '))
-    expect(stored(key)).toMatchObject({ status: 'cancelled', resolution: 'wontfix', cancelled_reason: '缩小范围' })
-    expect(view(key).history.at(-1)).toMatchObject({ to_status: 'cancelled', reason: '缩小范围' })
-    expect(() => run(b => b.reopen(key, 'in_progress', 'bot:reports-bot'))).toThrow(error('forbidden_actor', '仅允许人工'))
-    expect(run(b => b.reopen(key, 'in_progress', 'local'))).toMatchObject({ status: 'in_progress', resolution: null, cancelled_reason: null })
   }
+  expect(() => run(b => b.move(epic, 'cancelled', 'local', '  '))).toThrow(error('invalid_argument', '填写取消原因'))
+  run(b => b.move(epic, 'done', 'local'))
+  expect(() => run(b => b.reopen(epic, 'in_progress', 'registered-bot'))).toThrow(error('forbidden_actor', '仅允许人工'))
+  expect(() => run(b => b.reopen(epic, 'todo', 'local'))).toThrow(error('invalid_transition', 'Choose one of'))
+  run(b => b.reopen(epic, 'backlog', 'local'))
+  run(b => b.move(epic, 'cancelled', 'local', '  缩小范围  '))
+  expect(stored(epic)).toMatchObject({ status: 'cancelled', resolution: 'wontfix', cancelled_reason: '缩小范围' })
+  expect(run(b => b.reopen(epic, 'in_progress', 'local'))).toMatchObject({ status: 'in_progress', resolution: null, cancelled_reason: null })
+
+  const story = create('story')
+  run(b => b.move(story, 'done', 'local'))
+  expect(() => run(b => b.reopen(story, 'in_progress', 'local'))).toThrow(error('invalid_transition', 'Story 流转为强制单向'))
+  expect(() => run(b => b.move(story, 'backlog', 'local'))).toThrow(error('invalid_transition', 'Story 流转为强制单向'))
 })
 
 it('counts effective work consistently before archiving Stories and allows only finished or cancelled children at completion', () => {
@@ -108,8 +108,14 @@ it('counts effective work consistently before archiving Stories and allows only 
     { key: legacy, status: 'cancelled' }, { key: direct }, { key: directSubtask },
   ] }])
   expect(run(b => b.list({ type: ['story'], includeArchived: false }))).toEqual([])
-  run(b => { b.move(epic, 'done', 'local'); b.reopen(story, 'in_progress', 'local') })
-  expect(run(b => b.tree('reports')).roots).toMatchObject([{ key: epic, status: 'done', children: [{ key: story }, { key: direct }, { key: directSubtask }] }])
+    run(b => b.move(epic, 'done', 'local'))
+    expect(() => run(b => b.reopen(story, 'in_progress', 'local'))).toThrow(error('invalid_transition', 'Story 流转为强制单向'))
+    const finalTree = run(b => b.tree('reports', undefined, null, { includeArchived: true }))
+    const finalEpic = finalTree.roots.find(node => node.key === epic)!
+    expect(finalEpic).toMatchObject({ key: epic, status: 'done' })
+    expect(finalEpic.children.find(node => node.key === story)).toMatchObject({ key: story, status: 'done' })
+    expect(finalEpic.children.find(node => node.key === direct)).toBeTruthy()
+    expect(finalEpic.children.find(node => node.key === directSubtask)).toBeTruthy()
   expect(readdirSync(join(workspace, 'tickets')).sort()).toEqual(run(b => b.list()).map(ticket => `${ticket.key}.json`).sort())
 })
 
@@ -148,8 +154,7 @@ it('normalizes legacy planning statuses on read without rewriting the ticket fil
   expect(view(story)).not.toHaveProperty('iteration')
   expect(view(story)).not.toHaveProperty('sync_snapshot')
   expect(view(story).sync_round).not.toHaveProperty('intent_hash')
-  run(b => b.update(story, { priority: 'high' }, 'local'))
-  expect(stored(story)).not.toHaveProperty('iteration')
-  expect(stored(story)).not.toHaveProperty('sync_snapshot')
-  expect(stored(story).sync_round).not.toHaveProperty('intent_hash')
+  expect(() => run(b => b.update(story, { priority: 'high' }, 'local'))).toThrow(error('story_immutable', '进行中或已关闭的 Story 不可修改内容'))
+  expect(stored(story)).toHaveProperty('sync_snapshot')
+  expect(stored(story).sync_round).toHaveProperty('intent_hash')
 })

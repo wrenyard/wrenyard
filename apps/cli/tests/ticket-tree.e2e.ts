@@ -11,7 +11,8 @@ it('ITS_1g renders the project tree, orphan stories and linked defects over daem
     return result
   }
   async function create(type: string, title: string, ...args: string[]) {
-    return (await ticket('create', '--type', type, '--title', title, '--project', 'reports', '--json', ...args)).json<{ key: string }>().key
+    const epicFields = type === 'epic' ? ['--background', '报表需求', '--goals', '完成报表', '--in-scope', '报表导出', '--out-of-scope', '其他功能', '--milestones', '完成导出'] : []
+    return (await ticket('create', '--type', type, '--title', title, '--project', 'reports', '--json', ...epicFields, ...args)).json<{ key: string }>().key
   }
   const epic = await create('epic', 'Reporting')
   const story = await create('story', 'Export report', '--parent', epic, '--spec-test', 'Export::Format::CSV')
@@ -34,7 +35,7 @@ it('ITS_1g renders the project tree, orphan stories and linked defects over daem
 })
 
 // Source: Story four-state lifecycle specification, section 3.1.
-it('archives, filters and reopens a Story through the CLI', async () => {
+it('archives, filters and refuses to reopen a Story through the CLI', async () => {
   const daemon = createTicketDaemon()
   await daemon.start()
   async function ticket(...args: string[]) {
@@ -42,7 +43,7 @@ it('archives, filters and reopens a Story through the CLI', async () => {
     expect(result.code, result.stderr).toBe(0)
     return result
   }
-  const epic = (await ticket('create', '--type', 'epic', '--title', 'Reporting', '--json')).json<TicketResults['ticket.create']>()
+  const epic = (await ticket('create', '--type', 'epic', '--title', 'Reporting', '--background', '报表需求', '--goals', '完成报表', '--in-scope', '报表导出', '--out-of-scope', '其他功能', '--milestones', '完成导出', '--json')).json<TicketResults['ticket.create']>()
   const { key } = (await ticket('create', '--type', 'story', '--title', 'Export CSV', '--parent', epic.key, '--json'))
     .json<TicketResults['ticket.create']>()
   const active = (await ticket('tree')).stdout
@@ -54,6 +55,9 @@ it('archives, filters and reopens a Story through the CLI', async () => {
   expect((await ticket('tree', '--include-archived')).stdout).toContain(`story ${key} Export CSV [cancelled: 范围调整]`)
   expect((await ticket('list', '--type', 'story', '--no-include-archived', '--json')).json()).toMatchObject({ total: 0 })
   expect((await ticket('list', '--type', 'story', '--include-archived', '--json')).json()).toMatchObject({ total: 1, tickets: [{ key }] })
-  expect((await ticket('reopen', key, '--json')).json()).toMatchObject({ status: 'in_progress', cancelled_reason: null })
-  expect((await ticket('tree')).stdout).toContain(`story ${key} Export CSV [in_progress]`)
+  const reopen = await runCli(['ticket', 'reopen', key, '--json', '--config', daemon.config])
+  expect(reopen.code).toBe(1)
+  expect(reopen.stderr).toContain('已关闭的 Story 不可重新打开')
+  expect((await ticket('show', key)).stdout).toContain('Cancelled reason: 范围调整')
+  expect((await ticket('tree')).stdout).not.toContain(`story ${key} Export CSV [in_progress]`)
 })

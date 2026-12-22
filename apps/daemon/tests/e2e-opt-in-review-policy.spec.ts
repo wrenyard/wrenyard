@@ -91,11 +91,14 @@ it('limits Worker capture without E2E to explicit human requests even when a rev
   expect(systemPrompt).not.toMatch(/declares no E2E|screenshots|recordings|\/e2e\//)
 })
 
-it('directs the Worker to save declared E2E media and its description only in the item directory', async () => {
+it('directs the Worker to submit declared E2E media with the evidence tool', async () => {
   const ticket = { key: 'SAMPLE-1', project: null, labels: [], meta: null, e2e: [item] }
   const { systemPrompt, taskContext } = await workerContext(workspace, ticket, join(root, 'evidence'))
   expect(taskContext).toBe('')
-  expect(systemPrompt).toContain('their matching Markdown descriptions for each declared E2E item only under $WRENYARD_EVIDENCE_DIR/e2e/<id>/.')
-  expect(systemPrompt).toContain('write a Markdown description beside it with the same basename')
-  expect(systemPrompt).not.toMatch(/directly in (?:the evidence directory|\$WRENYARD_EVIDENCE_DIR\.)/)
+  expect(systemPrompt).toContain('e1: Caption stays readable')
+  expect(systemPrompt).toContain('call the `evidence` tool with file, description and the matching e2e id')
+  expect(systemPrompt).toContain('archive location automatically')
+  expect(systemPrompt).not.toContain('WRENYARD_EVIDENCE_DIR')
+  expect(systemPrompt).not.toContain('e2e/<id>')
+  expect(systemPrompt).not.toContain('write a Markdown description beside it')
 })

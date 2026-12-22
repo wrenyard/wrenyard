@@ -69,7 +69,7 @@ export function assertChannelScope(method: string, params?: unknown): void {
   const actor = process.env.WRENYARD_SCOPE === 'ticket' ? process.env.WRENYARD_AGENT_ACTOR : managedAgentActor()
   if (actor !== undefined) {
     const fields = isRecord(params) ? params : {}
-    const actorMethods = ['ticket.startSync', 'ticket.syncPlanned', 'ticket.botReply', 'ticket.proposal.create', 'ticket.proposal.resolve', 'ticket.update', 'ticket.spec', 'ticket.links', 'ticket.link', 'ticket.unlink']
+    const actorMethods = ['ticket.syncPlanned', 'ticket.botReply', 'ticket.proposal.create', 'ticket.proposal.resolve', 'ticket.update', 'ticket.spec', 'ticket.links', 'ticket.link', 'ticket.unlink']
     const humanMethods = ['channel.card.action', 'channel.read.mark', 'channel.update', 'agent.wake', 'agent.group.send']
     const post = ['channel.message.post', 'channel.thread.reply', 'channel.card.post'].includes(method)
     if (!validAgentActor(actor) || humanMethods.includes(method) ||
@@ -84,7 +84,7 @@ export function assertChannelScope(method: string, params?: unknown): void {
   }
   // Human-only ticket operations reach the daemon with the bound worker identity.
   if (actor?.startsWith('worker:') && isRecord(params)) {
-    if (params.actor === actor && ['ticket.startSync', 'ticket.proposal.resolve'].includes(method)) return
+    if (params.actor === actor && ['ticket.proposal.resolve'].includes(method)) return
     if (method === 'ticket.comment' && params.author === actor && typeof params.key === 'string' &&
       params.key.trim().toUpperCase() === process.env.WRENYARD_TICKET_KEY?.trim().toUpperCase()) return
   }

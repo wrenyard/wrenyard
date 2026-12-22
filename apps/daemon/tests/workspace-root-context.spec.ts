@@ -145,6 +145,11 @@ describe('Workspace memory index', () => {
 })
 
 describe('Workspace context delivered to agents', () => {
+  it('does not expose the workspace root AGENTS.md in snapshots', async () => {
+    write('AGENTS.md', '# Root rule\n')
+    expect((await workspaceSnapshot(root, workspaceDocuments().docs)).agents).toBe('')
+  })
+
   it('uses the same approved instruction set for Bot prompts and tool reads', async () => {
     write('AGENTS.md', '# Root rule\nFollow the workspace ground rules.\n')
     write('MEMORY.md', '# Root memory\nMemory index for this workspace.\n')
@@ -207,7 +212,7 @@ describe('Workspace context delivered to agents', () => {
       await expect.poll(() => kernel.busy || kernel.list().some(bot => bot.queued)).toBe(false)
       expect(kernel.list().map(bot => bot.error).filter(Boolean)).toEqual([])
       const channelLaunch = launches.find(spec => spec.owner?.kind === 'bot-wake')!
-      expect(channelLaunch.bot?.system).toContain('Follow the workspace ground rules.')
+      expect(channelLaunch.bot?.system).not.toContain('Follow the workspace ground rules.')
 
       const ticket = await tickets.operations['ticket.create']({ project: 'gol/project', title: 'Check the project workspace' })
       await expect(rpc.invoke('ticket.chat.send', { key: ticket.key, message: 'Check ticket context' })).resolves.toMatchObject({ text: 'Acknowledged' })
@@ -215,8 +220,9 @@ describe('Workspace context delivered to agents', () => {
       const { systemPrompt, env } = await workerContext(root, ticket, join(stateRoot, 'evidence'))
       expect(systemPrompt).toContain(join(root, 'MEMORY.md'))
       expect(JSON.parse(env.WRENYARD_AGENT_FILES)).toEqual([
-        join(root, 'AGENTS.md'), join(root, 'projects/gol/AGENTS.md'), join(root, 'projects/gol/project/AGENTS.md'),
+        join(root, 'projects/gol/AGENTS.md'), join(root, 'projects/gol/project/AGENTS.md'),
       ])
+      expect((await workerContext(root, ticket, join(stateRoot, 'evidence'))).skills.map(skill => skill.name)).toContain('build')
       expect(env).not.toHaveProperty('WRENYARD_SKILL_FILES')
       expect(env).not.toHaveProperty('WRENYARD_INSTRUCTION_DIRS')
 
@@ -233,8 +239,8 @@ describe('Workspace context delivered to agents', () => {
 
       const rows = new Map([['global', globalRow], ['project-rules', rulesRow], ['build', buildRow], ['art', artRow], ['other', otherRow]])
       for (const [launch, approved] of [
-        [channelLaunch, ['global', 'project-rules', 'build', 'art']],
-        [ticketLaunch, ['global', 'project-rules', 'build']],
+        [channelLaunch, ['project-rules', 'build', 'art']],
+        [ticketLaunch, ['project-rules', 'build']],
         [privateLaunch, ['global', 'project-rules', 'build', 'art', 'other']],
         [chiefLaunch, ['global', 'project-rules', 'build', 'art', 'other']],
       ] as const) {
@@ -250,7 +256,8 @@ describe('Workspace context delivered to agents', () => {
           expect(result.status).toBe(allowed ? 200 : 400)
           if (!allowed) expect(result.text).toContain('Unknown or unapproved instruction')
         }
-        expect(toolResults.get(launch)?.get('global')?.text).toBe(`# Use across the workspace\n${skillBody}\n`)
+        if ((approved as readonly string[]).includes('global')) expect(toolResults.get(launch)?.get('global')?.text).toBe(`# Use across the workspace\n${skillBody}\n`)
+        else expect(toolResults.get(launch)?.get('global')?.text).toContain('Unknown or unapproved instruction')
       }
       expect(toolResults.get(ticketLaunch)?.get('project-rules')?.text).toBe(`# Project rules\n${skillBody}\n`)
       expect(toolResults.get(chiefLaunch)?.get('other')?.text).toBe('# Do other work\n')

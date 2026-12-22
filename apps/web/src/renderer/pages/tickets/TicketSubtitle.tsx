@@ -1,16 +1,18 @@
-import { canPlanTicket } from '@wrenyard/protocol/common';
+import { canPlanTicket, ticketStatusDestinations } from '@wrenyard/protocol/common';
 import { cn } from 'cn';
-import { ChevronDown, GitBranch, GitMerge, Monitor } from 'lucide-react';
-import type { ComponentProps } from 'react';
+import { ChevronDown, GitBranch, GitMerge, Monitor, X } from 'lucide-react';
+import { useState, type ComponentProps } from 'react';
 import type { WorkspaceBridge, WorkspaceResult } from '../../../workspace-bridge';
 import { StatusDot } from '../../components/status-label';
 import { useNow } from '../../hooks/use-now';
 import { formatRelativeUpdated } from '../../lib/format';
 import { DEVICE_OFFLINE_NOTICE } from '../../lib/offline-owner';
+import { pushSidePanel } from '../../lib/side-panel';
 import { useOfflineOwner } from '../../lib/queries';
+import { useIntentMutation } from './IntentControls';
 import { copyToClipboard } from '../channels/shell-actions';
 import { PRIORITY_LABELS, PriorityIcon } from '../board/PriorityIcon';
-import { boundWorktree, columnLabels, pauseDetail, pauseLabel, storySyncLabels } from '../board/model';
+import { boundWorktree, columnLabels, pauseDetail, pauseLabel } from '../board/model';
 import { statusTone } from '../board/status';
 import { IntentProgressBar } from './IntentProgressBar';
 import { PlanningStatus } from './PlanningStatus';
@@ -46,12 +48,55 @@ function DeliveryBadge({ ticket }: { ticket: Ticket }) {
   </button>;
 }
 
+function RelationBadge({ property, label, target, ariaLabel, onClick }: {
+  property: string; label: string; target: string; ariaLabel: string; onClick: () => void;
+}) {
+  return <button type="button" data-property={property} className="group inline-flex min-w-0 max-w-full items-center rounded-md"
+    aria-label={ariaLabel} title={ariaLabel} onClick={onClick}>
+    <SubtitleBadge className="transition-colors group-hover:bg-surface-container">
+      <span className="shrink-0 text-muted-foreground">{label}</span>
+      <span className="max-w-[14rem] truncate font-mono font-medium text-foreground">{target}</span>
+    </SubtitleBadge>
+  </button>;
+}
+
+function TicketLabelsRow({ ticket, api, generation, offline }: { ticket: Ticket; api: WorkspaceBridge; generation: number; offline: boolean }) {
+  const [editing, setEditing] = useState(false);
+  const [draft, setDraft] = useState('');
+  const mutation = useIntentMutation(generation, ticket.key);
+  const canEdit = !offline && !!api.ticket.update && (ticket.type !== 'story' || ticket.status === 'backlog');
+  const [writing, setWriting] = useState(false);
+  const update = (labels: { addLabels?: string[]; removeLabels?: string[] }) => {
+    setWriting(true);
+    mutation.mutate(() => api.ticket.update({ key: ticket.key, ...labels }).finally(() => setWriting(false)));
+  };
+  if (!ticket.labels.length && !canEdit) return null;
+  return <div aria-label="单据标签" data-label-row="" className="mt-1.5 flex min-w-0 flex-wrap items-center gap-1.5">
+    {canEdit && <button type="button" aria-label="添加标签" title="添加标签" disabled={writing}
+      className="inline-flex size-6 shrink-0 items-center justify-center rounded-md border border-border/60 bg-surface-container-low text-sm leading-none hover:bg-surface-container disabled:opacity-60"
+      onClick={() => setEditing(true)}>+</button>}
+    {ticket.labels.map(label => <SubtitleBadge key={label} className="group/label">
+      <span className="max-w-[14rem] truncate">{label}</span>
+      {canEdit && <button type="button" aria-label={`删除标签 ${label}`} title={`删除标签 ${label}`} disabled={writing}
+        className="-mr-1 text-muted-foreground hover:text-destructive [@media(hover:hover)]:opacity-0 group-hover/label:opacity-100 focus:opacity-100"
+        onClick={() => update({ removeLabels: [label] })}><X className="size-3" /></button>}
+    </SubtitleBadge>)}
+    {canEdit && editing && <form onSubmit={event => {
+      event.preventDefault();
+      const label = draft.trim();
+      if (label) update({ addLabels: [label] });
+      setDraft(''); setEditing(false);
+    }}><input autoFocus aria-label="新标签" value={draft} disabled={writing} onChange={event => setDraft(event.target.value)}
+      onBlur={() => { if (!draft) setEditing(false); }} className="h-6 w-28 rounded-md border border-border bg-surface-canvas px-2 text-[11.5px] outline-none focus:border-primary" placeholder="回车添加" /></form>}
+  </div>;
+}
+
 export function TicketSubtitle({ ticket, api, generation }: { ticket: Ticket; api: WorkspaceBridge; generation: number }) {
   const planning = canPlanTicket(ticket.type);
   const offline = useOfflineOwner(ticket);
   const now = useNow();
   const tone = ticket.upstream_paused ? 'muted' : statusTone(ticket.status);
-  const canTransition = planning && !ticket.upstream_paused;
+  const canTransition = planning && !ticket.upstream_paused && ticketStatusDestinations(ticket.type, ticket.status).length > 0;
   const status = <SubtitleBadge data-property="status" className={cn('font-medium',
     tone === 'active' || tone === 'success' ? 'border-success/20 bg-success/10 text-success'
       : tone === 'warning' ? 'border-warning/20 bg-warning/10 text-warning'
@@ -64,9 +109,12 @@ export function TicketSubtitle({ ticket, api, generation }: { ticket: Ticket; ap
   return <div aria-label="单据摘要" className="mt-2 min-w-0 text-xs text-muted-foreground">
     <div className="flex min-w-0 flex-wrap items-center gap-1.5">
       {canTransition ? <PlanningStatus api={api.ticket} generation={generation} node={ticket}>{status}</PlanningStatus> : status}
-      {ticket.type === 'story' ? ticket.syncState && <span>{storySyncLabels[ticket.syncState]}</span>
-        : ticket.upstream_paused && <span data-property="pause" className="font-mono tabular-nums">{pauseDetail(ticket.upstream_paused)}</span>}
+      {ticket.upstream_paused && <span data-property="pause" className="font-mono tabular-nums">{pauseDetail(ticket.upstream_paused)}</span>}
       {!planning && <DeliveryBadge ticket={ticket} />}
+      {ticket.type === 'story' && ticket.supersedes && <RelationBadge property="supersedes" label="取代 " target={ticket.supersedes}
+        ariaLabel={`取代 ${ticket.supersedes}，打开被取代的 Story`} onClick={() => pushSidePanel({ view: 'ticket', ticketKey: ticket.supersedes!, generation })} />}
+      {ticket.type === 'story' && ticket.superseded_by?.map(key => <RelationBadge key={key} property="superseded-by" label="已被 " target={`${key} 取代`}
+        ariaLabel={`已被 ${key} 取代，打开新 Story`} onClick={() => pushSidePanel({ view: 'ticket', ticketKey: key, generation })} />)}
       {planning && (ticket.progress?.total ?? 0) > 0 && <span data-property="progress"><IntentProgressBar node={ticket} /></span>}
       <SubtitleBadge data-property="priority">
         <PriorityIcon priority={ticket.priority} className={ticket.priority === 'urgent' || ticket.priority === 'highest' ? 'bg-destructive/10 text-destructive' : undefined} />
@@ -78,6 +126,7 @@ export function TicketSubtitle({ ticket, api, generation }: { ticket: Ticket; ap
       </SubtitleBadge>}
       <time className="whitespace-nowrap text-xs tabular-nums text-muted-foreground" dateTime={ticket.updated_at}>{formatRelativeUpdated(ticket.updated_at, now)}</time>
     </div>
+    <TicketLabelsRow ticket={ticket} api={api} generation={generation} offline={!!offline} />
     {reason && <p data-property={ticket.status === 'cancelled' ? 'cancelled' : 'blocked'} title={reason}
       className={ticket.status === 'blocked' ? 'mt-2 text-destructive' : 'mt-2'}>{reason}</p>}
   </div>;

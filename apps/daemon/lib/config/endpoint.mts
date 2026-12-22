@@ -1,4 +1,4 @@
-import { DEFAULT_ENDPOINT_TOKEN, DEFAULT_ENDPOINT_URL, DEFAULT_REASONING_EFFORT, type ReasoningEffort } from '@wrenyard/models'
+import { DEFAULT_ENDPOINT_TOKEN, DEFAULT_ENDPOINT_URL, ROLE_DEFAULT_REASONING_EFFORT, type ReasoningEffort } from '@wrenyard/models'
 import { LEGACY_BOT_SLOTS, type EffectiveModelSlot, type ModelConfigSlot } from '@wrenyard/protocol'
 import { INTERNAL_ERROR, ProtocolError } from '@wrenyard/protocol/common'
 import type { WrenyardEndpointConfig, WrenyardServiceConfig, ModelChoice } from './types.mts'
@@ -25,7 +25,8 @@ const CONFIGURABLE_SLOTS: Record<ModelConfigSlot, readonly string[]> = {
 export function findModelSlot({ models }: ModelConfig, role: ModelConfigSlot): EffectiveModelSlot | undefined {
   const source = [role, ...INHERITED_SLOTS[role]].find(slot => models?.[slot]) ?? 'default'
   const slot = models?.[source]
-  return slot ? { source, primary: slot } : undefined
+  if (!slot) return undefined
+  return { source, primary: { ...slot, reasoningEffort: source === role ? slot.reasoningEffort ?? ROLE_DEFAULT_REASONING_EFFORT[role] : ROLE_DEFAULT_REASONING_EFFORT[role] } }
 }
 
 export class MissingModelConfigurationError extends ProtocolError {
@@ -57,7 +58,7 @@ export function resolveRoleLaunchModel(config: ModelConfig, role: ModelConfigSlo
   const explicitModel = overrides.model?.trim()
   if (explicitModel) {
     const configured = findModelSlot(config, role)?.primary
-    const reasoningEffort = overrides.reasoningEffort ?? configured?.reasoningEffort ?? DEFAULT_REASONING_EFFORT
+    const reasoningEffort = overrides.reasoningEffort ?? configured?.reasoningEffort ?? ROLE_DEFAULT_REASONING_EFFORT[role]
     const vision = explicitModel === configured?.model ? configured.vision : undefined
     return { model: explicitModel, reasoningEffort, ...(vision === undefined ? {} : { vision }) }
   }

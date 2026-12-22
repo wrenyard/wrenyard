@@ -317,7 +317,7 @@ it('rolls the offline device of a task up into its Epic on the intent tree and l
   await mount(<><header ref={element => { if (element) titlebar.registerColumnHeaderSlot('projects', 'actions', element); }} />{page(tickets)}</>);
   const row = (title: string) => byText<HTMLElement>(host, 'ul[aria-label="项目页面"] li > div', title)!;
   await settle(() => expect(row('Billing')).toBeTruthy());
-  expect(badges(row('Billing')).map(badge => badge.getAttribute('aria-label'))).toEqual([OFFLINE_LABEL]);
+  expect(badges(row('Billing'))).toHaveLength(0);
   expect(liveDots(row('Billing'))).toHaveLength(0);
   expect(row('Billing').querySelector('[data-working-agents]')).toBeNull();
   // The Story under the other Epic has no running work and reads the same whatever B does.
@@ -326,8 +326,8 @@ it('rolls the offline device of a task up into its Epic on the intent tree and l
   const storyBefore = row('Export as CSV').outerHTML;
   expect(badges(row('Export as CSV'))).toHaveLength(0);
   await deviceB(true);
-  await settle(() => expect(row('Billing').querySelector('[data-working-agents="1"]')).toBeTruthy());
-  expect(badges(row('Billing'))).toHaveLength(0);
+  await settle(() => expect(badges(row('Billing'))).toHaveLength(0));
+  expect(row('Billing').querySelector('[data-working-agents]')).toBeNull();
   expect(row('Export as CSV').outerHTML).toBe(storyBefore);
 });
 
@@ -352,7 +352,7 @@ it('keeps old device names off a Story and its Epic until a finished task reopen
 
   await mount(page([{ ...finished[0], status: 'todo' }, finished[1]]));
   for (const title of ['Report export', 'Export as CSV']) {
-    expect(row(title).textContent).toContain('node-gone 离线 · 上次同步 30 分钟前');
+    expect(row(title).textContent).not.toContain('node-gone 离线');
   }
 });
 
@@ -398,7 +398,7 @@ it('greys out the live session, CI log, evidence, files and controls of a ticket
   await click(tab(panel, 'sessions'));
   const sessions = panel.querySelector('[id$="-sessions-panel"]')!;
   const worker = byText<HTMLButtonElement>(sessions, 'li button', 'Worker')!;
-  expect(sessions.querySelector('[aria-label="运行中"]')).toBeTruthy();
+  expect(sessions.querySelector('[aria-label="空闲"]')).toBeTruthy();
   expect(worker.disabled).toBe(true);
   expect(worker.title).toBe(NOTICE);
   // The CI summary stays; a running command does not spin and its live log waits for the device.
@@ -412,7 +412,7 @@ it('greys out the live session, CI log, evidence, files and controls of a ticket
   expect(ci.textContent).toContain(NOTICE);
   expect(ci.textContent).not.toContain('正在读取日志');
   // Opening an attachment reads it from the device.
-  await click(tab(panel, 'relations'));
+  await click(tab(panel, 'attachments'));
   const file = panel.querySelector<HTMLButtonElement>('[aria-label="附件文件"] li button')!;
   expect(file.textContent).toContain('notes.md');
   expect(file.disabled).toBe(true);

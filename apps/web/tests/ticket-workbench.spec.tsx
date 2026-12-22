@@ -134,7 +134,7 @@ describe('Ticket workbench', () => {
     const detail = await workbench(key);
     expect(detail).not.toMatch(/验收证据 ·|打回返工|FF-Merge|清理 Worktree/);
     // Source: three-column workbench spec §7.2. The overview and discussion gallery resolve the same delivered files.
-    expect(detail).toContain('aria-label="验收证据"');
+    expect(detail).toContain('aria-label="验收条目"');
     const delivered = (await api.ticket.chat.list({ key })).messages.find(message => message.cards?.some(card => card.kind === 'evidence'))!;
     const gallery = render(renderPanelContent({ view: 'evidence', generation, card: delivered.cards![0] as Extract<typeof delivered.cards[number], { kind: 'evidence' }> }, api, null));
     for (const [index, artifact] of ticket.meta!.acceptance_evidence.entries()) {

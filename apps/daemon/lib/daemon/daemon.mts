@@ -1054,7 +1054,7 @@ async function createWrenyardDaemonResources(
   // During drain, preserve status/cancel/signals and the calls required by
   // admitted work. New top-level dispatch and long polling cannot hold the
   // daemon open or create more work after the shutdown request is accepted.
-  const ticketMutations = ['channel.card.action', 'channel.attachment.upload', 'ticket.attachment.upload', 'ticket.proposal.create', 'ticket.proposal.resolve', 'ticket.create', 'ticket.startSync', 'ticket.syncPlanned', 'ticket.botReply', 'ticket.instruct', 'ticket.update', 'ticket.transition', 'ticket.reopen', 'ticket.deliver', 'ticket.retryDelivery', 'ticket.comment', 'ticket.links', 'ticket.close', 'ticket.chat.send', 'ticket.link', 'ticket.unlink', 'ticket.spec', 'ticket.session.add', 'ticket.session.update', 'ticket.session.start', 'ticket.session.send', 'router.tick', 'router.drain', 'router.resume']
+  const ticketMutations = ['channel.card.action', 'channel.attachment.upload', 'ticket.attachment.upload', 'ticket.proposal.create', 'ticket.proposal.resolve', 'ticket.create', 'ticket.syncPlanned', 'ticket.storyAc.mark', 'ticket.botReply', 'ticket.instruct', 'ticket.update', 'ticket.transition', 'ticket.reopen', 'ticket.deliver', 'ticket.retryDelivery', 'ticket.comment', 'ticket.links', 'ticket.close', 'ticket.chat.send', 'ticket.link', 'ticket.unlink', 'ticket.spec', 'ticket.session.add', 'ticket.session.update', 'ticket.session.start', 'ticket.session.send', 'router.tick', 'router.drain', 'router.resume']
   const databaseCleanupMethods = ['storage.cleanup.preview', 'storage.cleanup.run']
   const blockedDuringShutdown = new Set([
     ...ticketMutations, ...databaseCleanupMethods,
@@ -1592,7 +1592,9 @@ async function bootstrapWrenyardDaemonRuntime(
     const budget = new ResourceBudgetManager(sampler ?? new SystemResourceSampler(resolveWrenyardStateRoot()), log)
     const directory = createEndpointDirectory()
     // One pi launcher for Bot turns, Router workers and Ticket working sessions.
-    const piRuntime = new PiRuntimeService({ readConfig, budget, log })
+    const piRuntime = new PiRuntimeService({ readConfig, budget, log,
+      resolveReasoningEfforts: async model => (await directory.metadata(effectiveEndpoint(readConfig()), model))?.reasoningEfforts,
+    })
 
     return { db, readConfig, ...directory, piRuntime, budget }
   } catch (error) {

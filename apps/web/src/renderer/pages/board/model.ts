@@ -11,8 +11,48 @@ export { hasInboxDecision, needsReview };
 export type BoardTicket = WorkspaceResult<'ticket.list'>[number];
 export type ProjectJump = { group: string } | { storyKey: string; archived: boolean };
 export type WorkTicket = BoardTicket | TicketQueueRow;
+export type IntentWorkTicket = Pick<WorkTicket, 'key' | 'title' | 'type' | 'status' | 'priority'> & { parent?: string | null };
+const intentWorkStatusRank: Record<IntentWorkTicket['status'], number> = {
+  blocked: 0, in_review: 1, in_progress: 2, todo: 3,
+  backlog: 4, done: 5, cancelled: 6,
+};
+
+/** Returns unfinished execution tickets that belong to an intent's direct or indirect children. */
+export function intentWorkItems(intentKey: string, tickets: readonly WorkTicket[], bugs: readonly { key: string; affects: readonly string[] }[] = []): WorkTicket[] {
+  const byKey = new Map(tickets.map(ticket => [ticket.key, ticket]));
+  function belongsToIntent(ticket: { parent?: string | null }) {
+    const visited = new Set<string>();
+    let parent = ticket.parent;
+    while (parent && !visited.has(parent)) {
+      if (parent === intentKey) return true;
+      visited.add(parent);
+      const ancestor = byKey.get(parent);
+      if (ancestor && canPlanTicket(ancestor.type) && ancestor.status === 'cancelled') return false;
+      parent = ancestor?.parent ?? null;
+    }
+    return false;
+  }
+  const items = tickets.filter(ticket => !canPlanTicket(ticket.type) && belongsToIntent(ticket) &&
+    (ticket.status === 'blocked' || ticket.status === 'in_review' || ticket.status === 'in_progress' || ticket.status === 'todo'));
+  const included = new Set(items.map(ticket => ticket.key));
+  for (const bug of bugs) {
+    if (bug.affects.some(key => {
+      const affected = byKey.get(key);
+      return key === intentKey || Boolean(affected && canPlanTicket(affected.type) && belongsToIntent(affected));
+    })) {
+      const ticket = byKey.get(bug.key);
+      if (ticket && !included.has(ticket.key) && (ticket.status === 'blocked' || ticket.status === 'in_review' || ticket.status === 'in_progress' || ticket.status === 'todo')) {
+        items.push(ticket);
+        included.add(ticket.key);
+      }
+    }
+  }
+  return items.sort((a, b) => intentWorkStatusRank[a.status] - intentWorkStatusRank[b.status] ||
+    PRIORITY_RANK[a.priority] - PRIORITY_RANK[b.priority] || compareKey(a.key, b.key));
+}
+
 export const columnLabels = TICKET_STATUS_LABELS;
-export { STORY_SYNC_LABELS as storySyncLabels, TICKET_TYPE_LABELS as ticketTypeLabels } from '@wrenyard/protocol/workspace';
+export { TICKET_TYPE_LABELS as ticketTypeLabels } from '@wrenyard/protocol/workspace';
 
 /** Session kinds that run an external Pi process: the Router's Worker, a delegated Worker, a read-only reviewer and the Story planner. */
 const EXTERNAL_PI_SESSION_KINDS = ['router-worker', 'worker', 'reviewer', 'planner'];
