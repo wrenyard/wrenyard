@@ -20,7 +20,7 @@ describe('a running worker', () => {
   const scenario = sharedScenario({}, async s => {
     vi.stubEnv('WRENYARD_INSTRUCTION_DIRS', JSON.stringify(['legacy-directory']))
     mkdirSync(join(s.ws, 'instructions'))
-    writeFileSync(join(s.ws, 'instructions', 'delivery.md'), '# Prepare a delivery\n')
+    writeFileSync(join(s.ws, 'instructions', 'delivery.md'), '---\nprojects: [demo]\n---\n# Prepare a delivery\n')
     const head = git(s.checkout, 'rev-parse', 'HEAD')
     s.setMode('block')
     const { key } = await s.create('Add a delivery note', '--status', 'todo', '--description', PROSE)
@@ -80,17 +80,17 @@ describe('a running worker', () => {
       const flag = (name: string) => invocation.argv[invocation.argv.indexOf(name) + 1]
       expect(flag('--provider'), tag).toBe('magpie')
       expect(flag('--model'), tag).toBe('example/worker')
-      expect(flag('--thinking'), tag).toBe('high')
+      expect(flag('--thinking'), tag).toBe('medium')
       expect(flag('--mode'), tag).toBe('json')
       expect(invocation.argv, tag).toContain('-p')
       expect(flag('-p'), tag).toBe(`# ${ticket.key} Add a delivery note\n\n${PROSE}`)
       expect(invocation.systemPrompt, tag).not.toContain('every spec_tests item')
       for (const requirement of ['run only the smallest checks', 'Leave full CI to the system', 'notify you of failures', 'stubs', 'before committing',
-        'Workspace (read-only)', 'WRENYARD_EVIDENCE_DIR=', 'Do not merge or push', 'English Conventional Commit']) {
+        'Workspace (read-only)', 'Do not merge or push', 'English Conventional Commit']) {
         expect(invocation.systemPrompt, tag).toContain(requirement)
       }
       expect(invocation.systemPrompt, tag).not.toContain(PROSE)
-      const expectedFiles = [join(s.ws, 'AGENTS.md'), join(s.ws, 'projects', 'demo', 'AGENTS.md')]
+      const expectedFiles = [join(s.ws, 'projects', 'demo', 'AGENTS.md')]
       expect(invocation.context, tag).toEqual([s.ws, JSON.stringify(expectedFiles), '[]', join(s.stateRoot, 'evidence', ticket.key, todoId, 'current')])
       expect(invocation.instructionDirs, tag).toBeUndefined()
       // The index carries metadata only: the Worker reads the body through the `instruction` tool extension.
@@ -101,7 +101,7 @@ describe('a running worker', () => {
       expect(invocation.argv, tag).toContain('--no-skills')
       const extension = invocation.argv.find(arg => arg.endsWith('.instructions.mjs')) ?? ''
       expect(extension, tag).toMatch(/\.instructions\.mjs$/)
-      expect(flag('--tools'), tag).toBe('read,bash,edit,write,grep,find,ls,instruction')
+      expect(flag('--tools'), tag).toBe('read,bash,edit,write,grep,find,ls,instruction,evidence')
       const { default: register } = await import(pathToFileURL(extension).href)
       type InstructionTool = { name: string; execute(id: string, args: { name: string }): Promise<{ content: { text: string }[] }> }
       const tools: Record<string, InstructionTool> = {}
@@ -120,7 +120,7 @@ describe('a running worker', () => {
       const record = s.runtimeTodo(todoId)
       expect(record.worker.client, tag).toBe('pi')
       expect(record.worker.model, tag).toBe('example/worker')
-      expect(record.worker.reasoning_effort, tag).toBe('high')
+      expect(record.worker.reasoning_effort, tag).toBe('medium')
     },
 
     verify_WRK_1b(_d, tag) {

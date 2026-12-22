@@ -3,6 +3,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { normalizeWrenyardServiceConfig } from '../lib/config/normalize.mts'
+import { ProjectManager } from '../lib/core/project/manager.mts'
 import { WORKTREE_METADATA_DIR } from '../lib/core/storage/legacy-state.mts'
 import * as worktrees from '../lib/core/project/worktree-driver.mts'
 import { reviewIntentHash } from '../lib/core/ticket/intent-tree.mts'
@@ -213,9 +214,14 @@ it.for([false, true])('retries corrected and failed gates without a Worker (reba
     if (args[0] === 'rev-parse') return success(candidate)
     return success()
   })
-  const apply = vi.fn(async () => {})
+  const applyGate = gate()
+  const cleanupGate = gate()
+  const apply = vi.fn(async () => applyGate.wait())
   vi.spyOn(registry, 'processIdentity').mockImplementation(async pid => ({ pid, started_at: 'fixture' }))
-  vi.spyOn(worktrees, 'cleanupWorktree').mockResolvedValue(null)
+  vi.spyOn(worktrees, 'cleanupWorktree').mockImplementation(async () => {
+    await cleanupGate.wait()
+    return null
+  })
   vi.spyOn(worktrees, 'openIntegration').mockResolvedValue({ targetBranch: 'main', targetHead: async () => base, contains: async () => false,
     matches: async () => true, rebase: vi.fn(async () => commit).mockResolvedValueOnce(candidate), restore: async () => true, apply })
   let recovered = false
@@ -242,7 +248,17 @@ it.for([false, true])('retries corrected and failed gates without a Worker (reba
   })
   recovered = true
   runCommand.mockClear()
-  const result = await call('ticket.retryDelivery', { key, actor: 'bot:sample-bot' })
+  const delivery = call('ticket.retryDelivery', { key, actor: 'bot:sample-bot' })
+  try {
+    await Promise.race([applyGate.entered, delivery.then(result => { throw new Error('Delivery finished before integration apply.', { cause: result }) })])
+    await expect(TicketBoard.mutateAsync(service.workspace, board => board.comment(key, 'Edited during integration', 'fixture'))).resolves.toBeDefined()
+  } finally { applyGate.release() }
+  try {
+    await Promise.race([cleanupGate.entered, delivery.then(result => { throw new Error('Delivery finished before worktree cleanup.', { cause: result }) })])
+    await expect(TicketBoard.mutateAsync(service.workspace, board => board.update(key, { worktree_id: 'abcdef02' }, 'fixture'))).rejects.toMatchObject({ code: 'cleanup_pending' })
+    await expect(TicketBoard.mutateAsync(service.workspace, board => board.comment(key, 'Edited during cleanup', 'fixture'))).resolves.toBeDefined()
+  } finally { cleanupGate.release() }
+  const result = await delivery
   expect(result).toMatchObject({ status: 'done', spec_summary: { passed: 5 }, meta: { candidate_commit: candidate, worker_rounds: 1, commit } })
   expect(result.meta?.last_failure).toBeUndefined()
   expect(result.meta?.delivery_retry).toBeUndefined()
@@ -293,4 +309,18 @@ it.each(['intent', 'HEAD'] as const)('rejects a delivery when its %s changes dur
   const released = await service.engine.state.tryDeliveryLock(project)
   expect(released).not.toBeNull()
   await released?.release()
+})
+
+it('releases the board lock before destroying an idle pool slot', async () => {
+  const metadata = join(root, 'state', 'worktrees', WORKTREE_METADATA_DIR, `${id}.json`)
+  await writeFile(metadata, JSON.stringify({ id, project, path, pooled: true, created_at: new Date().toISOString(), occupied_by: null }))
+  const manager = new ProjectManager({ workspaceRoot: service.workspace })
+  const destroyGate = gate()
+  vi.spyOn(manager, 'destroyPoolSlot').mockImplementation(async () => { await destroyGate.wait() })
+  const removal = manager.removeWorktree(id)
+  try {
+    await Promise.race([destroyGate.entered, removal.then(result => { throw new Error('Removal finished before pool destruction.', { cause: result }) })])
+    await expect(TicketBoard.mutateAsync(service.workspace, board => board.list().length)).resolves.toBe(0)
+  } finally { destroyGate.release() }
+  await expect(removal).resolves.toMatchObject({ worktree_id: id, removed: true })
 })

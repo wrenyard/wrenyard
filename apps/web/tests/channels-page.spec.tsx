@@ -667,7 +667,7 @@ describe('Channel timeline and drawer', () => {
     expect(served).toEqual(bytes);
     expect(review.querySelectorAll('img')).toHaveLength(1);
     expect(review.querySelector('video')).toBeNull();
-    const preview = review.querySelector<HTMLButtonElement>('button[aria-label="放大截图 · preview.png"]')!;
+    const preview = review.querySelector<HTMLButtonElement>('button[aria-label="放大图片 · preview.png"]')!;
     expect(preview.querySelector('img')?.getAttribute('src')).toBe(`${src}?w=320`);
     await React.act(() => preview.click());
     expect(review.querySelector('dialog[open] img')?.getAttribute('src')).toBe(src);

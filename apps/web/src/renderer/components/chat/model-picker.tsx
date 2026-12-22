@@ -1,16 +1,10 @@
 import { useEffect, useMemo, useRef, useState, type KeyboardEvent } from 'react';
 import { BatteryFull, ChevronDown, Gift, Search, SlidersHorizontal, Zap } from 'lucide-react';
-import { REASONING_EFFORT_NAMES, type ReasoningEffort } from '@wrenyard/models';
 import { cn } from 'cn';
 import {
   DropdownMenu,
   DropdownMenuContent,
   DropdownMenuItem,
-  DropdownMenuRadioGroup,
-  DropdownMenuRadioItem,
-  DropdownMenuSub,
-  DropdownMenuSubContent,
-  DropdownMenuSubTrigger,
   DropdownMenuTrigger,
 } from '@/renderer/components/ui/dropdown-menu';
 import {
@@ -64,10 +58,6 @@ export interface ModelOption {
   label: string;
   group: string;
   badges?: ModelBadge[];
-  /** Route-owned supported efforts in ladder order; empty means no effort submenu. */
-  efforts: readonly ReasoningEffort[];
-  /** Effort applied when this model is picked: the current one when supported, else the nearest default. */
-  defaultEffort: ReasoningEffort;
   /** True when this route has a verified, distinct upstream Fast mode. */
   supportsFast?: boolean;
   /** Unified quota state; absent when no quota was assessed. */
@@ -110,22 +100,13 @@ function quotaMuted(option: ModelOption): boolean {
 
 export interface ModelPickerProps {
   models: ModelOption[];
+  /** The currently selected model. */
   value: string;
-  /** The current route's reasoning effort, shown on the trigger and checked for its own model. */
-  effort: ReasoningEffort;
-  /** Selecting an effort atomically selects that model and that exact supported level. */
-  onChange: (modelId: string, effort: ReasoningEffort) => void;
+  onChange: (modelId: string) => void;
   disabled?: boolean;
   placeholder?: string;
   className?: string;
-  /**
-   * Alternate trigger presentation for narrow composers. When true the trigger
-   * follows the enclosing `composer` container query: at a wide container it
-   * shows the full model name plus effort, and at a narrow one it collapses to
-   * an icon whose accessible name/title still carries the full model name and
-   * effort. It is never a truncation of the model name. Default false keeps the
-   * existing full-name trigger untouched for other consumers.
-   */
+  /** The model name is shown in compact mode at wide widths and as an icon at narrow widths. */
   compactTrigger?: boolean;
 }
 
@@ -165,8 +146,7 @@ function ModelOptionContent({ option, compact = false, description }: { option: 
 
 /**
  * A dot that marks the currently selected model. It is deliberately different
- * from the per-model radio check so the applied model and the checked effort
- * are never read as the same thing.
+ * from the model-row selection indicator.
  */
 function SelectedModelIndicator() {
   return (
@@ -179,12 +159,8 @@ function SelectedModelIndicator() {
 }
 
 /**
- * One unified model picker: one flat list in connection order. Each model is a
- * submenu trigger (with a distinct selected-model mark) whose content is a radio
- * group of that model's supported reasoning efforts. Choosing an effort selects
- * that model and that exact level in one action. Values are opaque to the page.
- * The picker only chooses a model and an effort: Fast is a separate control that
- * lives outside it. A provider name is shown beside a model only when that
+ * One unified model picker: one flat list in connection order. Choosing a row
+ * selects the model. A provider name is shown beside a model only when that
  * model's displayed name would otherwise collide with another row.
  *
  * The popup is capped at `min(24rem, available viewport space)` with a fixed
@@ -192,11 +168,9 @@ function SelectedModelIndicator() {
  * field filters by model name/id and provider name, and takes over the
  * keyboard so its text editing never reaches the menu's typeahead.
  */
-export function ModelPicker({ models, value, effort, onChange, disabled = false, placeholder = '选择模型', className, compactTrigger = false }: ModelPickerProps) {
+export function ModelPicker({ models, value, onChange, disabled = false, placeholder = '选择模型', className, compactTrigger = false }: ModelPickerProps) {
   const [open, setOpen] = useState(false);
   const [query, setQuery] = useState('');
-  /** The model whose effort submenu is open. */
-  const [openSubmenu, setOpenSubmenu] = useState<string | null>(null);
   /** Expansion of the folded exhausted rows. */
   const [expandedExhausted, setExpandedExhausted] = useState(false);
   const searchRef = useRef<HTMLInputElement>(null);
@@ -213,14 +187,8 @@ export function ModelPicker({ models, value, effort, onChange, disabled = false,
     [models, value],
   );
 
-  const effortLabel = REASONING_EFFORT_NAMES[effort];
-  // The full model name plus effort, used as the trigger's accessible name and
-  // (in compact mode) its title, so the narrow icon trigger is never ambiguous.
-  const triggerLabel = value === AUTO_OPTION_VALUE
-    ? '自动'
-    : selected === null
-    ? placeholder
-    : `${selected.label}，思考强度：${effortLabel}`;
+  // The selected model name is the trigger's accessible name and title.
+  const triggerLabel = value === AUTO_OPTION_VALUE ? '自动' : selected?.label ?? placeholder;
 
   const normalizedQuery = query.trim().toLowerCase();
   const visible = useMemo(() => {
@@ -257,7 +225,7 @@ export function ModelPicker({ models, value, effort, onChange, disabled = false,
     if (container === null) return [];
     return Array.from(
       container.querySelectorAll<HTMLElement>(
-        '[data-slot="dropdown-menu-item"], [data-slot="dropdown-menu-sub-trigger"]',
+        '[data-slot="dropdown-menu-item"]',
       ),
     ).filter((row) => row.getAttribute('aria-disabled') !== 'true');
   }
@@ -289,7 +257,6 @@ export function ModelPicker({ models, value, effort, onChange, disabled = false,
   /** One option row: muted quota tiers and a small remaining-allowance label. */
   function renderOption(option: ModelOption) {
     const isCurrent = option.value === value;
-    const checked = isCurrent ? effort : option.defaultEffort;
     const muted = quotaMuted(option) || routeFaulted(option);
     const notice = option.routeNotice ?? (muted ? quotaNotice(option) : undefined);
     const description = (labelCounts.get(option.label) ?? 0) > 1 ? option.group : undefined;
@@ -298,58 +265,18 @@ export function ModelPicker({ models, value, effort, onChange, disabled = false,
       isCurrent && option.quotaState === 'exhausted' && 'text-destructive',
       !isCurrent && muted && 'text-muted-foreground',
     );
-    if (option.efforts.length === 0) {
-      return (
-        <DropdownMenuItem
-          key={option.value}
-          onClick={() => onChange(option.value, checked)}
-          className={rowClass}
-        >
-          <ModelOptionContent option={option} description={description} />
-          {notice !== undefined && (
-            <span className="ml-auto shrink-0 text-xs text-muted-foreground">{notice}</span>
-          )}
-          {isCurrent && <SelectedModelIndicator />}
-        </DropdownMenuItem>
-      );
-    }
     return (
-      <DropdownMenuSub
+      <DropdownMenuItem
         key={option.value}
-        open={openSubmenu === option.value}
-        onOpenChange={(next) => setOpenSubmenu(next ? option.value : null)}
+        onClick={() => onChange(option.value)}
+        className={rowClass}
       >
-        <DropdownMenuSubTrigger className={cn('[&>svg:last-child]:hidden', rowClass)}>
-          <ModelOptionContent option={option} description={description} />
-          {notice !== undefined && (
-            <span className="ml-auto shrink-0 text-xs text-muted-foreground">{notice}</span>
-          )}
-          {isCurrent && <SelectedModelIndicator />}
-        </DropdownMenuSubTrigger>
-        <DropdownMenuSubContent className="no-scrollbar">
-          <DropdownMenuRadioGroup
-            value={isCurrent ? effort : ''}
-            onValueChange={(next) => {
-              if (typeof next === 'string' && (option.efforts as readonly string[]).includes(next)) {
-                onChange(option.value, next as ReasoningEffort);
-              }
-            }}
-          >
-            {option.efforts.map((level) => (
-              <DropdownMenuRadioItem
-                key={level}
-                value={level}
-                className="not-focus:data-[checked]:bg-accent/60 data-[checked]:font-medium"
-              >
-                {REASONING_EFFORT_NAMES[level]}
-                {!isCurrent && level === option.defaultEffort && (
-                  <span className="ml-auto text-xs text-muted-foreground">预设</span>
-                )}
-              </DropdownMenuRadioItem>
-            ))}
-          </DropdownMenuRadioGroup>
-        </DropdownMenuSubContent>
-      </DropdownMenuSub>
+        <ModelOptionContent option={option} description={description} />
+        {notice !== undefined && (
+          <span className="ml-auto shrink-0 text-xs text-muted-foreground">{notice}</span>
+        )}
+        {isCurrent && <SelectedModelIndicator />}
+      </DropdownMenuItem>
     );
   }
 
@@ -379,14 +306,11 @@ export function ModelPicker({ models, value, effort, onChange, disabled = false,
           placeholder
         ) : compactTrigger ? (
           <>
-            {/* Wide composer: the full model name plus effort, wrapping rather
-                than truncating. */}
+            {/* Wide composer: the full model name, wrapping rather than truncating. */}
             <span className="hidden min-w-0 max-w-full flex-wrap items-center gap-2 @sm/composer:flex">
               <ModelOptionContent option={selected} compact />
-              <span className="shrink-0 text-xs text-muted-foreground" aria-hidden="true">{effortLabel}</span>
             </span>
-            {/* Narrow composer: an icon-only trigger; the accessible name/title
-                on the button still carries the full model name and effort. */}
+            {/* Narrow composer: an icon-only trigger. */}
             <span className="flex items-center @sm/composer:hidden" aria-hidden="true">
               <SlidersHorizontal className="size-4" />
             </span>
@@ -394,7 +318,6 @@ export function ModelPicker({ models, value, effort, onChange, disabled = false,
         ) : (
           <span className="flex min-w-0 max-w-full flex-wrap items-center gap-2">
             <ModelOptionContent option={selected} compact />
-            <span className="shrink-0 text-xs text-muted-foreground" aria-hidden="true">{effortLabel}</span>
           </span>
         )}
       </DropdownMenuTrigger>
@@ -422,12 +345,9 @@ export function ModelPicker({ models, value, effort, onChange, disabled = false,
         <div
           ref={resultsRef}
           className="no-scrollbar min-h-0 flex-1 overflow-y-auto overscroll-contain"
-          // A scrolling list moves the row an open effort submenu is anchored
-          // to, so the submenu would ride along and then vanish; close it instead.
-          onScroll={() => setOpenSubmenu(null)}
         >
           <DropdownMenuItem
-            onClick={() => onChange(AUTO_OPTION_VALUE, effort)}
+            onClick={() => onChange(AUTO_OPTION_VALUE)}
             className={cn(value === AUTO_OPTION_VALUE && 'bg-accent/60 font-medium')}
           >
             <span>自动</span>

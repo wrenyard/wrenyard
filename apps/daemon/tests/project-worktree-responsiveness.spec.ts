@@ -145,6 +145,20 @@ function existingTreeStatus(cwd: string, args: readonly string[]) {
   return id === second ? success('?? scratch.txt\n') : success()
 }
 
+it('keeps old pool slots at capacity without an expiry and retires excess slots', async () => {
+  registerProject(workspace, project, checkout, { worktree: { pool: 1 } })
+  const slot = { id: detached, project, path: treePath(detached), pooled: true, created_at: '2020-01-01T00:00:00.000Z', occupied_by: null } as const
+  await writeFile(metadataPath(detached), JSON.stringify(slot))
+  vi.mocked(runGit).mockImplementation(async (cwd, args) => existingTreeStatus(cwd, args))
+
+  await expect(manager.poolSlotShouldRetire(slot)).resolves.toBe(false)
+  await expect(rpc.invoke('project.worktree.list', { project })).resolves.toContainEqual(
+    expect.objectContaining({ id: detached, state: 'idle', created_at: slot.created_at, expires_in_days: null }),
+  )
+  await writeFile(metadataPath(first), JSON.stringify({ ...slot, id: first, path: treePath(first) }))
+  await expect(manager.poolSlotShouldRetire(slot)).resolves.toBe(true)
+})
+
 // Daemon responsiveness spec, project worktree listing and cancellation contract.
 it('keeps branch, cleanliness and ID order while a later lightweight RPC passes the second tree’s Git status', async () => {
   const entered = gate()
@@ -332,7 +346,7 @@ function mockCreationGit(options: { fail?: 'add' | 'submodule'; beforeAdd?: () =
           const ref = name === null ? 'detached' : `branch refs/heads/${name}`
           return `worktree ${path}\0HEAD ${head}\0${ref}\0\0`
         }).join(''))
-      case `worktree add -b ${newBranch} ${newPath}`:
+      case `worktree add --no-checkout -b ${newBranch} ${newPath}`:
         expect(cwd).toBe(checkout)
         await options.beforeAdd?.()
         // A post-checkout hook can fail after Git creates the directory, registration and branch.
@@ -341,6 +355,9 @@ function mockCreationGit(options: { fail?: 'add' | 'submodule'; beforeAdd?: () =
         registrations.set(newPath, newBranch)
         branches.add(newBranch)
         return options.fail === 'add' ? { ...failure, stderr: 'post-checkout hook failed' } : success()
+      case 'checkout --force':
+        expect(cwd).toBe(newPath)
+        return success()
       case 'cat-file -e HEAD:.gitmodules':
         expect(cwd).toBe(newPath)
         return options.fail === 'submodule' ? success() : failure
@@ -391,7 +408,7 @@ it.each([
   const changes = git.mock.calls.map(([, args]) => args).filter(args =>
     args[0] === 'worktree' && args[1] !== 'list' || args[0] === 'branch' && args[1] === '-D')
   expect(changes).toEqual([
-    ['worktree', 'add', '-b', branch(newId), treePath(newId)],
+    ['worktree', 'add', '--no-checkout', '-b', branch(newId), treePath(newId)],
     ['worktree', 'remove', '--force', treePath(newId)],
     ['worktree', 'prune', '--expire', 'now'],
     ['branch', '-D', branch(newId)],
@@ -472,9 +489,10 @@ it('completes lightweight project requests while cache copying is paused and the
   try {
     await Promise.race([entered.waiting, creating])
     await expect(rpc.invoke('project.describe', { project })).resolves.toMatchObject({ name: project, path: checkout })
-    await expect(rpc.invoke('project.status', {})).resolves.toContainEqual({ name: project, path: checkout, worktree_count: 3 })
+    await expect(rpc.invoke('project.status', {})).resolves.toContainEqual({ name: project, path: checkout, worktree_count: 4 })
+    await expect(manager.withWorktreeLock(project, undefined, async () => 'available')).resolves.toBe('available')
     expect(completed).toBe(false)
-    await expect(stat(metadataPath(newId))).rejects.toMatchObject({ code: 'ENOENT' })
+    await expect(stat(metadataPath(newId))).resolves.toBeDefined()
   } finally {
     resume.release()
     await creating.catch(() => {})

@@ -9,7 +9,7 @@ const DIRECTORY_MAX = 400;
 const DIRECTORY_WIDTH = 'wrenyard.directory-width';
 const DETAIL_PANEL_IDS = ['main', 'detail'];
 const DEFAULT_SPLIT = { main: 56, detail: 44 };
-const MIN_SPLIT_WIDTH = 860;
+const MIN_SPLIT_WIDTH = 1200;
 const MIN_PANE_WIDTH = 420;
 // Beside the directory, both panes still fit within MIN_SPLIT_WIDTH at the narrowest directory.
 const MIN_DIRECTORY_PANE_WIDTH = (MIN_SPLIT_WIDTH - DIRECTORY_MIN) / 2;

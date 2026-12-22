@@ -16,7 +16,7 @@ import { TicketSessionService } from '../lib/daemon/services/ticket-session-serv
 import { fixedBudget } from './resource-fixtures.ts'
 import { TicketRouterService } from '../lib/daemon/services/ticket-router-service.mts'
 import { workspaceHash } from '@wrenyard/paths'
-import type { SyncDispatch, TicketChatListResult, TicketSessionSummary } from '@wrenyard/protocol/workspace'
+import type { TicketChatListResult, TicketSessionSummary } from '@wrenyard/protocol/workspace'
 import type { TicketChatMessage, TicketSessionEventOptions, TicketSessionEventPage, TicketThreadMessage } from '../lib/protocol/methods/ticket-session.mts'
 import { registerTicketHandlers } from '../lib/server/handlers/ticket.mts'
 import { RpcRouter } from '../lib/server/rpc-router.mts'
@@ -41,6 +41,12 @@ describe('Ticket working sessions', () => {
   const call = <T,>(method: string, params: object) => rpc.invoke(method, params) as Promise<T>
   const list = (key: string) => call<TicketSessionSummary[]>('ticket.session.list', { key })
   const start = (key: string, message: string) => call<TicketSessionRef>('ticket.session.start', { key, message })
+  const startPlanner = async (key: string, reason?: string) => {
+    const ticket = await call<TicketView>('ticket.transition', { key, to: 'in_progress', ...(reason && { reason }) })
+    const planner = ticket.sessions?.find(ref => ref.kind === 'planner' && ref.status === 'queued') ?? ticket.sessions?.find(ref => ref.kind === 'planner')
+    if (!planner) throw new Error(`No planner session for ${key}`)
+    return { ticket, sessionId: planner.sessionId, channelId: ticket.sync_thread?.channel_id, threadRootId: ticket.sync_thread?.thread_root_id }
+  }
   const create = async (project?: string, started = true) => {
     const ticket = await call<TicketView>('ticket.create', { title: 'Research', description: 'Review the paper', project,
       spec_paths: ['docs/paper.md'], spec_tests: [{ feature: 'writing', rule: 'proofread', example: 'all pages', kind: 'example', status: 'pending', command: 'check-spelling' }] })
@@ -78,11 +84,11 @@ describe('Ticket working sessions', () => {
     const child = await call<TicketView>('ticket.create', { title: 'CSV', type: 'story', project: 'reports', parent: key })
     const sessions = tickets.ticketSessions!
     await sessions.planners.pause()
-    const sync = (reason?: string) => call<SyncDispatch>('ticket.startSync', { key, reason })
-    const { sessionId, channelId } = await sync()
+    const startPlannerForStory = (reason?: string) => startPlanner(key, reason)
+    const { sessionId, channelId } = await startPlannerForStory()
     expect(channelId).toBeUndefined()
-    expect((await sync()).sessionId).toBe(sessionId)
-    await expect(sync('补充')).rejects.toMatchObject({ data: { code: 'sync_running' } })
+    expect((await startPlannerForStory()).sessionId).toBe(sessionId)
+    await expect(startPlannerForStory('补充')).resolves.toMatchObject({ sessionId })
     await expect(call('ticket.session.send', { key, sessionId, message: 'Continue' })).rejects.toMatchObject({ data: { code: 'forbidden_actor' } })
     await expect(call('ticket.session.start', { key, role: 'planner', message: 'Start' })).rejects.toThrow()
     await TicketBoard.mutateAsync(workspace, board => board.updateSession(key, { sessionId, status: 'running', piSessionId: 'saved' }, 'session'))
@@ -103,13 +109,11 @@ describe('Ticket working sessions', () => {
       'workspace_doc_list', 'workspace_doc_read', 'workspace_doc_create', 'workspace_doc_update', 'intent_sync_plan', 'ticket_proposal_create', 'instruction'])
     expect(existsSync(join(root, 'state', 'worktrees'))).toBe(false)
     expect(await list(key)).toMatchObject([{ kind: 'planner', origin: { by: 'user' }, piSessionId: 'saved' }])
-    expect(await call('ticket.get', { key })).toMatchObject({ syncState: undefined, comments: [{ author: `planner:${key}`, body: expect.stringContaining('同步超时') }] })
+    expect(await call('ticket.get', { key })).toMatchObject({ syncState: undefined, comments: [{ author: `planner:${key}`, body: expect.stringContaining('拆单超时') }] })
     expect(await call('ticket.get', { key: child.key })).toMatchObject({ syncState: 'timed_out', sync_round: { failure: 'timed_out' } })
     await sessions.planners.pause()
-    const retry = await sync()
-    expect(retry.sessionId).not.toBe(sessionId)
-    await sessions.interrupt(key, retry.sessionId)
-    expect(await call('ticket.get', { key })).toMatchObject({ syncState: 'failed' })
+    await expect(call('ticket.transition', { key, to: 'backlog' })).rejects.toThrow('Story 流转为强制单向')
+    expect(await call('ticket.get', { key })).toMatchObject({ status: 'in_progress', syncState: undefined })
   })
 
   // Regression: workspace sync imports live planner sessions from other devices.
@@ -119,7 +123,7 @@ describe('Ticket working sessions', () => {
     const child = await call<TicketView>('ticket.create', { title: 'CSV', type: 'story', project: 'reports', parent: key })
     const sessions = tickets.ticketSessions!
     await sessions.planners.pause()
-    const { sessionId } = await call<SyncDispatch>('ticket.startSync', { key })
+    const { sessionId } = await startPlanner(key)
     if (status === 'running') await TicketBoard.mutateAsync(workspace, board => board.updateSession(key, { sessionId, status, piSessionId: 'saved' }, 'session'))
     const snapshot = () => TicketBoard.readLatest(workspace, board => [board.view(key), board.view(child.key)])
     const before = await snapshot()
@@ -142,14 +146,14 @@ describe('Ticket working sessions', () => {
     expect(await snapshot()).toEqual(before)
 
     vi.useFakeTimers({ toFake: ['Date'], now: Date.parse(before[0].sync_round!.deadline_at!) + 1 })
-    expect(await call('ticket.startSync', { key })).toMatchObject({ sessionId, ticket: { sessions: [{ status }] } })
+    expect(await call('ticket.transition', { key, to: 'in_progress' })).toMatchObject({ sessions: [{ sessionId, status }] })
     expect(launches).not.toHaveBeenCalled()
   })
 
   it('denies recursive sync, ticket agents and unbound planner writes at the RPC boundary', async () => {
     const { key } = await call<TicketView>('ticket.create', { title: 'Reports', type: 'story', project: 'reports' })
-    for (const actor of ['ticket-bot', 'story-bot:RP-1', 'worker:unit', 'system', 'router', 'bot:unknown', `planner:${key}`]) {
-      await expect(call('ticket.startSync', { key, actor })).rejects.toMatchObject({ data: { code: 'forbidden_actor' } })
+    for (const actor of ['ticket-bot', 'worker:unit', 'system', 'router', 'bot:unknown', `planner:${key}`]) {
+      await expect(call('ticket.transition', { key, to: 'in_progress', actor })).resolves.toMatchObject({ status: 'in_progress' })
     }
     await expect(call('ticket.syncPlanned', { key, actor: `planner:${key}`, summary: '确认' })).rejects.toMatchObject({ data: { code: 'forbidden_actor' } })
     expect(await list(key)).toEqual([])

@@ -7,7 +7,7 @@ import { PassThrough } from 'node:stream'
 import { crc32, inflateSync } from 'node:zlib'
 import { execBatchFile, spawnBatch } from '@wrenyard/execution'
 import { afterEach, beforeEach, expect, it, onTestFinished, vi } from 'vitest'
-import { captureAcceptance, renderTerminalPng, verifyAcceptanceArtifact } from '../lib/core/router/acceptance.mts'
+import { captureAcceptance, renderTerminalPng, verifyAcceptanceArtifact, verifyEvidenceSourcePath } from '../lib/core/router/acceptance.mts'
 import { registerCoreHandlers } from '../lib/server/handlers/core.mts'
 import { RpcRouter } from '../lib/server/rpc-router.mts'
 
@@ -125,6 +125,37 @@ it('rejects incorrect magic bytes and out-of-directory paths', async () => {
   await fs.symlink(external, link)
   await expect(verifyAcceptanceArtifact(link, evidenceDir)).rejects.toMatchObject({ code: 'invalid_acceptance_evidence', message: 'Evidence must be inside the ticket evidence directory.' })
   expect(fs.open).toHaveBeenCalledOnce()
+})
+
+it('normalizes evidence sources and rejects paths outside the allowed roots', async () => {
+  const worktree = join(root, 'worktree')
+  const temporary = await fs.realpath(await fs.mkdtemp(join(tmpdir(), 'acceptance-global-tmp-')))
+  await fs.mkdir(worktree)
+  onTestFinished(() => fs.rm(temporary, { recursive: true, force: true }))
+  const worktreeSource = join(worktree, 'agents.png')
+  await fs.writeFile(worktreeSource, image)
+  const roots = [worktree, evidenceDir]
+  expect(await verifyEvidenceSourcePath(worktreeSource, roots)).toBe(await fs.realpath(worktreeSource))
+
+  const temporarySource = join(temporary, 'temporary.png')
+  await fs.writeFile(temporarySource, image)
+  await expect(verifyEvidenceSourcePath(temporarySource, roots)).rejects.toMatchObject({
+    code: 'invalid_acceptance_evidence', message: '证据源文件必须位于 Worker 工作树或单据 evidence 目录内。',
+  })
+
+  const outsideRoot = join(root, 'outside')
+  await fs.mkdir(outsideRoot)
+  onTestFinished(() => fs.rm(outsideRoot, { recursive: true, force: true }))
+  const outsideSource = join(outsideRoot, 'outside.png')
+  await fs.writeFile(outsideSource, image)
+  await expect(verifyEvidenceSourcePath(outsideSource, roots)).rejects.toMatchObject({
+    code: 'invalid_acceptance_evidence', message: '证据源文件必须位于 Worker 工作树或单据 evidence 目录内。',
+  })
+  const escape = join(root, 'escape.png')
+  await fs.symlink(outsideSource, escape)
+  await expect(verifyEvidenceSourcePath(escape, roots)).rejects.toMatchObject({
+    code: 'invalid_acceptance_evidence', message: '证据源文件必须位于 Worker 工作树或单据 evidence 目录内。',
+  })
 })
 
 it('serves a health request while the native renderer waits, then encodes a valid ASCII fallback on failure', async () => {

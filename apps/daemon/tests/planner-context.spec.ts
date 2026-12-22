@@ -61,24 +61,24 @@ it.each([
 })
 
 const lists = { created_tasks: ['RP-3', 'RP-4'], covered_tasks: ['RP-2'] }
-it('summarizes only the inline task counts and Specs changed during this sync', () => {
-  expect(formatSyncSummary(state, lists, 'completed')).toBe('同步完成 · 新建 2 个任务，关联 1 个任务')
-  expect(formatSyncSummary(state, { ...lists, created_tasks: [] }, 'completed')).toBe('同步完成 · 关联 1 个任务')
+it('summarizes only the inline task counts and Specs changed during this planning round', () => {
+  expect(formatSyncSummary(state, lists, 'completed')).toBe('拆单完成 · 新建 2 个任务，关联 1 个任务')
+  expect(formatSyncSummary(state, { ...lists, created_tasks: [] }, 'completed')).toBe('拆单完成 · 关联 1 个任务')
   const specs: PlannerState['specs'] = [{ path: 'report.md', change: 'created' }, { path: 'export.md', change: 'updated' }]
   expect(formatSyncSummary({ ...state, specs }, { created_tasks: [], covered_tasks: [] }, 'completed'))
-    .toBe('同步完成 · 当前无需新建任务\n规格：report.md（新建）、export.md（更新）')
+    .toBe('拆单完成 · 当前无需新建任务\n规格：report.md（新建）、export.md（更新）')
 })
 
-it.each([['timed_out', '同步超时'], ['interrupted', '同步中断'], ['failed', '同步失败 · 规划员退出码 1']] as const)(
+it.each([['timed_out', '拆单超时'], ['interrupted', '拆单中断'], ['failed', '拆单失败 · 规划员退出码 1']] as const)(
   'keeps the reason, retry hint and unplanned Stories for %s', (outcome, reason) => {
     const partial = { ...state, stories: ['RP-1', 'RP-5'] }
     expect(formatSyncSummary(partial, lists, outcome, outcome === 'failed' ? 1 : undefined))
-      .toBe(`${reason}，可再次点击同步重试\n未计划 RP-5`)
+      .toBe(`${reason}，可退回未启动后重新开始进行以重试\n未计划 RP-5`)
   })
 
 it('preserves the retry hint when the pending list exceeds the message limit', () => {
   const stories = Array.from({ length: 500 }, (_, i) => `RP-${i + 5}`)
   const summary = formatSyncSummary({ ...state, stories }, lists, 'timed_out')
-  expect(summary).toContain('可再次点击同步重试')
+  expect(summary).toContain('可退回未启动后重新开始进行以重试')
   expect(summary.length).toBeLessThanOrEqual(2000)
 })

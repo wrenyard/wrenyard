@@ -33,12 +33,12 @@ export function formatSyncSummary(state: PlannerState, lists: SyncTaskLists, out
     const created = lists.created_tasks.length
     const covered = lists.covered_tasks.length
     const counts = [created && `新建 ${created} 个任务`, covered && `关联 ${covered} 个任务`].filter(Boolean)
-    summary = `同步完成 · ${counts.join('，') || '当前无需新建任务'}`
+    summary = `拆单完成 · ${counts.join('，') || '当前无需新建任务'}`
   } else {
-    const heading = { timed_out: '同步超时', interrupted: '同步中断', failed: '同步失败' }[outcome]
+    const heading = { timed_out: '拆单超时', interrupted: '拆单中断', failed: '拆单失败' }[outcome]
     const pending = state.stories.filter(key => !state.plans[key])
     const reason = exitCode ? `${heading} · 规划员退出码 ${exitCode}` : heading
-    summary = `${reason}，可再次点击同步重试`
+    summary = `${reason}，可退回未启动后重新开始进行以重试`
     if (pending.length) summary += `\n未计划 ${pending.join('、')}`
   }
   const specs = state.specs.map(item => `${item.path}（${item.change === 'created' ? '新建' : '更新'}）`)

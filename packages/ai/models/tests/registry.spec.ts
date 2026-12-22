@@ -1,8 +1,20 @@
 import { describe, expect, it } from 'vitest'
 
-import { MODEL_METADATA_GAPS, models, REASONING_EFFORTS } from '../src/index.ts'
+import { MODEL_METADATA_GAPS, models, REASONING_EFFORTS, resolveReasoningEffort } from '../src/index.ts'
 
 // Exact values that catch a present-but-wrong field, not only a missing one.
+describe('reasoning effort resolution', () => {
+  it.each([
+    ['medium', ['low', 'high'], 'low'],
+    ['low', ['none', 'high'], 'none'],
+    ['high', ['low', 'high'], 'high'],
+    ['xhigh', ['low', 'high'], 'high'],
+    ['max', ['low', 'high'], 'high'],
+  ] as const)('chooses the nearest supported level for %s', (expected, supported, selected) => {
+    expect(resolveReasoningEffort(expected, supported)).toBe(selected)
+  })
+})
+
 const EXPECTED = {
   'gpt-6.1-sol': {
     maxInputTokens: 922_000,

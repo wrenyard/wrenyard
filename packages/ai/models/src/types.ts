@@ -80,10 +80,9 @@ export function reasoningEffortRank(effort: ReasoningEffort): number {
 }
 
 /**
- * Resolve a requested effort against a non-empty set of supported levels: the
- * nearest supported level at or above the request, else the highest supported
- * level. The expectation is required. Throws when
- * `supported` is empty.
+ * Resolve a requested effort against a non-empty set of supported levels using
+ * absolute distance on the standard ladder. Equal distances choose the lower
+ * level. The expectation is required. Throws when `supported` is empty.
  *
  * The provider-default sentinel is out-of-band:
  * - a route whose whole ladder is the singleton `['default']` resolves to
@@ -112,8 +111,17 @@ export function resolveReasoningEffort(
   const ordered = supported
     .filter((effort) => effort !== PROVIDER_DEFAULT_REASONING)
     .sort((a, b) => REASONING_EFFORT_ORDER[a] - REASONING_EFFORT_ORDER[b]);
-  const atOrAbove = ordered.find((effort) => REASONING_EFFORT_ORDER[effort] >= REASONING_EFFORT_ORDER[expected]);
-  return atOrAbove ?? ordered[ordered.length - 1]!;
+  if (ordered.length === 0) return PROVIDER_DEFAULT_REASONING;
+  let nearest = ordered[0]!;
+  let distance = Math.abs(REASONING_EFFORT_ORDER[nearest] - REASONING_EFFORT_ORDER[expected]);
+  for (const effort of ordered.slice(1)) {
+    const nextDistance = Math.abs(REASONING_EFFORT_ORDER[effort] - REASONING_EFFORT_ORDER[expected]);
+    if (nextDistance < distance || (nextDistance === distance && REASONING_EFFORT_ORDER[effort] < REASONING_EFFORT_ORDER[nearest])) {
+      nearest = effort;
+      distance = nextDistance;
+    }
+  }
+  return nearest;
 }
 
 /** USD per million tokens: [cached, input, output]. */

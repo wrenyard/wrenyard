@@ -140,7 +140,7 @@ it('ILP_1b and ILP_1h enforce worker identity in CLI calls and deny the Bot shel
   const p = (await propose()).proposals![0]
   const epic = await call('ticket.create', { type: 'epic', project: 'reports', title: '报告计划' })
   const commands = [['update', key, '--title', '修改报告', '--actor', 'human'], ['update', epic.key, '--title', '修改报告计划', '--actor=local'],
-    ['sync', key], ['proposal', 'accept', key, p.id], ['proposal', 'reject', key, p.id],
+    ['proposal', 'accept', key, p.id], ['proposal', 'reject', key, p.id],
     ['update', key, '--title', '修改报告'], ['update', epic.key, '--title', '修改报告计划']]
   const executable = join(root, 'model.mjs')
   // The scripted model invokes the source CLI with the exact child environment.

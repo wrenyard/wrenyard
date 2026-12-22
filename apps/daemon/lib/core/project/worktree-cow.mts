@@ -1,7 +1,7 @@
 import { execBatchFile, spawnBatch } from '@wrenyard/execution'
 import { createHash, randomBytes } from 'node:crypto'
 import { constants, createReadStream } from 'node:fs'
-import { access, copyFile, cp, lstat, mkdir, open, readdir, readlink, realpath, rename, rm, rmdir, stat, utimes, writeFile } from 'node:fs/promises'
+import { access, copyFile, cp, lstat, mkdir, open, readdir, readFile, readlink, realpath, rename, rm, rmdir, stat, utimes, writeFile } from 'node:fs/promises'
 import { release } from 'node:os'
 import { dirname, isAbsolute, join, parse, relative, resolve, sep } from 'node:path'
 import { runGit, type GitRunResult } from '../vcs/git.mts'
@@ -260,6 +260,8 @@ interface CacheTarget {
   readonly worktreePath: string
   readonly prewarm?: readonly string[]
   readonly reused?: boolean
+  /** Persistent per-worktree records for the lightweight source fingerprints. */
+  readonly fingerprintPath?: string
 }
 
 export interface CheckoutTarget extends CacheTarget {
@@ -316,13 +318,13 @@ export async function planCowCheckout(runtime: CowRuntime, target: CheckoutTarge
 }
 
 /** The `git worktree add` arguments and the environment of that one subprocess. */
-export function cowWorktreeAdd(plan: CowCheckoutPlan, worktree: { attach: boolean; branch: string; path: string; startRef?: string }):
+export function cowWorktreeAdd(worktree: { attach: boolean; branch: string; path: string; startRef?: string }):
   { args: string[]; env?: NodeJS.ProcessEnv } {
-  // An attached worktree starts at the branch tip; a new branch at the start ref.
-  const args = ['worktree', 'add', ...(plan.mode === 'refs' ? ['--no-checkout'] : []),
+  // Every worktree is registered as a shell. File expansion runs after the project lock is released.
+  const args = ['worktree', 'add', '--no-checkout',
     ...(worktree.attach ? [worktree.path, worktree.branch]
       : ['-b', worktree.branch, worktree.path, ...(worktree.startRef ? [worktree.startRef] : [])])]
-  return plan.mode === 'lfs' ? { args, env: { GIT_LFS_SKIP_SMUDGE: '1' } } : { args }
+  return { args }
 }
 
 interface TrackedEntry {
@@ -552,7 +554,11 @@ export async function verifyLfsByAttributes(runtime: CowRuntime, worktreePath: s
 /** Steps 2 and 3 after `git worktree add` succeeded. */
 export async function finishCowCheckout(runtime: CowRuntime, plan: CowCheckoutPlan, target: CheckoutTarget, ref: string): Promise<void> {
   if (plan.mode === 'refs') await alignCloneWithHead(runtime, target, ref)
-  else if (plan.mode === 'lfs') await runtime.git(target.worktreePath, ['lfs', 'checkout'])
+  else {
+    const checkout = await runtime.git(target.worktreePath, ['checkout', '--force'], plan.mode === 'lfs' ? { env: { GIT_LFS_SKIP_SMUDGE: '1' } } : undefined)
+    if (checkout.code !== 0) throw new TicketError('git_failed', `git checkout failed in the new worktree: ${detail(checkout)}`)
+    if (plan.mode === 'lfs') await runtime.git(target.worktreePath, ['lfs', 'checkout'])
+  }
   if (plan.mode === 'refs') await verifyLfsByAttributes(runtime, target.worktreePath)
   else if (plan.usesLfs) await verifyLfsCheckout(runtime, target.worktreePath)
   if (plan.mode === 'refs' && (await must(runtime, target.worktreePath, ['--no-optional-locks', 'status', '--porcelain', '-unormal'])).trim()) {
@@ -569,7 +575,7 @@ export async function checkoutPoolSlot(runtime: CowRuntime, path: string, branch
   const target = { checkout: path, commonDir, worktreePath: path }
   const plan = await planCowCheckout(runtime, target, commit)
   const mode: CowCheckoutMode = plan.mode === 'refs' ? 'standard' : plan.mode
-  const checkout = await runtime.git(path, ['checkout', '--force', '-B', branch, commit], mode === 'lfs' ? { env: { GIT_LFS_SKIP_SMUDGE: '1' } } : undefined)
+  const checkout = await runtime.git(path, ['checkout', '--force', branch], mode === 'lfs' ? { env: { GIT_LFS_SKIP_SMUDGE: '1' } } : undefined)
   if (checkout.code !== 0) throw new TicketError('git_failed', `git checkout failed in the pool slot: ${detail(checkout)}`)
   if (mode === 'lfs') await runtime.git(path, ['lfs', 'checkout'])
   if (plan.mode === 'refs') await verifyLfsByAttributes(runtime, path)
@@ -728,12 +734,45 @@ async function refreshCacheTree(platform: CowPlatform, probe: CowProbe, target: 
   return { copied, failure }
 }
 
+/** A shallow source fingerprint that catches directory membership and direct sentinel metadata changes. */
+async function cacheSourceFingerprint(source: string): Promise<string> {
+  const root = await lstat(source)
+  const entries = await Promise.all((await readdir(source, { withFileTypes: true })).sort((a, b) => a.name.localeCompare(b.name)).map(async entry => {
+    const metadata = await lstat(join(source, entry.name))
+    return [entry.name, entry.isDirectory() ? 'directory' : entry.isSymbolicLink() ? 'link' : 'file', metadata.size, metadata.mtimeMs] as const
+  }))
+  return JSON.stringify({ version: 1, root: [root.size, root.mtimeMs], entries })
+}
+
+async function readCacheFingerprints(path: string | undefined): Promise<Record<string, string>> {
+  if (!path) return {}
+  try {
+    const value: unknown = JSON.parse(await readFile(path, 'utf8'))
+    if (!value || typeof value !== 'object' || Array.isArray(value)) return {}
+    const records = (value as { records?: unknown }).records
+    if (!records || typeof records !== 'object' || Array.isArray(records)) return {}
+    return Object.fromEntries(Object.entries(records).filter((entry): entry is [string, string] => typeof entry[1] === 'string'))
+  } catch { return {} }
+}
+
+async function writeCacheFingerprints(path: string | undefined, records: Record<string, string>): Promise<void> {
+  if (!path) return
+  await mkdir(dirname(path), { recursive: true })
+  const temporary = `${path}.${randomBytes(8).toString('hex')}.tmp`
+  try {
+    await writeFile(temporary, JSON.stringify({ version: 1, records }))
+    await rename(temporary, path)
+  } finally { await rm(temporary, { force: true }) }
+}
+
 /** Check whole-directory ignores before considering per-file Git filtering. */
 export async function prewarmCaches(runtime: CowRuntime, probe: CowProbe, target: CacheTarget): Promise<string[]> {
   const { checkout, worktreePath, prewarm } = target
   if (!prewarm?.length) return []
   const prewarmed: string[] = []
   const full: string[] = []
+  const fingerprintPath = target.fingerprintPath
+  const fingerprints = await readCacheFingerprints(fingerprintPath)
   let tracked: Set<string> | undefined
   for (const rel of prewarm) {
     const source = join(checkout, rel)
@@ -749,6 +788,11 @@ export async function prewarmCaches(runtime: CowRuntime, probe: CowProbe, target
       if (entry && !entry.isDirectory()) { skip('unsafe_parent'); continue }
       present = !!entry
       if (!await sameVolume(probe, runtime.platform, source) || !await sameVolume(probe, runtime.platform, present ? destination : parent)) { skip('cross_volume'); continue }
+      const fingerprint = target.reused && present ? await cacheSourceFingerprint(source) : undefined
+      if (fingerprint && fingerprints[rel] === fingerprint) {
+        runtime.log(`cache_prewarm_up_to_date(${rel}, fast_path)`)
+        continue
+      }
       if (!tracked) {
         const args = ['ls-files', '-z', '--', ...prewarm.map(path => `:(icase,literal)${path}`)]
         const indexes = await Promise.all([checkout, worktreePath].map(root => must(runtime, root, args, MANIFEST_MAX_BUFFER)))
@@ -773,6 +817,7 @@ export async function prewarmCaches(runtime: CowRuntime, probe: CowProbe, target
           prewarmed.push(rel)
           runtime.log(`cache_prewarmed(${rel}, files=${copied})`)
         } else if (!failure) runtime.log(`cache_prewarm_up_to_date(${rel})`)
+        if (!failure && fingerprint) fingerprints[rel] = fingerprint
         continue
       }
       if (present && await hasUnsafeLink(destination)) { skip('unsafe_parent'); continue }
@@ -782,9 +827,10 @@ export async function prewarmCaches(runtime: CowRuntime, probe: CowProbe, target
     }
     try {
       const result = await runtime.platform.copyTree(source, destination, runtime.run)
-      if (present && result === 'current') { runtime.log(`cache_prewarm_up_to_date(${rel})`); continue }
+      if (present && result === 'current') { runtime.log(`cache_prewarm_up_to_date(${rel})`); if (target.reused) fingerprints[rel] = await cacheSourceFingerprint(source); continue }
       full.push(rel)
       prewarmed.push(rel)
+      if (target.reused) fingerprints[rel] = await cacheSourceFingerprint(source)
     } catch (error) {
       skip(`copy_failed(${copyFailure(error)})`)
       if (present) continue
@@ -792,6 +838,7 @@ export async function prewarmCaches(runtime: CowRuntime, probe: CowProbe, target
       catch (cleanup) { skip(`cleanup_failed(${failureCode(cleanup)})`) }
     }
   }
+  await writeCacheFingerprints(fingerprintPath, fingerprints)
   if (full.length) runtime.log(`cache_prewarmed(${full.join(', ')})`)
   return prewarmed
 }

@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto'
 import { mkdir, readdir, realpath, rm, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
-import { admitSessionModel, estimateTokens, isReasoningEffortSupported } from '@wrenyard/ai'
+import { admitSessionModel, estimateTokens, resolveSupportedReasoningEffort } from '@wrenyard/ai'
 import type { WrenyardGatewayConnection } from '@wrenyard/control'
 import type { ContextInspection, ContextItem, LedgerEvent, LiveCall, SessionContextInspectParams, SessionFile, SessionSendParams, SessionSummary, TurnModel, WorkspaceSnapshot } from '@wrenyard/protocol/session'
 import { createSessionManager, type SessionDriverContext } from '@wrenyard/session'
@@ -56,14 +56,16 @@ export class SessionService {
   async send(id: string, input: SendInput) {
     const { models } = await this.options.gateway()
     const route = admitSessionModel(models, input.model.provider, input.model.model)
-    if (input.model.reasoningEffort && !isReasoningEffortSupported(route, input.model.reasoningEffort)) throw new Error(`Unsupported reasoning effort for ${route.publicId}`)
-    if (input.model.fast && !route.supportsFast) throw new Error(`Fast is not supported by ${route.publicId}`)
+    const model = input.model.reasoningEffort === undefined
+      ? input.model
+      : { ...input.model, reasoningEffort: resolveSupportedReasoningEffort(route, input.model.reasoningEffort) }
+    if (model.fast && !route.supportsFast) throw new Error(`Fast is not supported by ${route.publicId}`)
     await this.manager.ensureSession(id)
     return this.manager.withAdmission(id, async () => {
       const files = input.attachments?.length ? await this.files.importAttachments(id, input.attachments) : []
-      return this.manager.sendTurn(id, { text: input.text, model: input.model, sender: input.sender, files, publicId: route.publicId }, {
-        dedupKey: JSON.stringify([input.model, input.text, files.map(file => file.hash), input.sender]),
-        buildStartDraft: turn => ({ type: 'turn.started', turn, id: `t${turn}`, text: input.text, model: input.model, sender: input.sender }),
+      return this.manager.sendTurn(id, { text: input.text, model, sender: input.sender, files, publicId: route.publicId }, {
+        dedupKey: JSON.stringify([model, input.text, files.map(file => file.hash), input.sender]),
+        buildStartDraft: turn => ({ type: 'turn.started', turn, id: `t${turn}`, text: input.text, model, sender: input.sender }),
       })
     })
   }

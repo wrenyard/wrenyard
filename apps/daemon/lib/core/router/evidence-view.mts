@@ -42,7 +42,12 @@ export async function viewEvidence(key: string, artifacts: AcceptanceArtifactMet
   const { id, frame } = args as { id?: unknown; frame?: unknown }
   const artifact = artifacts.find(item => item.uri === id && item.uri.startsWith(`state://evidence/${key}/`)) ??
     artifacts.find(item => evidenceFileId(item.uri) === id && item.uri.startsWith(`state://evidence/${key}/`))
-  if (!artifact) throw new Error('Select an evidence id verified for this ticket.')
+  if (!artifact) {
+    const available = [...new Set(artifacts.map(item => evidenceFileId(item.uri)))]
+    throw new Error(available.length
+      ? `Select an evidence id verified for this ticket. Available evidence ids: ${available.join(', ')}`
+      : 'Select an evidence id verified for this ticket. This ticket has no verified evidence.')
+  }
   if (frame !== undefined && (artifact.kind !== 'video' || typeof frame !== 'number' || !Number.isInteger(frame) || frame < 1 || frame > 8)) {
     throw new Error('Select a video frame number from 1 to 8.')
   }

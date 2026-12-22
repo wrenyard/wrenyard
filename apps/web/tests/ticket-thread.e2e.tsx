@@ -227,7 +227,7 @@ describe('Ticket thread', () => {
     const discussionTab = panel.querySelector('[role="tab"][id$="-discussion"]')!;
     for (const attempt of [1, 2]) {
       await click(failed.querySelector('button')!);
-      expect(panel.querySelector('[role="tab"][aria-selected="true"]')?.textContent).toMatch(/^测试与证据/);
+      expect(panel.querySelector('[role="tab"][aria-selected="true"]')?.textContent).toMatch(/^测试/);
       const commands = Array.from(panel.querySelectorAll('[aria-label="CI 命令"] details'));
       expect(commands.map(node => node.open)).toEqual([true, false]);
       const summaries = commands.map(row => row.querySelector('summary')!);
@@ -460,7 +460,7 @@ describe('Unified session view', () => {
     expect(row.getAttribute('data-highlighted')).toBe('true');
     expect(panel.querySelectorAll('[aria-label="会话记录"] > li')).toHaveLength(2);
     expect(row.querySelector('[data-session-running]')).toBeTruthy();
-    expect(row.textContent).toContain('第 1 轮返工');
+    expect(row.textContent).toContain('编码实施');
     expect(row.textContent).toContain('Worker');
     expect(run.textContent).toContain('Worker 返工');
     expect(scroll).toHaveBeenCalledWith({ block: 'nearest', behavior: 'instant' });

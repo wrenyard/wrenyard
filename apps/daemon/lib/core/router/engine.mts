@@ -1,6 +1,6 @@
 import { isRequestedTicketReview } from '@wrenyard/protocol/channel'
 import { canPlanTicket } from '@wrenyard/protocol/common'
-import { poolSlotExpired, ProjectManager, type PoolOccupant } from '../project/manager.mts'
+import { ProjectManager, type PoolOccupant, type PoolSlot } from '../project/manager.mts'
 import type { WorktreeRootConfig } from '../../config/worktree-roots.mts'
 import { PiRuntimeError, type PiRuntimeService } from '../../daemon/execution/pi-runtime-service.mts'
 import { ownerAlive, processIdentity, type RunRecord } from '../../daemon/execution/run-registry.mts'
@@ -202,7 +202,10 @@ export interface TicketBotAgent {
   acceptInstruction(ticket: TicketView, instruction: TicketInstruction): void | Promise<void>
   instructionProgress(key: string, text: string): void | Promise<unknown>
   instructionDelivered(ticket: TicketView, id: string): void | Promise<unknown>
+  storyTaskDone?(ticket: TicketView): void | Promise<unknown>
 }
+
+type TickOptions = RouterOptions & { backgroundDispatch?: boolean }
 
 export class TicketRouter {
   draining = false
@@ -214,6 +217,8 @@ export class TicketRouter {
   readonly delivery: TicketDelivery
   private readonly worktrees: WorktreeRecovery
   private readonly slotResources = new Map<string, Lease>()
+  private readonly activeDispatches = new Map<string, { todo: RuntimeTodoRecord; task: Promise<void> }>()
+  private readonly retiringSlots = new Map<string, Promise<void>>()
   /** The Router gates and deliveries in flight; a freeze waits for them. */
   private readonly runningStages = new Set<Promise<unknown>>()
   private stagePause = new AbortController()
@@ -226,7 +231,7 @@ export class TicketRouter {
     private readonly envName = () => resolveEnvName({}),
     clock: { now?: () => number; transientRetryBackoffMs?: number } = {}) {
     this.now = () => clock.now?.() ?? Date.now()
-    this.projects = new ProjectManager({ workspaceRoot: workspace, readWorktreeConfig })
+    this.projects = new ProjectManager({ workspaceRoot: workspace, readWorktreeConfig, isRetiring: id => this.retiringSlots.has(id) })
     this.workspace = workspace
     this.state = new RouterStateStore(workspace)
     this.delivery = new TicketDelivery(workspace, this.projects, this.state, events, budget, async ticket => {
@@ -236,7 +241,18 @@ export class TicketRouter {
       else await this.triggerGateFailure(ticket)
     }, clock)
     this.worktrees = new WorktreeRecovery(this.projects, this.state,
-      (key, todo) => !!(this.ticketBot?.isActive(key) || todo?.worker.run_id && this.runtime?.has(todo.worker.run_id)), log, envName)
+      (key, todo) => !!(this.ticketBot?.isActive(key) || todo?.worker.run_id && this.runtime?.has(todo.worker.run_id)), log, envName,
+      id => this.busyWorktree(id))
+  }
+
+  private busyWorktree(id: string): boolean {
+    return this.retiringSlots.has(id) || [...this.activeDispatches.values()].some(({ todo }) => todo.worktree_id === id)
+  }
+
+  get dispatching(): boolean { return this.activeDispatches.size > 0 || this.retiringSlots.size > 0 }
+
+  async waitForDispatches(): Promise<void> {
+    await Promise.all([...this.activeDispatches.values()].map(({ task }) => task).concat([...this.retiringSlots.values()]))
   }
 
   async reclaimClosed(ticket: TicketView): Promise<void> {
@@ -307,13 +323,17 @@ export class TicketRouter {
   }
 
   private async reconcileDispatches(): Promise<RuntimeTodoRecord[]> {
+    // Snapshot before I/O. A launch may finish while the queued record is being read.
+    const active = new Set(this.activeDispatches.keys())
     const [records, slots] = await Promise.all([this.state.listTodosAsync(), this.state.listSlotsAsync()])
-    const todos = new Map(records.map(todo => [todo.id, todo]))
-    const leases = new Map(slots.map(slot => [slot.todo_id, slot]))
-    await this.mutateBoard(board => this.reconcileDispatchesOnBoard(board, todos, leases), this.events)
-    for (const slot of slots) if (!todos.has(slot.todo_id)) await this.releaseSlot(slot.todo_id)
-    await this.reconcileProgress(todos, leases)
-    return [...todos.values()]
+    const todos = new Map(records.filter(todo => !active.has(todo.id)).map(todo => [todo.id, todo]))
+    const allTodos = new Map(records.map(todo => [todo.id, todo]))
+    const leases = new Map(slots.filter(slot => !active.has(slot.todo_id)).map(slot => [slot.todo_id, slot]))
+    const allLeases = new Map(slots.map(slot => [slot.todo_id, slot]))
+    await this.mutateBoard(board => this.reconcileDispatchesOnBoard(board, todos, leases, active), this.events)
+    for (const id of leases.keys()) if (!todos.has(id)) await this.releaseSlot(id)
+    await this.reconcileProgress(allTodos, allLeases)
+    return [...allTodos.values()]
   }
 
   /** Recompute from the union of local receipts and board intent on both startup and tick. */
@@ -353,7 +373,7 @@ export class TicketRouter {
     await atomicWriteAsync(join(this.state.routerDir, 'progression.json'), JSON.stringify(Object.fromEntries(steps)))
   }
 
-  private async reconcileDispatchesOnBoard(board: TicketBoard, todos: Map<string, RuntimeTodoRecord>, leases: Map<string, SlotLease>): Promise<void> {
+  private async reconcileDispatchesOnBoard(board: TicketBoard, todos: Map<string, RuntimeTodoRecord>, leases: Map<string, SlotLease>, active: ReadonlySet<string>): Promise<void> {
     const envName = this.envName()
     for (const todo of todos.values()) {
       if (todo.status !== 'queued') continue
@@ -377,7 +397,7 @@ export class TicketRouter {
     }
     for (const ticket of board.list({ status: ['in_progress'] })) {
       const id = ticket.meta?.todo_id
-      if (id && todos.get(id)?.ticket_key !== ticket.key && board.assignedTo(ticket, envName)) {
+      if (id && !active.has(id) && todos.get(id)?.ticket_key !== ticket.key && board.assignedTo(ticket, envName)) {
         board.recoverMissingDispatch(ticket.key, id)
         await this.releaseSlot(id)
       }
@@ -390,7 +410,7 @@ export class TicketRouter {
     const leased = new Set((await this.state.listSlotsAsync()).map(slot => slot.todo_id))
     for (const item of board.list({ status: ['in_progress', 'in_review'] })) {
       const id = item.meta?.todo_id
-      if (!id || canPlanTicket(item.type) || !board.assignedTo(item, this.envName())) continue
+      if (!id || this.activeDispatches.has(id) || canPlanTicket(item.type) || !board.assignedTo(item, this.envName())) continue
       const todo = await this.state.readTodoIfPresent(id)
       if (!todo) continue
       if (!await this.recordStalled(todo, item, leased)) {
@@ -459,12 +479,12 @@ export class TicketRouter {
     const slots = await this.state.listSlotsAsync()
     const ids = new Set(slots.map(slot => slot.todo_id))
     for (const [id, lease] of this.slotResources) {
-      if (ids.has(id) && lease.active) continue
+      if (this.activeDispatches.has(id) || ids.has(id) && lease.active) continue
       lease.release()
       this.slotResources.delete(id)
     }
     for (const slot of slots) {
-      if (this.slotResources.has(slot.todo_id)) continue
+      if (this.activeDispatches.has(slot.todo_id) || this.slotResources.has(slot.todo_id)) continue
       const todo = await this.state.readTodoIfPresent(slot.todo_id)
       if (!todo) continue
       if (todo.status === 'awaiting_bot') {
@@ -599,6 +619,7 @@ export class TicketRouter {
    * the stopped run as a failure. Non-pi phases finish their current step.
    */
   async pauseRunning(options: Pick<RouterOptions, 'project' | 'pauseGraceMs'>): Promise<void> {
+    await this.waitForDispatches()
     const runtime = this.runtime
     if (!runtime) return
     const grace = options.pauseGraceMs ?? DEFAULT_PAUSE_GRACE_MS
@@ -625,7 +646,7 @@ export class TicketRouter {
 
   async freezeStages(): Promise<void> {
     this.stagePause.abort(stageInterrupted())
-    await Promise.all([this.delivery.freeze(), Promise.allSettled(this.runningStages.keys())])
+    await Promise.all([this.delivery.freeze(), Promise.allSettled(this.runningStages.keys()), this.waitForDispatches()])
   }
 
   resumeStages(): void {
@@ -635,6 +656,7 @@ export class TicketRouter {
   /** Freeze each admitted stage even when the active tick holds the Router lock. */
   async freeze(): Promise<void> {
     if (!this.stagePause.signal.aborted) await this.freezeStages()
+    else await this.waitForDispatches()
     const leased = new Set((await this.state.listSlotsAsync()).map(slot => slot.todo_id))
     const todos = (await this.state.listTodosAsync()).filter(todo => leased.has(todo.id) && ['queued', 'in_progress'].includes(todo.status))
     if (!todos.length) return
@@ -1206,6 +1228,9 @@ export class TicketRouter {
         })
       }
     }
+    const previousWorkerRequestId = previous.meta?.worker_request?.id
+    const workerRequestId = stage === 'worker_resume' && previousWorkerRequestId !== todo.worker_round_id
+      ? previousWorkerRequestId : undefined
     await this.state.writeTodoAsync(todo)
     const ticket = await this.mutateBoard(board => {
       const current = board.view(key)
@@ -1217,7 +1242,7 @@ export class TicketRouter {
       if (error instanceof RebaseConflict && todo.delivery_intent?.instruction_id) {
         board.finishInstruction(key, todo.delivery_intent.instruction_id, true)
       }
-      return board.recordGateFailure(key, failure)
+      return board.recordGateFailure(key, failure, workerRequestId)
     }, this.events)
     if (!ticket.meta?.last_failure || ticket.status !== 'in_progress' || ticket.meta.todo_id !== todo.id) {
       await this.releaseSlot(todo.id)
@@ -1227,13 +1252,14 @@ export class TicketRouter {
     await this.settleGateFailure(todo, ticket, options.drainMode === 'turn', !!validate)
   }
 
-  private async reap(options: RouterOptions, result: TickResult): Promise<void> {
+  private async reap(options: TickOptions, result: TickResult): Promise<void> {
+    const active = new Set(this.activeDispatches.keys())
     const leased = new Set((await this.state.listSlotsAsync()).map(slot => slot.todo_id))
     // Reconcile tickets completed outside the scheduling tick.
     const priorities = await TicketBoard.readLatest(this.workspace, board => new Map(board.list().sort(comparePriority).map((ticket, i) => [ticket.key, i])))
     const todos = await this.state.listTodosAsync()
     for (const todo of todos.sort((a, b) => (priorities.get(a.ticket_key) ?? Infinity) - (priorities.get(b.ticket_key) ?? Infinity))) {
-      if (options.project && todo.project !== options.project) continue
+      if (active.has(todo.id) || this.retiringSlots.has(todo.worktree_id) || options.project && todo.project !== options.project) continue
       if (!leased.has(todo.id) && !todo.delivery_intent && !['ready', 'verifying', 'in_progress', 'awaiting_bot'].includes(todo.status)) continue
       let registered = todo.status !== 'awaiting_bot' && todo.worker.run_id ? await this.runtime?.runRecord(this.workspace, todo.worker.run_id) : undefined
       if (registeredActive(registered) && !this.runtime?.has(registered.run_id) && !await ownerAlive(registered)) {
@@ -1312,6 +1338,7 @@ export class TicketRouter {
       if (!this.draining) await this.clearStagePause(todo)
       if (todo.status === 'queued') {
         if (this.draining) await this.markSlot(todo, true)
+        else if (options.backgroundDispatch) this.startDispatch(ticket, todo, options)
         else await withRouterPhase('dispatch', () => this.runDispatch(ticket, todo, options, result))
         continue
       }
@@ -1713,6 +1740,7 @@ export class TicketRouter {
     await this.save(todo, 'done')
     await this.releaseSlot(todo.id)
     result.delivered?.push(ticket.key)
+    if (this.ticketBot?.storyTaskDone) await this.ticketBot.storyTaskDone(ticket)
     if (instructionId && !ticket.meta?.merged_branch) await this.ticketBot?.instructionDelivered(ticket, instructionId)
     if (ticket.sourceChannelId) await this.publishChannelEvents?.()
   }
@@ -1820,7 +1848,24 @@ export class TicketRouter {
     return true
   }
 
-  private async runDispatch(ticket: TicketView, todo: RuntimeTodoRecord, options: RouterOptions, result: TickResult): Promise<void> {
+  private startDispatch(ticket: TicketView, todo: RuntimeTodoRecord, options: RouterOptions): void {
+    const task = this.runDispatch(ticket, todo, options)
+      .catch(error => this.log('warn', `Could not dispatch ${ticket.key}`, error))
+      .finally(() => this.activeDispatches.delete(todo.id))
+    this.activeDispatches.set(todo.id, { todo, task })
+  }
+
+  private retireSlot(slot: PoolSlot): void {
+    if (this.draining || this.busyWorktree(slot.id)) return
+    const task = this.projects.destroyPoolSlot(slot, undefined, this.stagePause.signal)
+      .catch(error => {
+        if (!isStageInterrupted(error)) this.log('warn', `Could not retire pool slot ${slot.id}`, error)
+      })
+      .finally(() => this.retiringSlots.delete(slot.id))
+    this.retiringSlots.set(slot.id, task)
+  }
+
+  private async runDispatch(ticket: TicketView, todo: RuntimeTodoRecord, options: RouterOptions, result?: TickResult): Promise<void> {
     if (!this.reserveWorker(todo, ticket.priority)) return
     await this.markSlot(todo, false)
     let stage = 'worktree_prepare'
@@ -1847,7 +1892,7 @@ export class TicketRouter {
       await clearWorkerMedia(current.key, todo.id)
       const rebase = await this.trackStage(this.syncWorktree(current, todo))
       stage = 'worker_launch'
-      if (await this.launchWorker(current, todo, options, rebase)) result.picked_up.push(ticket.key)
+      if (await this.launchWorker(current, todo, options, rebase)) result?.picked_up.push(ticket.key)
       else {
         delete todo.worker.launch_pending
         delete todo.worker.run_id
@@ -1869,7 +1914,7 @@ export class TicketRouter {
     return { ticket: todo.ticket_key, todo_id: todo.id, branch: todo.branch, since: todo.created_at }
   }
 
-  private async dispatch(item: TicketSummary, options: RouterOptions, result: TickResult, fullPools: Set<string>,
+  private async dispatch(item: TicketSummary, options: TickOptions, result: TickResult, fullPools: Set<string>,
     startPooledDispatch: (task: Promise<void>) => void): Promise<boolean> {
     const roots = await this.projects.managedWorktreeRootsAsync()
     const id = item.meta?.todo_id ?? await this.state.newTodoId(roots)
@@ -1877,6 +1922,7 @@ export class TicketRouter {
     const project = projectOf(item)
     const entry = this.projects.findProject(project, await discoverProjectsAsync(this.workspace))
     const boundId = item.meta?.worktree_id
+    if (this.activeDispatches.has(id) || boundId && this.busyWorktree(boundId)) return true
     const boundSlot = boundId ? await this.projects.readPoolSlotAsync(boundId) : undefined
     const priorTodo = boundId && item.meta?.todo_id ? await this.state.readTodoIfPresent(id) : undefined
     const missingPoolBinding = boundId && item.meta?.todo_id && boundId !== id && item.meta.branch === `wrenyard/${id}`
@@ -1886,11 +1932,11 @@ export class TicketRouter {
     const registrations = entry && slots.some(slot => !slot.occupied_by) ? await this.projects.registeredWorktrees(entry.path) : []
     const occupied = slots.filter(slot => slot.occupied_by)
     const available = slots.filter(slot => !slot.occupied_by && this.projects.poolSlotAvailable(slot, registrations))
-    const fresh = available.filter(slot => !poolSlotExpired(slot) && this.projects.poolSlotInCurrentRoot(slot))
+    const inCurrentRoot = available.filter(slot => this.projects.poolSlotInCurrentRoot(slot))
     const boundSlots = available.length ? await TicketBoard.readLatest(this.workspace, board => new Set(board.list().map(ticket => ticket.meta?.worktree_id))) : new Set()
-    const selected = fresh.filter(slot => !boundSlots.has(slot.id))
+    const selected = inCurrentRoot.filter(slot => !boundSlots.has(slot.id))
       .sort((a, b) => (b.released_at ?? '').localeCompare(a.released_at ?? ''))[0]
-    const retire = !selected && available.filter(slot => !boundSlots.has(slot.id) && !fresh.includes(slot))
+    const retire = !selected && available.filter(slot => !boundSlots.has(slot.id) && !inCurrentRoot.includes(slot))
       .sort((a, b) => (a.created_at ?? '').localeCompare(b.created_at ?? ''))[0]
     if (limit && (occupied.length >= limit || !selected && occupied.length + available.length - (retire ? 1 : 0) >= limit)) {
       if (!fullPools.has(project)) this.log('info', `Worktree pool is full for ${project}`)
@@ -1917,7 +1963,7 @@ export class TicketRouter {
     let rollback: (() => void) | undefined
     let claimed = false
     try {
-      if (retire) await this.projects.withWorktreeLock(project, this.stagePause.signal, () => this.projects.destroyPoolSlot(retire))
+      if (retire && !options.backgroundDispatch) await this.projects.withWorktreeLock(project, this.stagePause.signal, () => this.projects.destroyPoolSlot(retire))
       const boundBranch = boundId && !item.meta?.todo_id ? await this.projects.worktreeBranch(project, worktreeId) : null
       const target = item.delivery_target!.branch
       let missingTarget: MissingTargetBranch | undefined
@@ -1976,9 +2022,15 @@ export class TicketRouter {
         if (item.sourceChannelId) await this.publishChannelEvents?.()
         return true
       }
-      const dispatch = this.runDispatch(ticket, todo, options, result)
-      if (pooled) startPooledDispatch(dispatch)
-      else await dispatch
+      if (this.draining) await this.markSlot(todo, true)
+      else if (options.backgroundDispatch) {
+        if (retire) this.retireSlot(retire)
+        this.startDispatch(ticket, todo, options)
+      } else {
+        const dispatch = this.runDispatch(ticket, todo, options, result)
+        if (pooled) startPooledDispatch(dispatch)
+        else await dispatch
+      }
       return true
     } finally {
       if (!claimed) {
@@ -2065,7 +2117,7 @@ export class TicketRouter {
     }
   }
 
-  async tick(options: RouterOptions): Promise<TickResult> {
+  async tick(options: TickOptions): Promise<TickResult> {
     // A rebase or a merge rewrites the ticket files commit by commit. One that reads them then would
     // stop live workers whose tickets only look like they left in progress, so the tick waits for Git.
     if (await gitOperationInProgressAsync(this.workspace)) return { picked_up: [], skipped: 'git_operation' }
@@ -2101,7 +2153,7 @@ export class TicketRouter {
             .filter(ticket => ticket.meta?.close_cleanup_requested && board.assignedTo(ticket, envName))
             .map(ticket => ({ ticket, env: board.executionEnv(ticket) })))
           for (const { ticket, env } of closures) await this.worktrees.reclaimClosed(ticket, env)
-          if (!this.draining) await this.worktrees.sweep()
+          if (!this.draining) await this.worktrees.sweep(options.backgroundDispatch ? slot => this.retireSlot(slot) : undefined)
         })
         for (const item of reviews.sort(comparePriority)) {
           if (this.stagePause.signal.aborted) break
@@ -2118,6 +2170,7 @@ export class TicketRouter {
             }
             continue
           }
+          if (this.activeDispatches.has(item.meta.todo_id)) continue
           const leased = !!await this.state.readSlot(item.meta.todo_id)
           if (!leased && this.draining) continue
           const todo = await this.state.readTodoIfPresent(item.meta.todo_id)
@@ -2163,7 +2216,7 @@ export class TicketRouter {
             if (!await this.dispatch(item, options, result, fullPools, trackDispatch)) break
           }
         } finally {
-          await Promise.all(dispatches)
+          if (dispatches.length) await Promise.all(dispatches)
         }
       })
       if (failures.length) throw failures[0]

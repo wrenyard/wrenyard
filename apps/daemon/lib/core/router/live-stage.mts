@@ -8,7 +8,7 @@ const sessionStages: Partial<Record<TicketSessionKind, Pick<TicketLiveStage, 'ki
   'router-worker': { kind: 'worker', label: 'Worker 正在执行' },
   worker: { kind: 'worker', label: 'Worker 正在执行' },
   reviewer: { kind: 'reviewer', label: 'Reviewer 正在复核' },
-  planner: { kind: 'planner', label: '规划员正在同步' },
+  planner: { kind: 'planner', label: '规划员正在拆解任务' },
   'story-bot': { kind: 'ticket_bot', label: 'Story Bot 正在处理' },
 }
 
@@ -70,7 +70,7 @@ export function ticketLiveStage(ticket: TicketView, runtime: LiveRuntime): Ticke
   if (action === 'cleanup') return { kind: 'cleanup', label: '等待清理工作树', started_at, detail, inspect: discussion }
   if (action === 'planner') {
     const queued = ticket.sessions?.find(ref => ref.kind === 'planner' && ref.status === 'queued')
-    if (queued) return { kind: 'planner', label: '等待规划员同步', started_at: queued.createdAt, inspect: { kind: 'session', sessionId: queued.sessionId } }
+    if (queued) return { kind: 'planner', label: '等待规划员拆解', started_at: queued.createdAt, inspect: { kind: 'session', sessionId: queued.sessionId } }
   }
   if (!working) return
   if (leased && todo.status === 'verifying') return { kind: 'acceptance', label: '正在验收', started_at, detail, inspect: discussion }

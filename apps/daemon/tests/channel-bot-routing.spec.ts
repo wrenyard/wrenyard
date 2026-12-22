@@ -1015,7 +1015,7 @@ it('lets the bot operate on tickets, projects, documents, evidence and cards thr
     if (spec.owner?.kind === 'ticket-bot') return ''
     const system = spec.bot?.system
     expect(system).toContain(`Workspace root: ${root}`)
-    expect(system).toContain('Consult the project owner before revising a spec.')
+    expect(system).not.toContain('Consult the project owner before revising a spec.')
     // The index names the instruction without its file path; the body comes from the `instruction` tool.
     expect(system).toContain('## Instructions\nCall the `instruction` tool with the instruction name only when its description matches the current task.\n- documents (documents): documents')
     expect(system).not.toContain(join(root, 'instructions'))

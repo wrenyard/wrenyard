@@ -252,14 +252,9 @@ defineSpecSuite({ name: 'Web App single surface', requireItemIds: true, features
     const page = await mount('projects');
     assertSingleSurface(page, page.querySelector(intentTree)!);
     await act(() => document.querySelector<HTMLButtonElement>('header button[aria-label="全部展开"]')!.click());
-    await act(() => page.querySelector<HTMLButtonElement>(`button[aria-label="同步 ${storyKey}"]`)!.click());
+    expect(page.querySelector(`button[aria-label="同步 ${storyKey}"]`)).toBeNull();
+    expect(page.querySelector(`button[aria-label^="状态 ${storyKey}："]`)).not.toBeNull();
     expect(page.querySelector('[role="status"]')).toBeNull();
-    await act(() => document.querySelector<HTMLButtonElement>('[role="dialog"] button[type="submit"]')!.click());
-    await waitFor(() => expect(page.querySelector('[role="status"]')?.textContent).toContain(`规划员已开始同步 ${storyKey}`));
-    const notice = page.querySelector('[role="status"]')!;
-    expect(handoffs).toHaveLength(0);
-    expect(notice.parentElement).toBe(page.querySelector(scroller));
-    expect(classes(notice).some(token => outline.test(token))).toBe(false);
   },
   async verify_WAS_1f() {
     for (const [view, selector] of [['work', workList], ['projects', intentTree]] as const) {
@@ -335,7 +330,7 @@ defineSpecSuite({ name: 'Web App single surface', requireItemIds: true, features
     expect(tests[0].textContent).not.toContain('Preserve columns');
     expect(tests[0].textContent).toContain('pnpm test -- format');
     assertNoFramedDescendants(inspector, inspector.querySelector('form[data-composer]'),
-      '[aria-label="单据摘要"] [data-slot="badge"], [aria-label="Thread"] *, form[data-composer] *');
+      '[aria-label="单据摘要"] [data-slot="badge"], [aria-label="单据摘要"] [data-label-row] *, [aria-label="Thread"] *, form[data-composer] *');
   },
   async verify_WAS_2c() {
     const { key } = await api.ticket.create({ title: 'Approve the export', status: 'todo' });

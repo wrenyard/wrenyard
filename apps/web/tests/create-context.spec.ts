@@ -6,7 +6,7 @@ import { parentOptions, readCreateRecents, rememberCreation, storyParents, ticke
 const defaults = { defaultType: 'task', projects: [] } as const;
 const story: TicketQueueRow = { key: 'EX-1', type: 'story', title: 'Export', project: 'reports', status: 'backlog',
   priority: 'medium', updated_at: '2026-01-01', labels: [], activeSessions: 0 };
-const epic = { ...story, key: 'EX-2', type: 'epic', project: 'billing' } as const;
+const epic = { ...story, key: 'EX-2', type: 'epic', project: 'reports' } as const;
 const task = { ...story, key: 'EX-3', type: 'task', status: 'in_progress', parent: story.key } as const;
 const bug = { ...task, key: 'EX-4', type: 'bug', status: 'blocked', project: 'billing', updated_at: '2026-01-03' } as const;
 const review = { ...task, key: 'EX-5', status: 'in_review', project: 'search', updated_at: '2026-01-02' } as const;
@@ -18,7 +18,7 @@ afterEach(() => localStorage.clear());
 
 it('prioritizes explicit targets and inherits the open ticket before work or history', () => {
   const context = (opened: typeof tickets[number]) => ticketCreationContext(defaults, tickets, registered, recent, opened, true);
-  expect(context(epic)).toMatchObject({ type: 'story', parent: epic.key, defaultProject: 'billing' });
+  expect(context(epic)).toMatchObject({ type: 'story', parent: epic.key, defaultProject: 'reports' });
   expect(context(story)).toMatchObject({ type: 'task', parent: story.key, defaultProject: 'reports' });
   expect(context(bug)).toMatchObject({ parent: story.key, defaultProject: 'billing' });
   expect(context(task)).toMatchObject({ parent: story.key, projects: ['reports', 'billing', 'search', 'tools', 'art', 'docs'] });
@@ -33,14 +33,17 @@ it('prioritizes explicit targets and inherits the open ticket before work or his
 
 it('orders work by update time and suggests active Stories before recent and other unarchived parents', () => {
   const other = { ...story, key: 'EX-6' };
+  const activeEpic = { ...epic, key: 'EX-8', status: 'in_progress' } as const;
   const archived = { ...story, key: 'EX-7', status: 'done' } as const;
-  const context = ticketCreationContext(defaults, [archived, other, ...tickets], registered, recent, undefined, true);
+  const archivedEpic = { ...epic, key: 'EX-9', status: 'done' } as const;
+  const context = ticketCreationContext(defaults, [archived, other, ...tickets, activeEpic, archivedEpic], registered, recent, undefined, true);
   expect(context.defaultProject).toBe('billing');
   expect(context.parent).toBeUndefined();
   expect(context.projects).toEqual(['billing', 'search', 'reports', 'tools', 'art', 'docs']);
   const parents = storyParents({ roots: [{ ...story, children: [{ ...task, children: [] }] }], bugs: [] });
-  expect(parentOptions(context, 'task', 'reports', '', parents)).toEqual([story, epic, other]);
-  expect(parentOptions(context, 'story', 'reports', 'EX-3', parents)).not.toContain(task);
+  expect(parentOptions(context, 'task', 'reports', '', parents)).toEqual([story, epic, other, activeEpic]);
+  expect(parentOptions(context, 'story', 'reports', '', parents)).toEqual([epic, activeEpic]);
+  expect(parentOptions(context, 'story', 'reports', story.key, parents)).toEqual([]);
   expect(parentOptions(context, 'bug', 'billing', 'EX-3', parents)).toContain(task);
   expect(ticketCreationContext(defaults, [], ['docs'], [], undefined, true).defaultProject).toBe('docs');
 });
@@ -58,5 +61,5 @@ it('moves reused project and parent pairs to the front and retains eight for the
   expect(context.defaultProject).toBe('reports');
   expect(context.projects.slice(0, 2)).toEqual(['reports', 'tools']);
   expect(ticketCreationContext(defaults, [], [], history, undefined, true).defaultProject).toBe('');
-  expect(parentOptions(context, 'story', 'reports', '')).toEqual([story, epic]);
+  expect(parentOptions(context, 'story', 'reports', '')).toEqual([epic]);
 });

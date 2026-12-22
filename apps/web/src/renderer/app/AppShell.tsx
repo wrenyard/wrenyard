@@ -346,7 +346,7 @@ export function AppShell() {
     if (id === 'channel' || id === 'dm') return <ConversationPage page={id} workspace={workspace}
       actions={!compact && !channelDirectoryOpen && <ExpandDirectory label="展开频道目录" onClick={() => setChannelDirectoryOpen(true)} />} />;
     if (id === 'projects') return <WorkspacePage page={id} workspace={workspace}>
-      {workspace.tickets.data ? <BoardPage tickets={workspace.tickets.data} generation={generation} registered={projects} onboarding={onboarding}
+      {workspace.tickets.data ? <BoardPage tickets={workspace.tickets.data} generation={generation} workspacePath={workspace.path} registered={projects} onboarding={onboarding}
         projectJump={projectJump?.generation === generation ? projectJump : undefined} /> : !workspaceReady && onboarding}
     </WorkspacePage>;
     if (id === 'work') {
@@ -401,7 +401,7 @@ export function AppShell() {
           directoryOpen={directoryOpen}
           directory={<div className="contents" ref={activePage === 'work' ? pages.attach : channelDirectory.attach} />}
           main={<div ref={pages.attach} className="contents" />}
-          detail={(full, narrow) => <SidePanel api={shell} workspace={workspace} overlay={full} workCanvas={workCanvas}
+          detail={(full, narrow) => <SidePanel api={shell} workspace={workspace} overlay={full} narrow={narrow} workCanvas={workCanvas}
             onLocateTicket={jump => locateTicket(jump, narrow)} actions={workCanvas ? expandQueue : undefined} />}
           parkedPage={<div ref={pages.attach} hidden inert />}
           workEmpty={workEmpty} />

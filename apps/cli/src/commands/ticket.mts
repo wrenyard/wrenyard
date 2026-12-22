@@ -3,7 +3,7 @@ import { basename } from 'node:path'
 import { parseArgs, type ParseArgsOptionsConfig } from 'node:util'
 import { MAX_TICKET_ATTACHMENT_BYTES, MAX_TICKET_ATTACHMENTS_PER_UPLOAD } from '@wrenyard/protocol/common'
 import { RUNTIME_TODO_STATUSES } from '../router/types.mts'
-import { STORY_SYNC_LABELS, TICKET_AUTHORING_TEMPLATE } from '@wrenyard/protocol/workspace'
+import { TICKET_AUTHORING_TEMPLATE } from '@wrenyard/protocol/workspace'
 import { boardColumns, formatBoard, formatDetail, formatList, formatMutation, formatSessions, formatSpecs } from '../ticket/format.mts'
 import { importSpecs, inlineSpec, specInput } from '@wrenyard/daemon/core/ticket/spec-items'
 import { normalizeKey } from '../ticket/store.mts'
@@ -14,13 +14,15 @@ import {
 import { managedAgentActor } from '@wrenyard/control/transport'
 import { ticketRequest } from '../ticket/client.mts'
 import type { TicketMethod, TicketParams, TicketResults } from '@wrenyard/daemon/protocol/methods/ticket'
+import type { EpicFields, StoryFieldsInput, StoryFieldsPatch } from '@wrenyard/protocol/workspace'
 
 const text = { type: 'string' } as const
 const many = { type: 'string', multiple: true } as const
 const flag = { type: 'boolean' } as const
 const common = { workspace: text, config: text, json: flag, help: { ...flag, short: 'h' } } as const
 const acceptanceFlags = { 'acceptance-mode': text, 'acceptance-cmd': text, 'expect-output': many }
-const editable = { ...acceptanceFlags, type: text, env: text, 'deliver-to': text, title: text, 'human-input': text, description: text, 'description-file': text, attach: many, priority: text, assignee: text, parent: text, 'spec-tests-file': text, e2e: many }
+const structuredFlags = { background: text, goals: text, 'in-scope': text, 'out-of-scope': text, milestones: text, 'user-value': text, ac: many, notes: text }
+const editable = { ...acceptanceFlags, ...structuredFlags, type: text, env: text, 'deliver-to': text, supersedes: text, title: text, 'human-input': text, description: text, 'description-file': text, attach: many, priority: text, assignee: text, parent: text, 'spec-tests-file': text, e2e: many }
 const dependencies = { blocks: many, 'blocked-by': many }
 const filters = { status: many, type: many, priority: many, project: text, 'include-archived': flag, label: many, parent: text, assignee: text, search: text }
 const movement = { resolution: text, reason: text, actor: text }
@@ -35,7 +37,6 @@ const options = {
     'replace-spec-tests': flag, 'add-spec-test': many, 'check-spec-test': many, 'uncheck-spec-test': many, 'fail-spec-test': many, 'skip-spec-test': many,
     'spec-test-evidence': many, 'spec-test-status': many, 'remove-spec-test': many },
   deliver: { retry: flag, commit: text, todo: text, evidence: many, 'evidence-summary': text, actor: text },
-  sync: { actor: text, reason: text, instruction: text, doc: many, attach: many },
   proposal: { status: text, project: text, actor: text },
   tree: { project: text, 'include-archived': flag }, list: filters, board: filters, show: {}, transition: movement, close: movement, reopen: { to: text, reason: text, actor: text },
   comment: { author: text, body: { ...text, short: 'm' }, text, attach: many },
@@ -46,7 +47,7 @@ const options = {
 
 type Command = keyof typeof options
 const syntax: Record<Command, string> = {
-  sync: '<key> [--instruction <text>] [--doc <docId>] [--attach <file>] [--reason <text>]', proposal: 'list [--project <id>] [--status <status>] | accept <key> <proposal-id> | reject <key> <proposal-id>',
+  proposal: 'list [--project <id>] [--status <status>] | accept <key> <proposal-id> | reject <key> <proposal-id>',
   tree: '[--project <project>] [--include-archived]', create: '[--title <title>] [--human-input <text>]', update: '<key>', list: '', board: '', show: '<key>', transition: '<key> <status>', close: '<key>',
   deliver: '<key> [--retry]', reopen: '<key> [--to <todo|backlog|in_progress>]',
   comment: '<key> [--body <text>] [--attach <file>]', link: '<key>', unlink: '<key>', spec: '<key> <add|check|uncheck|fail|skip|remove|list> [test-id]',
@@ -60,15 +61,16 @@ function commandHelp(command: Command): string {
   const help = [`Usage: wrenyard ticket ${command} ${syntax[command]} [options]`, ...Object.entries(flags).map(([name, option]) =>
     `  --${name}${option.short ? `, -${option.short}` : ''}${name === 'deliver-to' ? ' <branch>' : name === 'env' ? ' <name>' : option.type === 'string' ? ' <value>' : ''}${option.multiple ? ' (repeatable)' : ''}`)].join('\n')
   if (command === 'list' || command === 'board') return `${help}\n  --no-include-archived  Hide completed and cancelled Epics and Stories.`
-  if (command === 'sync') return `${help}\n  --doc accepts a workspace document name, YYYY-MM-DD/slug or a unique project slug.`
+  if (command === 'transition' || command === 'reopen') return `${help}\n  Story 只能按未启动 → 进行中 → 已完成或已取消单向流转，不能退回或重新打开；需要变更需求请新建 Story 并使用 supersedes 取代旧 Story。\n  Moving a project-bound Story to in_progress starts a planner session that breaks it into Tasks; repeating it while a planner is queued or running starts no second session.`
   if (command !== 'create' && command !== 'update') return help
-  const lifecycle = command === 'create' ? '\n\nTask, Bug and Subtask start in todo. Story and Epic start in backlog (未启动); only a person moves them to done or cancelled.' : ''
+  const lifecycle = command === 'create' ? '\n\nTask, Bug and Subtask start in todo. Story and Epic start in backlog (未启动); only a person moves them to done or cancelled.' : '\n\n进行中或已关闭的 Story 只读锁定，仅未启动状态可编辑。需要调整需求请新建 Story 并使用 --supersedes 取代旧 Story。'
   const target = 'Use --deliver-to <branch> to integrate into an existing local branch. Set a non-default branch on the execution device with the project checkout. The branch is locked once work starts or a worktree is bound.'
   const e2e = 'Use --e2e "<title>[::<description>]" to declare E2E acceptance items. Repeat the flag for multiple items; update replaces the whole list. Declarations lock after the ticket enters review.'
+  const supersedes = 'Use --supersedes <KEY|none> to replace a Story. Saving this relation cancels the unfinished old Story and its todo execution tickets.'
   const reset = command === 'update' ? ' Use --deliver-to default to reset the target.' : ''
   const device = 'Execution tickets require a device. Use --env <name> to assign one. New execution tickets default to the local device.'
   const words = 'Use --human-input <text> for the person’s own plain-text words; they are shown verbatim and stay separate from the AI-supplied detail in --title, --description, --spec and --e2e. Supply both at once to file a complete ticket. Supply --human-input alone and the ticket takes a placeholder title from its first sentence and waits for the project channel Bot to complete it.'
-  return `${help}${lifecycle}\n\n${words}\n\n${device}\n\n${target}${reset}\n\n${e2e}\n\n${TICKET_AUTHORING_TEMPLATE}`
+  return `${help}${lifecycle}\n\n${words}\n\n${device}\n\n${target}${reset}\n\n${supersedes}\n\n${e2e}\n\n${TICKET_AUTHORING_TEMPLATE}`
 }
 
 function parse<const T extends ParseArgsOptionsConfig>(args: string[], schema: T, count: number, command: Command) {
@@ -90,6 +92,70 @@ function description(value?: string, file?: string): string | undefined {
   if (value !== undefined) throw new Error('Choose either --description or --description-file.')
   return readFileSync(file, 'utf8')
 }
+type StructuredCreateFields = { epic_fields?: EpicFields; story_fields?: StoryFieldsInput }
+type StructuredUpdateFields = { epic_fields?: Partial<EpicFields>; story_fields?: StoryFieldsPatch }
+
+function structuredFields(flags: Record<string, unknown>, type: string | undefined, descriptionSupplied: boolean, creating: true): StructuredCreateFields
+function structuredFields(flags: Record<string, unknown>, type: string | undefined, descriptionSupplied: boolean, creating: false): StructuredUpdateFields
+function structuredFields(flags: Record<string, unknown>, type: string | undefined, descriptionSupplied: boolean, creating: boolean): StructuredCreateFields | StructuredUpdateFields {
+  const epicKeys = ['background', 'goals', 'in-scope', 'out-of-scope', 'milestones']
+  const storyKeys = ['user-value', 'ac', 'notes']
+  const hasEpic = epicKeys.some(key => flags[key] !== undefined)
+  const hasStory = storyKeys.some(key => flags[key] !== undefined)
+  if (hasEpic && hasStory) throw new Error('Choose either Epic or Story structured fields.')
+  if (type === 'epic' && flags['human-input'] !== undefined) throw new Error('--human-input cannot be used with --type epic.')
+  if (creating && type === 'epic' && !hasEpic && !descriptionSupplied) {
+    throw new Error('--type epic requires --background, --goals, --in-scope, --out-of-scope and --milestones, or --description.')
+  }
+  if (hasEpic) {
+    const names: Record<string, string> = { background: '--background', goals: '--goals', 'in-scope': '--in-scope', 'out-of-scope': '--out-of-scope', milestones: '--milestones' }
+    if (!creating) {
+      const values: Partial<EpicFields> = {}
+      for (const key of epicKeys) if (flags[key] !== undefined) {
+        if (typeof flags[key] !== 'string' || !flags[key].trim()) throw new Error(`Supply ${names[key]}.`)
+        const field = key === 'in-scope' ? 'in_scope' : key === 'out-of-scope' ? 'out_of_scope' : key
+        values[field as keyof EpicFields] = flags[key].trim()
+      }
+      return { epic_fields: values }
+    }
+    for (const key of epicKeys) if (typeof flags[key] !== 'string' || !flags[key].trim()) throw new Error(`Supply ${names[key]}.`)
+    const values = {
+      background: String(flags.background).trim(), goals: String(flags.goals).trim(), in_scope: String(flags['in-scope']).trim(),
+      out_of_scope: String(flags['out-of-scope']).trim(), milestones: String(flags.milestones).trim(),
+    }
+    return { epic_fields: values }
+  }
+  if (hasStory) {
+    if (!creating) {
+      const story_fields: StoryFieldsPatch = {}
+      if (flags['user-value'] !== undefined) {
+        if (typeof flags['user-value'] !== 'string' || !flags['user-value'].trim()) throw new Error('Supply --user-value.')
+        story_fields.user_value = flags['user-value'].trim()
+      }
+      if (flags.notes !== undefined) story_fields.notes = String(flags.notes)
+      if (flags.ac !== undefined) {
+        const raw = Array.isArray(flags.ac) ? flags.ac as string[] : []
+        if (!raw.length) throw new Error('Supply at least one --ac.')
+        story_fields.acceptance_criteria = raw.map(value => {
+          const parts = value.split('::')
+          if (parts.length !== 3 || parts.some(part => !part.trim())) throw new Error('--ac must use <given>::<when>::<then>.')
+          return { given: parts[0].trim(), when: parts[1].trim(), then: parts[2].trim() }
+        })
+      }
+      return { story_fields }
+    }
+    const raw = Array.isArray(flags.ac) ? flags.ac as string[] : []
+    if (!raw.length) throw new Error('Supply at least one --ac.')
+    const acceptance_criteria = raw.map(value => {
+      const parts = value.split('::')
+      if (parts.length !== 3 || parts.some(part => !part.trim())) throw new Error('--ac must use <given>::<when>::<then>.')
+      return { given: parts[0].trim(), when: parts[1].trim(), then: parts[2].trim() }
+    })
+    if (typeof flags['user-value'] !== 'string' || !flags['user-value'].trim()) throw new Error('Supply --user-value.')
+    return { story_fields: { user_value: String(flags['user-value']).trim(), acceptance_criteria, ...(flags.notes === undefined ? {} : { notes: String(flags.notes) }) } }
+  }
+  return {}
+}
 function acceptance(flags: { 'acceptance-mode'?: string; 'acceptance-cmd'?: string; 'expect-output'?: string[] }): Partial<TicketAcceptanceSpec> | undefined {
   const patch: Partial<TicketAcceptanceSpec> = {}
   if (flags['acceptance-mode'] !== undefined) patch.mode = choice(ACCEPTANCE_MODES, flags['acceptance-mode'], 'acceptance mode')
@@ -107,6 +173,12 @@ function e2eItems(values?: string[]): TicketE2EInput[] | undefined {
     const title = required(split < 0 ? value : value.slice(0, split), '--e2e title')
     return { title, ...(split >= 0 && value.slice(split + 2).trim() ? { description: value.slice(split + 2).trim() } : {}) }
   })
+}
+function supersedesKey(value: string | undefined, creating: boolean): string | null | undefined {
+  if (value === undefined) return undefined
+  if (value.trim().toLowerCase() === 'none') return creating ? undefined : null
+  try { return normalizeKey(value) }
+  catch { return value.trim().toUpperCase() }
 }
 // `none` selects project-less tickets, mirroring `--parent none`.
 function projectFilter(value?: string): string | null | undefined {
@@ -163,13 +235,6 @@ function mutate<M extends Exclude<Extract<TicketMethod, `ticket.${string}`>, 'ti
 
 async function dispatch(command: Command, args: string[]): Promise<void> {
   switch (command) {
-    case 'sync': {
-      const { values, positionals: [input] } = parse(args, options.sync, 1, command)
-      const key = normalizeKey(input)
-      return run(values, 'ticket.startSync', { key, actor: values.actor, reason: values.reason, entry: 'cli',
-        instruction: values.instruction, doc_ids: values.doc, uploads: await uploadAttachments(values, values.attach) },
-        sync => `Started planner session ${sync.sessionId} for ${key} (${sync.stories.join(', ')})`)
-    }
     case 'proposal': {
       const [action, ...rest] = args
       if (action === 'list') {
@@ -186,12 +251,15 @@ async function dispatch(command: Command, args: string[]): Promise<void> {
     }
     case 'create': {
       const { values: v } = parse(args, options.create, 0, command)
+      const type = choice(TICKET_TYPES, v.type ?? 'task', 'type')
+      const descriptionValue = description(v.description, v['description-file'])
+      const structured = structuredFields(v, type, descriptionValue !== undefined && !!descriptionValue.trim(), true)
       return mutate(v, 'Created', 'ticket.create', {
-        title: v.title === undefined ? undefined : required(v.title, '--title'), type: choice(TICKET_TYPES, v.type ?? 'task', 'type'),
+        title: v.title === undefined ? undefined : required(v.title, '--title'), type,
         status: v.status === undefined ? undefined : choice(TICKET_STATUSES, v.status, 'status'),
-        priority: priority(v.priority ?? 'medium'), project: v.project === undefined ? null : required(v.project, '--project'), prefix: v.prefix, description: description(v.description, v['description-file']),
-        human_input: v['human-input'], enrich: v.enrich === true ? true : undefined,
-        env: v.env, deliver_to: v['deliver-to'],
+        priority: priority(v.priority ?? 'medium'), project: v.project === undefined ? null : required(v.project, '--project'), prefix: v.prefix, description: descriptionValue,
+        human_input: v['human-input'], enrich: v.enrich === true ? true : undefined, ...structured,
+        env: v.env, deliver_to: v['deliver-to'], supersedes: supersedesKey(v.supersedes, true) as string | undefined,
         acceptance: acceptance(v), reporter: v.reporter, assignee: v.assignee, parent: v.parent === undefined ? undefined : normalizeKey(v.parent),
         blocks: v.blocks, blocked_by: v['blocked-by'], labels: csv(v.label), spec_paths: v.spec, spec_tests: additions(v['spec-tests-file'], v['spec-test']), e2e: e2eItems(v.e2e),
         sourceChannelId: v['source-channel'], sourceThreadId: v['source-thread'], uploads: await uploadAttachments(v, v.attach),
@@ -205,8 +273,6 @@ async function dispatch(command: Command, args: string[]): Promise<void> {
           for (const node of nodes) {
             const state = node.cancelled_reason && node.status === 'cancelled' ? `cancelled: ${node.cancelled_reason}` : node.status
             const tags = [state]
-            if (node.syncState && STORY_SYNC_LABELS[node.syncState]) tags.push(node.syncState)
-            if (node.type === 'epic' && node.syncing) tags.push('同步中')
             if (node.progress) tags.push(`${node.progress.completed}/${node.progress.total}`)
             lines.push(`${indent}${node.type} ${node.key} ${node.title} ${tags.map(tag => `[${tag}]`).join(' ')}`)
             render(node.children, `${indent}  `)
@@ -250,11 +316,13 @@ async function dispatch(command: Command, args: string[]): Promise<void> {
         const [id, evidence] = assignment(pair, '--spec-test-evidence')
         changes.push({ id, evidence })
       }
+      const descriptionValue = description(v.description, v['description-file'])
+      const structured = structuredFields(v, v.type === undefined ? undefined : choice(TICKET_TYPES, v.type, 'type'), descriptionValue !== undefined && !!descriptionValue.trim(), false)
       return mutate(v, 'Updated', 'ticket.update', { key,
         title: v.title === undefined ? undefined : required(v.title, '--title'), type: v.type === undefined ? undefined : choice(TICKET_TYPES, v.type, 'type'),
-        human_input: v['human-input'], enrichment_done: v['enrichment-done'] === true ? true : undefined,
-        env: v.env, deliver_to: v['deliver-to'] === 'default' ? null : v['deliver-to'],
-        description: description(v.description, v['description-file']), priority: v.priority === undefined ? undefined : priority(v.priority),
+        human_input: v['human-input'], enrichment_done: v['enrichment-done'] === true ? true : undefined, ...structured,
+        env: v.env, deliver_to: v['deliver-to'] === 'default' ? null : v['deliver-to'], supersedes: supersedesKey(v.supersedes, false),
+        description: descriptionValue, priority: v.priority === undefined ? undefined : priority(v.priority),
         parent: parentKey(v.parent), assignee: v.unassign ? null : v.assignee,
         worktree_id: v['release-worktree'] ? null : v.worktree === undefined ? undefined : required(v.worktree, '--worktree'), labels: v.labels === undefined ? undefined : csv(v.labels ? [v.labels] : []),
         acceptance: acceptance(v), addLabels: csv(v['add-label']), removeLabels: csv(v['remove-label']), addPaths: v['add-spec'], removePaths: v['remove-spec'],

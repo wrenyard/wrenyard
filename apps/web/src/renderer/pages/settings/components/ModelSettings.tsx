@@ -1,6 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { isReasoningEffort, REASONING_EFFORTS } from '@wrenyard/models';
 import {
   LEGACY_BOT_SLOTS, MODEL_CONFIG_SLOTS, type AvailableModelOption, type ModelChoiceConfig, type ModelConfigSlot,
   type ModelSettingsSetParams,
@@ -26,20 +25,14 @@ function inheritedLabel(source: ModelConfigSlot): string {
   return /^[A-Za-z]/.test(labels[source]) ? `继承 ${labels[source]}` : `继承${labels[source]}`;
 }
 
-const effortLabels = {
-  none: '关闭', low: '低', medium: '中', high: '高', xhigh: '很高', max: '最高', default: '由模型决定',
-} as const;
-
 function object(value: unknown): Record<string, unknown> {
   return value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : {};
 }
 
 function configuredChoice(value: unknown): ModelChoiceConfig | undefined {
-  const { model, reasoningEffort, vision } = object(value);
+  const { model, vision } = object(value);
   if (typeof model !== 'string' || !model.trim()) return undefined;
-  if (reasoningEffort !== undefined && !isReasoningEffort(reasoningEffort)) return undefined;
-  return { model: model.trim(), ...(isReasoningEffort(reasoningEffort) && { reasoningEffort }),
-    ...(typeof vision === 'boolean' && { vision }) };
+  return { model: model.trim(), ...(typeof vision === 'boolean' && { vision }) };
 }
 
 /** The settings forms share one look for native select boxes. */
@@ -74,7 +67,7 @@ export function buildModelSelectOptions(
   return options;
 }
 
-/** One slot row: the model, its reasoning effort and whether it supports images. */
+/** One slot row: the model and whether it supports images. */
 function ChoiceFields({ value, availableModels, emptyLabel, onChange }: {
   value: ModelChoiceConfig;
   availableModels: readonly AvailableModelOption[];
@@ -82,24 +75,13 @@ function ChoiceFields({ value, availableModels, emptyLabel, onChange }: {
   onChange: (value: ModelChoiceConfig) => void;
 }) {
   const options = buildModelSelectOptions(availableModels, value.model);
-  return <div className="grid gap-3 @md/main:grid-cols-[minmax(0,2fr)_minmax(0,1fr)_minmax(0,1fr)]">
+  return <div className="grid gap-3 @md/main:grid-cols-[minmax(0,2fr)_minmax(0,1fr)]">
     <label className="grid min-w-0 gap-1 text-sm">
       模型
       <select className={selectClass} value={value.model}
         onChange={event => onChange({ ...value, model: event.target.value })}>
         <option value="">{emptyLabel}</option>
         {options.map(option => <option key={option.value} value={option.value}>{option.label}</option>)}
-      </select>
-    </label>
-    <label className="grid min-w-0 gap-1 text-sm">
-      推理强度
-      <select className={selectClass} value={value.reasoningEffort ?? ''} disabled={!value.model.trim()}
-        onChange={event => {
-          const effort = event.target.value;
-          onChange({ ...value, reasoningEffort: isReasoningEffort(effort) ? effort : undefined });
-        }}>
-        <option value="">默认强度</option>
-        {REASONING_EFFORTS.map(effort => <option key={effort} value={effort}>{effortLabels[effort]}</option>)}
       </select>
     </label>
     <label className="grid min-w-0 gap-1 text-sm">
@@ -296,7 +278,7 @@ function NodeModelSettings({ node, active }: { node: NodeState; active: boolean 
         <div>
           <h2 className="text-base font-semibold">{labels[slot]}</h2>
           {selected ? <p className="break-all text-sm text-muted-foreground">
-            生效模型 <span className="font-medium text-foreground">{selected.primary.model}</span> · {selected.source === slot ? '此槽位配置' : inheritedLabel(selected.source)} · {effortLabels[selected.primary.reasoningEffort]}
+            生效模型 <span className="font-medium text-foreground">{selected.primary.model}</span> · {selected.source === slot ? '此槽位配置' : inheritedLabel(selected.source)}
             {selected.primary.vision !== undefined && (selected.primary.vision ? ' · 支持图片' : ' · 仅文本')}
           </p> : <p className="text-sm text-muted-foreground">缺少模型配置</p>}
           {slot === 'bots' && needsMigration && <p className="text-sm text-muted-foreground">保存时会把旧的单据 Bot / 频道 Bot 配置合并到 Bot。</p>}

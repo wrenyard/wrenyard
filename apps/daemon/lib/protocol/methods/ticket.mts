@@ -10,7 +10,7 @@ import { RUNTIME_TODO_STATUSES } from '../../core/router/types.mts'
 import type { JsonSchema } from '../jsonrpc.mts'
 import { messageAttachments, uploadRefs } from './ticket-attachments.mts'
 
-export type { BotReplyResult, IntentChanges, IntentChangeProposal, ProposalSpec, RouterStatus, SyncDispatch,
+export type { BotReplyResult, IntentChanges, IntentChangeProposal, ProposalSpec, RouterStatus,
   TicketMethod, TicketParams, TicketResults } from '@wrenyard/protocol/workspace'
 
 const string = { type: 'string' }
@@ -29,8 +29,13 @@ const acceptance = object({ mode: enumeration(ACCEPTANCE_MODES), command: string
 const externalSource = object({ platform: text, submitter: text }, ['platform', 'submitter'])
 const definition = { id: text, feature: text, rule: text, rule_description: string, example: text, kind: enumeration(['example', 'property']), command: string, spec_path: string }
 const specs = array(object({ ...definition, status: enumeration(SPEC_TEST_STATUSES), evidence: string }, ['feature', 'rule', 'example', 'kind', 'status']))
-const e2e = array(object({ title: { ...text, maxLength: 40 }, description: { type: 'string', maxLength: 200 } }, ['title']))
-const proposalChanges = object({ title: text, description: string, spec_tests: array(object({ ...definition, status: enumeration(['pending']) }, ['feature', 'rule', 'example', 'kind'])) })
+const e2e = array(object({ title: { ...text, maxLength: 40 }, description: { type: 'string', maxLength: 200 }, story_ac_id: text }, ['title']))
+const e2eUpdate = array(object({ title: { ...text, maxLength: 40 }, description: { type: 'string', maxLength: 200 } }, ['title']))
+const epicFields = object({ background: string, goals: string, in_scope: string, out_of_scope: string, milestones: string })
+const storyAcceptanceCriterion = object({ given: string, when: string, then: string })
+const storyFields = object({ user_value: string, acceptance_criteria: array(storyAcceptanceCriterion), notes: string })
+const storyFieldsPatch = object({ user_value: string, acceptance_criteria: array(storyAcceptanceCriterion), notes: { anyOf: [string, { type: 'null' }] } })
+const proposalChanges = object({ title: text, description: string, epic_fields: epicFields, story_fields: storyFieldsPatch, spec_tests: array(object({ ...definition, status: enumeration(['pending']) }, ['feature', 'rule', 'example', 'kind'])) })
 const specEdits = object({ replace: bool, add: specs, remove: strings, changes: array(object({ id: text, status: enumeration(SPEC_TEST_STATUSES), evidence: string }, ['id'])) })
 const session = { key: text, actor: text, sessionId: text, kind: enumeration(TICKET_SESSION_KINDS), model: text, status: enumeration(TICKET_SESSION_STATUSES), piSessionId: text }
 const parentDescription = 'Parent ticket key. A Story can be rooted or nested under an Epic or another Story. Epics must be root tickets.'
@@ -54,7 +59,7 @@ const liveStage = object({ kind: enumeration(TICKET_LIVE_STAGE_KINDS), label: te
 }, ['kind', 'label'])
 const listFilter = { type: array(options.type), priority: array(options.priority), status: array(options.status), project: nullable,
   includeArchived: bool, labels: strings, parent: nullable, assignee: nullable, search: string, ...scope }
-const queueRow = object({ key: text, title: text, project: nullable, ...options, env: string, updated_at: timestamp, labels: strings,
+const queueRow = object({ key: text, title: text, project: nullable, parent: nullable, ...options, env: string, updated_at: timestamp, labels: strings,
   syncState: enumeration(['syncing', 'failed', 'timed_out']), inboxVisible: { const: false }, activeSessions: count,
   activeKind: enumeration(TICKET_ACTIVE_KINDS), activeStage: enumeration(TICKET_SYSTEM_STAGES),
   automation: { const: true }, gateFailed: { const: true }, reviewNeeded: { const: true }, blockedReason: string, cancelledReason: string,
@@ -76,14 +81,13 @@ export const ticketMethods = {
   'ticket.proposal.resolve': method({ key: text, actor: text, proposalId: text, decision: enumeration(PROPOSAL_DECISIONS) }, ['key', 'proposalId', 'decision']),
   'ticket.tree': method({ project: nullable, rootProject: text, includeArchived: bool, ...scope }, [], { type: 'object', required: ['roots', 'bugs'],
     properties: { roots: array({ type: 'object' }), bugs: array({ type: 'object' }) } }),
-  'ticket.startSync': method({ key: text, actor: text, reason: string, entry: enumeration(['ui', 'cli']), instruction: string, doc_ids: strings,
-    uploads: { ...uploadRefs.uploads, items: { anyOf: [uploadRefs.uploads.items, object(upload, ['name', 'data'])] } } },
-    ['key'], { type: 'object', required: ['ticket', 'stories', 'sessionId'] }),
   'ticket.syncPlanned': method({ key: text, actor: text, summary: text, questions: strings,
     tasks: { type: 'array', maxItems: 20, items: object({ title: text, description: string, type: enumeration(SYNC_WORK_TYPES), status: enumeration(TICKET_CREATION_STATUSES),
       ref: text, env: nullableString, priority: options.priority, spec_paths: strings, e2e, blocked_by: strings, attachments: strings, spec_tests: proposalChanges.properties.spec_tests,
       project: { ...text, description: 'Defaults to the parent Story’s project. To target another repository, supply its registered project ID under the same root.' },
-      parent: { ...text, description: 'Defaults to the Story being planned. Supply a descendant Story key in the same root project with an open sync round to file work under that Story.' } }, ['title']) } }, ['key', 'summary']),
+      parent: { ...text, description: 'Defaults to the Story being planned. Supply a descendant Story key in the same root project with an open sync round to file work under that Story.' },
+      story_ac_ids: strings }, ['title']) } }, ['key', 'summary']),
+  'ticket.storyAc.mark': method({ key: text, id: text, actor: text, status: enumeration(['pending', 'passed', 'failed']), note: string }, ['key', 'id', 'status']),
   'ticket.botReply': method({ key: text, actor: text, text: { type: 'string', pattern: '\\S', maxLength: 4000 } }, ['key', 'text'], { type: 'object', required: ['botId', 'channelId', 'threadRootId', 'messageId'] }),
   'ticket.instruct': method({ key: text, actor: text, kind: enumeration(TICKET_INSTRUCTION_KINDS),
     text: { ...string, maxLength: 4000 }, optionId: text, ...messageAttachments }, ['key', 'kind']),
@@ -113,9 +117,9 @@ export const ticketMethods = {
     fingerprint: string, omittedFiles: count, files: array(object({ ...changeFile.properties, patch: string, omitted: enumeration(TICKET_DIFF_OMISSIONS) }, changeFile.required)),
   }, ['fingerprint', 'files', 'omittedFiles'])),
   'ticket.attachment.upload': method(upload, ['name', 'data'], object({ id: text, token: text }, ['id', 'token'])),
-  'ticket.create': method({ ...options, ...links, ...uploadRefs, actor: text, title: text, description: string, human_input: { ...text, description: 'The person’s own plain-text words, stored verbatim and shown before AI-supplied detail.' }, enrich: bool, env: nullableString, deliver_to: nullable, acceptance, project: nullable, prefix: text, reporter: text, assignee: text, labels: strings, spec_paths: strings, spec_tests: specs, e2e, sourceChannelId: text, sourceThreadId: text, external_source: externalSource }, []),
-  'ticket.update': method({ ...uploadRefs, key: text, actor: text, title: text, description: string, human_input: { ...text, description: 'The person’s own plain-text words. Only a person may replace words the ticket already holds.' }, enrichment_done: bool, env: nullableString, deliver_to: nullable, acceptance, type: options.type, priority: options.priority, assignee: nullable, parent: links.parent, worktree_id: nullable, labels: strings, addLabels: strings, removeLabels: strings, addPaths: strings, removePaths: strings,
-    specs: specEdits, e2e }, ['key']),
+  'ticket.create': method({ ...options, ...links, ...uploadRefs, actor: text, title: text, description: string, human_input: { ...text, description: 'The person’s own plain-text words, stored verbatim and shown before AI-supplied detail.' }, epic_fields: epicFields, story_fields: storyFields, supersedes: text, enrich: bool, env: nullableString, deliver_to: nullable, acceptance, project: nullable, prefix: text, reporter: text, assignee: text, labels: strings, spec_paths: strings, spec_tests: specs, e2e, story_ac_ids: strings, sourceChannelId: text, sourceThreadId: text, external_source: externalSource }, []),
+  'ticket.update': method({ ...uploadRefs, key: text, actor: text, title: text, description: string, human_input: { ...text, description: 'The person’s own plain-text words. Only a person may replace words the ticket already holds.' }, epic_fields: epicFields, story_fields: storyFieldsPatch, supersedes: nullable, enrichment_done: bool, env: nullableString, deliver_to: nullable, acceptance, type: options.type, priority: options.priority, assignee: nullable, parent: links.parent, worktree_id: nullable, labels: strings, addLabels: strings, removeLabels: strings, addPaths: strings, removePaths: strings,
+    specs: specEdits, e2e: e2eUpdate }, ['key']),
   'ticket.activity': method({ since: timestamp, limit: positive }, [], object({
     items: array({ anyOf: [
       object({ id: text, kind: enumeration(['review', 'done']), ticketKey: text,

@@ -59,15 +59,16 @@ describe('Transcript summaries', () => {
 
 describe('Session titles', () => {
   const session = { sessionId: 'sample', model: 'example', status: 'completed' as const, createdAt: '', updatedAt: '' };
-  it('uses the ticket, review focus and rework round for the corresponding session', () => {
+  it('keeps coding session titles stable across rework continuations', () => {
     const worker = { ...session, kind: 'router-worker' as const };
-    expect(sessionTitle(worker, 'Build')).toBe('编码 · Build');
     const rework = { ...worker, continuations: [{ runId: 'one', createdAt: '' }, { runId: 'two', createdAt: '' }] };
-    expect(sessionTitle(rework, 'Build')).toBe('返工 · Build');
-    expect(sessionTitle(rework)).toBe('第 2 轮返工');
+    expect(sessionTitle(worker, 'Build')).toBe('编码 · Build');
+    expect(sessionTitle(rework, 'Build')).toBe('编码 · Build');
+    expect(sessionTitle(rework)).toBe('编码实施');
+    expect(sessionTitle({ ...session, kind: 'worker' as const, sessionId: 'worker-r2' })).toBe('编码实施');
     expect(sessionTitle({ ...session, kind: 'reviewer', focus: 'code' }, 'Build')).toBe('评审 · 代码');
     expect(sessionTitle({ ...session, kind: 'reviewer' }, 'Build')).toBe('评审 · Build');
-    expect(sessionTitle({ ...session, kind: 'planner' }, 'Build')).toBe('规划同步 · Build');
+    expect(sessionTitle({ ...session, kind: 'planner' }, 'Build')).toBe('规划拆单 · Build');
   });
 
   it('uses the first user text for manual sessions, preserving whole characters', () => {

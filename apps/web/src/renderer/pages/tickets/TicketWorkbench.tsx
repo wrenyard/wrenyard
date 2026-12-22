@@ -17,7 +17,6 @@ import { TicketReviewCard } from './TicketReviewCard';
 import { ProposalDetails } from './ProposalReview';
 import { CreateTicketShortcut } from '../board/CreateTicketButton';
 import { hasInboxDecision, needsReview } from '../board/model';
-import { DetailSyncButton } from './SyncDialog';
 import { AncestorPreview } from './AncestorPreview';
 import { TicketSubtitle } from './TicketSubtitle';
 import { ciRunning, TicketDetailTabs, TicketDescriptionSection, TicketInspector, useTicketThumbnailPrefetch, type SessionReveal } from './TicketDetailTabs';
@@ -103,7 +102,7 @@ function TicketTitle({ api, generation, ticket }: Omit<Props, 'ticketKey'> & { t
   const [draft, setDraft] = useState<string | null>(null);
   const rename = useIntentMutation(generation, ticket.key);
   if (draft === null) return <><h3 className="min-w-0 flex-1 select-text text-xl leading-7 font-semibold tracking-tight text-foreground">{ticket.title}</h3>
-    {canPlanTicket(ticket.type) && <Button type="button" variant="ghost" size="icon-sm" aria-label="编辑标题" className="text-muted-foreground" onClick={() => setDraft(ticket.title)}><Pencil /></Button>}</>;
+    {!(ticket.type === 'story' && ticket.status !== 'backlog') && canPlanTicket(ticket.type) && <Button type="button" variant="ghost" size="icon-sm" aria-label="编辑标题" className="text-muted-foreground" onClick={() => setDraft(ticket.title)}><Pencil /></Button>}</>;
   const title = draft.trim();
   return <form className="flex min-w-0 flex-1 items-center gap-1" onSubmit={event => {
     event.preventDefault();
@@ -113,14 +112,14 @@ function TicketTitle({ api, generation, ticket }: Omit<Props, 'ticketKey'> & { t
     <Button type="submit" size="sm" disabled={!title || title === ticket.title || rename.isPending}>保存</Button><Button type="button" size="sm" variant="ghost" onClick={() => setDraft(null)}>取消</Button></form>;
 }
 
-function TicketHumanInput({ api, generation, ticketKey, words, offline }: Props & { words: string; offline: boolean }) {
+function TicketHumanInput({ api, generation, ticketKey, words, offline, locked }: Props & { words: string; offline: boolean; locked: boolean }) {
   const [draft, setDraft] = useState<string | null>(null);
   const update = useIntentMutation(generation, ticketKey);
   const canSave = !offline && !update.isPending && !!draft?.trim() && draft !== words;
   return <section aria-label="原话" className="group/original mt-4 rounded-xl border border-border/70 bg-surface-container-low/60 px-4 py-3">
     <div className="mb-2 flex items-center justify-between">
       <h4 className="inline-flex items-center gap-1.5 text-xs font-medium text-muted-foreground"><User className="size-3.5" aria-hidden="true" />原话</h4>
-      {draft === null && !offline && <Button type="button" variant="ghost" size="sm" aria-label="编辑原话"
+      {draft === null && !offline && !locked && <Button type="button" variant="ghost" size="sm" aria-label="编辑原话"
         className="text-muted-foreground opacity-60 transition-opacity group-hover/original:opacity-100 group-focus-within/original:opacity-100 pointer-coarse:min-h-11 pointer-coarse:opacity-100"
         onClick={() => setDraft(words)}><Pencil className="size-3.5" aria-hidden="true" /><span>编辑原话</span></Button>}
     </div>
@@ -277,18 +276,20 @@ function WorkbenchContent({ api, ticket, generation, target, children }: Omit<Pr
           <TicketTitle api={api} generation={generation} ticket={ticket} />
           {canRetry && <Button type="button" size="sm" variant="outline" disabled={!!offline || retryDelivery.isPending}
             title="保留候选提交，重验门禁并交付，不启动 Worker" onClick={() => retryDelivery.mutate()}>重试交付</Button>}
-          {planning && ticket.status !== 'cancelled' && <>
-            <DetailSyncButton api={api} generation={generation} ticket={ticket} />
-            <CreateTicketShortcut api={api} generation={generation} parent={ticket} project={ticket.project} />
-          </>}
+          {planning && ticket.status !== 'cancelled' &&
+            <CreateTicketShortcut api={api} generation={generation} parent={ticket} project={ticket.project} />}
         </header>
         {retryDelivery.error && <p role="alert" className="text-sm text-destructive">{requestFailure(retryDelivery.error, '重试交付失败：')}</p>}
         <TicketSubtitle ticket={ticket} api={api} generation={generation} />
-        {ticket.human_input && <TicketHumanInput api={api} generation={generation} ticketKey={key} words={ticket.human_input} offline={!!offline} />}
+        {ticket.type === 'story' && ticket.status !== 'backlog' && <p role="status" className="mt-3 rounded-lg border border-border/70 bg-surface-container-low px-3 py-2 text-xs text-muted-foreground">
+          进行中或已关闭的 Story 已锁定需求内容，仅未启动状态可编辑。如需变更，请新建 Story 并使用 supersedes 取代。
+        </p>}
+        {ticket.human_input && ticket.type !== 'epic' && <TicketHumanInput api={api} generation={generation} ticketKey={key} words={ticket.human_input} offline={!!offline}
+          locked={ticket.type === 'story' && ticket.status !== 'backlog'} />}
         {offline && <div className="mt-4"><OfflineOwnerNotice owner={offline} /></div>}
         {showDecision && <div className="mt-4"><TicketReviewCard ticket={ticket} api={api} generation={generation} refresh={refresh} inWorkbench /></div>}
         {pendingProposal && <ProposalDetails key={pendingProposal.id} proposal={pendingProposal} />}
-        <TicketDescriptionSection ticket={ticket} />
+        <TicketDescriptionSection ticket={ticket} api={api} generation={generation} offline={offline} />
         {tabs && <TicketDetailTabs ticket={ticket} offline={!!offline} current={current} setCurrent={setCurrent} discussionCount={messages.length} sessionCount={sessions.length} />}
         {(!planning || showDiscussion) && <Activity mode={showDiscussionPanel ? 'visible' : 'hidden'}>
           <section aria-label={wide ? '讨论' : undefined} role={tabs ? 'tabpanel' : undefined} id={`ticket-${key}-discussion-panel`}
@@ -305,7 +306,7 @@ function WorkbenchContent({ api, ticket, generation, target, children }: Omit<Pr
         aria-label={wide ? '单据分区' : undefined} id={tabs ? `ticket-${key}-${current}-panel` : undefined}
         aria-labelledby={tabs ? `ticket-${key}-${current}` : undefined}
         className={cn('min-w-0 pb-6 empty:hidden', !wide && (planning ? 'mt-7' : 'pt-4'),
-          tabs && current === 'relations' ? 'divide-y divide-border [&>section]:py-2' : 'space-y-[18px]')}>
+          tabs && 'space-y-[18px]')}>
         {tabs && current === 'sessions' && parentLink || <TicketInspector ticket={ticket} api={api} generation={generation} reveal={reveal} view={view}
           tab={tabs ? current : undefined} sessions={sessions} sessionsPending={live && list.isPending}
           sessionsError={live && list.isError ? requestFailure(list.error, '读取会话列表失败：') : undefined}

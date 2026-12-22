@@ -131,14 +131,14 @@ describe('Evidence workbench', () => {
       renderToStaticMarkup(<QueryClientProvider client={cache}>{renderPanelContent({ ...target, generation: 3 }, api, null)}</QueryClientProvider>);
     const workbench = render({ view: 'ticket', ticketKey: ticket.key });
     // Source: three-column workbench spec §7.2.
-    const overview = workbench.match(/<details[^>]*aria-label="验收证据"[^>]*>(.*?)<\/details>/s)?.[1];
+    const overview = workbench.match(/<section[^>]*aria-label="验收条目"[^>]*>(.*?)<\/section>/s)?.[1];
     expect(overview).toContain(`src="${url}?w=320"`);
     expect(workbench.split(`src="${url}?w=320"`)).toHaveLength(2);
     const gallery = render({ view: 'evidence', card });
     const priorCard = { ...card, artifacts: [{ uri: `ticket-preview://evidence/1/${ticket.key}/${sha}`, mediaType: 'image' as const }] };
     expect(render({ view: 'evidence', card: priorCard })).toBe(gallery);
     for (const text of [`src="${url}?w=1080"`, `${artifact.width} × ${artifact.height}`, '2023-11-14T22:13:20.000Z',
-      '<dialog', '放大截图', '原始大小', '关闭']) expect(gallery).toContain(text);
+      '<dialog', '放大图片', '原始大小', '关闭']) expect(gallery).toContain(text);
     for (const html of [workbench, gallery]) {
       expect(html).not.toContain(`src="${url}"`);
       expect(html).not.toContain('src="state:');

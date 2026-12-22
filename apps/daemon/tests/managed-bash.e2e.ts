@@ -166,7 +166,7 @@ describe.skipIf(process.platform === 'win32')('Router managed bash', () => {
     expect(await run.done).toMatchObject({ exitCode: 0, outputStarted: true })
     expect(argv.get(run.id)).toContain('--extension ' + join(dirname(run.todo.worker.result_file), 'managed-bash.mjs'))
     // The coding Worker also carries the `instruction` tool of the daemon-written instructions extension.
-    const workerTools = [...lightTools, 'instruction']
+    const workerTools = [...lightTools, 'instruction', 'evidence']
     expect(argv.get(run.id)).toContain('--tools ' + workerTools.join(','))
     expect(requests[0].tools).toEqual(workerTools)
     expect(results(run.id)).toEqual([{ isError: true, stdout: 'tool-output', exitCode: 7 }])

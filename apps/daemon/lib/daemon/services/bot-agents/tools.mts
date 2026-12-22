@@ -50,6 +50,8 @@ export interface AgentToolContext {
   channel?: { channelId: string; threadRootId?: string; messageId?: string }
   triggerChannelId?: string
   relayHops?: number
+  /** The original text of the human channel message that triggered this turn, when applicable. */
+  channelHumanInput?: string
   /** The bot definition directory; identity and memory live inside it. */
   directory: string
   /** This device's routine files of the bot. */
@@ -196,7 +198,7 @@ export const REPLY_TICKETS_TOOL = {
 
 const RPC_TOOLS = {
   ticket_proposal_create: 'ticket.proposal.create',
-  ticket_tree: 'ticket.tree', intent_sync_start: 'ticket.startSync',
+  ticket_tree: 'ticket.tree',
   ticket_create: 'ticket.create', ticket_update: 'ticket.update', ticket_list: 'ticket.list',
   ticket_retry_delivery: 'ticket.retryDelivery', ticket_reverify: 'ticket.retryDelivery',
   ticket_show: 'ticket.get', ticket_deliver: 'ticket.deliver', ticket_transition: 'ticket.transition', ticket_reopen: 'ticket.reopen',
@@ -217,16 +219,16 @@ export function rpcToolSpec(name: string, method: WrenyardMethod): ToolSpec {
   if (method === 'ticket.syncPlanned') bound.add('questions')
   // A person's own words are not a Bot's to write, and a Bot never asks for or closes an enrichment round itself.
   if (method === 'ticket.create' || method === 'ticket.update') bound.add('human_input')
+  if (method === 'ticket.create' || method === 'ticket.update') bound.add('supersedes')
   if (method === 'ticket.create') bound.add('enrich')
   if (method === 'ticket.update') bound.add('enrichment_done')
   const description = name === 'ticket_create'
-    ? `Create a ticket. Omit status to start a Task, Bug or Subtask in todo for automatic router pickup, or to start a Story or Epic in backlog. Use blocked to pause execution work. Omit project for an unbound ticket. Supply a registered project name only when it applies.\n\n${TICKET_AUTHORING_TEMPLATE}`
-    : name === 'ticket_proposal_create' ? 'Propose a change to a Story for the product owner to approve. The decision card shows only a title and one explanation, so the owner must be able to decide from the card without opening the ticket. Write summary as ONE plain Chinese title sentence (6–40 chars) that names the ticket and states what the owner is deciding. Write one complete Chinese explanation in impact, using 1–3 entries (4–60 chars each) that read as one sentence when joined. Include what changes and why, with a short quote in the form 「原：…」→「改：…」. Never paste diffs, Markdown headings, code, file paths or spec test IDs into summary or impact. Put the full rationale in reason.'
+    ? `Create a ticket. A Bot creating a Story must provide complete story_fields with 用户价值描述 and Given / When / Then acceptance criteria. Do not send human_input because the system binds the triggering human message. Omit status to start a Task, Bug or Subtask in todo for automatic router pickup, or to start a Story or Epic in backlog. Use blocked to pause execution work. Omit project for an unbound ticket. Supply a registered project name only when it applies.\n\n${TICKET_AUTHORING_TEMPLATE}`
+    : name === 'ticket_proposal_create' ? 'Propose a structured Story change for the product owner to approve. Use changes.story_fields for the complete 用户价值描述、Given、When、Then 验收标准 and optional 补充说明 / 边界, and optionally changes.title. Do not send changes.description. The decision card shows only a title and one explanation, so the owner must be able to decide from the card without opening the ticket. Write summary as ONE plain Chinese title sentence (6–40 chars) that names the ticket and states what the owner is deciding. Write one complete Chinese explanation in impact, using 1–3 entries (4–60 chars each) that read as one sentence when joined. Include what changes and why, with a short quote in the form 「原：…」→「改：…」. Never paste diffs, Markdown headings, code, file paths or spec test IDs into summary or impact. Put the full rationale in reason.'
     : name === 'ticket_update' ? 'Update a ticket. Follow the ticket_create template for title and description. Only a human can edit Epic intent. Always use ticket_proposal_create for Story intent changes, even during a user conversation. Never use the CLI to bypass approval. Never rewrite a person’s own words (human_input); writing description completes a pending enrichment round.'
     : method === 'ticket.retryDelivery' ? 'Retry delivery of the existing candidate after correcting spec commands or resolving a transient failure. Rechecks outstanding gates without starting a Worker or spending a Worker round.'
     : name === 'ticket_comment' ? 'Leave a conclusion that needs to stay on the ticket or answer a user comment there. Give the result and any next action in one to three lines.'
     : name === 'evidence_inspect' ? 'Inspect recorded ticket acceptance artifacts and spec test evidence.'
-    : name === 'intent_sync_start' ? 'Start a persistent planner session in the Story or Epic’s root project channel. Optionally supply user feedback as reason.'
     : name === 'intent_sync_plan' ? 'Submit a complete plan for one Story. Cite covering ticket keys in summary. Use local ref names or existing ticket keys in blocked_by.'
     : schema.description ?? name.replaceAll('_', ' ')
   return { name, description,
@@ -360,7 +362,8 @@ export function createAgentToolRunner(deps: { rpc: Pick<RpcRouter, 'invoke'> }):
             if (typeof key !== 'string') continue
             const ticket = await deps.rpc.invoke('ticket.get', { key }) as TicketView
             checkTicket(access, ticket)
-            if (method === 'ticket.startSync') syncProject = rootProjectOf(ticket.project)
+            if (method === 'ticket.transition' && args.to === 'in_progress' ||
+                method === 'ticket.reopen' && (args.to === undefined || args.to === 'in_progress')) syncProject = rootProjectOf(ticket.project)
             if (mutation && ticket.meta?.escalation && (!channel || channel.ownerBotId !== ctx.botId || channel.rootProject !== rootProjectOf(ticket.project))) return failed('Only the root project channel owner can handle this escalation.')
           }
         }
@@ -397,7 +400,7 @@ export function createAgentToolRunner(deps: { rpc: Pick<RpcRouter, 'invoke'> }):
           return done(await deps.rpc.invoke(method, args, { relayHops: (ctx.relayHops ?? 0) + 1, actor: `bot:${ctx.botId}`, sourceThreadRootId }))
         }
         const invokeContext = { relayHops: (ctx.relayHops ?? 0) + 1, wakeSource: ctx.wakeSource, enrichment: ctx.enrichment,
-          actor: `bot:${ctx.botId}`, signal: ctx.signal, syncProject,
+          channelHumanInput: ctx.channelHumanInput, actor: `bot:${ctx.botId}`, signal: ctx.signal, syncProject,
           allowedProjects: allowedProjects && ((project: string) => projectAllowed(allowedProjects, project)) }
         const result = await deps.rpc.invoke(method, args, invokeContext)
         let output = result

@@ -294,7 +294,7 @@ describe('LFS checkout', () => {
     useLfsFixture()
     const runner = fakeGit(scriptLfs(['big.bin'], { checkout: 'expand' }))
     const result = await manager({ platform: platformOverrides.apfs, git: runner.run, log }).createWorktree('app', 'wrenyard/aaaaaaaa', { startRef: 'refs/heads/main' })
-    expect(worktreeAdd(runner.calls)).toMatchObject({ args: ['worktree', 'add', '-b', 'wrenyard/aaaaaaaa', result.path, 'refs/heads/main'], env: { GIT_LFS_SKIP_SMUDGE: '1' } })
+    expect(worktreeAdd(runner.calls)).toMatchObject({ args: ['worktree', 'add', '--no-checkout', '-b', 'wrenyard/aaaaaaaa', result.path, 'refs/heads/main'], env: undefined })
     expect(lfsCalls(runner.calls, 'checkout')).toEqual([expect.objectContaining({ cwd: result.path, args: ['lfs', 'checkout'], env: undefined })])
     expect(lfsCalls(runner.calls, 'pull')).toEqual([])
     expect(result).toMatchObject({ cow: true, lfs_cow: true, prewarmed: [] })
@@ -391,7 +391,7 @@ describe('LFS checkout', () => {
     const runner = fakeGit(scriptLfs(['big.bin'], { pull: 'expand', objects }))
     const prepared = await prepareWorktree(manager({ platform: apfs, git: runner.run, log }), 'app', occupant.todo_id, occupant.branch, false, false, occupant)
     expect(prepared).toMatchObject({ path: slotPath, branch: occupant.branch, base_sha: target })
-    expect(runner.calls.find(call => call.args[0] === 'checkout')).toMatchObject({ args: ['checkout', '--force', '-B', occupant.branch, target], env: { GIT_LFS_SKIP_SMUDGE: '1' } })
+    expect(runner.calls.find(call => call.args[0] === 'checkout')).toMatchObject({ args: ['checkout', '--force', occupant.branch], env: { GIT_LFS_SKIP_SMUDGE: '1' } })
     expect(lfsCalls(runner.calls, 'checkout')).toHaveLength(1)
     expect(lfsCalls(runner.calls, 'pull')).toEqual([expect.objectContaining({ cwd: slotPath, args: ['lfs', 'pull', '--include=big.bin'] })])
     expect(readFileSync(join(slotPath, 'big.bin'))).toEqual(replacement)
@@ -500,6 +500,26 @@ describe('Windows ReFS clone', () => {
     expect(log.mock.calls.flat().join('\n')).not.toContain(root)
   })
 
+  it('keeps the registered commit when the start ref advances before checkout expansion', async () => {
+    const base = git(checkout, 'rev-parse', 'HEAD')
+    const runner = fakeGit()
+    const advancingGit: CowRuntime['git'] = async (cwd, args, options) => {
+      const result = await runner.run(cwd, args, options)
+      if (args[0] === 'worktree' && args[1] === 'add') {
+        writeFileSync(join(checkout, 'tracked.txt'), 'advanced after registration\n')
+        git(checkout, 'add', 'tracked.txt')
+        commit(checkout, 'feat: advance the start ref', 'tracked.txt')
+      }
+      return result
+    }
+    const result = await manager({ platform: platformOverrides.windows, git: advancingGit, run: fakeRobocopy(1).run, log }).createWorktree('app', 'wrenyard/aaaaaaaa', { startRef: 'refs/heads/main' })
+    const lsTree = runner.calls.find(call => call.args[0] === 'ls-tree')
+    expect(lsTree?.args).toEqual(['ls-tree', '-r', '-z', base])
+    expect(git(result.path, 'rev-parse', 'HEAD')).toBe(base)
+    expect(git(checkout, 'rev-parse', 'refs/heads/wrenyard/aaaaaaaa')).toBe(base)
+    expect(readFileSync(join(result.path, 'tracked.txt'), 'utf8')).not.toBe('advanced after registration\n')
+    expect(git(result.path, 'status', '--porcelain', '-uall')).toBe('')
+  })
   // Git reports the common directory with forward slashes even when the configured worktree root uses backslashes.
   it('clones and prewarms on the same Windows drive with mixed path separators', async () => {
     staleMain()
@@ -571,7 +591,7 @@ describe('Windows ReFS clone', () => {
     const runner = fakeGit(scriptLfs(['big.bin'], { pull: 'expand' }))
     const prepared = await prepareWorktree(manager({ platform, git: runner.run, log }), 'app', occupant.todo_id, occupant.branch, false, false, occupant)
     expect(prepared).toMatchObject({ path: slotPath, branch: occupant.branch, base_sha: target })
-    expect(runner.calls.find(call => call.args[0] === 'checkout')).toMatchObject({ args: ['checkout', '--force', '-B', occupant.branch, target], env: undefined })
+    expect(runner.calls.find(call => call.args[0] === 'checkout')).toMatchObject({ args: ['checkout', '--force', occupant.branch], env: undefined })
     // The normal checkout expanded the asset, so no pointer remains and git-lfs is not even asked for its version.
     expect(runner.calls.filter(call => call.args[0] === 'lfs')).toEqual([])
     expect(readFileSync(join(slotPath, 'big.bin'))).toEqual(EXPANDED)
@@ -646,11 +666,11 @@ describe('Windows ReFS clone', () => {
 
   // Spec section 12.5 (B9): the listings of a large repository get a buffer far above the runner's default.
   it('reads the tracked manifest, the index flags and the LFS attributes with a buffer of at least 256 MiB', async () => {
-    staleMain()
+    const target = staleMain()
     const runner = fakeGit()
     await manager({ platform: platformOverrides.windows, git: runner.run, run: fakeRobocopy(1).run, log }).createWorktree('app', 'wrenyard/aaaaaaaa', { startRef: 'refs/heads/main' })
     const buffer = (args: string[]) => runner.calls.find(call => call.args.join(' ') === args.join(' '))!.maxBuffer
-    expect(buffer(['ls-tree', '-r', '-z', 'refs/heads/main'])).toBeGreaterThanOrEqual(256 * 1024 * 1024)
+    expect(buffer(['ls-tree', '-r', '-z', target])).toBeGreaterThanOrEqual(256 * 1024 * 1024)
     expect(buffer(['ls-files', '-v', '-z'])).toBeGreaterThanOrEqual(256 * 1024 * 1024)
     expect(buffer(['ls-files', '-z', '--', ':(attr:filter=lfs)'])).toBeGreaterThanOrEqual(256 * 1024 * 1024)
   })
@@ -915,12 +935,13 @@ describe('cache prewarm', () => {
     const runner = fakeGit()
     const platform = { ...platformOverrides[kind], deviceId: () => 1, cloneFile }
     const runtime = { ...defaultCowRuntime('git'), platform, git: runner.run, log }
-    const warm = () => prewarmCaches(runtime, { supported: true, sourceVolume: { dev: 1 } }, { checkout, worktreePath, prewarm: ['cache'], reused: true })
+    const fingerprintPath = join(root, 'cache-fingerprints.json')
+    const warm = () => prewarmCaches(runtime, { supported: true, sourceVolume: { dev: 1 } }, { checkout, worktreePath, prewarm: ['cache'], reused: true, fingerprintPath })
     expect(await warm()).toEqual(['cache'])
     expect(log).toHaveBeenCalledWith('cache_prewarmed(cache, files=3)')
     for (const name of ['nested/helper.exe', 'resized', 'updated']) expect(readFileSync(join(destination, name), 'utf8')).toBe('new')
     expect(await warm()).toEqual([])
-    expect(log).toHaveBeenCalledWith('cache_prewarm_up_to_date(cache)')
+    expect(log).toHaveBeenCalledWith('cache_prewarm_up_to_date(cache, fast_path)')
     expect(cloneFile).toHaveBeenCalledTimes(3)
     expect(runner.calls.filter(({ args }) => args.includes('--others') || args.includes('--stdin'))).toEqual([])
   })
@@ -940,15 +961,27 @@ describe('cache prewarm', () => {
     const runner = fakeGit()
     const { run, calls } = fakeRobocopy(1)
     const runtime = { platform: platformOverrides.windows, git: runner.run, run, log }
-    const warm = () => prewarmCaches(runtime, { supported: true, sourceVolume: { root: 'v:/' } }, { checkout, worktreePath, prewarm: ['cache'], reused: true })
+    const fingerprintPath = join(root, 'cache-fingerprints.json')
+    const warm = () => prewarmCaches(runtime, { supported: true, sourceVolume: { root: 'v:/' } }, { checkout, worktreePath, prewarm: ['cache'], reused: true, fingerprintPath })
     expect(await warm()).toEqual(['cache'])
     expect(readFileSync(join(destination, 'nested/helper.exe'), 'utf8')).toBe('missing')
     expect(readFileSync(join(destination, 'updated'), 'utf8')).toBe('new')
     expect(await warm()).toEqual([])
-    expect(log).toHaveBeenCalledWith('cache_prewarm_up_to_date(cache)')
-    expect(calls).toHaveLength(2)
+    expect(log).toHaveBeenCalledWith('cache_prewarm_up_to_date(cache, fast_path)')
+    writeFileSync(join(source, 'updated'), 'changed')
+    utimesSync(join(source, 'updated'), 200, 200)
+    expect(await warm()).toEqual(['cache'])
+    expect(readFileSync(join(destination, 'updated'), 'utf8')).toBe('changed')
+    rmSync(destination, { recursive: true, force: true })
+    expect(await warm()).toEqual(['cache'])
+    expect(readFileSync(join(destination, 'nested/helper.exe'), 'utf8')).toBe('missing')
+    mkdirSync(destination, { recursive: true })
+    writeFileSync(join(destination, 'local'), 'keep')
+    expect(calls).toHaveLength(3)
     expect(calls[0]).toEqual([source, destination, '/E', '/XJ', '/COPY:DAT', '/MT:32', '/R:0', '/W:0', '/NFL', '/NDL', '/NJH', '/NJS', '/NP'])
     run.mockResolvedValueOnce(8)
+    writeFileSync(join(source, 'updated'), 'failure')
+    utimesSync(join(source, 'updated'), 300, 300)
     expect(await warm()).toEqual([])
     expect(log).toHaveBeenCalledWith('cache_prewarm_skipped(cache, copy_failed(robocopy exited with code 8))', 'warn')
     expect(readFileSync(join(destination, 'local'), 'utf8')).toBe('keep')

@@ -23,10 +23,10 @@ export type WrenyardEndpointConfig = {
   token: string
 }
 
+export type ConfiguredModelChoice = Omit<EffectiveModelChoice, 'reasoningEffort'> & { reasoningEffort?: EffectiveModelChoice['reasoningEffort'] }
 export type ModelChoice = EffectiveModelChoice
-
-/** The model of one slot: no fallback. Multi-level routing belongs to the endpoint. */
-export type ModelSlotConfig = ModelChoice
+/** The model of one slot: an effort can be omitted so the target role supplies its default. */
+export type ModelSlotConfig = ConfiguredModelChoice
 
 export type WrenyardModelsConfig = Partial<Record<ModelConfigSlot, ModelSlotConfig>>
 

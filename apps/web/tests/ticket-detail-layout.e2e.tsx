@@ -201,10 +201,10 @@ describe('Ticket detail properties and tabs', () => {
     await act(async () => vi.waitFor(() => expect(change()?.textContent).toContain('工作树干净')));
     expect(change()?.querySelector('button')).toBeNull();
     expect(Array.from(panel.querySelectorAll('[role="complementary"] [data-section]'), section => section.getAttribute('aria-label'))).toEqual([
-      '变更', '自动化测试', '验收证据', '附件', '相关单据', '标签',
+      '变更', '自动化测试', '附件', '相关单据',
     ]);
     expect(panel.querySelector('[role="complementary"]')?.textContent).toContain(story.key);
-    expect(panel.querySelector('[aria-label="验收证据"] img[alt="overview.png"]')).toBeTruthy();
+    expect(panel.querySelector('[aria-label="验收条目证据"] img[alt="overview.png"]')).toBeTruthy();
     const checks = panel.querySelector<HTMLDetailsElement>('[aria-label="自动化测试"]')!;
     expect(checks.open).toBe(true);
     expect(checks.querySelector('summary')?.textContent).toContain('1/3');
@@ -232,17 +232,15 @@ describe('Ticket detail properties and tabs', () => {
   it('renders compact E2E rows without bordered cards', async () => {
     const { created } = await richTicket();
     const panel = await openTicket(created.key, 'regular', true, true);
-    const cards = panel.querySelectorAll('[aria-label="验收证据"] article');
+    const cards = panel.querySelectorAll('[aria-label="验收条目"] article');
     expect(cards).toHaveLength(2);
     expect(cards[0].textContent).toContain('Wide preview');
     expect(cards[0].textContent).toContain('The complete preview is visible.');
     expect(cards[0].textContent).toContain('已通过');
     expect(cards[0].querySelector('[data-surface="card"]')).toBeNull();
     expect(cards[0].textContent).toContain('单据助手：Both media files are readable.');
-    const description = cards[0].querySelector('header button')!;
-    expect(description.getAttribute('aria-expanded')).toBe('false');
-    await click(description);
-    expect(description.getAttribute('aria-expanded')).toBe('true');
+    const description = cards[0].querySelector('header p')!;
+    expect(description.textContent).toContain('The complete preview is visible.');
     expect(description.classList).not.toContain('line-clamp-2');
     expect(cards[0].querySelector('[data-lightbox-root] img')).toBeTruthy();
     expect(cards[0].querySelector('[data-lightbox-root] video')).toBeTruthy();
@@ -281,14 +279,14 @@ describe('Ticket detail properties and tabs', () => {
     expect(compact.className).toContain('[&_button]:min-h-11');
     expect(compact.querySelector('[role="complementary"]')).toBeNull();
     expect(Array.from(compact.querySelectorAll('[role="tab"]'), tab => tab.textContent)).toEqual([
-      expect.stringMatching(/^讨论\d+$/), '会话0', '测试与证据', '变更与关联',
+      expect.stringMatching(/^讨论\d+$/), '会话0', '测试', '变更', '附件', '相关单据',
     ]);
     expect(compact.querySelectorAll('textarea')).toHaveLength(1);
     expect(compact.querySelector('[aria-label="更多属性"]')).toBeNull();
-    await selectTab(compact, '测试与证据');
+    await selectTab(compact, '测试');
     expect(compact.querySelector('[aria-label="自动化测试"] h3')?.textContent).toContain('1/3');
-    expect(compact.querySelector('[aria-label="验收证据"] h3')?.textContent).toContain('1/2');
-    expect(compact.querySelector('[aria-label="验收证据"] [data-lightbox-root]')?.classList).toContain('grid-cols-4');
+    expect(compact.querySelector('[aria-label="验收条目"] header')?.textContent).toContain('1/2');
+    expect(compact.querySelector('[aria-label="验收条目证据"]')?.classList).toContain('grid-cols-4');
   }, 30_000);
 
   it('uses child progress for Stories without execution-only properties', async () => {
@@ -312,7 +310,8 @@ describe('Ticket detail properties and tabs', () => {
     expect(panel.querySelector('[data-property="commit"]')).toBeNull();
     expect(panel.querySelector('[aria-label="相关单据"]')?.textContent).toContain('First child');
     const compact = await openTicket(story.key, 'compact');
-    expect(compact.querySelector('header button[aria-label="编辑标题"]')).toBeTruthy();
+    expect(compact.querySelector('header button[aria-label="编辑标题"]')).toBeNull();
+    expect(compact.textContent).toContain('进行中或已关闭的 Story 已锁定需求内容');
   });
 
   // Source: ticket detail discussion and sessions tabs spec, sections 1 and 4.
@@ -324,7 +323,7 @@ describe('Ticket detail properties and tabs', () => {
     const panel = await openTicket(epic.key, 'regular', true, true);
     expect(panel.querySelector('[role="tablist"], [aria-label="Thread"], textarea')).toBeNull();
     expect(panel.querySelector('[aria-label="相关单据"]')?.textContent).toContain(story.title);
-    expect(panel.querySelector('[aria-label="描述"], [aria-label="自动化测试"], [aria-label="验收证据"]')).toBeNull();
+    expect(panel.querySelector('[aria-label="自动化测试"]')).toBeNull();
     expect(chat).not.toHaveBeenCalled();
     expect(sessions).not.toHaveBeenCalled();
   });
@@ -343,7 +342,7 @@ describe('Ticket detail properties and tabs', () => {
     TicketBoard.run(workspace, false, board => board.addSession(key, { sessionId: 'review-new', kind: 'reviewer', focus: 'code', model: 'fixture/reviewer', status: 'running' }, 'session'));
     const panel = await openTicket(key);
     expect(Array.from(panel.querySelectorAll('[role="tab"]'), tab => tab.textContent)).toEqual([
-      expect.stringMatching(/^讨论\d+$/), '会话2', '测试与证据', '变更与关联',
+      expect.stringMatching(/^讨论\d+$/), '会话2', '测试', '变更', '附件', '相关单据',
     ]);
     expect(panel.querySelector('[role="tab"][aria-selected="true"]')?.textContent).toMatch(/^讨论/);
     await api.ticket.transition({ key, to: 'in_review' });
@@ -358,7 +357,7 @@ describe('Ticket detail properties and tabs', () => {
       Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(field, 'Review this draft.');
       field.dispatchEvent(new Event('input', { bubbles: true }));
     });
-    await selectTab(panel, '变更与关联');
+    await selectTab(panel, '相关单据');
     expect(panel.querySelector('[aria-label="相关单据"]')?.textContent).toContain('Update the CSV output');
     await selectTab(panel, '会话');
     expect(discussion.style.display).toBe('none');
@@ -369,7 +368,8 @@ describe('Ticket detail properties and tabs', () => {
     expect(rows[0].querySelector('[aria-label="运行中"]')).toBeTruthy();
     expect(rows[0].getAttribute('title')).toContain('fixture/reviewer');
     expect(rows[1].textContent).toContain('Worker');
-    expect(rows[1].querySelector('[aria-label="已完成"]')).toBeTruthy();
+    expect(rows[1].querySelector('[aria-label="空闲"]')).toBeTruthy();
+    expect(rows[1].querySelector('[aria-label="已完成"]')).toBeNull();
     for (const [index, sessionId] of ['review-new', 'worker-old'].entries()) {
       await click(rows[index]);
       expect(getSidePanelState()).toMatchObject({ view: 'transcript', ticketKey: key, sessionId, generation });
@@ -478,17 +478,18 @@ describe('Ticket detail properties and tabs', () => {
       expect(tabs().map(tab => tab.tabIndex)).toEqual(tabs().map((_, i) => i === index ? 0 : -1));
       expect(document.activeElement).toBe(tabs()[index]);
     };
+    const last = tabs().length - 1;
     tabs()[0].focus();
     await keydown(tabs()[0], 'ArrowRight');
     expectActive(1);
     await keydown(tabs()[1], 'ArrowLeft');
     expectActive(0);
     await keydown(tabs()[0], 'End');
-    expectActive(3);
-    await keydown(tabs()[3], 'Home');
+    expectActive(last);
+    await keydown(tabs()[last], 'Home');
     expectActive(0);
     await keydown(tabs()[0], 'ArrowLeft');
-    expectActive(3);
+    expectActive(last);
   });
 
   it('closes video on backdrop after reporting errors and preserves image behavior', async () => {

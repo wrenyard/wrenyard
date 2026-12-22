@@ -6,7 +6,7 @@ import { PassThrough } from 'node:stream'
 import { finished as streamFinished } from 'node:stream/promises'
 import { isPiBinaryMissing, piLaunchCommand, resolveBundledPiExecutable } from '@wrenyard/client-pi'
 import { releaseProcessGate, signalProcessTree, type ProcessWork } from '@wrenyard/execution'
-import type { ReasoningEffort } from '@wrenyard/models'
+import { resolveReasoningEffort, type ReasoningEffort } from '@wrenyard/models'
 import { boundWindowsOutputDrain, childHasExited, closeExitedWindowsOutput, signalChildFallback, spawnWindowsGated } from '../../adapters/shell/process.mts'
 import { posixGateShell } from '../../adapters/shell/shell.mts'
 import { resolveRoleLaunchModel, type ModelRoleSlot } from '../../config/endpoint.mts'
@@ -16,8 +16,8 @@ import { BASH_TOKEN, BASH_URL, ManagedBashGateway } from '../../core/resources/m
 import { formatSkillIndex, type WorkspaceSkill } from '../../core/workspace/skills.mts'
 import { upstreamPause } from './upstream-pause.mts'
 import { LineSplitter } from './line-splitter.mts'
-import { DEFAULT_REVIEWER_MAX_TOOL_CALLS, REVIEWER_GRACE_TOOL_CALLS, reviewerBudgetExtension } from './reviewer-budget.mts'
-import { RunRegistry, type RunOwner, type RunRecord } from './run-registry.mts'
+import { DEFAULT_REVIEWER_MAX_TOOL_CALLS, reviewerBudgetExtension } from './reviewer-budget.mts'
+import { closeWindowsProcessProbe, RunRegistry, type RunOwner, type RunRecord } from './run-registry.mts'
 import { completedWorkerTurn, findPiSession, piSessionContainsUserPrompt, repairSessionTail } from './session-repair.mts'
 import { ToolEffects } from './tool-effects.mts'
 import { workerCompactionExtension } from './worker-compaction.mts'
@@ -71,6 +71,8 @@ export interface PiLaunchSpec {
   readonly bot?: PiBotOptions
   /** The Router coding worker's managed bash extension. */
   readonly managedBash?: { extension: string; owner: Pick<LeaseOwner, 'ticketKey' | 'todoId'> }
+  /** The Router coding worker's evidence submission extension. */
+  readonly workerEvidence?: { extension: string }
   /** Approved instructions for the system prompt index and coding session tool. */
   readonly instructions?: readonly WorkspaceSkill[]
   readonly env?: Record<string, string>
@@ -148,6 +150,7 @@ export class PiRuntimeError extends Error {
 export interface PiRuntimeServiceOptions {
   /** Live config read on every launch, so role slots follow config edits. */
   readonly readConfig: () => Pick<WrenyardServiceConfig, 'models' | 'router'>
+  readonly resolveReasoningEfforts?: (model: string) => Promise<readonly ReasoningEffort[] | undefined>
   /** Base environment for executable lookup and children; defaults to process.env. */
   readonly env?: NodeJS.ProcessEnv
   readonly resolveExecutable?: (env: NodeJS.ProcessEnv) => Promise<string>
@@ -212,7 +215,7 @@ function windowsCommandLineLength(command: string, args: readonly string[]): num
  * is the file the runtime moved the prompt into, attached before the short
  * text that remains in place of the prompt.
  */
-export function piArgs(input: Pick<PiLaunchSpec, 'prompt' | 'promptFile' | 'systemPrompt' | 'resumeSessionId' | 'sessionDir' | 'sessionDirectory' | 'bot' | 'managedBash' | 'readOnly' | 'env' | 'instructions' | 'owner'> & { model: string; reasoningEffort: ReasoningEffort }, generatedPromptFile?: string): string[] {
+export function piArgs(input: Pick<PiLaunchSpec, 'prompt' | 'promptFile' | 'systemPrompt' | 'resumeSessionId' | 'sessionDir' | 'sessionDirectory' | 'bot' | 'managedBash' | 'workerEvidence' | 'readOnly' | 'env' | 'instructions' | 'owner'> & { model: string; reasoningEffort: ReasoningEffort }, generatedPromptFile?: string): string[] {
   const thinking = thinkingLevel(input.reasoningEffort)
   const ticketScope = input.env?.WRENYARD_SCOPE === 'ticket'
   const isolatedBot = input.bot && (input.bot.isolated || ticketScope)
@@ -234,7 +237,8 @@ export function piArgs(input: Pick<PiLaunchSpec, 'prompt' | 'promptFile' | 'syst
     ...(input.bot && !input.resumeSessionId && !input.bot.freshSession ? ['--continue'] : []),
     ...(input.bot ? ['--extension', input.bot.extension, '--tools', input.bot.tools.join(','),
       '--system-prompt', input.bot.system, '--session-dir', input.bot.sessionDir] : []),
-    ...(input.managedBash ? ['--extension', input.managedBash.extension, '--tools', `read,bash,edit,write,grep,find,ls${instruction}`] : []),
+    ...(input.managedBash ? ['--extension', input.managedBash.extension, '--tools', `read,bash,edit,write,grep,find,ls${instruction}${input.workerEvidence ? ',evidence' : ''}`] : []),
+    ...(!input.managedBash && input.workerEvidence ? ['--tools', `read,bash,edit,write,grep,find,ls${instruction},evidence`] : []),
     ...(input.resumeSessionId ? ['--session', input.resumeSessionId] : []),
     // A prompt that begins with '-' must not be parsed as a pi option.
     '-p', ...(input.promptFile ? [`@${input.promptFile}`] : []), ...(generatedPromptFile ? [`@${generatedPromptFile}`] : []),
@@ -512,7 +516,7 @@ class PiRun implements PiRuntimeHandle {
     const instructionsExtension = spec.instructions ? `${spec.resultFilePath}.instructions.mjs` : undefined
     let promptDir: string | undefined
     const removeRuntimeFiles = () => {
-      for (const path of [visionExtension, budgetExtension, compactionExtension, instructionsExtension, promptDir]) {
+      for (const path of [visionExtension, budgetExtension, compactionExtension, instructionsExtension, spec.workerEvidence?.extension, promptDir]) {
         if (!path) continue
         try { rmSync(path, { force: true, recursive: path === promptDir }) } catch (error) {
           this.log('warn', 'Could not remove Pi runtime file', error)
@@ -562,6 +566,7 @@ class PiRun implements PiRuntimeHandle {
         writeFileSync(instructionsExtension, instructionExtension(spec.instructions), { mode: 0o600 })
         extensionArgs.unshift('--extension', instructionsExtension)
       }
+      if (spec.workerEvidence) extensionArgs.unshift('--extension', spec.workerEvidence.extension)
       if (compactionExtension) {
         writeFileSync(compactionExtension, workerCompactionExtension(), { mode: 0o600 })
         extensionArgs.unshift('--extension', compactionExtension)
@@ -672,8 +677,6 @@ class PiRun implements PiRuntimeHandle {
     this.emit({ type: 'attempt.started', runId: this.runId, attempt: 0, model: candidate.model, reasoningEffort: candidate.reasoningEffort, pid, owner: this.record.owner })
 
     let ledgerError: string | undefined
-    let toolCalls = 0
-    const toolLimit = maxToolCalls === undefined ? Infinity : maxToolCalls + REVIEWER_GRACE_TOOL_CALLS
     const handleLine = async (line: string): Promise<void> => {
       if (!line.trim()) return
       let parsed: unknown
@@ -689,12 +692,10 @@ class PiRun implements PiRuntimeHandle {
           this.killCurrent()
         }
       }
-      if (this.cancelReason === 'reviewer_budget') return
+      // Reviewer budget enforcement lives in the extension. Keep the process alive so a parallel batch can be
+      // rejected and the final report can be emitted. The session deadline remains the fallback for a model that
+      // ignores blocked calls.
       this.emit({ type: 'record', runId: this.runId, attempt: 0, record })
-      if (record.type === 'tool_execution_start' && ++toolCalls > toolLimit && !this.cancelReason && !this.timedOut) {
-        this.cancelReason = 'reviewer_budget'
-        this.killCurrent()
-      }
       this.stopAtTurnEnd(record)
     }
     let pendingLines = Promise.resolve()
@@ -917,10 +918,15 @@ export class PiRuntimeService {
     const workspace = spec.workspace ?? spec.cwd
     if (this.has(spec.runId)) throw new PiRuntimeError('pi_run_active', `run ${spec.runId} is already active`)
     const config = this.options.readConfig()
-    const primary = resolveRoleLaunchModel(config, spec.role ?? 'default', {
+    let primary = resolveRoleLaunchModel(config, spec.role ?? 'default', {
       ...(spec.modelOverride !== undefined ? { model: spec.modelOverride } : {}),
       ...(spec.reasoningEffortOverride !== undefined ? { reasoningEffort: spec.reasoningEffortOverride } : {}),
     })
+    const supportedEfforts = await this.options.resolveReasoningEfforts?.(primary.model)
+    if (supportedEfforts && supportedEfforts.length > 0
+      && !(supportedEfforts.length === 1 && supportedEfforts[0] === 'default')) {
+      primary = { ...primary, reasoningEffort: resolveReasoningEffort(primary.reasoningEffort, supportedEfforts) }
+    }
     let record: RunRecord | undefined
     const admission = new AbortController()
     const signal = options.signal ? AbortSignal.any([admission.signal, options.signal]) : admission.signal
@@ -1062,6 +1068,7 @@ export class PiRuntimeService {
       await Promise.allSettled([...openings.map(opening => opening.done), ...runs.map(run => run.kill('shutdown')), ...this.runSettlements.values()])
       while (this.settlements.size) await Promise.allSettled(this.settlements)
       await this.bashGateway?.close()
+      await closeWindowsProcessProbe()
     })()
     return this.shutdownPromise
   }

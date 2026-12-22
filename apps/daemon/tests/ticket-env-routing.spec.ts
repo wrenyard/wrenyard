@@ -136,7 +136,9 @@ it.for([
   const draft = await create({ title: 'Correct report totals', type: 'story' })
   await ticket('ticket.update', { key: draft.key, type: 'bug' })
   const { key } = await create({ title: 'Export reports', type: 'story' })
-  const { sessionId } = await rpc.invoke('ticket.startSync', { key }) as { sessionId: string }
+  const started = await rpc.invoke('ticket.transition', { key, to: 'in_progress' }) as TicketView
+  const sessionId = started.sessions?.find(session => session.kind === 'planner')?.sessionId
+  if (!sessionId) throw new Error(`No planner session for ${key}`)
   TicketBoard.run(workspace, false, board => board.updateSession(key, { sessionId, status: 'running' }, 'session'))
   expect(stored(key)).toMatchObject({ sync_round: { env: local }, sessions: [{ planner: { env: local } }] })
   const caller = { actor: `planner:${key}`, plannerSessionId: sessionId }
@@ -161,7 +163,9 @@ it('accepts only registered projects under the Story root in intent_sync_plan', 
     writeFileSync(join(dir, `${name}.wyproj`), JSON.stringify({ name, description: project, hosts: { [host]: dir }, git: { default_branch: branch } }))
   }
   const { key, project } = await create({ type: 'story', project: 'sample/app', title: 'Export reports' })
-  const { sessionId } = await rpc.invoke('ticket.startSync', { key, entry: 'cli' }) as { sessionId: string }
+  const started = await rpc.invoke('ticket.transition', { key, to: 'in_progress' }) as TicketView
+  const sessionId = started.sessions?.find(session => session.kind === 'planner')?.sessionId
+  if (!sessionId) throw new Error(`No planner session for ${key}`)
   TicketBoard.run(workspace, false, board => board.updateSession(key, { sessionId, status: 'running' }, 'session'))
   const tools = await openPlannerTools(rpc, join(workspace, 'tools'), workspace, project!, key, sessionId)
   onTestFinished(tools.close)
@@ -190,7 +194,7 @@ it('accepts only registered projects under the Story root in intent_sync_plan', 
   expect(stored(key)).not.toHaveProperty('sync_round')
   expect(stored(key)).not.toHaveProperty('sync_snapshot')
   expect(stored(key)).toMatchObject({ sessions: [{ planner: {
-    env: 'Atlas', request: { entry: 'cli' }, plans: { [key]: { questions: [] } },
+    env: 'Atlas', request: { entry: 'ui' }, plans: { [key]: { questions: [] } },
   } }] })
 })
 

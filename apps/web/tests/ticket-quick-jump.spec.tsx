@@ -90,13 +90,13 @@ describe('Quick jump search ranking', () => {
   });
 
   it('matches natural terms across fields and applies explicit filters to their own dimensions', () => {
-    const story = ticket('TKT-4', 'Status reference', { type: 'story', syncState: 'syncing' });
+    const story = ticket('TKT-4', 'Status reference', { type: 'story' });
     const blocked = ticket('TKT-6', 'Old export', { project: null, type: 'subtask', status: 'blocked' });
-    const rows = [csv, preview, story, blocked, ticket('TKT-7', 'status:blocked'), ticket('TKT-8', 'Idle', { type: 'story' })];
+    const rows = [csv, preview, story, blocked, ticket('TKT-7', 'status:blocked'), ticket('TKT-8', 'Idle', { type: 'task' })];
     const rank = (query: string) => rankQuickJumpTickets(rows, query, []).matches?.map(row => row.key);
     expect(rank('reports 进行中')).toEqual([csv.key]);
     expect(rank('待审核 preview')).toEqual([preview.key]);
-    expect(rank('project:reports 状态:同步中 类型:故事')).toEqual([story.key]);
+    expect(rank('project:reports 类型:故事')).toEqual([story.key]);
     expect(rank('状态:已同步')).toEqual([]);
     expect(rank('状态:未同步')).toEqual([]);
     expect(rank('p:none status:blocked')).toEqual([blocked.key]);
@@ -401,6 +401,7 @@ describe('Quick jump in the Web shell', () => {
       await choose('data intake', 'project:reports/ingest');
       expect(location.pathname).toBe('/projects');
       expect(group().getAttribute('aria-expanded')).toBe('true');
+      await act(() => host.querySelector<HTMLButtonElement>('button[aria-label="展开 reports 无 Epic"]')!.click());
       const groupItem = group().closest('li');
       expect(groupItem?.textContent).toContain(story.title);
       expect(scrolled.mock.contexts).toContain(groupItem);

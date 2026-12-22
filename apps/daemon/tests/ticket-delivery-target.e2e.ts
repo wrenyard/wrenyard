@@ -225,7 +225,15 @@ describe('Default branch delivery', () => {
     expect(closed).toMatchObject({ status: 'done', meta: { worktree_id: null, merged_branch: null } })
     expect(existsSync(tree.path)).toBe(false)
     expect(git(checkout, 'rev-parse', tree.branch)).toBe(head)
-    expect(await box.json('doctor')).toMatchObject({ projects: { unmerged_managed_branches: 1 } })
+    const doctor = await box.cli('doctor', '--config', box.config, '--json')
+    const report = JSON.parse(doctor.stdout)
+    expect(report).toMatchObject({
+      config: { ok: true }, workspace_check: { ok: true }, daemon: { ok: true }, ipc: 'ok (ok)', endpoint: { ok: true },
+      projects: { ok: true, unmerged_managed_branches: 1 },
+    })
+    if (doctor.code !== 0) {
+      expect((report.admission?.ok === false && report.admission?.zone === 'brake') || report.disk?.ok === false).toBe(true)
+    }
     await expect(box.rpc<TicketChatListResult>('ticket.chat.list', { key }).then(result => result.messages)).resolves.toContainEqual(expect.objectContaining({
       authorKind: 'system', event: { kind: 'worktree', action: 'removed', branch: tree.branch, kept: true }, text: expect.stringContaining(`未合入的分支 \`${tree.branch}\` 保留`),
     }))

@@ -86,7 +86,7 @@ it('shows pending edits and receipts, then keeps a successful status when anothe
   const originalDetail = await rpc.invoke('ticket.get', { key: story.key, scope: 'workspace' });
   function View() {
     const { tickets } = useWorkspace(true);
-    return <><CreateTicketButton api={shell} generation={generation} defaultType="story" projects={[]} />
+    return <><CreateTicketButton api={shell} generation={generation} defaultType="task" projects={[]} />
       <ul aria-label="Rows">{tickets.data?.map(row => <li key={row.key}>{row.title} {row.status}</li>)}</ul>
       <TicketWorkbench api={shell} generation={generation} ticketKey={story.key} /></>;
   }
@@ -138,9 +138,9 @@ it('shows pending edits and receipts, then keeps a successful status when anothe
   writeHooks.delete('ticket.update');
   readHooks.clear();
   await act(() => queryClient.refetchQueries({ queryKey: summaryKey, exact: true }));
-  await rpc.invoke('ticket.update', { key: story.key, title: 'Changed by the authority' });
+  await expect(rpc.invoke('ticket.update', { key: story.key, title: 'Changed by the authority' })).rejects.toThrow('进行中或已关闭的 Story 不可修改内容');
   await act(() => queryClient.refetchQueries({ queryKey: summaryKey, exact: true }));
-  await wait(() => expect(rows().textContent).toContain('Changed by the authority'));
+  await wait(() => expect(rows().textContent).toContain('Existing story in_progress'));
 
   const createRejected = Promise.withResolvers<void>();
   writeHooks.set('ticket.create', createRejected.promise);

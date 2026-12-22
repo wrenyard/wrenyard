@@ -13,6 +13,7 @@ export type SidePanelTarget = { generation: number } & (
   | { view: 'ticket'; ticketKey: string; automatic?: true; tab?: DetailTab }
   | { view: 'work-decision'; decisionKey: string }
   | { view: 'evidence'; card: EvidenceCardPayload }
+  | { view: 'ticket-evidence-detail'; ticketKey: string; criterionId: string }
   | { view: 'transcript'; ticketKey: string; sessionId: string; label?: string }
   | { view: 'ticket-file'; ticketKey: string; fileId: string; name: string; sha256?: string; mime?: string }
   /** The diff of a ticket's changes; `scope` and `commit` pick what it opens on, all changes by default. */
@@ -81,6 +82,7 @@ function detailId(entry: DetailEntryInput): string {
     case 'ticket-record': return `ticket-record:${target.generation}:${target.ticketKey}:${target.messageId}`;
     case 'thread': return `thread:${target.generation}:${target.channelId}:${target.threadRootId}`;
     case 'evidence': return `card:${target.generation}:${cardIdentity(target.card)}`;
+    case 'ticket-evidence-detail': return `ticket-evidence-detail:${target.generation}:${target.ticketKey}:${target.criterionId}`;
   }
 }
 

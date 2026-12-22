@@ -1,6 +1,6 @@
 {
   "name": "@wrenyard/web",
-  "version": "2.0.322",
+  "version": "2.0.365",
   "private": true,
   "description": "Wrenyard Web App and installable PWA.",
   "license": "MIT",
@@ -14,7 +14,6 @@
     "dev": "vite build --config vite.web.config.ts --watch"
   },
   "dependencies": {
-    "@wrenyard/models": "workspace:*",
     "@wrenyard/protocol": "workspace:*",
     "cmdk": "^1.1.1"
   },

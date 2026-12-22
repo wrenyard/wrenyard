@@ -79,19 +79,19 @@ export function evidenceArchivePath(root: string, attempt: number, round: number
 function workerVisualEvidencePrompt(ticket: Pick<Ticket, 'e2e' | 'meta'>): string[] {
   const fresh = ticket.meta?.rework?.verification === 'media'
   const declared = declaresE2E(ticket)
-  if (!declared && !fresh) return ['Only capture product media on explicit human request. Save it in $WRENYARD_EVIDENCE_DIR with a Markdown description of the same basename. Never use commit history as visual evidence.']
+  if (!declared && !fresh) return ['Only capture product media on explicit human request. When requested, call the `evidence` tool with the captured file and a Markdown description. Never use commit history as visual evidence.']
   const capture = declared
     ? [
-      'Save real product screenshots or demonstration videos and their matching Markdown descriptions for each declared E2E item only under $WRENYARD_EVIDENCE_DIR/e2e/<id>/.',
+      `For the declared E2E items (${ticket.e2e!.map(item => `${item.id}: ${item.title}`).join(', ')}), capture real product screenshots or demonstration videos, then call the \`evidence\` tool with file, description and the matching e2e id.`,
       ...(fresh ? ['Capture fresh product media for the E2E items specified in the rework brief.'] : []),
     ]
     : [
       'For media verification, capture fresh product media only if the human rework brief explicitly requests it.',
-      'Save any explicitly requested product media directly in $WRENYARD_EVIDENCE_DIR.',
+      'When requested, call the `evidence` tool with the captured file and a Markdown description.',
     ]
   return [
     ...capture,
-    'For each media file you capture, write a Markdown description beside it with the same basename. Describe what the viewer should see and which acceptance item or human request it addresses. For video, include relevant timestamps when available.',
+    'The evidence tool creates the required description file and archive location automatically.',
     'Never use git log or commit history screenshots as visual evidence.',
   ]
 }
@@ -101,7 +101,7 @@ type WorkerTicket = Pick<Ticket, 'key' | 'project' | 'labels' | 'meta' | 'attach
 export async function readWorkerContext(workspace: string, projectId: string | null) {
   const project = projectId && (await discoverProjectsAsync(workspace)).get(projectId)
   const projectDirs = project ? getAncestorChain(project).map(node => node.dirPath) : []
-  const agents = [workspace, ...projectDirs].map(dir => join(dir, 'AGENTS.md'))
+  const agents = projectDirs.map(dir => join(dir, 'AGENTS.md'))
   const memoryIndex = join(workspace, 'MEMORY.md')
   const memory = await lstat(memoryIndex).catch(error => {
     if (!isMissing(error)) throw error
@@ -135,7 +135,6 @@ export function formatWorkerContext(workspace: string, ticket: WorkerTicket, evi
     ...workerVisualEvidencePrompt(ticket),
     ...(files.length ? ['Read images and text directly when needed. PDF and video files must not be decoded as images. Keep every attachment out of the code repository.'] : []),
     commitMessagePrompt(ticket.key, ticket.meta?.todo_id),
-    `WRENYARD_EVIDENCE_DIR=${evidenceDir}`,
   ].join('\n')
   const taskContext = [ticket.labels.length && `## Labels\n${env.WRENYARD_LABELS}`, files.join('\n')].filter(Boolean).join('\n\n')
   return { systemPrompt, taskContext, env, agents, skills }

@@ -114,8 +114,9 @@ describe('Responsive intent tree rows', () => {
       const item = row(title);
       const headline = titleButton(title)!;
       expect([...item.classList]).toEqual(expect.arrayContaining(['h-11', 'flex-nowrap', 'items-center']));
-      expect(item.children).toHaveLength(2);
-      expect(item.lastElementChild).toBe(headline);
+      expect(item.children).toHaveLength(3);
+      expect(item.children[1]).toBe(headline);
+      expect(item.lastElementChild).toBe(button(item, `状态 ${key}：未启动`));
       expect([...headline.classList]).toEqual(expect.arrayContaining(['h-full', 'flex-1', 'min-w-0', 'after:inset-0',
         type === 'epic' ? 'font-semibold' : 'font-normal']));
       expect(headline.children).toHaveLength(2);
@@ -155,7 +156,7 @@ describe('Responsive intent tree rows', () => {
     expect([...fourthLevel.classList]).not.toContain('border-l');
   });
 
-  it('MIT_1f makes the regular row horizontal at the 42rem container breakpoint and keeps Sync an icon button', async () => {
+  it('MIT_1f makes the regular row horizontal at the 42rem container breakpoint and keeps status and create controls aligned', async () => {
     await mount('regular');
     const { title, key } = tickets.long;
     const headline = titleButton(title)!;
@@ -165,13 +166,11 @@ describe('Responsive intent tree rows', () => {
     expect([...headline.classList]).not.toContain('@2xl/main:flex-1');
     expect([...meta.classList]).toEqual(expect.arrayContaining(['flex-nowrap', 'pl-5.5', '@2xl/main:contents', '@2xl/main:pl-0']));
     expect([...meta.firstElementChild!.classList]).not.toContain('ml-6');
-    const sync = button(row(title), `同步 ${key}`)!;
-    expect(sync.textContent).toBe('');
-    expect(sync.getAttribute('data-sync-state')).toBe('idle');
-    expect(sync.querySelector('svg')).toBeTruthy();
+    expect(button(row(title), `状态 ${key}：未启动`)).toBeTruthy();
+    expect(button(row(title), `在 ${key} 下新建子单`)).toBeTruthy();
   });
 
-  it('shows offline devices and active agents only on regular rows', async () => {
+  it('keeps the offline notice on regular rows and omits agent icons in both layouts', async () => {
     const offlineTask = await api.ticket.create({ title: '离线设备任务', type: 'task', parent: tickets.short.key, project: 'demo', env: 'peer-offline' });
     const busyTask = await api.ticket.create({ title: '多路并行任务', type: 'task', parent: tickets.long.key, project: 'demo', env: 'local-host' });
     TicketBoard.run(dir, false, board => {
@@ -189,10 +188,14 @@ describe('Responsive intent tree rows', () => {
     vi.spyOn(transport, 'settled').mockReturnValue(true);
     vi.spyOn(transport, 'nodes').mockReturnValue(nodes);
     await mount('compact');
-    expect(document.querySelector('[data-device-offline], [data-working-agents]')).toBeNull();
+    expect(document.querySelector('[data-device-offline], [data-working-agents], [data-slot="hover-card-trigger"]')).toBeNull();
+    const media = window.matchMedia.bind(window);
+    vi.stubGlobal('matchMedia', (query: string) => query === '(hover: none)' ? { matches: true } : media(query));
     await mount('regular');
-    expect(metaRow(tickets.short.title).querySelector('[data-device-offline]')).toBeTruthy();
-    expect(metaRow(tickets.long.title).querySelector('[data-working-agents="4"]')).toBeTruthy();
+    expect(metaRow(tickets.long.title).querySelector('[role="progressbar"]')).toBeTruthy();
+    expect(document.querySelector('[data-slot="hover-card-trigger"]')).toBeNull();
+    expect(metaRow(tickets.short.title).querySelector('[data-device-offline]')).toBeNull();
+    expect(metaRow(tickets.long.title).querySelector('[data-working-agents]')).toBeNull();
   });
 
   it('MPT_2e aligns the compact project group chevron with row chevrons using size-11 and -mx-2.5', async () => {

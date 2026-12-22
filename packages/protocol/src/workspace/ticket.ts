@@ -4,7 +4,7 @@ import type { ReadScope } from '../common/scope.ts'
 import type { ActivityReadState, TicketActivityMarkReadParams, TicketActivityParams, TicketActivityResult } from '../daemon/index.ts'
 import type { AdmissionView, ResourceSnapshot } from './router-resources.ts'
 import type { CiLogPage, RouterOptions, RuntimeTodoRecord, SlotLease, TickResult } from './ticket-router.ts'
-import type { CreateInput, DeliveryInput, IntentChanges, IntentTree, ProposalCopy, ReopenTarget, SyncWorkInput,
+import type { CreateInput, DeliveryInput, IntentChanges, IntentTree, ProposalCopy, ReopenTarget, StoryAcMarkInput, SyncWorkInput,
   TicketCiView, TicketFile, TicketFileRead, TicketFilter, TicketInstructionInput, TicketLinks, TicketMessageAttachments, TicketDeliveryMeta, TicketQueueRow, TicketResolution,
   TicketSessionInput, TicketSummary, TicketSummaryFilter, TicketSummaryResult, TicketUpload, TicketUploadRefs, TicketView, UpdateInput } from './ticket-types.ts'
 import type { TicketChangesParams, TicketChangesResult, TicketDiffParams, TicketDiffResult } from './ticket-changes.ts'
@@ -20,8 +20,8 @@ interface Inputs {
   'ticket.proposal.create': Key & Actor & ProposalCopy & { changes: IntentChanges }
   'ticket.proposal.resolve': Key & Actor & { proposalId: string; decision: ProposalDecision }
   'ticket.tree': Pick<TicketFilter, 'project' | 'includeArchived'> & { rootProject?: string; scope?: ReadScope }
-  'ticket.startSync': Key & Actor & { reason?: string; entry?: 'ui' | 'cli'; instruction?: string; doc_ids?: string[]; uploads?: (TicketUpload | string)[] }
   'ticket.syncPlanned': Key & Actor & { summary: string; tasks?: SyncWorkInput[]; questions?: string[] }
+  'ticket.storyAc.mark': StoryAcMarkInput & Actor
   'ticket.botReply': Key & Actor & { text: string }
   'ticket.instruct': Key & Actor & TicketInstructionInput & TicketUploadRefs
   'ticket.activity': TicketActivityParams
@@ -60,11 +60,10 @@ export type TicketMethod = keyof Inputs
 export type TicketParams = { [M in TicketMethod]: Inputs[M] & { workspace?: string } }
 /** `active` counts running leases; `paused` counts leases held for work paused at a turn boundary. */
 export type RouterStatus = { draining: boolean; heartbeat: string | null; active: number; paused: number; limit: number; max: number; slots: SlotLease[]; controller: AdmissionView; resources: ResourceSnapshot }
-export interface SyncDispatch { ticket: TicketView; stories: string[]; sessionId: string; channelId?: string; threadRootId?: string }
 export interface BotReplyResult { botId: string; channelId: string; threadRootId: string; messageId: string }
 interface Results {
   'ticket.tree': IntentTree
-  'ticket.startSync': SyncDispatch
+  'ticket.storyAc.mark': TicketView
   'ticket.botReply': BotReplyResult
   'ticket.activity': TicketActivityResult
   'ticket.activity.markRead': ActivityReadState

@@ -53,6 +53,7 @@ export function formatDetail(t: TicketView): string {
   })
   return [
     `${t.key}  ${t.title}`, `Type: ${t.type}    Status: ${t.status}    Priority: ${t.priority}    Project: ${t.project ?? 'None'}`,
+    ...(t.type === 'story' && t.status !== 'backlog' ? ['Story 状态：已锁定，仅未启动状态可编辑；如需变更请新建 Story 并使用 supersedes 取代。'] : []),
     ...(t.status === 'cancelled' ? [`Cancelled reason: ${t.cancelled_reason ?? 'None'}`] : []),
     ...(t.progress ? [`Progress: ${t.progress.completed}/${t.progress.total}`] : []),
     `Assignee: ${t.assignee ?? 'Unassigned'}    Reporter: ${t.reporter}    Labels: ${joined(t.labels)}`,
@@ -65,7 +66,8 @@ export function formatDetail(t: TicketView): string {
       t.meta.merged_branch ? `Merged branch: ${t.meta.merged_branch}` : t.meta.branch && `Candidate branch: ${t.meta.branch}`,
       t.meta.pushed && t.meta.remote_ref && `Pushed to: ${t.meta.remote_ref}`,
     ].filter(Boolean) : []),
-    `Parent: ${t.parent ?? 'None'}`, `Children: ${joined(t.children.map(child => `${child.key} ${child.title}`))}`,
+    `Parent: ${t.parent ?? 'None'}`, ...(t.supersedes ? [`Supersedes: ${t.supersedes}`] : []),
+    ...(t.superseded_by?.length ? [`Superseded by: ${t.superseded_by.join(', ')}`] : []), `Children: ${joined(t.children.map(child => `${child.key} ${child.title}`))}`,
     `Blocks: ${joined(t.blocks)}    Blocked by: ${joined(t.blocked_by)}`,
     '', 'Description', t.description || 'None',
     ...(t.attachments?.length ? ['', 'Images', ...t.attachments.map(item => `attachment:${item.id}  ${item.name}`)] : []),

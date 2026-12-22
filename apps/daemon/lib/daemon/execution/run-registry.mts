@@ -1,4 +1,4 @@
-import { execFile, type ChildProcess, type ExecFileOptions } from 'node:child_process'
+import { execFile, spawn, type ChildProcess, type ExecFileOptions } from 'node:child_process'
 import { readFile, readdir, rm } from 'node:fs/promises'
 import { join } from 'node:path'
 import { resolveWrenyardStateRoot, workspaceHash } from '@wrenyard/paths'
@@ -46,20 +46,210 @@ function errno(error: unknown, code: string): boolean {
   return (error as NodeJS.ErrnoException).code === code
 }
 
-const PROBE_TIMEOUT_MS = 3_000
+export const PROBE_TIMEOUT_MS = 60_000
 const GROUP_IDENTITY_ERROR = 'Could not identify the spawned process group.'
 
-function query(file: string, args: string[], options: ExecFileOptions = {}): Promise<string> {
+function query(file: string, args: string[], options: ExecFileOptions = {}, signal?: AbortSignal): Promise<string> {
   return new Promise((resolve, reject) => {
-    execFile(file, args, { ...options, encoding: 'utf8', timeout: PROBE_TIMEOUT_MS, killSignal: 'SIGKILL' },
+    execFile(file, args, { ...options, ...(signal ? { signal } : {}), encoding: 'utf8', timeout: PROBE_TIMEOUT_MS, killSignal: 'SIGKILL' },
       (error, stdout) => { if (error) reject(error); else resolve(stdout) })
   })
+}
+
+interface WindowsProbeRequest {
+  pid: number
+  signal?: AbortSignal
+  resolve: (value: string) => void
+  reject: (error: unknown) => void
+  abort?: () => void
+  abandoned?: boolean
+  written?: boolean
+  timer?: ReturnType<typeof setTimeout>
+}
+
+const WINDOWS_PROBE_SCRIPT = `$ErrorActionPreference = 'Stop'; while ($line = [Console]::ReadLine()) { try { $processId = [int]$line; $ticks = (Get-Process -Id $processId -ErrorAction Stop).StartTime.ToUniversalTime().Ticks; [Console]::Out.WriteLine($ticks) } catch { [Console]::Out.WriteLine('') }; [Console]::Out.Flush() }`
+
+class WindowsProcessProbe {
+  private child?: ChildProcess
+  private generation = 0
+  private output = ''
+  private active?: WindowsProbeRequest
+  private readonly queue: WindowsProbeRequest[] = []
+  private closed = false
+  private closing?: Promise<void>
+
+  query(pid: number, signal?: AbortSignal): Promise<string> {
+    if (signal?.aborted) return Promise.reject(signal.reason ?? new Error('Windows process probe query aborted'))
+    return new Promise((resolve, reject) => {
+      const request: WindowsProbeRequest = { pid, signal, resolve, reject }
+      request.abort = () => this.cancel(request)
+      signal?.addEventListener('abort', request.abort, { once: true })
+      this.queue.push(request)
+      this.pump()
+    })
+  }
+
+  private cancel(request: WindowsProbeRequest): void {
+    const reason = request.signal?.reason ?? new Error('Windows process probe query aborted')
+    if (this.active === request) {
+      if (request.written) {
+        request.abandoned = true
+        request.signal?.removeEventListener('abort', request.abort!)
+        request.reject(reason)
+      } else {
+        this.active = undefined
+        this.reject(request, reason)
+        this.pump()
+      }
+      return
+    }
+    const index = this.queue.indexOf(request)
+    if (index !== -1) {
+      this.queue.splice(index, 1)
+      this.reject(request, reason)
+    }
+  }
+
+  private timeout(request: WindowsProbeRequest): void {
+    if (this.active !== request) return
+    this.active = undefined
+    this.reject(request, new Error('Windows process probe timed out'))
+    this.restart()
+  }
+
+  private clear(request: WindowsProbeRequest): void {
+    request.signal?.removeEventListener('abort', request.abort!)
+    if (request.timer) clearTimeout(request.timer)
+  }
+
+  private reject(request: WindowsProbeRequest, error: unknown): void {
+    this.clear(request)
+    request.reject(error)
+  }
+
+  private resolve(request: WindowsProbeRequest, value: string): void {
+    this.clear(request)
+    request.resolve(value)
+  }
+
+  async close(): Promise<void> {
+    this.closed = true
+    const error = new Error('Windows process probe closed')
+    if (this.active) {
+      const active = this.active
+      this.active = undefined
+      if (active.abandoned) this.clear(active)
+      else this.reject(active, error)
+    }
+    for (const request of this.queue.splice(0)) this.reject(request, error)
+    const child = this.child
+    if (!child) return
+    this.child = undefined
+    this.generation++
+    this.closing ??= new Promise(resolve => child.once('close', resolve))
+    child.stdin?.end()
+    await this.closing
+  }
+
+  private pump(): void {
+    if (this.closed || this.active || !this.queue.length) return
+    let child = this.child
+    if (!child) {
+      try { child = this.start() } catch (error) {
+        this.queue.shift()!.reject(error)
+        return
+      }
+    }
+    const request = this.queue.shift()!
+    this.active = request
+    if (request.signal?.aborted) return this.cancel(request)
+    request.timer = setTimeout(() => this.timeout(request), PROBE_TIMEOUT_MS)
+    try {
+      if (!child.stdin || child.stdin.destroyed) throw new Error('Windows process probe stdin is unavailable')
+      request.written = true
+      child.stdin.write(`${request.pid}\n`)
+    } catch (error) {
+      this.fail(this.generation, error)
+    }
+  }
+
+  private start(): ChildProcess {
+    const child = spawn('powershell.exe', ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command', WINDOWS_PROBE_SCRIPT],
+      { windowsHide: true, stdio: ['pipe', 'pipe', 'ignore'] })
+    const generation = ++this.generation
+    this.child = child
+    child.stdout?.setEncoding('utf8')
+    child.stdout?.on('data', chunk => {
+      if (generation !== this.generation) return
+      this.output += String(chunk)
+      let end
+      while ((end = this.output.indexOf('\n')) !== -1) {
+        const line = this.output.slice(0, end).replace(/\r$/, '')
+        this.output = this.output.slice(end + 1)
+        const request = this.active
+        if (!request) continue
+        this.active = undefined
+        if (request.abandoned) {
+          this.clear(request)
+          this.pump()
+        } else {
+          this.resolve(request, line)
+          this.pump()
+        }
+      }
+    })
+    child.stdin?.on('error', error => this.fail(generation, error))
+    child.once('error', error => this.fail(generation, error))
+    child.once('close', () => this.fail(generation, new Error('Windows process probe exited')))
+    return child
+  }
+
+  private restart(): void {
+    const child = this.child
+    this.child = undefined
+    this.generation++
+    this.output = ''
+    child?.stdin?.destroy()
+    try { child?.kill('SIGKILL') } catch { /* The probe may have exited between abort and cleanup. */ }
+    this.pump()
+  }
+
+  private fail(generation: number, error: unknown): void {
+    if (generation !== this.generation) return
+    const child = this.child
+    this.child = undefined
+    this.generation++
+    this.output = ''
+    const request = this.active
+    this.active = undefined
+    if (request) {
+      this.clear(request)
+      request.reject(error)
+    }
+    child?.stdin?.destroy()
+    try { child?.kill('SIGKILL') } catch { /* The failed probe may have exited already. */ }
+    if (!this.closed) this.pump()
+  }
+}
+
+let windowsProbe: WindowsProcessProbe | undefined
+
+function windowsProcessStart(pid: number, signal?: AbortSignal): Promise<string> {
+  windowsProbe ??= new WindowsProcessProbe()
+  return windowsProbe.query(pid, signal)
+}
+
+export async function closeWindowsProcessProbe(): Promise<void> {
+  const probe = windowsProbe
+  windowsProbe = undefined
+  await probe?.close()
 }
 let bootId: Promise<string> | undefined
 
 // undefined means the process has exited. null means identity could not be read.
-async function processStart(pid: number): Promise<string | null | undefined> {
+async function processStart(pid: number, signal?: AbortSignal): Promise<string | null | undefined> {
   if (!Number.isSafeInteger(pid) || pid <= 0) throw new Error('Invalid process ID in run registry')
+  if (signal?.aborted) return undefined
   try { process.kill(pid, 0) } catch (error) {
     return errno(error, 'ESRCH') ? undefined : null
   }
@@ -75,14 +265,13 @@ async function processStart(pid: number): Promise<string | null | undefined> {
   }
   if (process.platform === 'win32') {
     try {
-      const ticks = (await query('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command',
-        `(Get-Process -Id ${pid} -ErrorAction Stop).StartTime.ToUniversalTime().Ticks`], { windowsHide: true })).trim()
+      const ticks = (await windowsProcessStart(pid, signal)).trim()
       return /^\d+$/.test(ticks) ? ticks : null
-    } catch { return null }
+    } catch { return signal?.aborted ? undefined : null }
   }
   try {
     const stdout = await query('ps', ['-p', String(pid), '-o', 'stat=', '-o', 'lstart='],
-      { env: { ...process.env, LC_ALL: 'C', TZ: 'UTC' } })
+      { env: { ...process.env, LC_ALL: 'C', TZ: 'UTC' } }, signal)
     const match = /^(\S+)\s+(.+)$/.exec(stdout.trim())
     return match?.[1].startsWith('Z') ? undefined : match?.[2] ?? null
   } catch { return null }
@@ -186,9 +375,19 @@ export class RunRegistry {
   private async group(child: ChildProcess): Promise<RunGroup | undefined> {
     if (childHasExited(child)) return undefined
     const pgid = child.pid
-    const started = pgid && await processStart(pgid)
+    if (!pgid) return undefined
+    const controller = new AbortController()
+    const abort = () => controller.abort()
+    child.once('exit', abort)
+    child.once('close', abort)
+    let started: string | null | undefined
+    try { started = await processStart(pgid, controller.signal) }
+    finally {
+      child.removeListener('exit', abort)
+      child.removeListener('close', abort)
+    }
     if (childHasExited(child)) return undefined
-    if (!started || !pgid) throw new Error(GROUP_IDENTITY_ERROR)
+    if (!started) throw new Error(GROUP_IDENTITY_ERROR)
     return { pgid, group_started_at: started }
   }
 

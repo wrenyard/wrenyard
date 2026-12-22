@@ -1,9 +1,8 @@
 import { hostname } from 'node:os'
-import { join, resolve } from 'node:path'
+import { resolve } from 'node:path'
 import type { WorkspaceSnapshot } from '@wrenyard/protocol/session'
 import { discoverProjectsAsync, resolveHostPath } from '../../core/project/loader.mts'
 import { hostVisibleProjects, isProjectVisible } from '../../core/project/visibility.mts'
-import { readOptionalText } from '../../core/workspace/file-io.mts'
 import { runGit } from '../../core/vcs/git.mts'
 import type { WorkspaceDocService } from './workspace-doc-service.mts'
 import { readWorkspaceMemoryIndex } from './workspace-memory.mts'
@@ -47,7 +46,7 @@ export async function workspaceSnapshot(workspaceRoot: string, docs: WorkspaceDo
   }
   return {
     takenAt: now.toISOString(), deviceName,
-    agents: await readOptionalText(join(workspaceRoot, 'AGENTS.md')) ?? '',
+    agents: '',
     memoryIndex: await readWorkspaceMemoryIndex(workspaceRoot),
     builtinTasks: [], projects,
   }

@@ -138,11 +138,8 @@ async function resetPoolCheckout(path: string): Promise<void> {
   await git(path, 'reset', '--hard')
 }
 
-async function synchronizePoolCheckout(manager: ProjectManager, path: string, branch: string, target: string) {
-  await resetPoolCheckout(path)
-  await git(path, 'clean', '-ffd')
-  const base = await git(path, 'rev-parse', '--verify', target)
-  // Spec section 6.5: the checkout of the new branch expands LFS files natively and verifies them.
+async function synchronizePoolCheckout(manager: ProjectManager, path: string, branch: string, base: string) {
+  // The ref was advanced under the project lock. Checkout and all file expansion stay outside it.
   const probe = await checkoutPoolSlot(manager.cow, path, branch, base)
   await manager.updateWorktreeSubmodules(path, true)
   await git(path, 'clean', '-ffd')
@@ -169,23 +166,32 @@ export async function prepareWorktree(manager: ProjectManager, project: string, 
   }
   let syncFailure: unknown
   if (slot?.created_at && occupant && !existing) {
-    const prepared = await manager.withWorktreeLock(project, undefined, async () => {
-      const { prewarm } = await manager.assertWorktreeGitRoot(project)
-      try {
+    let prepared: { path: string; branch: string; base_sha: string; created: false } | undefined
+    try {
+      await manager.assertWorktreeGitRoot(project)
+      const initialPath = (await manager.resolvePoolCheckout(slot)).path
+      await resetPoolCheckout(initialPath)
+      const registration = await manager.withWorktreeLock(project, undefined, async () => {
         const { path } = await manager.resolvePoolCheckout(slot)
-        const { base_sha, probe } = await synchronizePoolCheckout(manager, path, branch, await startRef())
-        await prewarmCaches(manager.cow, probe, { checkout, worktreePath: path, prewarm, reused: true })
-        // The Git status check precedes bootstrap, which may legitimately create untracked files or links.
-        await bootstrapWorktree(checkout, path, bootstrap)
-        await configureIdentity(checkout, path)
-        return { path, branch, base_sha, created: false }
-      } catch (error) {
-        if (error instanceof GitCommandError && error.transient && !error.message.includes('The Git index is corrupt.') ||
-            error instanceof TicketError && error.code === 'worktree_busy') throw error
-        syncFailure = error
-        await manager.destroyPoolSlot(slot, occupant)
-      }
-    })
+        const base_sha = await git(path, 'rev-parse', '--verify', await startRef())
+        await git(path, 'update-ref', `refs/heads/${branch}`, base_sha)
+        return { path, base_sha }
+      })
+      const { base_sha, probe } = await synchronizePoolCheckout(manager, registration.path, branch, registration.base_sha)
+      await prewarmCaches(manager.cow, probe, {
+        checkout, worktreePath: registration.path, prewarm, reused: true,
+        fingerprintPath: manager.worktreePrewarmFingerprintPath(id),
+      })
+      // The Git status check precedes bootstrap, which may legitimately create untracked files or links.
+      await bootstrapWorktree(checkout, registration.path, bootstrap)
+      await configureIdentity(checkout, registration.path)
+      prepared = { path: registration.path, branch, base_sha, created: false }
+    } catch (error) {
+      if (error instanceof GitCommandError && error.transient && !error.message.includes('The Git index is corrupt.') ||
+          error instanceof TicketError && error.code === 'worktree_busy') throw error
+      syncFailure = error
+      await manager.withWorktreeLock(project, undefined, () => manager.destroyPoolSlot(slot, occupant))
+    }
     if (prepared) return prepared
   }
   let created = false

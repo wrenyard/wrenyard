@@ -123,16 +123,16 @@ export function discoverProjects(workspaceRoot: string, verify = false): Map<str
 }
 
 /** Share a single asynchronous scan for concurrent project requests on a cold cache. */
-export function discoverProjectsAsync(workspaceRoot: string): Promise<Map<string, ProjectNode>> {
+export function discoverProjectsAsync(workspaceRoot: string, verify = false): Promise<Map<string, ProjectNode>> {
   const root = resolve(workspaceRoot)
-  if (cached?.root === root) return Promise.resolve(cached.projects)
+  if (cached?.root === root) return verify ? verifyProjectsAsync(root) : Promise.resolve(cached.projects)
   const existing = pendingDiscoveries.get(root)
   if (existing) return existing
 
   const revision = cacheRevision
   const discovery = newDiscovery(root)
   const pending = scanDirectoryAsync(join(root, 'projects'), null, discovery).then(() => {
-    if (pendingDiscoveries.get(root) !== pending) return discoverProjectsAsync(root)
+    if (pendingDiscoveries.get(root) !== pending) return discoverProjectsAsync(root, verify)
     pendingDiscoveries.delete(root)
     if (cached?.root === root) return cached.projects
     // A synchronous refresh may have published a different workspace while this scan was in flight.

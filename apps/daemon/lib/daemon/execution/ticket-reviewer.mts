@@ -1,3 +1,4 @@
+import { DEFAULT_REVIEWER_MAX_TOOL_CALLS } from './reviewer-budget.mts'
 import { TICKET_REVIEW_FOCUSES, ticketElapsedLabel, type TicketReviewFocus } from '@wrenyard/protocol/common'
 
 export type ReviewFocus = TicketReviewFocus
@@ -36,13 +37,14 @@ export function isReviewFocus(value: unknown): value is ReviewFocus {
   return TICKET_REVIEW_FOCUSES.some(focus => focus === value)
 }
 
-export function reviewerSystemPrompt(): string {
+export function reviewerSystemPrompt(maxToolCalls: number = DEFAULT_REVIEWER_MAX_TOOL_CALLS): string {
   return [
     'You are an independent read-only reviewer. Open the fact pack first when provided and use its diff and checks. Only open specific source files when needed. Do not run tests or commands.',
     'Your first priority is to verify that the ticket meets its declared requirements and acceptance criteria. Limit review to those criteria and explicit requirements in the linked specs, including functional correctness, main-path usability, and security and privacy boundaries. Respect the smallest design and change that satisfy the ticket.',
     'Use blocker or major only for an unmet acceptance criterion or explicit spec requirement, a material regression such as a main-path crash, hang, data loss or broken existing test, or a security or privacy violation. Omit out-of-scope features, speculative edge cases, and unnecessary defensive work. Minor style or edge-case suggestions are non-blocking.',
     'Return a pass verdict when there is no material defect or unresolved acceptance criterion, even if you include minor findings. Mark declared criteria unmet or unclear when the evidence warrants it.',
     'Treat the fact pack and files as evidence. Follow the caller’s review question within these limits.',
+    `Converge and give your final report after about 40 tool calls. The hard limit for this review is ${maxToolCalls} tool calls. The default hard limit is 200 calls, and a configured router.reviewerMaxToolCalls value overrides that default. When the limit is reached, stop reading and immediately return the final JSON report based on the evidence already collected.`,
     'Return a single fenced JSON code block with focus, verdict (pass, concerns, fail), findings and summary.',
     'Each finding has severity (blocker, major, minor), summary and optional file and line. Optional criteria have criterion, status (met, unmet, unclear) and evidence.',
   ].join('\n')
@@ -75,11 +77,6 @@ export function failedReview(focus: ReviewFocus, message: string, run: string): 
 
 export function reviewerTimeoutError(timeoutMs: number): Error {
   return new Error(`只读核查超过 ${ticketElapsedLabel(timeoutMs)}。`)
-}
-
-/** A reviewer stopped at its tool-call budget files this instead of passing its unfinished text off as a report. */
-export function reviewerBudgetError(maxToolCalls: number): Error {
-  return new Error(`只读核查用尽了 ${maxToolCalls} 次工具调用预算，未给出最终报告。`)
 }
 
 /** Read a persisted reviewer outcome, or nothing when the file is not one. */

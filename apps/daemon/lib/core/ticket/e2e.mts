@@ -22,6 +22,7 @@ export function ticketE2EItems(input: TicketE2EInput[] | undefined, type: Ticket
       throw new TicketError('invalid_e2e', 'Each E2E item needs a title of at most 40 characters and a description of at most 200 characters.')
     }
     return { id: `e${index + 1}`, title: clipped(title, 40), ...(description ? { description: clipped(description, 200) } : {}),
+      ...(typeof item.story_ac_id === 'string' && item.story_ac_id.trim() ? { story_ac_id: item.story_ac_id.trim() } : {}),
       status: 'pending', evidence: [], updated_at: now }
   })
 }

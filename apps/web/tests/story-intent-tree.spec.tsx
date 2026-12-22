@@ -25,12 +25,12 @@ const generation = 1;
 let dir: string, service: TicketRouterService, cache: QueryClient, root: Root, api: WorkspaceBridge;
 type Ticket = WorkspaceResult<'ticket.get'>;
 
-function Views({ layout }: { layout: ShellLayout }) {
+function Views({ layout, projectJump }: { layout: ShellLayout; projectJump?: { storyKey: string; archived: boolean } }) {
   const tickets = useQuery({ queryKey: ['workspace', generation, 'tickets'], queryFn: () => api.ticket.list() });
   const target = useSidePanelState();
   return <LayoutProvider value={layout}>
     <header ref={element => registerColumnHeaderSlot('projects', 'actions', element)} />
-    <ColumnPageProvider page="projects"><main>{tickets.data && <BoardPage tickets={tickets.data} generation={generation} api={api} />}</main></ColumnPageProvider>
+    <ColumnPageProvider page="projects"><main>{tickets.data && <BoardPage tickets={tickets.data} generation={generation} api={api} projectJump={projectJump} />}</main></ColumnPageProvider>
     <aside>{target.view === 'ticket' && renderPanelContent(target, api, null)}</aside>
   </LayoutProvider>;
 }
@@ -82,8 +82,8 @@ async function wait(check: () => void) {
   await vi.waitFor(async () => { await React.act(() => new Promise<void>(done => setTimeout(done, 1))); check(); });
 }
 
-async function mount(layout: ShellLayout = 'regular') {
-  await React.act(() => root.render(<QueryClientProvider client={cache}><Views layout={layout} /></QueryClientProvider>));
+async function mount(layout: ShellLayout = 'regular', projectJump?: { storyKey: string; archived: boolean }) {
+  await React.act(() => root.render(<QueryClientProvider client={cache}><Views layout={layout} projectJump={projectJump} /></QueryClientProvider>));
   await wait(() => expect(main().querySelector('[aria-label="项目页面"]')).toBeTruthy());
 }
 
@@ -102,7 +102,7 @@ function expectProgress(scope: ParentNode, completed: number, total: number, awa
   const text = `执行单已完成 ${completed}/${total}${awaitingClose ? ' · 可在详情页确认关闭' : ''}`;
   expect(bar.getAttribute('aria-label')).toBe('执行单进度');
   expect(bar.getAttribute('aria-valuetext')).toBe(text);
-  expect(bar.parentElement?.title).toBe(text);
+  if (!bar.closest('ul[aria-label="项目页面"]')) expect(bar.parentElement?.title).toBe(text);
   expect([...bar.firstElementChild!.classList]).toContain(total > 0 && completed === total ? 'bg-success' : 'bg-foreground');
   if (bar.closest('ul[aria-label="项目页面"]')) expect(bar.closest('li')!.textContent).not.toContain('待确认关闭');
   else expect(bar.parentElement?.textContent?.includes('待确认关闭')).toBe(awaitingClose);
@@ -161,6 +161,11 @@ describe('Story and Epic planning lifecycle', () => {
     expectProgress(panel(), 2, 3);
     await action(panel(), story, '进行中', '标记完成');
     await wait(() => expect(popup('流转状态')?.querySelector('[role="alert"]')?.textContent).toContain(pending.key));
+    await click(status(panel(), story, '进行中'));
+    await wait(() => expect(popup('流转状态')).toBeNull());
+    await click(status(panel(), story, '进行中'));
+    await wait(() => expect(popup('流转状态')).toBeTruthy());
+    expect(popup('流转状态')?.querySelector('[role="alert"]')).toBeNull();
     expect(status(panel(), story, '进行中')).toBeTruthy();
     await click(status(panel(), story, '进行中'));
     finishWork(pending);
@@ -171,35 +176,96 @@ describe('Story and Epic planning lifecycle', () => {
     expectProgress(row(epic)!, 3, 3, true);
     await action(panel(), story, '进行中', '标记完成');
     await wait(() => expect(row(story)).toBeUndefined());
-    expect(status(panel(), story, '已完成')).toBeTruthy();
-    expectProgress(panel(), 3, 3);
-    expectProgress(row(epic)!, 3, 3, true);
-    expect(button(row(epic)!, `展开 ${epic.key}`)).toBeUndefined();
-    expect(button(row(epic)!, `折叠 ${epic.key}`)).toBeUndefined();
-    await openDetail(epic);
-    expectProgress(panel(), 3, 3, true);
-    await action(panel(), epic, '进行中', '标记完成');
-    await wait(() => expect(row(epic)).toBeUndefined());
-    // An archived row keeps its key link; its lifecycle is edited on the detail page like every other row.
-    await click(button(document, '显示已归档')!);
-    await wait(() => expect(row(story)).toBeTruthy());
-    await openDetail(story);
-    expect(status(panel(), story, '已完成')).toBeTruthy();
-    await action(panel(), story, '已完成', '重新打开');
-    await wait(() => expect(status(panel(), story, '进行中')).toBeTruthy());
-    await click(button(document, '显示已归档')!);
-    expect(row(story)?.closest('ul')?.parentElement?.firstElementChild).toBe(row(epic));
-    expect(row(done)).toBeUndefined();
+    expect(panel().querySelector('[data-property="status"]')?.textContent).toContain('已完成')
+    expect(button(panel(), `状态 ${story.key}：已完成`)).toBeUndefined()
   });
 
+  it('groups visible independent Stories under the project no-Epic row', async () => {
+    const epic = await api.ticket.create({ title: 'Epic E', type: 'epic', project: 'alpha' });
+    await api.ticket.create({ title: 'Epic child', type: 'story', parent: epic.key, project: 'alpha' });
+    const s1 = await api.ticket.create({ title: 'S1', type: 'story', project: 'alpha' });
+    const s2 = await api.ticket.create({ title: 'S2', type: 'story', project: 'alpha' });
+    await mount();
+    await wait(() => expect(row(s1)).toBeTruthy());
+
+    const projectList = main().querySelector<HTMLElement>('[aria-label="alpha 项目意图"]')!;
+    const noEpic = button(projectList, '折叠 alpha 无 Epic')!;
+    expect([...projectList.children].map(item => item.firstElementChild)).toEqual([
+      row(epic), noEpic.parentElement,
+    ]);
+    expect(noEpic.getAttribute('aria-expanded')).toBe('true');
+    expect(noEpic.textContent).toContain('2');
+    expect(noEpic.closest('[data-intent-row]')).toBeNull();
+    expect(noEpic.parentElement?.textContent).not.toContain(s1.key);
+    expect(noEpic.parentElement?.querySelector('[aria-label^="状态 "]')).toBeNull();
+    const independent = main().querySelector<HTMLElement>('[aria-label="alpha 无 Epic"]')!;
+    expect(independent.querySelectorAll('[data-intent-row]')).toHaveLength(2);
+    for (const story of [s1, s2]) expect(status(independent, story, '未启动')).toBeTruthy();
+  });
+
+  it('hides the no-Epic row until an archived independent Story is included', async () => {
+    await api.ticket.create({ title: 'Epic E', type: 'epic', project: 'alpha' });
+    const archived = await api.ticket.create({ title: 'Archived S', type: 'story', project: 'alpha' });
+    await api.ticket.transition({ key: archived.key, to: 'done' });
+    await mount();
+    await wait(() => expect(row(archived)).toBeUndefined());
+    expect(main().textContent).not.toContain('无 Epic');
+
+    await click(button(document, '显示已归档')!);
+    await wait(() => expect(button(main(), '折叠 alpha 无 Epic')).toBeTruthy());
+    expect(button(main(), '折叠 alpha 无 Epic')?.textContent).toContain('1');
+    expect(row(archived)).toBeTruthy();
+  });
+
+  it('persists the no-Epic collapse choice across remounts', async () => {
+    const story = await api.ticket.create({ title: 'S1', type: 'story', project: 'alpha' });
+    await mount();
+    await wait(() => expect(row(story)).toBeTruthy());
+    await click(button(main(), '折叠 alpha 无 Epic')!);
+    expect(row(story)).toBeUndefined();
+    expect(JSON.parse(localStorage.getItem('wrenyard.intent-tree-collapse:default')!)).toMatchObject({
+      overrides: { 'no-epic:alpha': true },
+    });
+
+    await React.act(() => root.render(null));
+    await mount();
+    await wait(() => expect(button(main(), '展开 alpha 无 Epic')).toBeTruthy());
+    expect(row(story)).toBeUndefined();
+  });
+
+  it('expands and highlights an independent Story reached by project jump', async () => {
+    const s1 = await api.ticket.create({ title: 'S1', type: 'story', project: 'alpha' });
+    const s2 = await api.ticket.create({ title: 'S2', type: 'story', project: 'alpha' });
+    await mount();
+    await wait(() => expect(row(s1)).toBeTruthy());
+    await click(button(main(), '折叠 alpha 无 Epic')!);
+    expect(row(s2)).toBeUndefined();
+
+    await React.act(() => root.render(null));
+    await mount('regular', { storyKey: s2.key, archived: false });
+    await wait(() => expect(row(s2)?.getAttribute('data-highlighted')).toBe('true'));
+    expect(button(main(), '折叠 alpha 无 Epic')?.getAttribute('aria-expanded')).toBe('true');
+  });
+
+  it('keeps nested Stories under an independent Story', async () => {
+    const s1 = await api.ticket.create({ title: 'S1', type: 'story', project: 'alpha' });
+    const child = await api.ticket.create({ title: 'Historical child', type: 'story', project: 'alpha', parent: s1.key });
+    await mount();
+    await wait(() => expect(row(child)).toBeTruthy());
+    const nestedList = row(child)!.closest('ul')!;
+    expect(nestedList.classList).toContain('border-l');
+    expect(nestedList.parentElement?.firstElementChild).toBe(row(s1));
+    expect(button(main(), '折叠 alpha 无 Epic')?.textContent).toContain('1');
+  });
   it('requires a cancellation reason and reopens from the detail page', async () => {
     const story = await api.ticket.create({ title: 'Optional export', type: 'story' });
     await mount();
     expect(button(document, '显示已归档')?.getAttribute('aria-pressed')).toBe('false');
-    // A Story without effective children shows no bar or 0/0 and keeps its Sync button.
+    // A Story without effective children shows no bar or 0/0 and keeps its status and create controls.
     expect(row(story)!.querySelector('[role="progressbar"]')).toBeNull();
     expect(row(story)!.textContent).not.toContain('0/0');
-    expect(button(row(story)!, `同步 ${story.key}`)).toBeTruthy();
+    expect(button(row(story)!, `状态 ${story.key}：未启动`)).toBeTruthy();
+    expect(button(row(story)!, `在 ${story.key} 下新建子单`)).toBeTruthy();
     await openDetail(story);
     expect(panel().querySelector('[data-property="status"]')?.textContent).not.toMatch(/未同步|已同步/);
     await action(panel(), story, '未启动', '开始进行');
@@ -217,18 +283,15 @@ describe('Story and Epic planning lifecycle', () => {
     expect(panel().querySelector('[data-property="cancelled"]')?.textContent).toBe('超出本期范围');
     await click(button(document, '显示已归档')!);
     await wait(() => expect(row(story)?.textContent).toContain('超出本期范围'));
-    // Cancelled rows reserve both action columns to keep progress aligned.
-    expect(status(panel(), story, '已取消')).toBeTruthy();
+    // Cancelled rows keep the progress, status and placeholder columns aligned.
+    expect(panel().querySelector('[data-property="status"]')?.textContent).toContain('已取消')
+    expect(button(panel(), `状态 ${story.key}：已取消`)).toBeUndefined()
     expect(columns(story).children).toHaveLength(3);
-    const [, sync, create] = Array.from(columns(story).children);
-    expect(sync?.getAttribute('aria-hidden')).toBe('true');
-    expect(create?.getAttribute('aria-hidden')).toBe('true');
+    const [, inlineStatus, placeholder] = Array.from(columns(story).children);
+    expect(inlineStatus?.textContent).toContain('已取消');
+    expect(placeholder?.getAttribute('aria-hidden')).toBe('true');
     expect(button(document, `在 ${story.key} 下新建子单`)).toBeUndefined();
-    expect(button(row(story)!, `同步 ${story.key}`)).toBeUndefined();
-    await action(panel(), story, '已取消', '重新打开');
-    await wait(() => expect(status(panel(), story, '进行中')).toBeTruthy());
-    await click(button(document, '显示已归档')!);
-    await wait(() => expect(row(story)!.textContent).not.toContain('超出本期范围'));
-    expect(panel().querySelector('[data-property="cancelled"]')).toBeNull();
+    expect(button(row(story)!, `在 ${story.key} 下新建子单`)).toBeUndefined();
+    expect(panel().querySelector('[data-property="cancelled"]')?.textContent).toBe('超出本期范围');
   });
 });

@@ -3,6 +3,7 @@ import { Dialog as DialogPrimitive } from '@base-ui/react/dialog';
 import { Plus } from 'lucide-react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { TICKET_TYPES, type TicketType } from '@wrenyard/protocol/common';
+import type { EpicFields, StoryAcceptanceCriterionInput } from '@wrenyard/protocol/workspace';
 import type { WorkspaceBridge } from '../../../workspace-bridge';
 import { Button } from '../../components/ui/button';
 import { Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle, DialogTrigger } from '../../components/ui/dialog';
@@ -16,7 +17,7 @@ import { ticketDetailQuery, useTicketSummaries } from '../../lib/ticket-queries'
 import { useShellLayout } from '../../lib/layout';
 import { transport } from '../../lib/node-transport';
 import { CREATE_TICKET, listen } from '../../lib/window-events';
-import { canParent, parentOptions, readCreateRecents, rememberCreation, storyParents, ticketCreationContext, type CreateDefaults } from './create-context';
+import { canParent, canSelectParent, parentOptions, readCreateRecents, rememberCreation, storyParents, ticketCreationContext, type CreateDefaults } from './create-context';
 import { ticketField } from './TicketFilters';
 import { ticketTypeLabels } from './model';
 import { TicketFilePicker, uploadTicketFiles, useTicketFiles } from '../tickets/TicketFilePicker';
@@ -122,11 +123,19 @@ function CreateTicketForm({ api, generation, workspaceScope, defaults, compact, 
   const [chosenType, setType] = useState<TicketType>();
   const [chosenProject, setProject] = useState<string>();
   const [chosenParent, setParent] = useState<string>();
-  const [words, setWords] = useState('');
+  const [wordsByType, setWordsByType] = useState<Partial<Record<TicketType, string>>>({});
   const [parentInput, setParentInput] = useState('');
+  const [structuredTitles, setStructuredTitles] = useState({ epic: '', story: '' });
+  const [epicFields, setEpicFields] = useState<EpicFields>({ background: '', goals: '', in_scope: '', out_of_scope: '', milestones: '' });
+  const [storyFields, setStoryFields] = useState<{ user_value: string; acceptance_criteria: StoryAcceptanceCriterionInput[]; notes: string }>({
+    user_value: '', acceptance_criteria: [{ given: '', when: '', then: '' }], notes: '',
+  });
+  const [supersedes, setSupersedes] = useState('');
   const type = chosenType ?? prefill.type;
   const project = chosenProject ?? prefill.defaultProject;
   const parentKey = type === 'epic' ? '' : chosenParent ?? prefill.parent ?? '';
+  const words = wordsByType[type] ?? '';
+  const title = type === 'epic' || type === 'story' ? structuredTitles[type] : '';
   const { data: stories } = useQuery({ queryKey: ['workspace', generation, 'intent-tree', { includeArchived: false }],
     queryFn: () => api.ticket.tree({ includeArchived: false }), select: storyParents,
     enabled: !parentKey && type !== 'epic' && context.active.length > 0 });
@@ -139,10 +148,25 @@ function CreateTicketForm({ api, generation, workspaceScope, defaults, compact, 
     setType(next);
   }
   function changeParent(value: string, typing = false) {
-    const row = context.byKey.get(value.trim().toUpperCase());
+    if (type !== 'story') {
+      const row = context.byKey.get(value.trim().toUpperCase());
+      // Keep a typed prefix editable when another ticket number starts with it.
+      const prefix = typing && row && [...context.byKey.keys()].some(key => key !== row.key && key.startsWith(row.key));
+      if (row && !prefix && canParent(type, row.type)) {
+        setParent(row.key);
+        setParentInput('');
+        if (!project.trim() && row.project) setProject(row.project);
+      } else {
+        setParent('');
+        setParentInput(value);
+      }
+      return;
+    }
+    const normalized = value.trim();
+    const row = parents.find(candidate => candidate.key.toUpperCase() === normalized.toUpperCase() || candidate.title.trim().toLowerCase() === normalized.toLowerCase());
     // Keep a typed prefix editable when another ticket number starts with it.
     const prefix = typing && row && [...context.byKey.keys()].some(key => key !== row.key && key.startsWith(row.key));
-    if (row && !prefix && canParent(type, row.type)) {
+    if (row && !prefix && canSelectParent(type, row)) {
       setParent(row.key);
       setParentInput('');
       if (!project.trim() && row.project) setProject(row.project);
@@ -171,24 +195,100 @@ function CreateTicketForm({ api, generation, workspaceScope, defaults, compact, 
     onSettled: () => { submitting.current = false; },
   });
   const selection = useTicketFiles(create.isPending);
-  const ready = !!words.trim() && !parentInput.trim() && (type !== 'subtask' || !!parentKey);
+  const epicReady = !!title.trim() && Object.values(epicFields).every(value => value.trim());
+  const storyReady = !!title.trim() && !!storyFields.user_value.trim() && storyFields.acceptance_criteria.length > 0 &&
+    storyFields.acceptance_criteria.every(criteria => criteria.given.trim() && criteria.when.trim() && criteria.then.trim()) && !parentInput.trim();
+  const ready = type === 'epic' ? epicReady : type === 'story' ? storyReady : !!words.trim() && !parentInput.trim() && (type !== 'subtask' || !!parentKey);
+  function updateEpicField(field: keyof EpicFields, value: string) {
+    setEpicFields(previous => ({ ...previous, [field]: value }));
+  }
+  function updateStoryField(field: 'user_value' | 'notes', value: string) {
+    setStoryFields(previous => ({ ...previous, [field]: value }));
+  }
+  function updateCriterion(index: number, field: keyof StoryAcceptanceCriterionInput, value: string) {
+    setStoryFields(previous => ({
+      ...previous,
+      acceptance_criteria: previous.acceptance_criteria.map((criteria, item) => item === index ? { ...criteria, [field]: value } : criteria),
+    }));
+  }
   function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     if (!ready || submitting.current) return;
     submitting.current = true;
-    create.mutate({ files: selection.files, input: {
-      type, human_input: words, project: project.trim() || null, ...(parentKey && { parent: parentKey }),
-    } });
+    const common = { type, project: project.trim() || null, ...(parentKey && { parent: parentKey }) };
+    const input = type === 'epic'
+      ? { ...common, title: title.trim(), epic_fields: epicFields }
+      : type === 'story'
+        ? { ...common, title: title.trim(), story_fields: { user_value: storyFields.user_value, acceptance_criteria: storyFields.acceptance_criteria,
+          ...(storyFields.notes.trim() && { notes: storyFields.notes }) }, ...(supersedes.trim() && { supersedes: supersedes.trim().toUpperCase() }) }
+        : { ...common, human_input: words };
+    create.mutate({ files: selection.files, input });
   }
+  const requiredHint = (value: string) => !value.trim() && <span className="text-xs text-destructive">必填</span>;
+  const structuredField = (label: string, name: string, value: string, onChange: (value: string) => void, placeholder: string) => <label className="block space-y-1">
+    <span className="flex items-center gap-2 text-sm font-medium">{label} {requiredHint(value)}</span>
+    <Textarea name={name} aria-label={label} required rows={2} value={value} placeholder={placeholder} onChange={event => onChange(event.target.value)} />
+  </label>;
   return <form className={compact ? 'grid min-h-0 min-w-0 grid-rows-[minmax(0,1fr)_auto] gap-3' : 'min-w-0 space-y-3'} onSubmit={submit} {...selection.inputEvents}>
     <fieldset disabled={create.isPending} className={`min-w-0 space-y-3${compact ? ' min-h-0 overflow-y-auto' : ''}`}>
-      <Textarea autoFocus required name="human_input" aria-label="原话" rows={2} placeholder="说一句你想做的事或发现的问题…"
+      {type === 'epic' && <>
+        <label className="block space-y-1"><span className="flex items-center gap-2 text-sm font-medium">标题 {requiredHint(title)}</span>
+          <input name="title" aria-label="标题" required className={`${ticketField} w-full`} value={title}
+            onChange={event => {
+              const value = event.target.value;
+              setStructuredTitles(previous => ({ ...previous, epic: value }));
+            }}
+            onInput={event => {
+              const value = event.currentTarget.value;
+              setStructuredTitles(previous => ({ ...previous, epic: value }));
+            }} /></label>
+        {structuredField('背景与问题', 'background', epicFields.background, value => updateEpicField('background', value), '当前用户或业务遇到的问题…')}
+        {structuredField('目标与成功指标', 'goals', epicFields.goals, value => updateEpicField('goals', value), '完成后用什么现象或数据判断成功…')}
+        {structuredField('包含范围', 'in_scope', epicFields.in_scope, value => updateEpicField('in_scope', value), '本次必须覆盖的核心场景…')}
+        {structuredField('暂不包含', 'out_of_scope', epicFields.out_of_scope, value => updateEpicField('out_of_scope', value), '本次明确砍掉或延后的边界…')}
+        {structuredField('拆解里程碑', 'milestones', epicFields.milestones, value => updateEpicField('milestones', value), '阶段闭环规划…')}
+      </>}
+      {type === 'story' && <>
+        <label className="block space-y-1"><span className="flex items-center gap-2 text-sm font-medium">标题 {requiredHint(title)}</span>
+          <input name="title" aria-label="标题" required className={`${ticketField} w-full`} value={title}
+            onChange={event => {
+              const value = event.target.value;
+              setStructuredTitles(previous => ({ ...previous, story: value }));
+            }}
+            onInput={event => {
+              const value = event.currentTarget.value;
+              setStructuredTitles(previous => ({ ...previous, story: value }));
+            }} /></label>
+        {structuredField('用户价值描述', 'user_value', storyFields.user_value, value => updateStoryField('user_value', value), '作为…我想要…以便于…')}
+        <div className="space-y-3">
+          <div className="flex items-center justify-between"><span className="text-sm font-medium">验收标准</span><span className="text-xs text-muted-foreground">每条填写 Given / When / Then</span></div>
+          {storyFields.acceptance_criteria.map((criteria, index) => <div key={index} className="space-y-2 rounded-md border border-border/60 p-3">
+            <div className="flex items-center justify-between"><span className="text-sm font-medium">验收标准 {index + 1}</span>
+              <Button type="button" size="sm" variant="ghost" disabled={storyFields.acceptance_criteria.length === 1}
+                onClick={() => setStoryFields(previous => ({ ...previous, acceptance_criteria: previous.acceptance_criteria.filter((_, item) => item !== index) }))}>删除</Button></div>
+            {structuredField('Given', 'given', criteria.given, value => updateCriterion(index, 'given', value), '前置条件…')}
+            {structuredField('When', 'when', criteria.when, value => updateCriterion(index, 'when', value), '触发动作…')}
+            {structuredField('Then', 'then', criteria.then, value => updateCriterion(index, 'then', value), '预期结果…')}
+          </div>)}
+          <Button type="button" size="sm" variant="outline" onClick={() => setStoryFields(previous => ({
+            ...previous, acceptance_criteria: [...previous.acceptance_criteria, { given: '', when: '', then: '' }],
+          }))}>新增验收标准</Button>
+        </div>
+        <label className="block space-y-1"><span className="text-sm font-medium">补充说明 / 边界</span>
+          <Textarea name="notes" aria-label="补充说明 / 边界" rows={2} value={storyFields.notes} placeholder="选填" onChange={event => updateStoryField('notes', event.target.value)} /></label>
+        <label className="block space-y-1"><span className="text-sm font-medium">取代旧 Story</span>
+          <input name="supersedes" aria-label="取代旧 Story" className={`${ticketField} w-full`} value={supersedes}
+            placeholder="填写旧 Story 单号，如 WY-12" onChange={event => setSupersedes(event.target.value)} />
+          <span className="text-xs text-muted-foreground">保存后，未完结的旧 Story 及其排队任务会被取消。</span>
+        </label>
+      </>}
+      {type !== 'epic' && type !== 'story' && <Textarea autoFocus required name="human_input" aria-label="原话" rows={2} placeholder="说一句你想做的事或发现的问题…"
         className={`min-h-[calc(2lh+1rem+2px)] max-h-[calc(4lh+1rem+2px)] leading-6${selection.over ? ' ring-2 ring-primary' : ''}`}
-        value={words} onChange={event => setWords(event.target.value)} onKeyDown={event => {
+        value={words} onChange={event => setWordsByType(previous => ({ ...previous, [type]: event.target.value }))} onKeyDown={event => {
           if (event.key !== 'Enter' || !(event.metaKey || event.ctrlKey) || event.nativeEvent.isComposing || event.keyCode === 229) return;
           event.preventDefault();
           event.currentTarget.form?.requestSubmit();
-        }} />
+        }} />}
       <div className="flex flex-wrap items-center gap-2">
         <input name="project" aria-label="项目" value={project} onChange={event => setProject(event.target.value)}
           className={`${ticketField} flex-1 basis-28`} list={projectList} placeholder="项目（选填）" />
@@ -217,7 +317,7 @@ function CreateTicketForm({ api, generation, workspaceScope, defaults, compact, 
       {create.error && <p role="alert" className="text-destructive">{requestFailure(create.error, '创建失败：')}</p>}
     </fieldset>
     <DialogFooter className="flex-row items-center">
-      <p className="mr-auto text-xs text-muted-foreground">{type === 'story' ? '频道 Bot 将提交补全提案，待你确认' : type === 'epic' ? '提交后可手动编辑标题与细节' : '提交后由频道 Bot 自动补全标题与细节'}</p>
+      <p className="mr-auto text-xs text-muted-foreground">{type === 'story' || type === 'epic' ? '结构化字段将直接创建单据' : '提交后由频道 Bot 自动补全标题与细节'}</p>
       <Button type="button" size="sm" variant="ghost" disabled={create.isPending} onClick={onClose}>取消</Button>
       <Button type="submit" size="sm" disabled={create.isPending || !ready}>{create.isPending ? '创建中…' : '提交'}</Button>
     </DialogFooter>

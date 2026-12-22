@@ -1,4 +1,5 @@
 import { workerContext, workerDeliveryPolicy, workerMediaDir } from './worker-context.mts'
+import { writeWorkerEvidenceExtension } from './worker-evidence-extension.mts'
 import { repairWorktreeStatus, shortSha, worktreeConflictNotes, worktreeRebaseSummary, type WorktreeRebaseOutcome } from '../project/worktree-driver.mts'
 import { runGit } from '../vcs/git.mts'
 import { launchOfflineWorker } from './offline-worker.mts'
@@ -187,9 +188,12 @@ export async function startWorker(workspace: string, ticket: Ticket, todo: Runti
     writeManagedBashExtension(extension)
     managedBash = { extension, owner: { ticketKey: ticket.key, todoId: todo.id } }
   }
+  const evidenceExtension = join(dir, 'evidence.mjs')
+  writeWorkerEvidenceExtension(evidenceExtension, evidence, (ticket.e2e ?? []).map(item => item.id), worktree)
   const spec: PiLaunchSpec = { runId, workspace, priority: ticket.priority, owner: { kind: 'worker', ref: todo.id }, role: 'worker', env: context.env, cwd: worktree,
     worktreePath: worktree, systemPrompt, prompt, workerPromptPath: resume?.sessionId ? undefined : promptPath, instructions: context.skills, upstreamPauses: todo.worker.upstream_pauses,
     ...(managedBash ? { managedBash } : {}),
+    workerEvidence: { extension: evidenceExtension },
     ...(resume?.sessionId ? { resumeSessionId: resume.sessionId, sessionDirectory: resume.sessionDir } : {}),
     modelOverride: runtime ? modelOverride : todo.worker.model, reasoningEffortOverride: effort, timeoutMs: runtime ? timeoutMs : undefined,
     resultFilePath: result_file }

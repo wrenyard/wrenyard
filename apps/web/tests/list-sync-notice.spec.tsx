@@ -156,7 +156,7 @@ describe('AppShell list layout', () => {
     await act(async () => { cache.setQueryData(['workspace', generation, 'project-catalog'], [{ name: 'demo' }]); });
     expect(projects.textContent).toContain('已完成 2 / 3');
     expect(projects.textContent).not.toContain('wrenyard project add');
-    expect(projects.querySelector('[aria-label="折叠 demo 项目"]')).not.toBeNull();
+    expect(projects.querySelector('[aria-label="折叠 demo 项目"]')).toBeNull();
     expect(projects.textContent).toContain('连接模型端点待完成');
     await act(async () => { cache.setQueryData(['config', 'models'], { effective: {}, endpointConfigured: true }); });
     expect(projects.querySelector('[aria-label="首次使用"]')).toBeNull();

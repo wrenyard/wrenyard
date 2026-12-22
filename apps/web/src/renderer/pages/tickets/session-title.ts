@@ -8,18 +8,14 @@ export function sessionTitle(session: TicketSessionSummary, ticketTitle?: string
   const title = ticketTitle?.trim();
   switch (session.kind) {
     case 'router-worker':
-    case 'worker': {
-      const round = session.continuations?.length || (ticketSessionTitle(session) === 'Worker 返工'
-        ? Number(/-r(\d+)$/.exec(session.sessionId)?.[1] ?? 1) : 0);
-      if (title) return `${round ? '返工' : '编码'} · ${title}`;
-      return round ? `第 ${round} 轮返工` : '编码实施';
-    }
+    case 'worker':
+      return title ? `编码 · ${title}` : '编码实施';
     case 'reviewer': {
       const focus = session.focus && TICKET_REVIEW_FOCUS_LABELS[session.focus];
       if (title) return `评审 · ${focus || title}`;
       return !focus || session.focus === 'evidence' ? '验收复核' : `${focus}评审`;
     }
-    case 'planner': return title ? `规划同步 · ${title}` : '规划同步';
+    case 'planner': return title ? `规划拆单 · ${title}` : '规划拆单';
     case 'manual': {
       const chars = Array.from(prompt?.trim().replace(/\s+/g, ' ') ?? '');
       return chars.length ? chars.slice(0, 30).join('') + (chars.length > 30 ? '…' : '') : '手动会话';

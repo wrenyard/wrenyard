@@ -295,7 +295,7 @@ export async function handleProjectWorktreeList(args: string[]): Promise<number>
     if (values.json) writeServicePayload(servicePayload(worktrees))
     else for (const tree of worktrees) {
       console.log((tree.pooled
-        ? [tree.id, 'pooled', tree.state, tree.ticket, tree.expires_in_days === null ? null : `剩余 ${tree.expires_in_days} 天`]
+        ? [tree.id, 'pooled', tree.state, tree.ticket]
         : [tree.id, tree.branch, tree.path]).filter(Boolean).join('  '))
     }
     return 0

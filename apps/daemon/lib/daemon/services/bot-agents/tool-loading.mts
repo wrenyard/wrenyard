@@ -5,9 +5,9 @@ const TOOL_GROUPS = {
   ticket_read: { description: 'List and inspect tickets, intent and recorded acceptance evidence.', tools: [
     'ticket_list', 'ticket_show', 'ticket_tree', 'evidence_inspect',
   ] },
-  ticket_write: { description: 'Create and update tickets, propose changes, comment, start sync and deliver work.', tools: [
+  ticket_write: { description: 'Create and update tickets, propose changes, comment, transition Stories to start planning and deliver work.', tools: [
     'ticket_create', 'ticket_update', 'ticket_proposal_create', 'ticket_comment', 'ticket_transition', 'ticket_reopen',
-    'ticket_close', 'ticket_link', 'ticket_unlink', 'ticket_spec', 'intent_sync_start', 'ticket_deliver', 'ticket_retry_delivery', 'ticket_reverify',
+    'ticket_close', 'ticket_link', 'ticket_unlink', 'ticket_spec', 'ticket_deliver', 'ticket_retry_delivery', 'ticket_reverify',
   ] },
   docs_read: { description: 'Inspect projects and read workspace documents.', tools: [
     'project_list', 'project_describe', 'project_worktree_list', 'workspace_doc_list', 'workspace_doc_read',

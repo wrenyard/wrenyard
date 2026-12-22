@@ -3,11 +3,12 @@ import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { afterEach, expect, it, vi } from 'vitest'
 import { preflightWorktree } from '../lib/core/project/worktree-driver.mts'
-import { TicketRouter } from '../lib/core/router/engine.mts'
+import { TicketRouter, type TicketBotAgent } from '../lib/core/router/engine.mts'
 import { workerFiles } from '../lib/core/router/state-store.mts'
 import { WORKTREE_METADATA_DIR } from '../lib/core/storage/legacy-state.mts'
 import { reviewIntentHash } from '../lib/core/ticket/intent-tree.mts'
 import { TicketBoard } from '../lib/core/ticket/store.mts'
+import { TicketError } from '../lib/core/ticket/types.mts'
 import { runGit } from '../lib/core/vcs/git.mts'
 import { PiRuntimeService, type PiLaunchSpec } from '../lib/daemon/execution/pi-runtime-service.mts'
 import { fixedBudget } from './resource-fixtures.ts'
@@ -92,6 +93,13 @@ async function setup(error: string) {
       started_at: now, finished_at: null, exit_code: null, result_file }, error: null, blocked_reason: null, created_at: now, updated_at: now })
   router.state.writeSlot({ todo_id: id, ticket_key: key, project: 'sample', started_at: now, continuation: false })
   return { router, start, view, launches, piId, gitDir, worktree, checkout, workspace, key }
+}
+
+function queueWorkerRound(workspace: string, key: string) {
+  return TicketBoard.run(workspace, false, board => {
+    board.recordGateFailure(key, { code: 'failed_spec_tests', detail: 'The previous Worker round failed.' })
+    return board.requestWorkerRound(key, { id: 'round-rework', text: 'Retry the failed Worker round.' }, 3)
+  })
 }
 
 it.each([false, true])('resumes the same worker session at the deadline and completes handoff (restart: %s)', async restart => {
@@ -232,6 +240,45 @@ it('rebuilds a damaged managed index only at the verified candidate', async () =
   expect(rebuilt).toBe(false)
   await preflightWorktree(router.projects, todo, candidate)
   expect(rebuilt).toBe(true)
+})
+
+it('consumes a failed worker request so later ticks settle the same gate failure', async () => {
+  const { router, view, workspace, key } = await setup('interrupted')
+  queueWorkerRound(workspace, key)
+  await router.state.updateTodo(id, todo => { todo.candidate_commit = candidate })
+  const failureIds: string[] = []
+  router.ticketBot = { gateFailed: (_ticket: unknown, failureId: string) => failureIds.push(failureId), isActive: () => false } as unknown as TicketBotAgent
+  vi.spyOn(router.projects, 'withWorktreeLock').mockRejectedValue(new TicketError('worktree_mismatch', 'Expected a managed worktree branch.'))
+
+  await router.tick(options)
+  expect(view().meta?.worker_request).toBeUndefined()
+  expect(view().meta?.last_failure?.code).toBe('worktree_mismatch')
+  expect(view().history.filter(entry => entry.field === 'last_failure')).toHaveLength(2)
+  const failureId = view().history.findLast(entry => entry.field === 'last_failure')!.id
+
+  await router.tick(options)
+  await router.tick(options)
+  expect(view().history.filter(entry => entry.field === 'last_failure')).toHaveLength(2)
+  expect(new Set(failureIds)).toEqual(new Set([failureId]))
+})
+
+it('retains a worker request while an infrastructure failure is deferred', async () => {
+  const { router, view, workspace, key } = await setup('interrupted')
+  queueWorkerRound(workspace, key)
+  await router.state.updateTodo(id, todo => { todo.candidate_commit = candidate })
+  const request = view().meta?.worker_request
+  const lock = vi.spyOn(router.projects, 'withWorktreeLock').mockRejectedValue(new TicketError('worktree_busy', 'The worktree is locked.'))
+
+  await router.tick(options)
+  expect(view().meta?.worker_request).toEqual(request)
+  expect(view().meta?.last_failure).toBeUndefined()
+  expect(router.state.readTodo(id).infra_retry).toMatchObject({ attempts: 1, code: 'worktree_busy' })
+
+  vi.setSystemTime(router.state.readTodo(id).infra_retry!.retry_at)
+  await router.tick(options)
+  expect(lock).toHaveBeenCalledTimes(2)
+  expect(view().meta?.worker_request).toEqual(request)
+  expect(router.state.readTodo(id).infra_retry).toMatchObject({ attempts: 2, code: 'worktree_busy' })
 })
 
 it('still records a worker failure for an ordinary assertion error', async () => {

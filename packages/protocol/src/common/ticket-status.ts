@@ -27,8 +27,18 @@ const transitions: Record<TicketStatus, readonly TicketStatus[]> = {
   cancelled: ['todo', 'in_progress'],
 }
 
-/** Epics and Stories live in backlog, in_progress, done or cancelled; only a person closes or reopens them. */
-const planningTransitions: Record<TicketStatus, readonly TicketStatus[]> = {
+export const storyTransitions: Record<TicketStatus, readonly TicketStatus[]> = {
+  backlog: ['in_progress', 'done', 'cancelled'],
+  in_progress: ['done', 'cancelled'],
+  done: [],
+  cancelled: [],
+  todo: [],
+  in_review: [],
+  blocked: [],
+}
+
+/** Epics keep the reversible planning lifecycle so their Stories can be replanned. */
+export const epicTransitions: Record<TicketStatus, readonly TicketStatus[]> = {
   backlog: ['in_progress', 'done', 'cancelled'],
   in_progress: ['backlog', 'done', 'cancelled'],
   done: ['in_progress', 'backlog'],
@@ -39,7 +49,8 @@ const planningTransitions: Record<TicketStatus, readonly TicketStatus[]> = {
 }
 
 export function ticketStatusDestinations(type: TicketType, status: TicketStatus): readonly TicketStatus[] {
-  if (canPlanTicket(type)) return planningTransitions[status]
+  if (type === 'story') return storyTransitions[status]
+  if (type === 'epic') return epicTransitions[status]
   // Existing execution tickets can leave backlog without a data migration.
   if (status === 'backlog') return ['todo', 'in_progress', 'blocked', 'done', 'cancelled']
   return transitions[status].filter(to => to !== 'backlog')

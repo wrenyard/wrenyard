@@ -189,9 +189,11 @@ it('opens details on selection and reconciles only changed summaries across the 
     // Start the board watchers for the changed-data scenario and let their initial refresh settle.
     for (const node of services) node.service.start(() => false, error => errors.push(error));
     await until(() => {
-      expect(summaries().length).toBeGreaterThanOrEqual(warmed + services.length);
+      const settled = new Set(summaries().slice(warmed).map(call => call.node));
+      expect(settled).toEqual(new Set(['alpha', 'beta']));
       expect(client.isFetching({ queryKey: ticketSummaryKey(generation) })).toBe(0);
     });
+    await act(async () => { await vi.advanceTimersByTimeAsync(1_000); });
     const beforeChange = summaries().length;
     const long = 'Additional verification notes. '.repeat(2000);
     TicketBoard.run(beta.workspace, false, board => {
@@ -249,7 +251,7 @@ it('opens details on selection and reconciles only changed summaries across the 
     history.replaceState(null, '', `/needs-review?id=${seed.working.key}`);
     await act(() => openWorkspaceDeepLink(generation));
     await until(() => expect(host.querySelector('aside')?.textContent).toContain('Working after update'));
-    await click('变更与关联', host.querySelector('aside')!);
+    await click('相关单据', host.querySelector('aside')!);
     expect(host.querySelector('aside')?.textContent).toContain('Additional verification notes.');
     expect(details().at(-1)).toMatchObject({ node: 'beta', params: { key: seed.working.key } });
     expect(errors).toEqual([]);

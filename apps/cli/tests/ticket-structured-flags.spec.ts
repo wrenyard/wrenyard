@@ -1,0 +1,57 @@
+import { afterEach, beforeEach, expect, it, vi } from 'vitest'
+
+const { connect } = vi.hoisted(() => ({ connect: vi.fn() }))
+vi.mock('@wrenyard/daemon/control/ipc-client', () => ({ connectIpcWrenyardClient: connect }))
+
+import { handleTicket } from '../src/commands/ticket.mts'
+
+const result = { key: 'TKT-1', title: '结构化单据', status: 'backlog', resolution: null }
+let ticketRequest: ReturnType<typeof vi.fn>
+
+beforeEach(() => {
+  ticketRequest = vi.fn().mockResolvedValue(result)
+  connect.mockResolvedValue({ ticketRequest, close: vi.fn() })
+  vi.spyOn(console, 'log').mockImplementation(() => {})
+  vi.spyOn(console, 'error').mockImplementation(() => {})
+})
+
+afterEach(() => {
+  vi.restoreAllMocks()
+  connect.mockReset()
+})
+
+async function expectRejected(args: string[]) {
+  expect(await handleTicket([...args, '--config', 'test-config.json'])).toBe(1)
+  expect(connect).not.toHaveBeenCalled()
+  expect(ticketRequest).not.toHaveBeenCalled()
+}
+
+it('ST-7 rejects incomplete Epic creation before the request', async () => {
+  await expectRejected(['create', '--type', 'epic', '--title', '结构化史诗'])
+})
+
+it('ST-7 rejects human input on Epic creation before the request', async () => {
+  await expectRejected(['create', '--type', 'epic', '--title', '结构化史诗', '--human-input', '原话'])
+})
+
+it('ST-7 rejects an AC with fewer than three segments before the request', async () => {
+  await expectRejected(['create', '--type', 'story', '--user-value', '用户价值', '--ac', 'a::b'])
+})
+
+it('ST-7 sends Story structured fields in the create request', async () => {
+  expect(await handleTicket(['create', '--type', 'story', '--title', '结构化故事', '--user-value', '用户价值', '--ac', 'g::w::t', '--config', 'test-config.json'])).toBe(0)
+  expect(ticketRequest).toHaveBeenCalledWith('ticket.create', expect.objectContaining({
+    type: 'story',
+    story_fields: { user_value: '用户价值', acceptance_criteria: [{ given: 'g', when: 'w', then: 't' }] },
+  }))
+})
+
+it('ST-7 sends only the Epic field supplied by a partial update', async () => {
+  expect(await handleTicket(['update', 'TKT-1', '--milestones', '新里程碑', '--config', 'test-config.json'])).toBe(0)
+  const [, params] = ticketRequest.mock.calls[0]
+  expect(params).toEqual(expect.objectContaining({ key: 'TKT-1', epic_fields: { milestones: '新里程碑' } }))
+  expect(params.epic_fields).not.toHaveProperty('background')
+  expect(params.epic_fields).not.toHaveProperty('goals')
+  expect(params.epic_fields).not.toHaveProperty('in_scope')
+  expect(params.epic_fields).not.toHaveProperty('out_of_scope')
+})

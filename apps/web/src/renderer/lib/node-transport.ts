@@ -1450,22 +1450,21 @@ export function createNodeTransport() {
       case method === 'channel.list': return channelList(params, signal) as Promise<T>;
       case method === 'ticket.create': return ticketCreate(params) as Promise<T>;
       case method === 'workspace.doc.list':
-      case method === 'ticket.startSync': {
+      case method === 'ticket.transition' && params.to === 'in_progress':
+      case method === 'ticket.reopen' && (params.to === undefined || params.to === 'in_progress'): {
         if (!settled) await probing;
+        const routedTransition = method !== 'workspace.doc.list';
+        let known = typeof params.key === 'string' ? tickets.get(String(params.key).toUpperCase()) : undefined;
+        if (routedTransition && (!known || known.type !== 'story')) known = await ticketInfo(String(params.key).toUpperCase());
+        const project = method === 'workspace.doc.list' ? String(params.project)
+          : known?.type === 'story' ? known.project : undefined;
         let host: NodeState | undefined;
-        if (onlineNodes().length > 1) {
-          const known = tickets.get(String(params.key).toUpperCase());
-          const project = method === 'workspace.doc.list' ? String(params.project)
-            : known?.project !== undefined ? known.project : (await ticketGet(params, signal)).project;
-          if (project) host = await hostNodeFor(project, scope);
-        }
-        const target = host ? targetOf(host) : shared();
+        if (project && onlineNodes().length > 1) host = await hostNodeFor(project, scope);
+        const target: Target = host ? targetOf(host) : routedTransition
+          ? known ? ownerTarget(known) ?? shared() : shared()
+          : shared();
+        if (routedTransition) return writeTicket(target ?? shared(), method, params, signal) as Promise<T>;
         await verifyTarget(target, scope);
-        if (method === 'ticket.startSync') {
-          const result = await withUploads<WorkspaceResult<'ticket.startSync'>>(target, method, params, signal);
-          if (scope === generation && result.ticket) rememberTicket(result.ticket, undefined, ++order);
-          return result as T;
-        }
         return withUploads<T>(target, method, params, signal);
       }
       case method === 'ticket.attachment.upload': return stageUpload(params as { name: string; data: string }) as Promise<T>;

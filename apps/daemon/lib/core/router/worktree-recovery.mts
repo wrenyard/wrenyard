@@ -16,7 +16,7 @@ import { cleanupWorktree } from '../project/worktree-driver.mts'
 import { groupExists } from '../resources/budget-manager.mts'
 import { TicketBoard } from '../ticket/store.mts'
 import type { TicketSummary } from '../ticket/types.mts'
-import type { RouterStateStore } from './state-store.mts'
+import { reserveWorktree, type RouterStateStore } from './state-store.mts'
 import { directoryEntries, isMissing } from '../workspace/file-io.mts'
 import type { RuntimeTodoRecord } from './types.mts'
 
@@ -49,13 +49,14 @@ export class WorktreeRecovery {
   constructor(private readonly projects: ProjectManager, private readonly state: RouterStateStore,
     private readonly active: (key: string, todo?: RuntimeTodoRecord) => boolean,
     private readonly log: (level: 'info' | 'warn', message: string, meta?: unknown) => void,
-    private readonly envName = () => resolveEnvName({})) {}
+    private readonly envName = () => resolveEnvName({}),
+    private readonly busyWorktree: (id: string) => boolean = () => false) {}
 
   /** A storage cleanup round asks for one sweep. Repeated requests merge. */
   requestSweep(): void { this.sweepDue = true }
 
   /** The caller holds the Router lock and is not draining. */
-  async sweep(): Promise<void> {
+  async sweep(retire?: (slot: PoolSlot) => void): Promise<void> {
     if (!this.sweepDue) return
     this.sweepDue = false
     if (!await optionalEntry(resolveWrenyardStateRoot())) return
@@ -104,9 +105,13 @@ export class WorktreeRecovery {
     let removed = 0
     const retained: string[] = []
     for (const slot of slots) {
-      if (!projects.some(project => project.name === slot.project)) continue
+      if (this.busyWorktree(slot.id) || !projects.some(project => project.name === slot.project)) continue
       await yieldToEventLoop()
       try {
+        if (retire && !slot.occupied_by && !bindings.has(slot.id)) {
+          if (await this.projects.poolSlotShouldRetire(slot)) retire(slot)
+          continue
+        }
         const outcome = await this.recoverPoolSlot(slot, bindings.get(slot.id), byKey)
         if (!outcome) continue
         if (outcome.removed) removed++
@@ -116,7 +121,7 @@ export class WorktreeRecovery {
       }
     }
     for (const id of ids) {
-      if (pooledIds.has(id)) continue
+      if (pooledIds.has(id) || this.busyWorktree(id)) continue
       await yieldToEventLoop()
       try {
         const binding = bindings.get(id)
@@ -184,18 +189,21 @@ export class WorktreeRecovery {
     const lock = await this.state.tryDeliveryLock(slot.project)
     if (!lock) return
     try {
-      return await TicketBoard.mutateAsync(this.projects.workspaceRoot, async board => {
-        const current = await this.projects.readPoolSlotAsync(slot.id)
-        if (!current || current.project !== slot.project || current.path !== slot.path) return
-        if (current.occupied_by) {
-          const { ticket, todo_id } = current.occupied_by
-          if (current.created_at !== null || await this.recordedTodo(todo_id, current.id) || this.active(ticket) ||
-              (await this.state.listSlotsAsync()).some(lease => lease.todo_id === todo_id) ||
-              board.findView(ticket)?.sessions?.some(session => session.status === 'running')) return
-        } else if (board.list().some(ticket => ticket.meta?.worktree_id === slot.id) || !await this.projects.poolSlotShouldRetire(current)) return
-        await this.projects.destroyPoolSlot(current)
-        return { removed: true }
-      })
+      const current = await this.projects.readPoolSlotAsync(slot.id)
+      if (!current || current.project !== slot.project || current.path !== slot.path) return
+      const owner = current.occupied_by
+      if (owner) {
+        if (current.created_at !== null || await this.recordedTodo(owner.todo_id, current.id) ||
+            (await this.state.listSlotsAsync()).some(lease => lease.todo_id === owner.todo_id)) return
+      } else if (!await this.projects.poolSlotShouldRetire(current)) return
+      await using reservation = await reserveWorktree(this.projects.workspaceRoot, slot.id)
+      const removable = await TicketBoard.mutateAsync(this.projects.workspaceRoot, board => {
+        if (owner) return !this.active(owner.ticket) && !board.findView(owner.ticket)?.sessions?.some(session => session.status === 'running')
+        return !board.list().some(ticket => ticket.meta?.worktree_id === slot.id)
+      }, undefined, undefined, undefined, true, reservation.token)
+      if (!removable) return
+      await this.projects.destroyPoolSlot(current)
+      return { removed: true }
     } finally { await lock.release() }
   }
 
@@ -212,13 +220,19 @@ export class WorktreeRecovery {
     this.log('warn', message, error ?? { reason })
   }
 
-  /** The caller holds the Router lock. The board lock fences concurrent reopen and worktree binding. */
+  /** The caller holds the Router lock. Reserve the binding until the board records the cleanup. */
   private async reclaim(key: string, project: string, id: string, branch: string | undefined, todo: RuntimeTodoRecord | undefined,
     reportClose: boolean, recovery?: { kind: 'registered' | 'leftover'; path: string }) {
     const lock = await this.state.tryDeliveryLock(project)
     if (!lock) return
     try {
-      return await TicketBoard.mutateAsync(this.projects.workspaceRoot, async board => {
+      if ((await this.state.listSlotsAsync()).some(slot => slot.ticket_key === key || slot.todo_id === todo?.id) ||
+          todo?.worker.pid && groupExists(todo.worker.pid)) return
+      const pool = reportClose && await this.projects.readPoolSlotAsync(id)
+      if (pool && pool.occupied_by && pool.occupied_by.ticket !== key) return
+      const workspace = this.projects.workspaceRoot
+      await using reservation = await reserveWorktree(workspace, id)
+      const prepared = await TicketBoard.mutateAsync(workspace, board => {
         const ticket = board.findView(key)
         const bound = board.list().some(other => other.key !== key && other.meta?.worktree_id === id)
         if (bound || reportClose && !ticket || ticket && ((ticket.status !== 'done' && ticket.status !== 'cancelled') ||
@@ -226,29 +240,36 @@ export class WorktreeRecovery {
             !!ticket.meta?.close_cleanup_requested !== reportClose ||
             reportClose && !!ticket.meta?.branch && ticket.meta.branch !== branch ||
             ticket.meta?.worktree_id !== id && (reportClose || !todo || ticket.meta?.todo_id !== todo.id))) return
-        if ((await this.state.listSlotsAsync()).some(slot => slot.ticket_key === key || slot.todo_id === todo?.id) ||
-            todo?.worker.pid && groupExists(todo.worker.pid) || this.active(key, todo) ||
-            ticket?.sessions?.some(session => session.status === 'running')) return
-        const pool = reportClose && await this.projects.readPoolSlotAsync(id)
-        if (pool && pool.occupied_by && pool.occupied_by.ticket !== key) return
-        const preserve = ticket && (closedWithoutDelivery(ticket) || ticket.meta?.commit === null && ticket.meta.worktree_id === null)
-        const mergedBranch = preserve ? undefined : (ticket?.meta?.merged_branch ?? ticket?.delivery_target?.branch ?? this.projects.getProject(project).defaultBranch ?? 'main')
-        const head = ticket?.meta?.merged_branch ? ticket.meta.commit ?? undefined : undefined
-        const retained = await cleanupWorktree(this.projects, project, id, { branch, head, mergedBranch, recovery })
-        if (ticket) {
+        if (this.active(key, todo) || ticket?.sessions?.some(session => session.status === 'running')) return
+        return { ticket }
+      }, undefined, undefined, undefined, true, reservation.token)
+      if (!prepared) return
+      const { ticket } = prepared
+      const preserve = ticket && (closedWithoutDelivery(ticket) || ticket.meta?.commit === null && ticket.meta.worktree_id === null)
+      const mergedBranch = preserve ? undefined : (ticket?.meta?.merged_branch ?? ticket?.delivery_target?.branch ?? this.projects.getProject(project).defaultBranch ?? 'main')
+      const head = ticket?.meta?.merged_branch ? ticket.meta.commit ?? undefined : undefined
+      const retained = await cleanupWorktree(this.projects, project, id, { branch, head, mergedBranch, recovery })
+      if (ticket?.meta?.worktree_id === id) {
+        await TicketBoard.mutateAsync(workspace, board => {
+          const current = board.view(key)
+          if (current.project !== project || current.status !== ticket.status || current.meta?.worktree_id !== id ||
+              current.meta.branch !== ticket.meta?.branch || current.meta.todo_id !== ticket.meta?.todo_id ||
+              current.meta.pending_cleanup || !!current.meta.close_cleanup_requested !== reportClose) {
+            throw new TicketError('candidate_changed', 'The ticket changed during worktree cleanup.')
+          }
           if (reportClose && retained) board.recordRetainedBranch(key, retained)
           board.releaseCompletedWorktree(key, id)
-        }
-        await this.state.clearWorktreePath(todo?.id ?? ticket?.meta?.todo_id, id)
-        return { retained }
-      })
+        }, undefined, undefined, undefined, true, reservation.token)
+      }
+      await this.state.clearWorktreePath(todo?.id ?? ticket?.meta?.todo_id, id)
+      return { retained }
     } finally { await lock.release() }
   }
 
   async reclaimClosed(ticket: Pick<TicketSummary, 'key' | 'project' | 'meta'>, env: string | undefined): Promise<void> {
     const { key, project } = ticket
     const meta = ticket.meta
-    if (!meta?.close_cleanup_requested || !project || !meta.worktree_id || !matchesTicketEnv(env, this.envName())) return
+    if (!meta?.close_cleanup_requested || !project || !meta.worktree_id || this.busyWorktree(meta.worktree_id) || !matchesTicketEnv(env, this.envName())) return
     using _activity = this.state.enterStage(key, 'cleanup', '正在清理工作树', project)
     const id = meta.worktree_id
     const binding = JSON.stringify([project, id, meta.branch, env, meta.todo_id])

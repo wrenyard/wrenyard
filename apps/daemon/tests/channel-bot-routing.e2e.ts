@@ -115,7 +115,8 @@ it('SOB_1k posts the planner summary without waking the project owner until a fo
     }
     return '收到，会调整。'
   }
-  const sync = await tickets.operations['ticket.startSync']({ key: story.key })
+  const started = await tickets.operations['ticket.transition']({ key: story.key, to: 'in_progress' })
+  const sync = { sessionId: started.sessions?.find(session => session.kind === 'planner')?.sessionId, channelId: started.sync_thread?.channel_id, threadRootId: started.sync_thread?.thread_root_id }
   expect(sync).toMatchObject({ sessionId: expect.any(String), channelId: destination.id })
   await expect.poll(async () => (await tickets.operations['ticket.get']({ key: story.key })).comments.length).toBe(1)
   expect(turns).toHaveLength(1)

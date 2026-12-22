@@ -83,8 +83,10 @@ it.each([false, true])('CLI submits one dependent plan and Spec across a daemon 
   const cli = async (...args: string[]) => JSON.parse((await promisify(execFile)(process.execPath,
     ['--import', 'tsx', join(import.meta.dirname, '../../cli/src/index.mts'), 'ticket', ...args, '--json'], { env })).stdout)
   await daemon(crash)
-  const { key } = await cli('create', '--type', 'story', '--project', 'reports', '--title', '导出报表')
-  const { sessionId } = await cli('sync', key)
+  const { key } = await cli('create', '--type', 'story', '--project', 'reports', '--title', '导出报表',
+    '--user-value', '用户可以导出报表', '--ac', '已有报表数据::用户点击导出::生成带合计行的报表')
+  const started = await cli('transition', key, 'in_progress')
+  const sessionId = started.sessions?.find((ref: { kind?: string }) => ref.kind === 'planner')?.sessionId
   expect(sessionId).toBeTruthy()
   const calls = async () => (await readFile(join(root, 'calls'), 'utf8')).trim().split('\n').map(line => JSON.parse(line))
   if (crash) {
@@ -102,13 +104,13 @@ it.each([false, true])('CLI submits one dependent plan and Spec across a daemon 
   expect(snapshot.sessions, log + await readFile(join(root, 'error'), 'utf8').catch(() => '')).toMatchObject([{ sessionId, status: 'completed', model: 'fixture/planner' }])
   const runs = await calls()
   expect(runs).toHaveLength(crash ? 2 : 1)
-  expect(runs[0]).toMatchObject({ entry: 'cli', cwd: workspace })
+  expect(runs[0]).toMatchObject({ entry: 'ui', cwd: workspace })
   if (crash) expect(runs[1].resume).toBe(runs[0].id)
   const [first, second] = snapshot.children
   expect(snapshot.children).toHaveLength(2)
   expect(first).toMatchObject({ status: 'todo', blocks: [second.key] })
   expect(second).toMatchObject({ status: 'todo', blocked_by: [first.key] })
   expect(await readFile(join(workspace, first.spec_paths[0]), 'utf8')).toContain('支持合计行和进度')
-  expect(snapshot.comments[0]).toMatchObject({ body: `同步完成 · 新建 2 个任务\n规格：${first.spec_paths[0]}（新建）`,
+  expect(snapshot.comments[0]).toMatchObject({ body: `拆单完成 · 新建 2 个任务\n规格：${first.spec_paths[0]}（新建）`,
     created_tasks: [first.key, second.key], covered_tasks: [] })
 }, 30000)

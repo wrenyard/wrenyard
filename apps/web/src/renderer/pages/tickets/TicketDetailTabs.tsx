@@ -1,12 +1,13 @@
 import { useInfiniteQuery, useQueries } from '@tanstack/react-query';
-import { canPlanTicket, ticketElapsedLabel, ticketSessionStatuses } from '@wrenyard/protocol/common';
-import { ChevronRight, File, FileCheck, FileCode, FileText, FileType, Film, Plus, X } from 'lucide-react';
-import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { canPlanTicket, ticketElapsedLabel } from '@wrenyard/protocol/common';
+import { ChevronRight, File, FileCode, FileText, FileType, Film } from 'lucide-react';
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent } from 'react';
 import { cn } from 'cn';
 import type { WorkspaceBridge, WorkspaceResult } from '../../../workspace-bridge';
 import { openLightbox, useLightboxItem } from '../../components/lightbox-store';
 import { evidenceIdentity, EvidenceGallery, galleryItem, useTicketArtifacts } from './EvidenceGallery';
 import { downloadTicketFile, TicketDescription } from './TicketAttachmentMedia';
+import { StructuredTicketDescription } from './StructuredTicketDescription';
 import { ticketReviewMedia } from './TicketReviewCard';
 import { parseCiAnsi } from '../../lib/ci-ansi';
 import { pushSidePanel } from '../../lib/side-panel';
@@ -15,8 +16,7 @@ import { DEVICE_OFFLINE_NOTICE, offlineOwner, type OfflineOwner } from '../../li
 import { useDevices } from '../../lib/queries';
 import { ticketPreviewUrl, type TicketArtifact } from '../../../ticket-evidence';
 import { prefetchEvidenceImage } from '../../lib/use-evidence-source';
-import { StatusDot, StatusLabel, type StatusTone } from '../../components/status-label';
-import { sessionTone } from './TicketSessionCard';
+import { StatusDot, type StatusTone } from '../../components/status-label';
 import { manualPromptQuery, sessionTitle } from './session-title';
 import type { CiReveal } from './TicketThread';
 import { InspectorRows, InspectorSection } from './InspectorSection';
@@ -212,32 +212,40 @@ export function useTicketThumbnailPrefetch({ key, meta, files, attachments, e2e 
   }, [key, artifacts, files, attachments, e2e, offline]);
 }
 
-function E2eCard({ item, ticket, files, hasEvidence, tabbed }: { item: NonNullable<Ticket['e2e']>[number]; ticket: Ticket; files: TicketFile[]; hasEvidence: boolean; tabbed: boolean }) {
+function E2eCard({ item, ticket, files, hasEvidence, generation }: { item: NonNullable<Ticket['e2e']>[number]; ticket: Ticket; files: TicketFile[]; hasEvidence: boolean; generation: number }) {
   const tone = item.status === 'passed' ? 'success' : item.status === 'failed' ? 'danger' : 'warning';
   const label = item.status === 'passed' ? '已通过' : item.status === 'failed' ? '未通过' : '未完成';
-  const [expanded, setExpanded] = useState(false);
   const judge = item.checked_by === 'user' || item.checked_by === 'human' ? '你' : item.checked_by === 'ticket-bot' ? '单据助手' : item.checked_by;
-  return <article className="space-y-1.5 rounded-md p-1 hover:bg-surface-container-low">
-    <header className="flex items-baseline gap-2"><StatusDot tone={tone} />
-      <div className="min-w-0 flex-1"><h4 className="text-[13px] leading-5 font-medium">{item.title}</h4>
-        {item.description && (tabbed ? <p className="text-xs leading-5 wrap-anywhere text-muted-foreground">{item.description}</p> :
-          <button type="button" aria-expanded={expanded} onClick={() => setExpanded(!expanded)}
-            className={cn('w-full text-left text-xs leading-5 text-muted-foreground', !expanded && 'line-clamp-2')}>{item.description}</button>)}
-      </div><span className="text-[11px] text-muted-foreground">{label}</span>
+  const note = item.note && judge && !item.note.startsWith(`${judge}：`) ? `${judge}：${item.note}` : item.note;
+  function openDetail() { pushSidePanel({ view: 'ticket-evidence-detail', ticketKey: ticket.key, criterionId: item.id, generation }); }
+  function activate(event: KeyboardEvent<HTMLElement>) {
+    if (event.target !== event.currentTarget || (event.key !== 'Enter' && event.key !== ' ')) return;
+    event.preventDefault();
+    openDetail();
+  }
+  return <article aria-label={`${item.title} · ${label}`} role="button" tabIndex={0} onClick={event => {
+    if ((event.target as Element).closest('button')) return;
+    openDetail();
+  }} onKeyDown={activate} className="grid grid-cols-[1rem_minmax(0,1fr)_auto] gap-x-2 gap-y-1.5 rounded-md p-1 text-left hover:bg-surface-container-low focus-visible:outline focus-visible:outline-2 focus-visible:outline-primary">
+    <StatusDot className="col-start-1 mt-1" tone={tone} />
+    <header className="col-start-2 col-end-4 grid min-w-0 grid-cols-[minmax(0,1fr)_auto] items-baseline gap-2">
+      <div className="min-w-0"><h4 className="text-sm leading-5 font-semibold">{item.title}</h4>
+        {item.description && <div className="line-clamp-2 text-xs leading-5 text-muted-foreground"><p className="contents wrap-anywhere">{item.description}</p></div>}
+      </div><span className="shrink-0 text-[11px] text-muted-foreground">{label}</span>
     </header>
-    {item.note && <p className="text-xs text-muted-foreground">{judge && `${judge}：`}{item.note}</p>}
-    {files.length > 0 && <div data-lightbox-root="" className="grid grid-cols-4 gap-1.5">{files.slice(0, previewCount).map((file, index) => <MediaPreview key={file.id} ticket={ticket} file={file} overflow={index === previewCount - 1 ? files.length - previewCount : 0} />)}</div>}
-    {!hasEvidence && item.status === 'pending' && <p className="text-xs text-muted-foreground/70">等待证据</p>}
+    {note && <p className="col-start-2 col-end-4 text-xs leading-5 text-muted-foreground">{note}</p>}
+    {files.length > 0 && <div data-lightbox-root="" className="col-start-2 col-end-4 grid grid-cols-4 gap-1.5">{files.slice(0, previewCount).map((file, index) => <MediaPreview key={file.id} ticket={ticket} file={file} overflow={index === previewCount - 1 ? files.length - previewCount : 0} />)}</div>}
+    {!hasEvidence && item.status === 'pending' && <p className="col-start-2 col-end-4 text-xs text-muted-foreground/70">等待证据</p>}
   </article>;
 }
-function MediaPreview({ ticket, file, overflow }: { ticket: Ticket; file: TicketFile; overflow: number }) {
+export function MediaPreview({ ticket, file, overflow, size = 'compact' }: { ticket: Ticket; file: TicketFile; overflow: number; size?: 'compact' | 'detail' }) {
   const source = !file.expired && file.sha256 ? ticketPreviewUrl(ticket.key, { sha256: file.sha256 }) : undefined;
   const video = file.mime.startsWith('video/');
   const { src, originalPath, localUrl, loading, error, onLoad, onError } = usePreviewMedia(source, video ? undefined : 320);
   const register = useLightboxItem(src && !error ? { src, originalPath, localUrl, name: file.name, mediaType: video ? 'video' : 'image' } : undefined);
-  if (file.expired || error) return <div role="status" className="grid h-12 place-items-center rounded-sm bg-surface-container text-[10px] text-muted-foreground">{file.expired ? '已过期' : error}</div>;
+  if (file.expired || error) return <div role="status" className={cn('grid rounded-sm bg-surface-container text-[10px] text-muted-foreground', size === 'detail' ? 'h-40 sm:h-56' : 'h-12')}>{file.expired ? '已过期' : error}</div>;
   const className = cn('size-full object-cover', loading && 'opacity-0');
-  return <button ref={register} type="button" disabled={!src} aria-label={`${video ? '播放视频' : '放大图片'} · ${file.name}`} className="relative h-12 overflow-hidden rounded-sm bg-surface-container" onClick={event => openLightbox(event.currentTarget)}>
+  return <button ref={register} type="button" disabled={!src} aria-label={`${video ? '播放视频' : '放大图片'} · ${file.name}`} className={cn('relative overflow-hidden rounded-sm bg-surface-container', size === 'detail' ? 'h-40 sm:h-56' : 'h-12')} onClick={event => { event.stopPropagation(); openLightbox(event.currentTarget); }}>
     {loading && <MediaLoading className="absolute inset-0" />}
     {src && (video ? <video src={src} muted playsInline preload="metadata" className={className} onLoadedMetadata={onLoad} onError={onError} /> : <img src={src} alt={file.name} loading="lazy" className={className} onLoad={onLoad} onError={onError} />)}
     {!loading && overflow > 0 && <span className="absolute inset-0 grid place-items-center bg-foreground/55 text-xs font-semibold text-background">+{overflow}</span>}
@@ -290,34 +298,29 @@ export function TicketInspector({ ticket, api, generation, reveal, sessions, ses
   const planning = canPlanTicket(ticket.type);
   const canAdd = !offline && !!api.ticket.attachment?.upload && !!api.ticket.update;
   const tabbed = tab !== undefined;
+  const changes = !tab || tab === 'changes';
   const verification = !planning && (!tab || tab === 'verification');
-  const relations = !tab || tab === 'relations';
+  const attachments = !tab || tab === 'attachments';
+  const related = !tab || tab === 'related';
   const { artifacts } = useTicketArtifacts(id => api.ticket.runtime.get({ id }), generation, ticket, verification && !offline);
   const seen = new Set(showDecision ? ticketReviewMedia(ticket, artifacts, true).map(evidenceIdentity) : []);
   const files = ticket.files ?? [];
-  const { acceptance, evidence } = planning ? { acceptance: [], evidence: [] } : inspectorPreviews(ticket, artifacts, seen);
   return <>
-    {relations && !planning && <TicketChangesSection tabbed={tabbed} ticket={ticket} api={api} generation={generation} offline={offline} />}
+    {changes && !planning && <TicketChangesSection tabbed={tabbed} ticket={ticket} api={api} generation={generation} offline={offline} />}
     {verification && <TicketCiPanel tabbed={tabbed} view={view} ticket={ticket} api={api} generation={generation} reveal={reveal} offline={!!offline} />}
-    {verification && (acceptance.length > 0 || evidence.length > 0) && <InspectorSection name="验收证据" collapsible={!tabbed} count={`${(ticket.e2e ?? []).filter(item => item.status === 'passed').length}/${(ticket.e2e ?? []).length}`}>
-      <div className="space-y-3">
-        {acceptance.map(card => <E2eCard key={card.item.id} tabbed={tabbed} ticket={ticket} {...card} />)}
-        {evidence.length > 0 && <EvidenceGallery items={evidence} strip inset thumbnails />}
-      </div>
-    </InspectorSection>}
-    {relations && (files.length > 0 || canAdd) && <AttachmentsSection tabbed={tabbed} ticket={ticket} api={api} generation={generation} files={files} canAdd={canAdd} offline={!!offline} />}
+    {verification && !(ticket.ci?.items?.length ?? 0) && <p className="py-8 text-center text-muted-foreground">无</p>}
+    {attachments && (files.length > 0 || canAdd || tab === 'attachments') && <AttachmentsSection tabbed={tabbed} ticket={ticket} api={api} generation={generation} files={files} canAdd={canAdd} offline={!!offline} />}
     {tab === 'sessions' && !sessions.length && !sessionsPending && !sessionsError && <p className="py-8 text-center text-muted-foreground">无</p>}
     {(!tab || tab === 'sessions') && (sessions.length > 0 || sessionsPending || sessionsError) &&
       <TicketSessionsPanel standalone={tab === 'sessions'} api={api} ticketKey={ticket.key} generation={generation} sessions={sessions}
-        pending={sessionsPending} error={sessionsError} highlighted={highlighted} offline={!!offline} paused={!!ticket.upstream_paused} />}
-    {relations && <RelatedTickets tabbed={tabbed} ticket={ticket} api={api} generation={generation} />}
-    {relations && <TicketLabelsSection tabbed={tabbed} ticket={ticket} api={api} generation={generation} canEdit={!offline && !!api.ticket.update} />}
+        pending={sessionsPending} error={sessionsError} highlighted={highlighted} offline={!!offline} />}
+    {related && <RelatedTickets tabbed={tabbed} ticket={ticket} api={api} generation={generation} />}
   </>;
 }
 
-export function TicketSessionsPanel({ standalone, api, ticketKey, generation, sessions, pending, error, highlighted, offline, paused }: {
+export function TicketSessionsPanel({ standalone, api, ticketKey, generation, sessions, pending, error, highlighted, offline }: {
   standalone: boolean; api: WorkspaceBridge; ticketKey: string; generation: number; sessions: Sessions;
-  pending: boolean; error?: string; highlighted?: string; offline: boolean; paused: boolean;
+  pending: boolean; error?: string; highlighted?: string; offline: boolean;
 }) {
   const now = useNow();
   const manual = sessions.filter(session => session.kind === 'manual');
@@ -331,16 +334,15 @@ export function TicketSessionsPanel({ standalone, api, ticketKey, generation, se
       const role = session.kind === 'manual' ? '你' : session.kind === 'reviewer' ? 'Reviewer' : session.kind === 'story-bot' ? 'Story Bot'
         : session.kind === 'planner' ? '规划员' : 'Worker';
       const title = sessionTitle(session, undefined, byId.get(session.sessionId));
-      const details = [role, session.round !== undefined ? `第 ${session.round} 轮` : undefined, session.toolCalls !== undefined ? `${session.toolCalls} 次工具调用` : undefined].filter(Boolean).join(' · ');
+      const details = [role, session.toolCalls !== undefined ? `${session.toolCalls} 次工具调用` : undefined].filter(Boolean).join(' · ');
       return <li key={session.sessionId} data-session-id={session.sessionId} data-highlighted={session.sessionId === highlighted || undefined} className="rounded-md data-[highlighted=true]:bg-primary/10">
         <button type="button" disabled={offline} title={offline ? DEVICE_OFFLINE_NOTICE : [title, session.model].join(' · ')} className="flex min-h-11 w-full min-w-0 items-center gap-2.5 px-1 py-1.5 text-left disabled:opacity-60"
           onClick={() => pushSidePanel({ view: 'transcript', ticketKey, sessionId: session.sessionId, generation })}>
-          {paused && session.kind === 'router-worker' && session.status === 'running' ? <StatusLabel tone="muted" label="任务暂停" />
-            : session.status === 'running' && !offline ? <svg data-session-running="" role="img" aria-label="运行中" viewBox="0 0 14 14" fill="none" stroke="currentColor"
+          {session.status === 'running' && !offline ? <svg data-session-running="" role="img" aria-label="运行中" viewBox="0 0 14 14" fill="none" stroke="currentColor"
             className="size-3.5 shrink-0 animate-[spin_1.1s_linear_infinite] motion-reduce:animate-none [[data-motion=reduce]_&]:animate-none">
             <circle cx="7" cy="7" r="6" opacity="0.18" /><path d="M7 1a6 6 0 0 1 6 6" />
           </svg>
-            : <StatusDot tone={sessionTone(session.status, offline)} aria-label={ticketSessionStatuses[session.status]} />}
+            : <StatusDot tone="muted" aria-label="空闲" />}
           <span className="min-w-0 flex-1"><span className="block truncate text-[13px] font-medium">{title}</span>{details && <span className="block truncate text-[11px] text-muted-foreground">{details}</span>}</span>
           {elapsed !== undefined && Number.isFinite(elapsed) && <span className="shrink-0 font-mono text-[11px] tabular-nums text-muted-foreground">{ticketElapsedLabel(elapsed)}</span>}
         </button>
@@ -365,26 +367,8 @@ function AttachmentsSection({ tabbed, ticket, api, generation, files, canAdd, of
     {offline && <p className="text-xs text-muted-foreground">{DEVICE_OFFLINE_NOTICE}</p>}
     <div {...selection.inputEvents} className={cn('min-h-8', selection.over && 'ring-2 ring-primary')}>
       {canAdd && !files.length && <p className="py-2 text-xs text-muted-foreground">拖放文件到此处</p>}
+      {!files.length && !canAdd && <p className="py-8 text-center text-xs text-muted-foreground">暂无附件</p>}
       <InspectorRows label="附件文件">{files.map(file => <AttachmentRow key={file.id} ticket={ticket} file={file} api={api} generation={generation} offline={offline} />)}</InspectorRows>
-    </div>
-  </InspectorSection>;
-}
-
-function TicketLabelsSection({ tabbed, ticket, api, generation, canEdit }: { tabbed: boolean; ticket: Ticket; api: WorkspaceBridge; generation: number; canEdit: boolean }) {
-  const [editing, setEditing] = useState(false);
-  const [draft, setDraft] = useState('');
-  const mutation = useIntentMutation(generation, ticket.key);
-  // The controls wait for the write alone. The refresh that follows it stays in flight in the background, so an
-  // edit made right after another one is not dropped while the earlier one refreshes (gate h19).
-  const [writing, setWriting] = useState(false);
-  const update = (labels: { addLabels?: string[]; removeLabels?: string[] }) => {
-    setWriting(true);
-    mutation.mutate(() => api.ticket.update({ key: ticket.key, ...labels }).finally(() => setWriting(false)));
-  };
-  if (!ticket.labels.length && !canEdit) return null;
-  return <InspectorSection name="标签" collapsible={!tabbed} count={ticket.labels.length} action={canEdit && <button type="button" aria-label="添加标签" title="添加标签" disabled={writing} className="grid size-6 place-items-center rounded-sm hover:bg-surface-container" onClick={() => setEditing(true)}><Plus className="size-3.5" /></button>}>
-    <div className="flex flex-wrap gap-1.5">{ticket.labels.map(label => <span key={label} className="group/label inline-flex items-center gap-1 rounded-sm bg-surface-container px-1.5 py-0.5 text-[11px]">{label}{canEdit && <button type="button" aria-label={`删除标签 ${label}`} className="text-muted-foreground hover:text-destructive [@media(hover:hover)]:opacity-0 group-hover/label:opacity-100 focus:opacity-100" disabled={writing} onClick={() => update({ removeLabels: [label]})}><X className="size-3" /></button>}</span>)}
-      {canEdit && editing && <form onSubmit={event => { event.preventDefault(); const label = draft.trim(); if (label) update({ addLabels: [label] }); setDraft(''); setEditing(false); }}><input autoFocus aria-label="新标签" value={draft} disabled={writing} onChange={event => setDraft(event.target.value)} onBlur={() => { if (!draft) setEditing(false); }} className="h-7 w-28 rounded-sm border border-border bg-surface-canvas px-1.5 text-xs outline-none focus:border-primary" placeholder="回车添加" /></form>}
     </div>
   </InspectorSection>;
 }
@@ -422,7 +406,9 @@ function RelatedTickets({ tabbed, ticket, api, generation }: { tabbed: boolean; 
   ];
   const count = tasks.length + stories.length + dependencies.length;
   const canCreateChild = canPlanTicket(ticket.type) && ticket.status !== 'cancelled';
-  if (!count && !canCreateChild) return null;
+  if (!count && !canCreateChild) {
+    return tabbed ? <InspectorSection name="相关单据" collapsible={false} count={0}><p className="py-8 text-center text-xs text-muted-foreground">暂无相关单据</p></InspectorSection> : null;
+  }
   return <InspectorSection name="相关单据" collapsible={!tabbed} count={count}
     action={canCreateChild && <CreateTicketShortcut api={api} generation={generation} parent={ticket} project={ticket.project} />}>
     <div className="space-y-3">{groups.map(({ label, rows }) => rows.length > 0 && <div key={label}>
@@ -453,10 +439,10 @@ function RelatedTickets({ tabbed, ticket, api, generation }: { tabbed: boolean; 
               </span>
             </span>
           </button>
-          {evidence && <button type="button" aria-label={`查看 ${key} 的测试与证据`} title="查看证据"
+          {evidence && <button type="button" aria-label={`查看 ${key} 的验收证据`} title="查看验收证据"
             className="grid size-11 shrink-0 place-items-center text-muted-foreground hover:text-foreground active:text-primary"
-            onClick={() => pushSidePanel({ view: 'ticket', ticketKey: key, generation, tab: 'verification' })}>
-            <FileCheck className="size-4" aria-hidden="true" />
+            onClick={() => pushSidePanel({ view: 'ticket', ticketKey: key, generation })}>
+            <FileText className="size-4" aria-hidden="true" />
           </button>}
         </li>;
       })}</InspectorRows>
@@ -464,17 +450,42 @@ function RelatedTickets({ tabbed, ticket, api, generation }: { tabbed: boolean; 
   </InspectorSection>;
 }
 
-export function TicketDescriptionSection({ ticket }: { ticket: Ticket }) {
+function ExecutionAcceptanceSection({ ticket, artifacts, generation }: { ticket: Ticket; artifacts: TicketArtifact[]; generation: number }) {
+  const { acceptance, evidence } = inspectorPreviews(ticket, artifacts);
+  if (!acceptance.length && !evidence.length) return null;
+  const passed = (ticket.e2e ?? []).filter(item => item.status === 'passed').length;
+  return <section aria-label="验收条目" className="mt-7 min-w-0 space-y-3 text-sm leading-6">
+    <header className="flex items-center gap-2">
+      <h4 className="text-xs font-medium text-muted-foreground">验收条目</h4>
+      <span className="font-mono text-xs tabular-nums text-muted-foreground">{passed}/{ticket.e2e?.length ?? 0}</span>
+    </header>
+    <div className="space-y-3">
+      {acceptance.map(card => <E2eCard key={card.item.id} ticket={ticket} generation={generation} {...card} />)}
+      {evidence.length > 0 && <EvidenceGallery items={evidence} thumbnailGrid ariaLabel="验收条目证据" />}
+    </div>
+  </section>;
+}
+
+export function TicketDescriptionSection({ ticket, api, generation, offline }: { ticket: Ticket; api: WorkspaceBridge; generation: number; offline?: OfflineOwner }) {
   const enrichment = ticket.human_input ? ticket.meta?.enrichment : undefined;
   const pending = enrichment?.status === 'pending';
-  const failure = enrichment?.status === 'failed' && enrichment.error;
-  if (!pending && !failure && !ticket.description?.trim()) return null;
-  return <section aria-label={ticket.human_input ? '补充细节' : '描述'} className="mt-7 min-w-0 space-y-2 text-sm leading-6">
-    {ticket.human_input && <h4 className="text-xs font-medium text-muted-foreground">补充细节</h4>}
-    {pending && <p role="status" className="text-xs text-muted-foreground">频道 Bot 正在补全细节…</p>}
-    {failure && <p role="status" className="text-xs text-muted-foreground">{failure}</p>}
-    {!pending && <TicketDescription ticket={ticket} />}
-  </section>;
+  const failure = enrichment?.status === 'failed' ? enrichment.error : undefined;
+  const execution = !canPlanTicket(ticket.type);
+  const { artifacts } = useTicketArtifacts(id => api.ticket.runtime.get({ id }), generation, ticket, execution && !offline);
+  if (ticket.type === 'epic' || ticket.type === 'story') {
+    return <StructuredTicketDescription ticket={ticket} api={api} generation={generation} offline={!!offline} pending={pending} failure={failure} />;
+  }
+  const hasDescription = pending || failure || !!ticket.description?.trim();
+  if (!hasDescription && !execution) return null;
+  return <>
+    {hasDescription && <section aria-label={ticket.human_input ? '补充细节' : '描述'} className="mt-7 min-w-0 space-y-2 text-sm leading-6">
+      {ticket.human_input && <h4 className="text-xs font-medium text-muted-foreground">补充细节</h4>}
+      {pending && <p role="status" className="text-xs text-muted-foreground">频道 Bot 正在补全细节…</p>}
+      {failure && <p role="status" className="text-xs text-muted-foreground">{failure}</p>}
+      {!pending && <TicketDescription ticket={ticket} />}
+    </section>}
+    {execution && <ExecutionAcceptanceSection ticket={ticket} artifacts={artifacts} generation={generation} />}
+  </>;
 }
 
 export function TicketDetailTabs({ ticket, current, setCurrent, discussionCount, sessionCount, offline }: {
@@ -484,8 +495,10 @@ export function TicketDetailTabs({ ticket, current, setCurrent, discussionCount,
   const tabs: { id: DetailTab; label: string; count?: number }[] = [
     { id: 'discussion', label: '讨论', count: parentKey ? undefined : discussionCount },
     { id: 'sessions', label: '会话', count: parentKey ? undefined : sessionCount },
-    { id: 'verification', label: '测试与证据' },
-    { id: 'relations', label: '变更与关联' },
+    { id: 'verification', label: '测试' },
+    { id: 'changes', label: '变更' },
+    { id: 'attachments', label: '附件' },
+    { id: 'related', label: '相关单据' },
   ];
   return <section aria-label="单据详情分页" className="mt-7 flex min-w-0 flex-col">
     <div role="tablist" aria-label="详情分页" className="flex min-w-0 overflow-x-auto">

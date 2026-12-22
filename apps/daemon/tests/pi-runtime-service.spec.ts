@@ -88,7 +88,7 @@ describe('role launch model resolution', () => {
   })
 
   it('runs an unconfigured role on models.default', () => {
-    expect(resolveRoleLaunchModel({ models }, 'bots')).toEqual({ model: 'default-model', reasoningEffort: 'high' })
+    expect(resolveRoleLaunchModel({ models }, 'bots')).toEqual({ model: 'default-model', reasoningEffort: 'medium' })
   })
 
   it('applies an effort-only override to the role model', () => {

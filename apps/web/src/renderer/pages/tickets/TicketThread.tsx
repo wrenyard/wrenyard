@@ -92,7 +92,7 @@ function EventText({ text, onClick, compact }: { text: string; onClick?: () => v
 function threadRows(message: ThreadMessage): ThreadMessage[] {
   if ((message.created_tasks || message.covered_tasks) && message.text.includes('新建执行单（按依赖顺序）：')) {
     const [heading, ...lines] = message.text.split(/\r?\n/);
-    const retry = lines.find(line => line.includes('可再次点击同步重试'));
+    const retry = lines.find(line => line.includes('可退回未启动后重新开始进行以重试') || line.includes('可再次点击同步重试'));
     const spec = lines.find(line => line.startsWith('Spec：'))?.slice('Spec：'.length).trim();
     const text = [heading, retry, spec && spec !== '无变更' && `规格：${spec}`].filter(Boolean).join('\n');
     return [{ ...message, text }];

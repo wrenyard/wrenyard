@@ -9,7 +9,7 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { signalChildGroup } from '../lib/core/resources/managed-bash/process-groups.mts'
 import { runCommand } from '../lib/core/router/acceptance.mts'
 import { PiRuntimeService } from '../lib/daemon/execution/pi-runtime-service.mts'
-import { runDirectory, RunRegistry, type RunRecord } from '../lib/daemon/execution/run-registry.mts'
+import { closeWindowsProcessProbe, processIdentity, PROBE_TIMEOUT_MS, runDirectory, RunRegistry, type RunRecord } from '../lib/daemon/execution/run-registry.mts'
 import { registerCoreHandlers } from '../lib/server/handlers/core.mts'
 import { RpcRouter } from '../lib/server/rpc-router.mts'
 
@@ -44,6 +44,8 @@ let root: string
 let registry: RunRegistry
 let router: RpcRouter
 let processes: Map<number, string>
+let probeHandler: ((pid: number, complete: Complete) => void) | undefined
+let probeChild: ChildProcess | undefined
 
 beforeEach(async () => {
   root = await mkdtemp(join(tmpdir(), 'run-registry-'))
@@ -53,6 +55,8 @@ beforeEach(async () => {
   registerCoreHandlers(router, { workspaceRoot: root, startedAt: Date.now() })
   Object.defineProperty(process, 'platform', { ...platform, value: 'win32' })
   processes = new Map([[process.pid, born], [groupPid, born]])
+  probeHandler = undefined
+  probeChild = undefined
   vi.spyOn(process, 'kill').mockImplementation((pid, signal) => {
     if (!processes.has(Math.abs(pid))) throw Object.assign(new Error('No such process'), { code: 'ESRCH' })
     if (signal === 'SIGKILL') processes.delete(Math.abs(pid))
@@ -61,6 +65,7 @@ beforeEach(async () => {
 })
 
 afterEach(async () => {
+  await closeWindowsProcessProbe()
   Object.defineProperty(process, 'platform', platform)
   vi.useRealTimers()
   vi.unstubAllEnvs()
@@ -73,14 +78,41 @@ async function ping() {
   await expect(router.invoke('health.ping', {})).resolves.toMatchObject({ ok: true })
 }
 
+it('uses a 60 second ceiling for process identity probes', () => {
+  expect(PROBE_TIMEOUT_MS).toBe(60_000)
+})
+
 type Complete = (error: Error | null, stdout: string, stderr: string) => void
 
+function probeProcess(): ChildProcess {
+  const child = Object.assign(new EventEmitter(), { stdin: new PassThrough(), stdout: new PassThrough(), stderr: null,
+    exitCode: null as number | null, signalCode: null, kill: vi.fn(() => true) })
+  child.stdin.setEncoding('utf8')
+  child.stdin.on('data', (chunk: string) => {
+    for (const line of chunk.split(/\r?\n/).filter(Boolean)) {
+      const complete: Complete = (error, stdout) => child.stdout.write(error ? '\n' : `${stdout}\n`)
+      probeHandler?.(Number(line), complete)
+    }
+  })
+  child.stdin.once('finish', () => child.emit('close', 0, null))
+  return child as unknown as ChildProcess
+}
+
 function platformCommands(probe?: (pid: number, complete: Complete) => void, taskkill?: (complete: Complete) => void) {
+  probeHandler = probe ?? ((pid, complete) => complete(null, processes.get(pid) ?? '', ''))
+  const previousSpawn = vi.mocked(spawn).getMockImplementation()
+  vi.mocked(spawn).mockImplementation((file, args, options) => {
+    if (file === 'powershell.exe') {
+      probeChild ??= probeProcess()
+      return probeChild
+    }
+    return previousSpawn?.(file, args, options) as ChildProcess
+  })
   vi.mocked(execFile).mockImplementation((file, args, options, callback) => {
     const complete = callback!
-    if (file === 'powershell.exe' || file === 'ps') {
-      const pid = file === 'ps' ? Number(args?.[1]) : Number(/-Id (\d+)/.exec(args!.at(-1)!)?.[1])
-      expect(options).toMatchObject({ timeout: 3_000 })
+    if (file === 'ps') {
+      expect(options).toMatchObject({ timeout: 60_000 })
+      const pid = Number(args?.[1])
       if (probe) probe(pid, complete)
       else complete(null, processes.get(pid) ?? '', '')
     } else {
@@ -99,7 +131,11 @@ function waitingChild() {
     stderr: new PassThrough(), exitCode: null as number | null, signalCode: null })
   const released = deferred<void>()
   child.stdin.once('finish', () => released.resolve())
-  vi.mocked(spawn).mockImplementation(() => {
+  vi.mocked(spawn).mockImplementation((file) => {
+    if (file === 'powershell.exe') {
+      probeChild ??= probeProcess()
+      return probeChild
+    }
     queueMicrotask(() => {
       child.emit('spawn')
       child.emit('message', 'ready')
@@ -131,7 +167,9 @@ it.each(['before', 'during'] as const)('skips managed bash registration when the
   if (timing === 'during') {
     const complete = await probe.promise
     exit(0)
-    complete(new Error('Process no longer exists'), '', '')
+    await attaching
+    expect(probeChild?.kill).not.toHaveBeenCalled()
+    complete(null, '', '')
   }
   const forget = await attaching
   expect(process.kill).toHaveBeenCalledTimes(timing === 'before' ? 0 : 1)
@@ -140,6 +178,54 @@ it.each(['before', 'during'] as const)('skips managed bash registration when the
   expect(await registry.read(root, record.run_id)).toBeUndefined()
 })
 
+it('discards an aborted probe answer before reusing the same Windows probe', async () => {
+  const first = deferred<Complete>()
+  const second = deferred<Complete>()
+  let request = 0
+  platformCommands((_, complete) => (request++ === 0 ? first.resolve(complete) : second.resolve(complete)))
+  const record = orphan()
+  const { child } = waitingChild()
+  const attaching = registry.attachBash(root, record, 'quick', child as unknown as ChildProcess)
+  const stale = await first.promise
+  child.exitCode = 0
+  child.emit('exit', 0, null)
+  await attaching
+  expect(probeChild?.kill).not.toHaveBeenCalled()
+  const next = processIdentity(process.pid)
+  stale(null, 'stale answer', '')
+  const current = await second.promise
+  current(null, newer, '')
+  await expect(next).resolves.toMatchObject({ pid: process.pid, started_at: newer })
+  expect(vi.mocked(spawn).mock.calls.filter(([file]) => file === 'powershell.exe')).toHaveLength(1)
+})
+it('rebuilds an abandoned probe slot after its timeout', async () => {
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+  const firstAnswer = deferred<Complete>()
+  let request = 0
+  platformCommands((_, complete) => {
+    if (request++ === 0) firstAnswer.resolve(complete)
+    else complete(null, newer, '')
+  })
+  const record = orphan()
+  const { child } = waitingChild()
+  const first = probeProcess()
+  const second = probeProcess()
+  const children = [first, second]
+  vi.mocked(spawn).mockImplementation(file => {
+    if (file === 'powershell.exe') return children.shift() as unknown as ChildProcess
+    return child as unknown as ChildProcess
+  })
+  const attaching = registry.attachBash(root, record, 'quick', child as unknown as ChildProcess)
+  await firstAnswer.promise
+  child.exitCode = 0
+  child.emit('exit', 0, null)
+  await attaching
+  const queued = processIdentity(process.pid)
+  await vi.advanceTimersByTimeAsync(PROBE_TIMEOUT_MS)
+  await expect(queued).resolves.toMatchObject({ pid: process.pid, started_at: newer })
+  expect(first.kill).toHaveBeenCalledWith('SIGKILL')
+  expect(vi.mocked(spawn).mock.calls.filter(([file]) => file === 'powershell.exe')).toHaveLength(2)
+})
 it('registers a live managed bash group until Windows tree termination completes', async () => {
   const record = orphan()
   const { child, exit } = waitingChild()

@@ -74,6 +74,9 @@ export async function workspaceSkills(
 ): Promise<WorkspaceSkill[]> {
   const root = resolve(workspace)
   const skills = new Map<string, WorkspaceSkill>()
+  const segments = project?.split('/') ?? []
+  const allowed = options.projects
+  const include = (skill: WorkspaceSkill) => options.allProjects || skillInScope(skill, allowed, project)
   const collect = async (directory: string, legacyProject?: string) => {
     if (!await isDirectory(directory)) return
     const paths: string[] = []
@@ -83,7 +86,7 @@ export async function workspaceSkills(
         const text = await readRegularText(path)
         if (text === null) continue
         const skill = parseSkill(path, text, legacyProject)
-        if (!skills.has(skill.name)) skills.set(skill.name, skill)
+        if (include(skill) && !skills.has(skill.name)) skills.set(skill.name, skill)
       } catch {
         console.warn(`Skipping invalid workspace skill ${JSON.stringify(relative(root, path))}`)
       }
@@ -103,8 +106,6 @@ export async function workspaceSkills(
       await collectAllLegacy(child, id)
     }
   }
-  const segments = project?.split('/') ?? []
-  const allowed = options.projects
   if (options.allProjects) await collectAllLegacy(join(root, 'projects'), '')
   else if (allowed) {
     // Only the grants' own project trees: a parent project's instructions are not inherited by a narrower scope.
@@ -121,12 +122,12 @@ export async function workspaceSkills(
       await collect(join(root, 'projects', ...ancestor, 'instructions'), ancestor.join('/'))
     }
   }
-  return [...skills.values()].filter(skill => options.allProjects || skillInScope(skill, allowed, project))
+  return [...skills.values()]
 }
 
-/** A scoped instruction applies only when its declared project lies inside a grant; without a scope, the context project's lineage applies as before. */
+/** A scoped instruction applies only when its declared project lies inside a grant or the current project lineage. */
 export function skillInScope(skill: WorkspaceSkill, allowed?: ReadonlySet<string>, project?: string | null): boolean {
-  if (!skill.projects) return true
+  if (!skill.projects || skill.projects.length === 0) return false
   if (allowed) return skill.projects.some(scope => [...allowed].some(grant => scope === grant || scope.startsWith(`${grant}/`)))
   return !!project && skill.projects.some(scope => sameLineage(project, scope))
 }

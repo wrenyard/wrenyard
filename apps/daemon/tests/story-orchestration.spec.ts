@@ -19,7 +19,6 @@ import { ChannelTicketBridge } from '../lib/daemon/services/channel-ticket-bridg
 import { fixedBudget } from './resource-fixtures.ts'
 import { TicketRouterService } from '../lib/daemon/services/ticket-router-service.mts'
 import { TicketSessionService } from '../lib/daemon/services/ticket-session-service.mts'
-import type { SyncDispatch } from '../lib/protocol/methods/ticket.mts'
 import { registerTicketHandlers } from '../lib/server/handlers/ticket.mts'
 import { registerChannelHandlers } from '../lib/server/handlers/channel.mts'
 import { registerProjectHandlers } from '../lib/server/handlers/project.mts'
@@ -75,6 +74,14 @@ async function startProjectOwner(project: string) {
   return kernel
 }
 
+async function startPlanner(key: string) {
+  await rpc.invoke('ticket.transition', { key, to: 'in_progress' })
+  const ticket = await rpc.invoke('ticket.get', { key }) as TicketView
+  const planner = ticket.sessions?.find(ref => ref.kind === 'planner' && ref.status === 'queued') ?? ticket.sessions?.find(ref => ref.kind === 'planner')
+  if (!planner) throw new Error(`No planner session for ${key}`)
+  return { sessionId: planner.sessionId, stories: planner.planner?.stories ?? [], channelId: ticket.sync_thread?.channel_id, threadRootId: ticket.sync_thread?.thread_root_id }
+}
+
 it('SOB_1a never makes an Epic or a Story the execution unit of anything', () => {
   const epic = make('epic'), outer = make('story', epic.key), inner = make('story', outer.key)
   const task = make('task', inner.key), leaf = make('subtask', task.key), lone = make('task'), sub = make('subtask', lone.key), bug = make('bug', inner.key)
@@ -82,25 +89,25 @@ it('SOB_1a never makes an Epic or a Story the execution unit of anything', () =>
   expect(board(b => b.view(inner.key).story_tasks?.map(t => t.key).sort())).toEqual([task.key, leaf.key, bug.key].sort())
 })
 
-it('authorizes Bot sync through project scope alone', async () => {
+it('starts planning through ticket_transition with project scope alone', async () => {
   const story = make('story'), other = make('story', undefined, 'other')
   await startProjectOwner('reports')
   await sessions.planners.pause()
   const channel = (await channels.getChannelByRootProject('reports'))!
   const names = agentToolSpecs([]).map(tool => tool.name)
-  expect(names).toContain('intent_sync_start')
-  expect(names).not.toContain('intent_sync_plan')
+  expect(names).not.toContain('intent_sync_start')
+  expect(names).toContain('ticket_transition')
   const run = createAgentToolRunner({ rpc })
   const ctx = { botId: channel.ownerBotId, workspaceRoot: root, currentProjectScope: async (): ReturnType<AgentToolContext['currentProjectScope']> => new Set(['reports']),
     channel: { channelId: channel.id }, currentPermissions: async (): ReturnType<AgentToolContext['currentPermissions']> => [] } as AgentToolContext
-  const sync = (key: string) => run({ name: 'intent_sync_start', arguments: JSON.stringify({ key }) }, ctx)
-  expect((await sync(other.key)).status).toBe('failed')
-  expect((await sync(story.key)).status).toBe('done')
+  const start = (key: string) => run({ name: 'ticket_transition', arguments: JSON.stringify({ key, to: 'in_progress' }) }, ctx)
+  expect((await start(other.key)).status).toBe('failed')
+  expect((await start(story.key)).status).toBe('done')
   expect(board(b => b.view(story.key)).sessions).toMatchObject([{ kind: 'planner', origin: { by: 'bot', id: channel.ownerBotId } }])
   await expect(rpc.invoke('ticket.syncPlanned', { key: story.key, actor: `bot:${channel.ownerBotId}`, summary: '确认' })).rejects.toMatchObject(denied)
 })
 
-// Old boards can contain an already completed sync parked in the retired review state.
+// Old boards can contain planner metadata from the retired manual entry.
 it('loads an old synced Story without reviving its queued review card', async () => {
   await channels.reconcileProjectChannels(['reports'])
   const channel = (await channels.getChannelByRootProject('reports'))!
@@ -127,29 +134,18 @@ it('loads an old synced Story without reviving its queued review card', async ()
 })
 
 // Source: sync audit and runtime alignment report, nested Story scope and Epic resync.
-it('opens rounds for a Story subtree and leaves completed descendants alone in Epic sync', async () => {
+it('opens planning rounds for a Story subtree and leaves completed descendants alone', async () => {
   await startProjectOwner('reports')
-  const epic = make('epic'), parent = make('story', epic.key), child = make('story', parent.key), leaf = make('story', child.key)
-  const sibling = make('story', epic.key), completed = make('story', parent.key)
+  const parent = make('story'), child = make('story', parent.key), leaf = make('story', child.key)
   await sessions.planners.pause()
-  board(b => { const { actor } = openPlanner(b, completed.key); b.syncPlanned(completed.key, '实现已对齐。', actor); b.move(completed.key, 'done', 'local') })
-  const snapshot = (key: string) => TicketBoard.readLatest(root, b => b.view(key))
-  const closed = await snapshot(completed.key)
-  const sync = await rpc.invoke('ticket.startSync', { key: parent.key }) as SyncDispatch
-  expect(sync.stories).toEqual([parent.key, child.key, leaf.key])
-  for (const key of sync.stories) {
-    expect(await snapshot(key)).toMatchObject({ status: 'in_progress', sync_round: { requested_by: 'local' },
-      sync_thread: { channel_id: sync.channelId, thread_root_id: sync.threadRootId } })
+  const planner = await startPlanner(parent.key)
+  expect(planner.stories).toEqual([parent.key, child.key, leaf.key])
+  for (const key of planner.stories) {
+    expect(await TicketBoard.readLatest(root, b => b.view(key))).toMatchObject({ status: 'in_progress', sync_round: { requested_by: 'local' } })
   }
-  expect((await snapshot(sibling.key)).sync_round).toBeUndefined()
-
-  await sessions.interrupt(parent.key, sync.sessionId)
-  const epicSync = await rpc.invoke('ticket.startSync', { key: epic.key }) as SyncDispatch
-  expect(epicSync.stories).toEqual([parent.key, sibling.key, child.key, leaf.key])
-  expect(await snapshot(completed.key)).toEqual(closed)
+  await sessions.interrupt(parent.key, planner.sessionId)
 })
 
-// Source: Intent Tree and Story Sync specification, December 5 work placement decision.
 it.each(['task', 'bug'] as const)('creates and reparents a %s under Stories with children', async type => {
   const parent = make('story'), middle = make('story', parent.key), leaf = make('story', middle.key)
   const ticket = await rpc.invoke('ticket.create', { type, title: 'Complete export work', project: 'reports', parent: parent.key }) as TicketView
@@ -223,7 +219,7 @@ it('syncs each Story on its own plan and requires people to close Stories after 
   expect((await get(child.key)).syncState).toBe('syncing')
   const [task] = planned.story_tasks!
   await expect(rpc.invoke('ticket.transition', { key: parent.key, to: 'in_review' })).rejects.toMatchObject({
-    data: { code: 'invalid_transition' }, message: expect.stringContaining('A Story cannot move to in_review'),
+    data: { code: 'invalid_transition' }, message: expect.stringContaining('Story 流转为强制单向'),
   })
   await expect(rpc.invoke('ticket.transition', { key: parent.key, to: 'done' })).rejects.toMatchObject({ data: { code: 'open_child_stories' } })
   await expect(plan(child.key)).resolves.toMatchObject({ status: 'in_progress', syncState: undefined })

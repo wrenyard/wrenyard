@@ -21,7 +21,7 @@ import {
   checkContextBudget,
   contextBudgetOf,
   hasSelectableReasoningEfforts,
-  isReasoningEffortSupported,
+  resolveSupportedReasoningEffort,
   type ContextBudgetFacts,
 } from './budget.ts';
 import { callModelAttempt, settleWithAbort } from './call.ts';
@@ -606,7 +606,8 @@ export function createCallRunner<
           model = candidate.model;
           const budget = checkContextBudget(model, messages, models, maxTokens);
           estimatedInputTokens = budget.estimatedInputTokens;
-          actualReasoningEffort = hasSelectableReasoningEfforts(budget.metadata) ? candidate.reasoningEffort : PROVIDER_DEFAULT_REASONING;
+          const selectedReasoningEffort = resolveSupportedReasoningEffort(budget.metadata, candidate.reasoningEffort);
+          actualReasoningEffort = hasSelectableReasoningEfforts(budget.metadata) ? selectedReasoningEffort : PROVIDER_DEFAULT_REASONING;
           if (index === 0) {
             await options.append({
               type: 'span.started', id: input.spanId, parent: input.parent, kind: spanKind,
@@ -621,7 +622,7 @@ export function createCallRunner<
           if (controller.signal.aborted) throw abortError();
           try {
             const completed = await callModelAttempt({
-              transport: options.transport, model, reasoningEffort: candidate.reasoningEffort,
+              transport: options.transport, model, reasoningEffort: selectedReasoningEffort,
               messages, budget, firstResponseTimeoutSec: auxFirstResponseTimeoutSec,
               signal: controller.signal, onEvent, cacheKey: options.cacheKey, maxOutputTokens: maxTokens,
               ...(input.tools === undefined ? {} : { tools: input.tools }),
@@ -673,19 +674,13 @@ export function createCallRunner<
           const candidate = candidates[index]!;
           const candidateModel = routeKeyOf(candidate.provider, candidate.model, models);
           const budget = checkContextBudget(candidateModel, messages, models, maxTokens);
-          // A route with no selectable level accepts any requested effort and is
-          // sent at its own default. A route that declares real levels keeps the
-          // exact support check.
+          // A route with no selectable level sends its own provider default. A
+          // declared ladder resolves the requested level to the nearest supported one.
           const selectableEffort = hasSelectableReasoningEfforts(budget.metadata);
-          if (selectableEffort && !isReasoningEffortSupported(budget.metadata, candidate.reasoningEffort)) {
-            if (candidate === first) {
-              return await fail(`Model ${candidateModel} does not support reasoning effort "${candidate.reasoningEffort ?? ''}"`);
-            }
-            continue;
-          }
+          const selectedReasoningEffort = resolveSupportedReasoningEffort(budget.metadata, candidate.reasoningEffort);
           model = candidateModel;
           estimatedInputTokens = budget.estimatedInputTokens;
-          actualReasoningEffort = selectableEffort ? candidate.reasoningEffort : PROVIDER_DEFAULT_REASONING;
+          actualReasoningEffort = selectableEffort ? selectedReasoningEffort : PROVIDER_DEFAULT_REASONING;
           const requestMaxOutputTokens = budget.requestMaxOutputTokens ?? maxTokens;
           // One invocation writes exactly one started span, whichever route
           // ends up answering it.
@@ -716,7 +711,7 @@ export function createCallRunner<
               const completed = await callModelAttempt({
                 transport: options.transport,
                 model: candidateModel,
-                reasoningEffort: candidate.reasoningEffort,
+                reasoningEffort: selectedReasoningEffort,
                 messages,
                 budget,
                 // The main reasoning path carries the user's explicit Fast

@@ -107,7 +107,7 @@ describe('Ticket subtitle', () => {
       delivery_target: { branch: merged ? 'main' : target, push: false, isDefault: false },
       meta: { ...detail.meta!, branch: 'wrenyard/preview', merged_branch: merged ? target : null },
     });
-    await act(() => root.render(<TicketSubtitle ticket={record} api={bridge()} generation={1} />));
+    await act(() => root.render(<QueryClientProvider client={cache}><TicketSubtitle ticket={record} api={bridge()} generation={1} /></QueryClientProvider>));
     const delivery = host.querySelector<HTMLButtonElement>('button[data-property="delivery"]')!;
     expect(delivery.textContent).toBe(`${merged ? '已合入' : '交付到'}：${target}`);
     expect(delivery.title).toContain(`工作分支 wrenyard/preview → ${target}`);
@@ -119,9 +119,9 @@ describe('Ticket subtitle', () => {
   });
 
   it('shows a non-interactive badge without a delivery target', async () => {
-    await act(() => root.render(<TicketSubtitle ticket={ticket({ delivery_target: null })} api={bridge()} generation={1} />));
+    await act(() => root.render(<QueryClientProvider client={cache}><TicketSubtitle ticket={ticket({ delivery_target: null })} api={bridge()} generation={1} /></QueryClientProvider>));
     expect(host.querySelector('[data-property="delivery"]')?.textContent).toBe('交付到：无');
-    expect(host.querySelector('button')).toBeNull();
+    expect(host.querySelector('button[data-property="delivery"]')).toBeNull();
   });
 });
 
@@ -243,12 +243,13 @@ describe('Ticket detail canvas', () => {
     expect(message.querySelector('.channel-message-text')?.textContent).toBe('The body uses the full row.');
     await act(async () => vi.waitFor(() => expect(article.querySelector('[data-section="变更"] button[title="src/app.ts"]')?.textContent).toBe('app.ts+2−1')));
     expect(Array.from(article.querySelectorAll('[role="complementary"] details[data-section]'), row => row.getAttribute('aria-label'))).toEqual([
-      '变更', '自动化测试', '验收证据', '附件', '会话', '相关单据', '标签',
+      '变更', '自动化测试', '附件', '会话', '相关单据',
     ]);
     expect(article.querySelector('[role="complementary"]')?.className).not.toContain('border');
     const sessionRow = article.querySelector('[data-session-id="worker-1"]')!;
     expect(sessionRow.textContent).toContain('编码实施');
-    expect(sessionRow.textContent).toContain('Worker · 第 2 轮 · 12 次工具调用');
+    expect(sessionRow.textContent).toContain('Worker · 12 次工具调用');
+    expect(sessionRow.textContent).not.toContain('第 2 轮');
     expect(sessionRow.querySelector('[data-session-running]')).toBeTruthy();
     const failed = article.querySelectorAll<HTMLDetailsElement>('[data-ci-command]')[0];
     expect(failed.querySelector('summary')?.textContent).toContain('pnpm check');
@@ -261,6 +262,19 @@ describe('Ticket detail canvas', () => {
     expect(host.querySelector<HTMLDetailsElement>('[role="complementary"] [aria-label="会话"]')?.open).toBe(false);
   });
 
+  it('reduces every non-running session state to an idle indicator', async () => {
+    const rows = [session, ...(['queued', 'completed', 'failed', 'interrupted'] as const).map((status, index) => ({
+      ...session, sessionId: `worker-${status}-${index}`, status,
+    }))];
+    detail = ticket({ sessions: rows });
+    const api = bridge();
+    vi.spyOn(api.ticket.session, 'list').mockResolvedValue(rows);
+    const { article } = await render(1200, api);
+    const records = article.querySelector('[aria-label="会话记录"]')!;
+    expect(records.querySelectorAll('[data-session-running]')).toHaveLength(1);
+    expect(records.querySelectorAll('[aria-label="空闲"]')).toHaveLength(4);
+    expect(records.querySelector('[aria-label="已完成"], [aria-label="失败"], [aria-label="排队中"], [aria-label="未完成"], [aria-label="任务暂停"]')).toBeNull();
+  });
   it('groups unique children by role and reorders execution tickets when live summaries arrive', async () => {
     const base: TicketQueueRow = { key: 'DEM-0', title: 'Plan', type: 'epic', status: 'backlog', project: 'demo',
       env: 'local', priority: 'high', labels: [], updated_at: at, activeSessions: 0 };
@@ -314,7 +328,7 @@ describe('Ticket detail canvas', () => {
     });
     expect(related.querySelector('[aria-label="父单与依赖"]')?.textContent).toMatch(/父单.*被阻塞/);
     expect([...related.querySelectorAll('li > button[aria-label]')].map(button => button.getAttribute('aria-label'))).toEqual([
-      '查看 DEM-8 的测试与证据', '查看 DEM-3 的测试与证据', '查看 DEM-4 的测试与证据',
+      '查看 DEM-8 的验收证据', '查看 DEM-3 的验收证据', '查看 DEM-4 的验收证据',
     ]);
   });
 
@@ -324,7 +338,7 @@ describe('Ticket detail canvas', () => {
     const { article, api } = await render(390);
     const related = article.querySelector('[data-section="相关单据"]')!;
     expect(related.querySelectorAll('h4')).toHaveLength(1);
-    const evidence = related.querySelector('[aria-label="查看 DEM-2 的测试与证据"]')!;
+    const evidence = related.querySelector('[aria-label="查看 DEM-2 的验收证据"]')!;
     expect(evidence.classList).toContain('size-11');
     await click(shortcut ? evidence : related.querySelector('li > button')!);
     const target = getSidePanelState().stack.at(-1)!.target!;
@@ -332,8 +346,8 @@ describe('Ticket detail canvas', () => {
     cache.setQueryData(['workspace', 1, 'ticket', task.key], task);
     await act(() => root.render(<QueryClientProvider client={cache}>{renderPanelContent(target, api)}</QueryClientProvider>));
     await act(() => resize(390));
-    expect(host.querySelector('[role="tab"][aria-selected="true"]')?.textContent).toMatch(shortcut ? /^测试与证据/ : /^讨论/);
-    if (shortcut) expect(host.querySelector('[role="tabpanel"][id$="-verification-panel"]')?.textContent).toContain('验收证据');
+    expect(host.querySelector('[role="tab"][aria-selected="true"]')?.textContent).toMatch(/^讨论/);
+    if (shortcut) expect(host.querySelector('[role="tabpanel"][id$="-verification-panel"]')).toBeNull();
   });
 
   it('shows unfinished prerequisites from the open ticket and other summaries in the waiting icon', async () => {
@@ -362,35 +376,48 @@ describe('Ticket detail canvas', () => {
     expect(article.querySelector('[data-section="附件"]')).toBeNull();
   });
 
-  it('keeps all four narrow tabs flat and only stretches the discussion column', async () => {
+  it('keeps all six narrow tabs flat and only stretches the discussion column', async () => {
     detail = ticket({ description: '' });
     cache.setQueryData(['workspace', 1, 'ticket', detail.key, 'changes'], changes);
     const { article } = await render(600);
     const column = article.querySelector('[aria-label="单据详情分页"]')!.parentElement!;
     expect(article.querySelector('[id$="-discussion-panel"] details')).toBeNull();
-    for (const tab of ['sessions', 'verification', 'relations']) {
+    for (const tab of ['sessions', 'verification', 'changes', 'attachments', 'related']) {
       await click(article.querySelector(`[role="tab"][id$="-${tab}"]`)!);
       const panel = column.nextElementSibling!;
       expect(panel.id).toBe(`ticket-${detail.key}-${tab}-panel`);
       expect(panel.querySelector('details:not([data-ci-command])')).toBeNull();
-      expect(column.classList).not.toContain('flex-1');
+      if (tab === 'changes') expect(panel.querySelector('[data-section="变更"]')).toBeTruthy();
+      if (tab === 'attachments') expect(panel.querySelector('[data-section="附件"]')).toBeTruthy();
+      if (tab === 'related') {
+        expect(panel.querySelector('[data-section="相关单据"]')).toBeTruthy();
+        expect(panel.querySelector('[data-section="标签"]')).toBeNull();
+      }
     }
-    const relations = article.querySelector('[id$="-relations-panel"]')!;
-    expect(relations.classList).toContain('divide-y');
-    expect(Array.from(relations.querySelectorAll('section[data-section] h3'), title => title.textContent)).toEqual([
-      '变更1', '附件1', '相关单据1', '标签1',
-    ]);
+    expect(article.querySelector('[data-label-row]')).toBeTruthy();
     await click(article.querySelector('[role="tab"][id$="-discussion"]')!);
     expect(column.classList).toContain('flex-1');
   });
 
-  it('uses four narrow tabs and reveals failed checks and sessions from the discussion', async () => {
+  it('shows concise empty states on each split tab', async () => {
+    detail = ticket({ description: '', parent: null, meta: null, files: [], labels: [], children: [], sessions: [], ci: { items: [], passed: 0, total: 0 } });
+    const api = bridge();
+    Reflect.deleteProperty(api.ticket.attachment, 'upload');
+    vi.spyOn(api.ticket.session, 'list').mockResolvedValue([]);
+    const { article } = await render(390, api);
+    const cases = [['sessions', '无'], ['verification', '无'], ['changes', '暂无变更'], ['attachments', '暂无附件'], ['related', '暂无相关单据']] as const;
+    for (const [tab, empty] of cases) {
+      await click(article.querySelector(`[role="tab"][id$="-${tab}"]`)!);
+      expect(article.querySelector(`[id$="-${tab}-panel"]`)?.textContent).toContain(empty);
+    }
+  });
+  it('uses six narrow tabs and reveals failed checks and sessions from the discussion', async () => {
     const { article } = await render(600);
-    expect(Array.from(article.querySelectorAll('[role="tab"]'), tab => tab.textContent)).toEqual(['讨论3', '会话1', '测试与证据', '变更与关联']);
+    expect(Array.from(article.querySelectorAll('[role="tab"]'), tab => tab.textContent)).toEqual(['讨论3', '会话1', '测试', '变更', '附件', '相关单据']);
     expect(article.querySelector('[role="complementary"]')).toBeNull();
     const failed = Array.from(article.querySelectorAll('button')).find(button => button.textContent?.includes('CI failed'))!;
     await click(failed);
-    expect(article.querySelector('[role="tab"][aria-selected="true"]')?.textContent).toBe('测试与证据');
+    expect(article.querySelector('[role="tab"][aria-selected="true"]')?.textContent).toBe('测试');
     expect(document.activeElement?.getAttribute('title')).toBe('pnpm check');
     expect(document.activeElement?.closest('details')?.open).toBe(true);
     await click(article.querySelector('[role="tab"][id$="-discussion"]')!);
@@ -412,7 +439,7 @@ describe('Ticket detail canvas', () => {
     const panel = article.querySelector('[id$="-verification-panel"]')!;
     expect(panel.querySelector('details[data-section]')).toBeNull();
     const sections = [...panel.querySelectorAll('section[data-section]')];
-    expect(sections.map(section => section.querySelector('h3')?.textContent)).toEqual(['自动化测试1/2', '验收证据0/1']);
+    expect(sections.map(section => section.querySelector('h3')?.textContent)).toEqual(['自动化测试1/2']);
     for (const section of sections) expect(section.classList).toContain('contain-inline-size');
     const row = panel.querySelector('[data-ci-index="0"]')!;
     expect(row.classList).toContain('min-w-0');
@@ -421,7 +448,7 @@ describe('Ticket detail canvas', () => {
     expect(code.textContent).toBe(command);
     expect(code.classList).toContain('truncate');
     expect(code.classList).toContain('min-w-0');
-    const text = panel.querySelector('[aria-label="验收证据"] article header p')!;
+    const text = article.querySelector('[aria-label="验收条目"] article header p')!;
     expect(text.textContent).toBe(description);
     expect(text.classList).toContain('wrap-anywhere');
     expect(text.className).not.toMatch(/line-clamp|truncate/);
@@ -487,7 +514,7 @@ describe('Ticket detail canvas', () => {
     await act(() => resize(880));
     const checks = article.querySelector<HTMLDetailsElement>('details[aria-label="自动化测试"]')!;
     await click(checks.querySelector('summary')!);
-    expect(article.querySelector('details[aria-label="验收证据"] > summary')).toBeTruthy();
+    expect(article.querySelector('details[aria-label="验收证据"]')).toBeNull();
     expect(host.querySelector('[role="complementary"]')).toBeTruthy();
     expect(host.querySelector('textarea')).toBe(textarea);
     expect(textarea.value).toBe('Unsent draft');
@@ -495,7 +522,7 @@ describe('Ticket detail canvas', () => {
     await act(() => resize(864));
     expect(host.querySelector('[role="tablist"]')).toBeNull();
     await act(() => resize(863));
-    expect(host.querySelector('[role="tab"][aria-selected="true"]')?.textContent).toBe('测试与证据');
+    expect(host.querySelector('[role="tab"][aria-selected="true"]')?.textContent).toBe('测试');
     expect(host.querySelector('section[aria-label="自动化测试"] [data-ci-command]')).toBeTruthy();
     await act(() => resize(880));
     expect(host.querySelector<HTMLDetailsElement>('details[aria-label="自动化测试"]')?.open).toBe(false);
@@ -506,12 +533,12 @@ describe('Ticket detail canvas', () => {
     detail = ticket({ type: 'story', status: 'backlog', sessions: [], comments: [], meta: null, story_key: null });
     const bare = await render(390);
     expect(bare.article.querySelector('[role="tablist"], [aria-label="Thread"], [data-section="会话"], textarea')).toBeNull();
-    expect(Array.from(bare.article.querySelectorAll('[data-section]'), row => row.getAttribute('aria-label'))).toEqual(['附件', '相关单据', '标签']);
+    expect(Array.from(bare.article.querySelectorAll('[data-section]'), row => row.getAttribute('aria-label'))).toEqual(['附件', '相关单据']);
     detail = ticket({ type: 'story', status: 'backlog', sessions: [], meta: null, story_key: null });
     const { article } = await render(390);
     expect(article.querySelector('[role="tablist"], textarea')).toBeNull();
     expect(article.querySelector('[aria-label="Thread"]')?.textContent).toContain('Please continue.');
-    expect(Array.from(article.querySelectorAll('[data-section]'), row => row.getAttribute('aria-label'))).toEqual(['附件', '相关单据', '标签']);
+    expect(Array.from(article.querySelectorAll('[data-section]'), row => row.getAttribute('aria-label'))).toEqual(['附件', '相关单据']);
   });
 
   it('reads the first prompt for a manual session title from the beginning, without fetching worker logs', async ({ onTestFinished }) => {
@@ -537,7 +564,7 @@ describe('Ticket detail canvas', () => {
     const recorded = { sessionId: 'planner-1', kind: 'planner' as const, model: 'fixture/planner', status: 'running' as const,
       createdAt: new Date(Date.now() - 60_000).toISOString(), updatedAt: at };
     detail = ticket({ type: 'story', status: 'in_progress', sessions: [recorded], comments: [], meta: null, story_key: null,
-      live_stage: { kind: 'planner', label: '规划员正在同步', inspect: { kind: 'session', sessionId: recorded.sessionId } } });
+      live_stage: { kind: 'planner', label: '规划员正在拆解任务', inspect: { kind: 'session', sessionId: recorded.sessionId } } });
     const invoke = vi.fn(async (method: string) => {
       if (method === 'ticket.session.list') return [{ ...recorded, toolCalls: 5 }];
       if (method === 'ticket.get') return detail;
@@ -549,17 +576,25 @@ describe('Ticket detail canvas', () => {
     expect(invoke.mock.calls.map(call => call[0])).toContain('ticket.session.list');
     expect(invoke.mock.calls.map(call => call[0])).not.toContain('ticket.chat.list');
     const row = article.querySelector('[data-session-id="planner-1"]')!;
-    expect(row.textContent).toContain('规划同步');
+    expect(row.textContent).toContain('规划拆单');
     expect(row.textContent).toContain('规划员 · 5 次工具调用');
     expect(row.textContent).not.toContain('Worker');
     expect(row.textContent).toMatch(/1 分 \d+ 秒$/);
     expect(row.querySelector('[data-session-running]')).toBeTruthy();
-    expect(article.querySelector('ol > [data-event="live"]')?.textContent).toContain('规划员正在同步');
+    expect(article.querySelector('ol > [data-event="live"]')?.textContent).toContain('规划员正在拆解任务');
     expect(article.querySelector('[data-composer]')).toBeNull();
     await click(row.querySelector('button')!);
     expect(getSidePanelState()).toMatchObject({ view: 'transcript', sessionId: 'planner-1' });
   });
 
+  it.each(['epic', 'story', 'task', 'bug', 'subtask'] as Ticket['type'][])('renders the editable label row for %s', async type => {
+    detail = ticket({ type, labels: ['ui'], ...(type === 'story' ? { status: 'backlog' } : {}) });
+    const { article } = await render(390);
+    const row = article.querySelector<HTMLElement>('[data-label-row]')!;
+    expect(row.firstElementChild?.getAttribute('aria-label')).toBe('添加标签');
+    expect(row.querySelector('[data-slot="badge"]')?.textContent).toContain('ui');
+    expect(article.querySelector('[data-section="标签"]')).toBeNull();
+  });
   it('adds and removes labels with the existing ticket update operation', async () => {
     const { api, article } = await render(1200);
     const spy = vi.spyOn(api.ticket, 'update');
