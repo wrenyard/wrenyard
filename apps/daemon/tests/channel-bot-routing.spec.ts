@@ -8,7 +8,7 @@ import { agentToolSpecs } from '../lib/daemon/services/bot-agents/tools.mts'
 import { defineSpecSuite, example, feature, rule } from '../../../tests/spec/_suite.ts'
 import { createDocumentAuthority } from '../lib/daemon/services/document-authority.mts'
 import { createJsonlPersistence } from '@wrenyard/session-jsonl'
-import { channelAttachmentUrl, type ChannelMessage, type ChannelRecord } from '@wrenyard/protocol/channel'
+import { channelAttachmentUrl, type ChannelMessage, type ChannelRecord, type DecisionCardPayload } from '@wrenyard/protocol/channel'
 import { renderTerminalPng } from '../lib/core/router/acceptance.mts'
 import { normalizeWrenyardServiceConfig } from '../lib/config/normalize.mts'
 import { escalationEvent, TicketEventBus } from '../lib/core/ticket/event-bus.mts'
@@ -153,7 +153,8 @@ it.each([
     // Source: Concise Bot replies spec, section 5.5.
     expect(spec.bot?.system).toContain('send the ruling and any next action directly with message to: "#<KEY>"')
     expect(spec.bot?.system).toContain('skip ticket_comment for this handoff. Reply in the channel thread with one sentence giving the outcome.')
-    expect(spec.bot?.system).toContain('post a compact decision card on the main feed and then send the outcome to "#<KEY>" with message')
+    expect(spec.bot?.system).toContain('Only after the user has decided, send the final ruling to "#<KEY>" with message.')
+    expect(spec.bot?.system).not.toContain('then send the outcome to "#<KEY>"')
     expect(spec.bot?.system).not.toContain('(#root)')
     for (const name of ['bash', 'session']) await expect(callTool(spec, name, {})).rejects.toThrow('Invalid bot tool call')
     await callTool(spec, 'load_tools', { groups: ['ticket_read'] })
@@ -172,6 +173,7 @@ it('starts the ticket Bot with business tools only', async () => {
     const argv = piArgs({ ...spec, model: 'bot-model', reasoningEffort: 'default' })
     expect(argv).toEqual(expect.arrayContaining(['--no-extensions', '--no-mcp', '--no-skills', '--no-context-files']))
     const names = argv[argv.indexOf('--tools') + 1].split(',').sort()
+    expect(spec.bot?.system).toContain('Never ask a person a question in this ticket discussion.')
     expect(names).toEqual(['evidence_view', 'instruction', 'message', 'pi_session', 'spec_read', 'ticket_approve_done', 'ticket_deliver', 'ticket_e2e_mark', 'ticket_inspect', 'ticket_retry_delivery', 'ticket_reverify', 'ticket_rework'])
     expect(spec.bot?.system).toContain('Use pi_session for the external Pi sessions of this ticket')
     expect(spec.prompt).toContain('"factPack":')
@@ -179,6 +181,7 @@ it('starts the ticket Bot with business tools only', async () => {
     expect(spec.bot?.system).not.toContain('to "worker"')
     expect(spec.bot?.system).toContain(`This ticket’s project channel is "#formats": escalate to it with message to: "#formats"`)
     expect(spec.bot?.system).toContain('continue this ticket’s main Worker with pi_session op resume')
+    expect(spec.bot?.system).toContain('request rework only with pi_session op resume')
     for (const name of excludedBotTools) await expect(callTool(spec, name, {})).rejects.toThrow('Invalid bot tool call')
     expect(await callTool(spec, 'ticket_inspect', {})).toMatchObject({ key, title: 'Select an export format' })
     return 'Ticket facts checked'
@@ -223,6 +226,50 @@ it('answers a ticket channel report with a ruling that is delivered back to that
     { authorId: `ticket-bot:${key}`, text: 'The export format is undecided.' },
     { authorId: destination.ownerBotId, authorName: '#formats', text: 'Ruled.' },
   ] })
+})
+
+it('holds messages to a ticket channel while its decision card waits and relays the ruling after the choice', async () => {
+  const project = 'formats'
+  await store.reconcileProjectChannels([project])
+  const destination = (await store.getChannelByRootProject(project))!
+  await kernel.ensureProjectBot(project)
+  const { key } = await tickets.operations['ticket.create']({ title: 'Select an export format', project })
+  const { key: other } = await tickets.operations['ticket.create']({ title: 'Write the export guide', project })
+  const ruling = 'Ruling: export JSON.'
+  const received: string[] = []
+  const ownerPrompts: string[] = []
+  respond = async spec => {
+    if (spec.owner?.kind === 'ticket-bot') {
+      if (spec.prompt.includes('Report the blocker')) {
+        await callTool(spec, 'message', { to: '#formats', text: 'The export format is undecided.', category: 'product_decision' })
+        return 'Reported to the project channel.'
+      }
+      received.push(...JSON.parse(spec.prompt.split('\n')[1]).triggers.map((trigger: { message: { text: string } }) => trigger.message.text))
+      return ''
+    }
+    ownerPrompts.push(spec.prompt)
+    if (ownerPrompts.length === 1) {
+      await callTool(spec, 'ask_question', { ticketKey: key, prompt: 'Which export format?', options: [{ id: 'json', label: 'JSON' }, { id: 'csv', label: 'CSV' }] })
+      await expect(callTool(spec, 'message', { to: `#${key}`, text: 'Waiting for the user to decide.' })).rejects.toThrow('waiting for the user')
+      // The card holds back its own ticket only.
+      await callTool(spec, 'message', { to: `#${other}`, text: 'Start with the outline.' })
+      return 'Awaiting the format decision.'
+    }
+    await callTool(spec, 'message', { to: `#${key}`, text: ruling })
+    return 'Ruled.'
+  }
+  await rpc.invoke('ticket.chat.send', { key, message: 'Report the blocker' })
+  await idle()
+  await expect.poll(() => received).toEqual(['Start with the outline.'])
+  const { messages: waiting } = await rpc.invoke('ticket.chat.list', { key }) as TicketChatListResult
+  expect(waiting.some(message => message.authorId === '#formats' || message.cards?.some(card => card.kind === 'decision'))).toBe(false)
+
+  const { decisionCard } = await tickets.operations['ticket.get']({ key })
+  await rpc.invoke('channel.card.action', { channelId: destination.id, messageId: decisionCard!.messageId, action: 'resolve_decision', optionId: 'json' })
+  await idle()
+  expect(ownerPrompts).toHaveLength(2)
+  expect(ownerPrompts[1]).toContain('已决定：JSON')
+  await expect.poll(() => received).toEqual(['Start with the outline.', ruling])
 })
 
 // Source: Unified Bot and Worker messaging spec, UBW_8a. Restore state written before the tool restriction.
@@ -335,56 +382,37 @@ defineSpecSuite({ name: 'Owner escalation handling', requireItemIds: true, featu
   rule('ESC_1', 'Only the owner handles the exception', [example('ESC_1d', 'Wake the root owner and admit its decision after a router escalation')]),
 ])] }, { verify_ESC_1d })
 
-// Source: Compact inline channel decision card spec, ST-1.
+// Source: Channel ask_question and tiered Bot authority spec, section 3.
 async function verify_ESC_1d() {
-  const project = 'formats/json'
-  await registerProject('formats')
-  await registerProject(project)
-  await store.reconcileProjectChannels([project])
-  const destination = (await store.getChannelByRootProject(project))!
+  const { project, destination, key, threadRootId } = await escalated()
   const channelId = destination.id
-  await kernel.ensureProjectBot('formats')
-  expect(kernel.runnable(destination.ownerBotId)).toBe(true)
   await store.updateChannel({ channelId, memberBotIds: ['peer'] })
-  const { key } = await tickets.operations['ticket.create']({ title: 'Select format', project, status: 'todo', sourceChannelId: channel.id })
-  await tickets.operations['ticket.transition']({ key, to: 'in_progress' })
-  const card = { kind: 'decision' as const, ticketKey: key, decisionId: 'choose', prompt: 'Use JSON?', summary: 'This sets the export format.', options: [
-    { id: 'go', label: 'Proceed', action: { type: 'ticket.transition' as const, to: 'todo' as const } }, { id: 'wait', label: 'Wait' },
-  ] }
   const related = await tickets.operations['ticket.create']({ title: 'Related work', status: 'todo', project })
   respond = async spec => {
     expect(spec.prompt).toContain('[ticket.escalated]')
     expect(spec.prompt).toContain('Reply in this thread with one sentence giving the outcome.')
-    expect(spec.prompt).toContain('Omit threadRootId.')
+    expect(spec.prompt).toContain('use ask_question with ticketKey')
+    expect(spec.prompt).toContain('Never ask such a question only in plain text')
+    expect(spec.prompt).toContain('Plain text is only for progress updates or conclusions about work already completed that do not require a response.')
+    expect(spec.prompt).toContain('apply delivery approval on a verified ticket in review with ticket_instruct and kind approve')
     expect(spec.bot?.system).toContain('You speak for the #formats project channel.')
-    const escalated = await tickets.operations['ticket.get']({ key })
-    expect(escalated.needsHumanDecision).toBe(true)
-    expect(escalated.decisionCard).toBeUndefined()
+    expect(spec.bot?.system).toContain('Whenever a reply requires the user to decide, approve, confirm or choose, you MUST call ask_question and send a decision card.')
+    expect(spec.bot?.system).toContain('Plain text is only for progress updates or conclusions about work already completed that do not require a response.')
+    expect(spec.bot?.system).toContain('Never ask that question only in plain text')
+    expect(spec.bot?.system).not.toContain('ask the user in your reply')
     const child = await callTool(spec, 'ticket_create', { title: 'Prepare the chosen format', project, parent: key, status: 'todo' })
     expect(child).toMatchObject({ parent: key, sourceChannelId: channelId })
-    await callTool(spec, 'channel_post_card', { channelId, card })
+    expect(await callTool(spec, 'ask_question', { ...question, ticketKey: key.toLowerCase() })).toMatchObject({ threadRootId })
     return 'Awaiting format decision'
   }
-  TicketBoard.run(root, false, board => board.escalate(key, { reason: 'format', summary: 'Select a serialization format' }))
   await bridge.flush()
   await idle()
-  const ticket = await rpc.invoke('ticket.get', { key }) as TicketView
-  expect(ticket).toMatchObject({ needsHumanDecision: true, decisionCard: { channelId, card } })
-  const threadRootId = ticket.meta!.escalation!.threadRootId
-  const request = { channelId, card, authorKind: 'bot' as const, authorId: destination.ownerBotId }
-  await expect(rpc.invoke('channel.card.post', { ...request, authorId: 'peer' })).rejects.toThrow(/Owner Bot/)
-  await expect(rpc.invoke('channel.card.post', { ...request, channelId: channel.id, authorId: 'owner' })).rejects.toThrow(/Owner Bot/)
-  const unrelated = await store.postMessage({ channelId, authorKind: 'system', authorId: 'board', text: 'Other discussion' })
-  for (const root of [unrelated.id, threadRootId]) {
-    await expect(rpc.invoke('channel.card.post', { ...request, threadRootId: root })).rejects.toThrow(/channel main feed/)
-  }
-  expect((await store.listThread({ channelId, threadRootId })).replies.map(m => m.authorId)).toEqual(['system', destination.ownerBotId])
-  const { messages: feed } = await store.listMessages({ channelId })
-  expect(feed.map(m => m.id)).toEqual([threadRootId, ticket.decisionCard!.messageId, unrelated.id])
-  expect(feed[1].threadRootId).toBeUndefined()
-  expect(feed[1].cards?.[0]).toMatchObject({ ...card, escalationThreadRootId: threadRootId })
+  expect(await rpc.invoke('ticket.get', { key })).toMatchObject({ needsHumanDecision: true, decisionCard: { channelId, threadRootId, card: { ...question, ticketKey: key } } })
+  const card = { kind: 'decision', decisionId: 'other', ...question }
+  await expect(rpc.invoke('channel.card.post', { channelId, card, authorKind: 'bot', authorId: 'peer' })).rejects.toThrow(/Owner Bot/)
+  await expect(rpc.invoke('channel.card.post', { channelId: channel.id, card, authorKind: 'bot', authorId: 'owner' })).rejects.toThrow(/Owner Bot/)
+  expect((await store.listMessages({ channelId })).messages.map(message => message.id)).toEqual([threadRootId])
   expect(await messages()).toHaveLength(1)
-  const stale = await store.postCard({ ...request, card: { ...card, decisionId: 'alternate' } })
   respond = async spec => {
     await callTool(spec, 'load_tools', { groups: ['ticket_write'] })
     await expect(callTool(spec, 'ticket_link', { key: related.key, blocks: [key] })).rejects.toThrow(/root project channel owner/)
@@ -393,42 +421,137 @@ async function verify_ESC_1d() {
   }
   await post('Review the related work')
   expect(await rpc.invoke('ticket.get', { key })).toMatchObject({ status: 'blocked', blocked_by: [], blocks: [], needsHumanDecision: true })
-  const reply = 'Use the compact format, @peer.'
-  const wakes: string[] = []
-  respond = async spec => {
-    if (spec.owner?.kind === 'ticket-bot') {
-      expect(spec.prompt).toContain(reply)
-      await callTool(spec, 'ticket_rework', { brief: reply })
-      return 'Rework requested'
-    }
-    expect(spec.bot?.system).toContain('You speak for the #formats project channel.')
-    expect(spec.prompt).toContain(reply)
-    wakes.push(spec.prompt)
-    return 'Decision noted'
-  }
-  const selection = { channelId, messageId: ticket.decisionCard!.messageId, action: 'resolve_decision', optionId: 'go', reply }
-  const [first, replay] = await Promise.all([rpc.invoke('channel.card.action', selection), rpc.invoke('channel.card.action', selection)])
-  expect(replay).toEqual(first)
-  expect(first).toMatchObject({ card: { resolvedOptionId: 'go' } })
-  await idle()
-  expect(wakes).toHaveLength(1)
-  const { replies } = await store.listThread({ channelId, threadRootId })
-  expect(replies.slice(-2)).toMatchObject([{ authorKind: 'user', threadRootId, text: expect.stringContaining(reply) },
-    { authorId: destination.ownerBotId, threadRootId, text: 'Decision noted' }])
-  await expect.poll(() => rpc.invoke('ticket.get', { key })).toMatchObject({ status: 'todo' })
-  const selected = await rpc.invoke('ticket.get', { key }) as TicketView
-  expect(selected.decisionCard).toBeUndefined()
-  expect(selected.history.filter(entry => entry.decision)).toHaveLength(1)
-  const expired = 'This escalation is no longer active.'
-  await expect(rpc.invoke('channel.card.post', { ...request, card: { ...card, escalationThreadRootId: threadRootId } })).rejects.toThrow(expired)
-  await expect(rpc.invoke('channel.card.post', request, { sourceThreadRootId: threadRootId })).rejects.toThrow(expired)
-  await expect(rpc.invoke('channel.card.action', { ...selection, messageId: stale.id })).rejects.toThrow(expired)
-
-  const fresh = { ...card, decisionId: 'choose-compression', prompt: 'Use compression?' }
-  const { message } = await rpc.invoke('channel.card.post', { ...request, card: fresh }) as { message: ChannelMessage }
-  const { messages: updatedFeed } = await store.listMessages({ channelId })
-  expect(updatedFeed.find(row => row.id === message.id)).toEqual(expect.objectContaining({ cards: [fresh] }))
 }
+
+const question = { prompt: 'Use JSON?', summary: 'This sets the export format.', options: [{ id: 'go', label: 'Proceed' }, { id: 'wait', label: 'Wait' }] }
+
+/** A ticket of the formats project whose escalation waits to be handed to the project channel Bot. */
+async function escalated() {
+  const project = 'formats/json'
+  await registerProject('formats')
+  await registerProject(project)
+  await store.reconcileProjectChannels([project])
+  const destination = (await store.getChannelByRootProject(project))!
+  await kernel.ensureProjectBot('formats')
+  const { key } = await tickets.operations['ticket.create']({ title: 'Select format', project, status: 'todo', sourceChannelId: channel.id })
+  await tickets.operations['ticket.transition']({ key, to: 'in_progress' })
+  const ticket = TicketBoard.run(root, false, board => board.escalate(key, { reason: 'format', summary: 'Select a serialization format' }))
+  return { project, destination, key, threadRootId: ticket.meta!.escalation!.threadRootId }
+}
+
+// Source: Channel ask_question and tiered Bot authority spec, sections 3.1 and 3.2.
+describe('频道提问', () => {
+  /** Let the project Bot ask about the escalated ticket in its thread, then record who hears what follows. */
+  async function asked() {
+    const context = await escalated()
+    respond = async spec => {
+      await callTool(spec, 'ask_question', { ...question, ticketKey: context.key })
+      return 'Asked.'
+    }
+    await bridge.flush()
+    await idle()
+    const owner: string[] = []
+    respond = spec => {
+      if (spec.owner?.kind === 'ticket-bot') return ''
+      owner.push(spec.prompt.split('\nCurrent message: ').at(-1)!)
+      return 'Noted.'
+    }
+    const { decisionCard } = await tickets.operations['ticket.get']({ key: context.key })
+    const channelId = context.destination.id
+    const people = async (threadRootId: string) => (await store.listThread({ channelId, threadRootId })).replies.filter(reply => reply.authorKind === 'user')
+    /** What the ticket Bot was told, after any reply still on its way to it has arrived. */
+    const ticketReplies = async () => {
+      const pending: string[] = []
+      await store.flushTicketReplies((_key, message) => { pending.push(message.text) })
+      const { messages } = await rpc.invoke('ticket.chat.list', { key: context.key }) as TicketChatListResult
+      return [...pending, ...messages.filter(message => message.authorKind === 'user').map(message => message.text)]
+    }
+    return { ...context, channelId, decision: decisionCard!, owner, people, ticketReplies }
+  }
+
+  it('ST-3 点选只传达意愿并唤醒频道 Bot', async () => {
+    const { channelId, key, threadRootId, decision, owner, people, ticketReplies } = await asked()
+    const before = await tickets.operations['ticket.get']({ key })
+    const reply = 'Use the compact format, @peer.'
+    const selection = { channelId, messageId: decision.messageId, action: 'resolve_decision', optionId: 'go', reply }
+    const [first, replay] = await Promise.all([rpc.invoke('channel.card.action', selection), rpc.invoke('channel.card.action', selection)])
+    expect(first).toMatchObject({ card: { resolvedOptionId: 'go' } })
+    expect(replay).toEqual(first)
+    await idle()
+    expect(await people(threadRootId)).toMatchObject([{ authorId: 'user', text: `已决定：Proceed\n${reply}` }])
+    expect(owner).toHaveLength(1)
+    expect(owner[0]).toContain('已决定：Proceed')
+    expect(await ticketReplies()).toEqual([])
+    const after = await tickets.operations['ticket.get']({ key })
+    expect(after.decisionCard).toBeUndefined()
+    expect(after.needsHumanDecision).toBeFalsy()
+    expect({ status: after.status, history: after.history }).toEqual({ status: before.status, history: before.history })
+  })
+
+  it('ST-4 自由文本回复令话题中的提问失效', async () => {
+    const { channelId, key, project, threadRootId, decision, owner, people, ticketReplies } = await asked()
+    const other = await tickets.operations['ticket.create']({ title: 'Write the guide', project })
+    const otherThread = await store.ticketMessageThread(channelId, await tickets.operations['ticket.get']({ key: other.key }))
+    const elsewhere = await store.postCard({ channelId, threadRootId: otherThread, authorKind: 'bot', authorId: 'formats-bot',
+      card: { kind: 'decision', decisionId: 'guide', ticketKey: other.key, ...question } })
+    const say = (text: string) => rpc.invoke('channel.thread.reply', { channelId, threadRootId, authorKind: 'user', authorId: 'user', text })
+    await say('Neither. Use YAML.')
+    await idle()
+    expect(await store.getCard(channelId, decision.messageId, 0)).toMatchObject({ resolvedOptionId: 'stale' })
+    expect((await tickets.operations['ticket.get']({ key })).decisionCard).toBeUndefined()
+    expect(await people(threadRootId)).toMatchObject([{ text: 'Neither. Use YAML.' }])
+    expect(owner).toHaveLength(1)
+    expect(owner[0]).toContain('Neither. Use YAML.')
+    expect(await ticketReplies()).toEqual([])
+    await expect(rpc.invoke('channel.card.action', { channelId, messageId: decision.messageId, action: 'resolve_decision', optionId: 'go' })).rejects.toThrow('already been resolved')
+    expect(await tickets.operations['ticket.get']({ key: other.key })).toMatchObject({ needsHumanDecision: true, decisionCard: { messageId: elsewhere.id } })
+
+    // Without an open question a reply reaches both Bots again.
+    await say('Also add a header.')
+    await idle()
+    expect(await ticketReplies()).toEqual(['Also add a header.'])
+    expect(owner).toHaveLength(2)
+  })
+
+  it('places a question by thread, ticket and trigger message, replaces the open one and refuses a closed or foreign ticket', async () => {
+    const { destination, project } = await escalated()
+    await registerProject('reports')
+    channel = destination
+    const create = (title: string, target: string) => tickets.operations['ticket.create']({ title, project: target })
+    const open = await create('Write the guide', project), closed = await create('Old guide', project), foreign = await create('Unrelated', 'reports')
+    await tickets.operations['ticket.close']({ key: closed.key, reason: 'Done elsewhere', resolution: 'wontfix' })
+    const placed: { messageId: string; threadRootId: string }[] = []
+    respond = async spec => {
+      if (spec.owner?.kind === 'ticket-bot') return ''
+      const ask = async (fields: object = {}) => { placed.push(await callTool(spec, 'ask_question', { ...question, ...fields })) }
+      if (spec.prompt.includes('in thread ')) await ask({ ticketKey: open.key })
+      else {
+        await expect(ask({ ticketKey: closed.key })).rejects.toThrow(/already closed.*Leave out ticketKey/)
+        await expect(ask({ ticketKey: foreign.key })).rejects.toThrow(/does not exist in #formats.*Leave out ticketKey/)
+        await expect(ask({ options: [question.options[0]] })).rejects.toThrow('2 to 4 options')
+        await expect(ask({ ticketKey: open.key, prompt: '格'.repeat(121) })).rejects.toThrow('120 characters')
+        await expect(ask({ options: [{ ...question.options[0], action: {} }, question.options[1]] })).rejects.toThrow('invalid fields')
+        await ask()
+        await ask({ ticketKey: open.key })
+      }
+      return 'Asked.'
+    }
+    const { id } = await post('Which format?')
+    const ticketThread = `ticket-message:${open.key}`
+    expect(placed.map(item => item.threadRootId)).toEqual([id, ticketThread])
+    await post('Please ask again here', id)
+    expect(placed.at(-1)!.threadRootId).toBe(id)
+    const settled = async (messageId: string) => (await store.getCard(destination.id, messageId, 0) as DecisionCardPayload).resolvedOptionId
+    expect(await Promise.all(placed.map(item => settled(item.messageId)))).toEqual(['stale', undefined, undefined])
+    respond = async spec => {
+      placed.push(await callTool(spec, 'ask_question', question), await callTool(spec, 'ask_question', { ...question, prompt: 'Use CSV?' }))
+      return 'Asked twice.'
+    }
+    const second = await post('And the header?')
+    expect(placed.slice(3).map(item => item.threadRootId)).toEqual([second.id, second.id])
+    expect(await Promise.all(placed.slice(3).map(item => settled(item.messageId)))).toEqual(['stale', undefined])
+  })
+})
 
 // Project bot sync orchestration: the real kernel receives the sync, plans it and hears the inbox reply.
 // Source: reported regression where verified execution tickets stayed in review without an owner response.
@@ -563,18 +686,16 @@ it('does not wake a review with an active owner decision card again', async () =
   const launches: PiLaunchSpec[] = []
   respond = async spec => {
     launches.push(spec)
-    await callTool(spec, 'channel_post_card', { channelId: destination.id, card: { kind: 'decision', ticketKey: review.key,
-      decisionId: 'export-choice', prompt: 'Which format should we publish?', options: [{ id: 'json', label: 'JSON' }, { id: 'csv', label: 'CSV' }] } })
+    await callTool(spec, 'ask_question', { ticketKey: review.key, prompt: 'Which format should we publish?', options: [{ id: 'json', label: 'JSON' }, { id: 'csv', label: 'CSV' }] })
     return ''
   }
   await bridge.flush()
-  await expect.poll(() => tickets.operations['ticket.get']({ key: review.key })).toMatchObject({ decisionCard: { card: { decisionId: 'export-choice' } } })
+  await expect.poll(() => tickets.operations['ticket.get']({ key: review.key })).toMatchObject({ decisionCard: { threadRootId: review.meta!.escalation!.threadRootId } })
   await idle()
-  expect((await store.listThread({ channelId: destination.id, threadRootId: review.meta!.escalation!.threadRootId })).replies).toEqual([])
   vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 600_000)
   await bridge.reconcileReviews()
   expect(launches).toHaveLength(1)
-  expect((await store.listMessages({ channelId: destination.id })).messages).toHaveLength(2)
+  expect((await store.listThread({ channelId: destination.id, threadRootId: review.meta!.escalation!.threadRootId })).replies).toHaveLength(1)
 })
 
 it('does not hand an automatic delivery verdict to the owner', async () => {
@@ -589,44 +710,131 @@ it('does not hand an automatic delivery verdict to the owner', async () => {
   expect(await tickets.operations['ticket.get']({ key: automatic.key })).toMatchObject({ meta: { review_summary: { decisionNeeded: false } } })
 })
 
-it('requires a proposal even for a user message and wakes the PM on a proposal receipt', async () => {
+// Source: Channel ask_question and tiered Bot authority spec, section 3.4.
+describe('频道 Bot 单据权限', () => {
+  const owner = 'bot:formats-bot'
+  const instruct = (key: string, input: object, actor = owner) => rpc.invoke('ticket.instruct', { key, ...input }, { actor }) as Promise<TicketView>
+  // The ticket Bot may still be writing the board, so read without its lock.
+  const read = (key: string) => TicketBoard.readLatest(root, board => board.view(key))
+  const spoken = async (key: string) => (await rpc.invoke('ticket.chat.list', { key }) as TicketChatListResult).messages.filter(message => message.authorKind !== 'system')
+  const ticketTurns: string[] = []
+
+  beforeEach(async () => {
+    ticketTurns.length = 0
+    await registerProject('formats')
+    await registerProject('formats/json')
+    await store.reconcileProjectChannels(['formats/json'])
+    await kernel.ensureProjectBot('formats')
+  })
+
+  it('ST-1 频道 Bot 可以批准本项目待裁定的单据', async () => {
+    const review = recordExecutionReview()
+    tickets.engine.state.writeTodo({ id: '12345678', project: 'formats/json', ticket_key: review.key, attempt: 1, worktree_id: '12345678',
+      worktree_path: root, branch: 'export', status: 'ready', candidate_commit: 'abcd1234', worker: {} } as Parameters<typeof tickets.engine.state.writeTodo>[0])
+    respond = async spec => {
+      if (spec.owner?.kind === 'ticket-bot') {
+        ticketTurns.push(spec.prompt)
+        return ''
+      }
+      expect(spec.prompt).toContain('use ticket_instruct with kind approve')
+      expect(spec.prompt).toContain('apply the decision with ticket_instruct once the user has decided')
+      expect(spec.prompt).not.toMatch(/ticket_transition to done|inbox card accepts/)
+      await callTool(spec, 'load_tools', { groups: ['ticket_write'] })
+      await expect(callTool(spec, 'ticket_instruct', { key: review.key, kind: 'approve', optionId: 'x' })).rejects.toThrow('unknown argument')
+      const approved = await callTool(spec, 'ticket_instruct', { key: review.key, kind: 'approve', text: '按验收范围交付。' })
+      expect(approved).toMatchObject({ status: 'in_review', meta: { pending_instruction: { kind: 'approve' }, human_approval: {} } })
+      return '已批准交付。'
+    }
+    await bridge.flush()
+    await expect.poll(() => ticketTurns.length, { timeout: 5000 }).toBe(1)
+    await idle()
+    expect((await read(review.key)).history.filter(entry => entry.instruction)).toMatchObject([{ actor: owner, instruction: { kind: 'approve', text: '按验收范围交付。' } }])
+    expect(JSON.parse(ticketTurns[0].split('\n')[1]).triggers).toMatchObject([{ message: { author: '#formats', text: '按验收范围交付。' }, instruction: { kind: 'approve' } }])
+    expect(ticketTurns[0]).toContain('Call ticket_deliver')
+    expect(await spoken(review.key)).toContainEqual(expect.objectContaining({ authorKind: 'bot', authorId: '#formats', text: '按验收范围交付。' }))
+  })
+
+  it('ST-2 频道 Bot 可以在返工次数用尽后追加一轮', async () => {
+    const { key } = recordExecutionReview()
+    const limit = tickets.maxWorkerRounds
+    TicketBoard.run(root, false, board => {
+      for (let round = 0; round < limit; round++) board.chargeWorkerRound(key, limit)
+      board.escalate(key, { reason: 'external_blocker', summary: 'The Worker round budget is exhausted.' })
+    })
+    expect(() => TicketBoard.run(root, false, board => board.chargeWorkerRound(key, limit))).toThrow(expect.objectContaining({ code: 'worker_round_limit' }))
+    const brief = '补上空文件导出的提示。'
+    respond = async spec => {
+      expect(spec.prompt).toContain(brief)
+      await callTool(spec, 'ticket_rework', { brief })
+      return ''
+    }
+    const accepted = await instruct(key, { kind: 'rework', text: brief })
+    expect(accepted.meta?.worker_rounds ?? 0).toBe(0)
+    expect(accepted.history.at(-1)).toMatchObject({ actor: owner, instruction: { kind: 'rework', text: brief } })
+    await expect.poll(() => read(key), { timeout: 5000 }).toMatchObject({ status: 'todo' })
+    expect((await read(key)).meta?.worker_rounds ?? 0).toBe(0)
+  })
+
+  it('ST-3 下层和无关 Bot 不能越权', async () => {
+    const { key } = recordExecutionReview()
+    const { key: story } = await tickets.operations['ticket.create']({ title: '导出报表', type: 'story', project: 'formats/json' })
+    const before = await read(key)
+    for (const actor of ['ticket-bot', `ticket-bot:${key}`, 'bot:reports-bot', 'bot:peer']) {
+      for (const input of [{ kind: 'approve' }, { kind: 'rework', text: 'Change the export.' }]) {
+        await expect(instruct(key, input, actor)).rejects.toMatchObject({ data: { code: 'forbidden_actor' } })
+      }
+    }
+    for (const kind of ['follow_up', 'option']) await expect(instruct(key, { kind, text: 'Check it' })).rejects.toMatchObject({ data: { code: 'forbidden_actor' } })
+    await expect(instruct(story, { kind: 'rework', text: 'Split it again.' })).rejects.toMatchObject({ data: { code: 'forbidden_actor' } })
+    expect(await read(key)).toEqual(before)
+  })
+
+  it.each([
+    ['候选未验证', (key: string) => TicketBoard.run(root, false, board => {
+      board.claim(key, { todo_id: '12345678', worktree_id: '12345678', branch: 'export' })
+      board.move(key, 'in_review', 'router')
+    })],
+    ['需求已变', (key: string) => TicketBoard.run(root, false, board => {
+      board.claim(key, { todo_id: '12345678', worktree_id: '12345678', branch: 'export' })
+      const candidate = board.handoff(key, 'abcd1234')
+      board.recordReview(key, 'abcd1234', reviewIntentHash(candidate), { whatChanged: 'Export', whatVerified: 'Tests', reason: 'Scope', decisionNeeded: true }, [])
+      board.update(key, { description: '导出时附带筛选条件。' }, 'local')
+    })],
+    ['存在失败记录', (key: string) => TicketBoard.run(root, false, board => {
+      board.claim(key, { todo_id: '12345678', worktree_id: '12345678', branch: 'export' })
+      board.handoff(key, 'abcd1234')
+      board.recordGateFailure(key, { code: 'spec_test_failed', detail: 'Checks failed.' })
+      board.handOffFailure(key, 'Checks failed.')
+    })],
+  ])('ST-4 批准不能绕过交付门禁：%s', async (_name, prepare) => {
+    const { key } = await tickets.operations['ticket.create']({ title: 'Validate export options', type: 'bug', project: 'formats/json', status: 'todo' })
+    prepare(key)
+    const before = await read(key)
+    await expect(instruct(key, { kind: 'approve' })).rejects.toMatchObject({ data: { code: 'approval_unavailable' } })
+    for (const text of [undefined, '  ', '打回返工']) {
+      await expect(instruct(key, { kind: 'rework', ...(text && { text }) })).rejects.toMatchObject({ data: { code: 'invalid_argument' } })
+    }
+    expect(await read(key)).toEqual(before)
+  })
+})
+
+it('lets the project Bot change a backlog Story after the user agrees and keeps other bots out', async () => {
   await registerProject('reports')
   await store.reconcileProjectChannels(['reports'])
   const projectChannel = (await store.getChannelByRootProject('reports'))!
   await kernel.ensureProjectBot('reports')
-  expect(kernel.runnable(projectChannel.ownerBotId)).toBe(true)
   channel = await store.updateChannel({ channelId: projectChannel.id, memberBotIds: ['peer'] })
-  const { key } = await rpc.invoke('ticket.create', { type: 'story', project: 'reports', status: 'todo', title: '导出报告' }) as TicketView
+  const { key } = await rpc.invoke('ticket.create', { type: 'story', project: 'reports', title: '导出报告' }) as TicketView
   respond = async spec => {
+    expect(spec.bot?.system).toContain('「原：…」→「改：…」')
+    expect(spec.bot?.system).toContain('Only after the user agrees')
     await callTool(spec, 'load_tools', { groups: ['ticket_write'] })
-    await expect(callTool(spec, 'ticket_update', { key, title: '导出月报' })).rejects.toThrow('提案')
-    return 'Requires approval'
+    await callTool(spec, 'ticket_update', { key, title: '导出月报' })
+    return '已改为导出月报。'
   }
-  await post('请把导出范围改为月报')
-  expect((await tickets.operations['ticket.get']({ key })).title).toBe('导出报告')
-
-  respond = async spec => {
-    await callTool(spec, 'load_tools', { groups: ['ticket_write'] })
-    await expect(callTool(spec, 'ticket_update', { key, title: '导出周报' })).rejects.toThrow('提案')
-    await callTool(spec, 'ticket_proposal_create', { key, changes: { title: '导出周报' },
-      summary: '把明细报表改成周报', impact: ['按周汇总便于看趋势'], reason: '按周汇总更符合当前需求。' })
-    return 'Proposal submitted'
-  }
-  await store.postMessage({ channelId: channel.id, authorKind: 'bot', authorId: 'peer', text: '@reports-bot [wake:user] 请改成周报' })
-  await idle()
-  const ticket = await tickets.operations['ticket.get']({ key })
-  expect(ticket.title).toBe('导出报告')
-  const receipt = ticket.decisionCard!
-  respond = async spec => {
-    await callTool(spec, 'load_tools', { groups: ['ticket_write'] })
-    await expect(callTool(spec, 'ticket_update', { key, title: '再次修改' })).rejects.toThrow('提案')
-    return 'Decision received'
-  }
-  await rpc.invoke('channel.card.action', { channelId: channel.id, messageId: receipt.messageId, action: 'resolve_decision', optionId: 'accept' })
-  await idle()
-  expect((await tickets.operations['ticket.get']({ key })).title).toBe('导出周报')
-  const { replies } = await store.listThread({ channelId: channel.id, threadRootId: receipt.messageId })
-  expect(replies.map(reply => reply.text)).toEqual([`${key}：同意修改`, 'Decision received'])
+  await post('同意，改成月报')
+  expect(await tickets.operations['ticket.get']({ key })).toMatchObject({ title: '导出月报', status: 'backlog' })
+  expect((await messages()).flatMap(message => message.cards ?? [])).toEqual([])
 })
 
 it('routes an unaddressed post to the channel owner', async () => {

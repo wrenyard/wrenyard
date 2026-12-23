@@ -132,8 +132,7 @@ export function projectJumpForTicket(ticket: Pick<WorkTicket, 'key' | 'type' | '
 
 export function isWorkDecision(ticket: WorkTicket) {
   if ('activeSessions' in ticket) return ticket.inboxVisible !== false && ticket.reviewNeeded === true;
-  return ticket.inboxVisible !== false && (needsReview(ticket) || hasInboxDecision(ticket) ||
-    ticket.proposals?.some(proposal => proposal.status === 'pending'));
+  return ticket.inboxVisible !== false && (needsReview(ticket) || hasInboxDecision(ticket));
 }
 
 export function workPrerequisites(ticket: WorkTicket) {
@@ -184,8 +183,7 @@ export function groupWork<T extends WorkTicket>(tickets: readonly T[], decisions
       // Rows from devices on older versions carry no completion time; their update time stands in.
       if (execution && ticket.status === 'done' && now - Date.parse(ticket.completed_at ?? ticket.updated_at) < RECENT_COMPLETION_MS) completed.push(ticket);
     } else if (isWorkDecision(ticket) || (execution && ticket.status === 'blocked')) {
-      const since = 'activeSessions' in ticket ? ticket.attentionSince :
-        ticket.proposals?.filter(proposal => proposal.status === 'pending').map(proposal => proposal.created_at).sort()[0] ?? ticket.meta?.escalation?.escalatedAt;
+      const since = 'activeSessions' in ticket ? ticket.attentionSince : ticket.meta?.escalation?.escalatedAt;
       attention.push({ ticket, waitingSince: since ?? ticket.updated_at });
     } else if (execution) {
       if (ticket.status === 'in_progress' || ticket.status === 'in_review') working.push(ticket);

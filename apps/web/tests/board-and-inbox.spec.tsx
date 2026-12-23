@@ -9,7 +9,7 @@ import * as React from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { Storage } from 'happy-dom';
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest';
 import { defineSpecSuite, example, feature, rule } from '../../../tests/spec/_suite';
 import {
     ChannelStore,
@@ -18,6 +18,7 @@ import {
     TicketBoard,
     TicketRouterService,
     fixedBudget,
+    getWrenyardEventBus,
     normalizeWrenyardServiceConfig,
     registerChannelHandlers,
     registerProjectHandlers,
@@ -32,7 +33,9 @@ import { createWorkspaceBridge, type WorkspaceResult } from '../src/workspace-br
 import { useWorkspace } from '../src/renderer/app/useWorkspace';
 import { IconRail } from '../src/renderer/app/IconRail';
 import { workspaceChannelsKey } from '../src/renderer/lib/channel-read';
-import { ticketSummaryKey } from '../src/renderer/lib/ticket-queries';
+import { installTicketRefresh, ticketSummaryKey } from '../src/renderer/lib/ticket-queries';
+import { routeWorkspaceEvent } from '../src/renderer/lib/web-bridge';
+import { renderPanelContent } from '../src/renderer/app/side-panel/views';
 import { closeSidePanel, getSidePanelState } from '../src/renderer/lib/side-panel';
 import { WorkQueue } from '../src/renderer/pages/board/WorkQueue';
 import { ChannelReviewCard, TicketReviewCard } from '../src/renderer/pages/tickets/TicketReviewCard';
@@ -318,7 +321,7 @@ describe('Work queue decisions', () => {
     await reviewTicket('Review without a recorded request', false, 'demo');
     await checkAttention(0, '');
     const { message } = await api.channel.card.post({ channelId: channel.id, authorKind: 'bot', authorId: channel.ownerBotId,
-      card: { kind: 'decision', decisionId: 'format', ticketKey: key, prompt: 'Which export format?', options: [{ id: 'csv', label: 'CSV' }] } });
+      card: { kind: 'decision', decisionId: 'format', ticketKey: key, prompt: 'Which export format?', options: [{ id: 'csv', label: 'CSV' }, { id: 'wait', label: 'Wait' }] } });
     await checkAttention(1, 'Which export format?');
     await api.channel.card.action({ channelId: channel.id, messageId: message.id, optionId: 'csv', action: 'resolve_decision' });
     await checkAttention(0, '');
@@ -335,9 +338,9 @@ describe('Work queue decisions', () => {
     }, []));
     await checkAttention(0, '');
     const { message: ownerDecision } = await api.channel.card.post({ channelId: channel.id, authorKind: 'bot', authorId: channel.ownerBotId,
-      card: { kind: 'decision', decisionId: 'layout', ticketKey: key, prompt: 'Approve the layout?', options: [{ id: 'yes', label: 'Yes' }] } });
-    expect((await ticket.get({ key })).decisionCard?.card.reviewMessageId).toBe(handoff.id);
-    await checkAttention(1, 'Confirm the export layout');
+      card: { kind: 'decision', decisionId: 'layout', ticketKey: key, prompt: 'Approve the layout?', options: [{ id: 'yes', label: 'Yes' }, { id: 'no', label: 'No' }] } });
+    expect((await ticket.get({ key })).decisionCard).toMatchObject({ messageId: ownerDecision.id, threadRootId: ownerDecision.id });
+    await checkAttention(1, 'Approve the layout?');
     await api.channel.card.action({ channelId: channel.id, messageId: ownerDecision.id, optionId: 'yes', action: 'resolve_decision' });
     await checkAttention(0, '');
     TicketBoard.run(dir, false, board => board.recordReview(key, candidate, reviewIntentHash(board.view(key)), verdict, []));
@@ -347,14 +350,15 @@ describe('Work queue decisions', () => {
   });
 
   // Source: Local delivery inbox acceptance criteria.
-  it('keeps pending review gates out even when the Owner posts a card', async () => {
+  it('keeps pending review gates out until the Owner asks about them', async () => {
     await channels.reconcileProjectChannels(['demo']);
     const channel = (await channels.getChannelByRootProject('demo'))!;
     const key = await reviewTicket('Check export', true, 'demo', ['review:screenshot']);
-    await api.channel.card.post({ channelId: channel.id, authorKind: 'bot', authorId: channel.ownerBotId,
-      card: { kind: 'decision', decisionId: 'accept', ticketKey: key, prompt: 'Accept export?', options: [{ id: 'yes', label: 'Yes' }] } });
     expect((await ticket.get({ key })).needsHumanDecision).toBeFalsy();
     expect(await attentionCards()).toBe('');
+    await api.channel.card.post({ channelId: channel.id, authorKind: 'bot', authorId: channel.ownerBotId,
+      card: { kind: 'decision', decisionId: 'accept', ticketKey: key, prompt: 'Accept export?', options: [{ id: 'yes', label: 'Yes' }, { id: 'no', label: 'No' }] } });
+    expect(await attentionCards()).toContain('Accept export?');
   });
 
   // Source: Branch delivery spec A2, BDC_2a.
@@ -421,7 +425,7 @@ describe('Work queue decisions', () => {
     expect((await ticket.get({ key })).meta?.todo_id).toBeFalsy();
     expect(await attentionCards()).toBe('');
     const { message } = await api.channel.card.post({ channelId: channel.id, authorKind: 'bot', authorId: channel.ownerBotId,
-      card: { kind: 'decision', ticketKey: key, decisionId: 'target', prompt: 'Choose delivery target?', options: [{ id: 'yes', label: 'Confirm' }] } });
+      card: { kind: 'decision', ticketKey: key, decisionId: 'target', prompt: 'Choose delivery target?', options: [{ id: 'yes', label: 'Confirm' }, { id: 'no', label: 'Wait' }] } });
     expect((await ticket.get({ key })).decisionCard?.messageId).toBe(message.id);
     expect(await attentionCards()).toContain('Choose delivery target?');
     for (const deliver_to of ['main', null]) {
@@ -441,7 +445,7 @@ describe('Work queue decisions', () => {
     expect(await attentionCards()).toBe('');
   });
 
-  // Decision-first inbox spec §5.2: a channel decision does not replace the ticket Bot’s review card.
+  // Decision-first inbox spec §5.2: a pending channel decision takes the place of the default review card until it is resolved.
   it('keeps a managed local review in the inbox until the ticket is dealt with', async () => {
     await channels.reconcileProjectChannels(['demo']);
     const channel = (await channels.getChannelByRootProject('demo'))!;
@@ -464,14 +468,70 @@ describe('Work queue decisions', () => {
     expect(await attentionCards()).toContain('Verify the output');
     await service.channelBridge!.flush();
     const { message } = await api.channel.card.post({ channelId: channel.id, authorKind: 'bot', authorId: channel.ownerBotId,
-      card: { kind: 'decision', decisionId: 'local', ticketKey: managed.key, prompt: 'Approve the local delivery?', options: [{ id: 'yes', label: 'Confirm' }] } });
+      card: { kind: 'decision', decisionId: 'local', ticketKey: managed.key, prompt: 'Approve the local delivery?', options: [{ id: 'yes', label: 'Confirm' }, { id: 'no', label: 'Wait' }] } });
     expect((await ticket.get({ key: managed.key })).decisionCard?.messageId).toBe(message.id);
-    expect(await attentionCards()).not.toContain('Approve the local delivery?');
+    const pending = await attentionCards();
+    for (const text of ['Approve the local delivery?', 'Confirm']) expect(pending).toContain(text);
+    expect(pending).not.toMatch(/批准交付|打回返工/);
     await api.channel.card.action({ channelId: channel.id, messageId: message.id, optionId: 'yes', action: 'resolve_decision' });
     expect((await ticket.get({ key: managed.key })).decisionCard).toBeUndefined();
     expect(await attentionCards()).toContain('Verify the output');
     expect(await attentionCards()).not.toContain('稍后');
     expect((await ticket.get({ key: managed.key })).status).toBe('in_review');
+  });
+
+  it('shows the live options of the channel decision under the ticket title and resolves that decision', async () => {
+    const { key } = await ticket.create({ title: 'Review the export', project: 'demo' });
+    const candidate = 'd'.repeat(40);
+    TicketBoard.run(dir, false, board => {
+      board.claim(key, { todo_id: '0123abcd', worktree_id: '0123abcd', branch: 'wrenyard/fixture' });
+      board.handoff(key, candidate);
+      board.recordReview(key, candidate, reviewIntentHash(board.view(key)), {
+        whatChanged: 'Updated the export', whatVerified: 'Gates finished', decisionNeeded: true, reason: 'Confirm the export layout',
+      }, []);
+    });
+    await channels.reconcileProjectChannels(['demo']);
+    await service.channelBridge!.flush();
+    const channel = (await channels.getChannelByRootProject('demo'))!;
+    // Daemon events reach the open ticket the way the event stream delivers them.
+    onTestFinished(installTicketRefresh(cache, () => true));
+    onTestFinished(getWrenyardEventBus().subscribe({ handle: ({ kind, data, source }) => routeWorkspaceEvent(kind, data, source) }));
+    const invoke = vi.fn(request);
+    const bridge = createWorkspaceBridge((method, params) => invoke(method, params ?? {}) as Promise<WorkspaceResult<typeof method>>);
+    vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+    const container = document.body.appendChild(document.createElement('div'));
+    root = createRoot(container);
+    await React.act(() => root!.render(<QueryClientProvider client={cache}><LayoutProvider value="regular">
+      {renderPanelContent({ view: 'ticket', generation, ticketKey: key }, bridge, null)}
+    </LayoutProvider></QueryClientProvider>));
+    const review = () => container.querySelector('[aria-label="决策请求"], [aria-label="单据决策"]');
+    const choices = () => Array.from(review()?.querySelectorAll<HTMLButtonElement>('button:not([type="submit"])') ?? [])
+      .filter(button => !button.closest('form'));
+    const shows = (...labels: string[]) => React.act(() => vi.waitFor(() => expect(choices().map(button => button.textContent)).toEqual(labels)));
+    await shows();
+
+    const post = (decisionId: string, prompt: string, summary: string, options: { id: string; label: string }[]) =>
+      api.channel.card.post({ channelId: channel.id, authorKind: 'bot', authorId: channel.ownerBotId,
+        card: { kind: 'decision', decisionId, ticketKey: key, prompt, summary, options } });
+    const { message } = await post('format', 'Which export format ships?', 'Both formats passed the gates.', [
+      { id: 'csv', label: 'Ship CSV' }, { id: 'later', label: 'Decide later' }]);
+    await shows('Ship CSV', 'Decide later');
+    expect(review()!.querySelector('h3')?.textContent).toBe('Which export format ships?');
+    expect(review()!.textContent).toContain('Both formats passed the gates.');
+    expect(review()!.textContent).not.toMatch(/批准交付|打回返工|Confirm the export layout/);
+
+    await React.act(async () => choices()[1].click());
+    await shows();
+    expect(invoke).toHaveBeenCalledWith('channel.card.action',
+      { channelId: channel.id, messageId: message.id, cardIndex: 0, action: 'resolve_decision', optionId: 'later' });
+    expect(invoke.mock.calls.map(([method]) => method)).not.toContain('ticket.instruct');
+    expect(await channels.getCard(channel.id, message.id, 0)).toMatchObject({ resolvedOptionId: 'later' });
+
+    // A decision answered in the channel leaves the open ticket as well.
+    const next = await post('header', 'Keep the header row?', 'Readers asked for it.', [{ id: 'keep', label: 'Keep it' }, { id: 'skip', label: 'Skip it' }]);
+    await shows('Keep it', 'Skip it');
+    await api.channel.card.action({ channelId: channel.id, messageId: next.message.id, action: 'resolve_decision', optionId: 'keep' });
+    await shows();
   });
 
   // Source: Local delivery inbox acceptance criteria.
@@ -528,21 +588,26 @@ describe('Work queue decisions', () => {
     await service.channelBridge!.flush();
     await api.channel.card.post({ channelId: channel.id,
       authorKind: 'bot', authorId: channel.ownerBotId, card: { kind: 'decision', ticketKey: key, decisionId: 'layout',
-        prompt: 'Use this layout?', options: [{ id: 'yes', label: 'Yes' }] } });
+        prompt: 'Use this layout?', options: [{ id: 'yes', label: 'Yes' }, { id: 'no', label: 'No' }] } });
     expect((await api.channel.list({ includeDecisions: true })).decisions).toEqual([]);
     expect(await attentionCards()).toContain('Layout needs review');
     await ticket.update({ key, deliver_to: 'main' });
     expect(await attentionCards()).toContain('Layout needs review');
   });
 
-  it('shows an owner decision before work starts and removes it while the ticket is executing', async () => {
+  // Source: Channel ask_question and tiered Bot authority spec, section 3.3.
+  it('keeps an unanswered question in the inbox at every stage until its ticket is closed', async () => {
     const { key } = await ticket.create({ title: 'Plan export', project: 'demo' });
     await channels.reconcileProjectChannels(['demo']);
     const channel = (await channels.getChannelByRootProject('demo'))!;
     await api.channel.card.post({ channelId: channel.id, authorKind: 'bot', authorId: channel.ownerBotId,
-      card: { kind: 'decision', decisionId: 'start', ticketKey: key, prompt: 'Start export?', options: [{ id: 'yes', label: 'Start' }] } });
+      card: { kind: 'decision', decisionId: 'start', ticketKey: key, prompt: 'Start export?', options: [{ id: 'yes', label: 'Start' }, { id: 'no', label: 'Later' }] } });
     expect(await attentionCards()).toContain('Start export?');
-    await ticket.transition({ key, to: 'in_progress' });
+    for (const to of ['in_progress', 'in_review', 'blocked'] as const) {
+      await ticket.transition({ key, to, ...(to === 'blocked' && { reason: 'Waiting for the format' }) });
+      expect(await attentionCards()).toContain('Start export?');
+    }
+    await api.ticket.transition({ key, to: 'cancelled', close: true, reason: 'No longer needed' });
     expect(await attentionCards()).toBe('');
   });
 
@@ -553,7 +618,7 @@ describe('Work queue decisions', () => {
     const { message: root } = await api.channel.message.post({ ...author, text: 'Retry completed' });
     expect(await attentionCards()).toBe('');
     const request = { ...author, threadRootId: root.id, card: { kind: 'decision' as const, decisionId: 'format',
-      prompt: 'Choose a format', summary: 'CSV can be opened directly in a spreadsheet.', options: [{ id: 'csv', label: 'CSV' }] } };
+      prompt: 'Choose a format', summary: 'CSV can be opened directly in a spreadsheet.', options: [{ id: 'csv', label: 'CSV' }, { id: 'json', label: 'JSON' }] } };
     await expect(api.channel.card.post({ ...request, authorId: 'ticket-bot' })).rejects.toThrow();
     const { message } = await api.channel.card.post(request);
     const html = await attentionCards();

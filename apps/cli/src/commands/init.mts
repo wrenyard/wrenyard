@@ -6,7 +6,7 @@ import { Writable } from 'node:stream'
 import { parseArgs } from 'node:util'
 import { inspectPi } from '@wrenyard/client-pi'
 import { loadWrenyardServiceConfig, loadWrenyardConfigData, updateWrenyardConfigData } from '@wrenyard/daemon/config'
-import { runGitSync } from '@wrenyard/daemon/core/vcs/git'
+import { runGit } from '@wrenyard/daemon/core/vcs/git'
 import { isHelpRequest, resolveConfigPath } from '../shared.mts'
 
 export const INIT_USAGE = 'wrenyard init [--workspace dir] [--endpoint-url url|preset] [--model id] [--yes] [--config path] [--json]'
@@ -20,7 +20,7 @@ const presets = {
 
 export async function checkPrerequisites(node = process.versions.node) {
   const [major, minor] = node.split('.').map(Number)
-  const git = runGitSync(process.cwd(), ['--version'])
+  const git = await runGit(process.cwd(), ['--version'])
   const installation = await inspectPi().then(result => result.installation).catch(() => undefined)
   const pi = installation?.state === 'installed' ? installation.version : undefined
   const missing = []

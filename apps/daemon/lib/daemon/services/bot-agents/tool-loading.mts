@@ -5,8 +5,8 @@ const TOOL_GROUPS = {
   ticket_read: { description: 'List and inspect tickets, intent and recorded acceptance evidence.', tools: [
     'ticket_list', 'ticket_show', 'ticket_tree', 'evidence_inspect',
   ] },
-  ticket_write: { description: 'Create and update tickets, propose changes, comment, transition Stories to start planning and deliver work.', tools: [
-    'ticket_create', 'ticket_update', 'ticket_proposal_create', 'ticket_comment', 'ticket_transition', 'ticket_reopen',
+  ticket_write: { description: 'Create and update tickets, comment, transition Stories to start planning, approve delivery or request rework, and deliver work.', tools: [
+    'ticket_create', 'ticket_update', 'ticket_comment', 'ticket_instruct', 'ticket_transition', 'ticket_reopen',
     'ticket_close', 'ticket_link', 'ticket_unlink', 'ticket_spec', 'ticket_deliver', 'ticket_retry_delivery', 'ticket_reverify',
   ] },
   docs_read: { description: 'Inspect projects and read workspace documents.', tools: [
@@ -16,7 +16,7 @@ const TOOL_GROUPS = {
     'workspace_doc_create', 'workspace_doc_update', 'workspace_vcs_status', 'workspace_vcs_diff', 'workspace_vcs_commit',
     'workspace_vcs_push', 'workspace_vcs_pull',
   ] },
-  card: { description: 'Post channel cards and, with channel authority, decision cards.', tools: ['channel_post_card'] },
+  card: { description: 'Post ticket, evidence and run cards to a channel.', tools: ['channel_post_card'] },
   agent: { permission: 'agent', description: 'Run a one-shot background task to inspect code, diagnose local state or verify a result.', tools: ['agent'] },
   memory: { description: 'Read and update your memories and identity.', tools: ['memory'] },
   routine: { description: 'Manage scheduled routines and send final alerts with notify_user when messaging is enabled.', tools: ['routine', 'notify_user'] },
@@ -60,7 +60,7 @@ export function createToolLoading(options: {
   const namesFor = (selected: readonly BotToolGroup[]) => available.flatMap(([key, group]) =>
     selected.includes(key) ? group.tools.filter(name => registered.has(name)) : [])
   let loaded = options.restored
-  const coreNames = (options.coreNames ?? ['message', LOAD_TOOLS.name, 'instruction']).filter(name => registered.has(name))
+  const coreNames = (options.coreNames ?? ['message', LOAD_TOOLS.name, 'instruction', 'ask_question']).filter(name => registered.has(name))
   const initial = [...coreNames, ...namesFor([...preloaded, ...loaded])]
   let active = new Set(initial)
   let pending: Promise<unknown> = Promise.resolve()

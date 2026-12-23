@@ -394,34 +394,31 @@ describe('Project automation CI', { timeout: 60_000 }, () => {
     })
   })
 
-  // ticket.get hides legacy fields without writing. Only the proposal based on a configured timeout becomes stale.
-  it.each([null, 60_000])('reads a legacy ticket and resolves a proposal whose old timeout slot was %s', async timeout => {
+  // ticket.get hides legacy fields without writing.
+  it.each([null, 60_000])('reads a legacy ticket and its stored proposal whose old timeout slot was %s', async timeout => {
     configure('gol', [])
-    const { key } = await call('ticket.create', { type: 'story', project: 'gol', title: 'Plan project checks', spec_tests: [{ ...spec('true'), spec_path: 'checks.md' }] })
-    const proposed = TicketBoard.run(workspace, false, board => board.createProposal(key,
-      { spec_tests: [{ ...spec('false'), id: 'ST-1' }] }, { summary: '调整验证命令', impact: ['更新检查命令'], reason: '按新的验证流程执行。' },
-      'bot:fixture', { ownerBotId: 'fixture', id: 'project-channel' }))
+    const { key, spec_tests: [current] } = await call('ticket.create', { type: 'story', project: 'gol', title: 'Plan project checks', spec_tests: [{ ...spec('true'), spec_path: 'checks.md' }] })
+    const { status: _status, updated_at: _updated, ...definition } = current
+    const original = { spec_tests: [definition] }
+    const changes = { spec_tests: [{ ...definition, command: 'false' }] }
     const path = ticketPath(key)
     const stored = JSON.parse(readFileSync(path, 'utf8'))
-    stored.proposals[0].base_intent_hash = legacyIntentHash(proposed, timeout)
     // Simulate the persisted spec definition and both proposal snapshots from the old schema.
     if (timeout !== null) stored.spec_tests[0].timeout_ms = timeout
-    stored.proposals[0].original.spec_tests[0].timeout_ms = timeout ?? 0
-    stored.proposals[0].changes.spec_tests[0].timeout_ms = 1_800_000
+    stored.proposals = [{ id: 'prop-1', author: 'fixture', created_at: stored.created_at, summary: '调整验证命令', impact: ['更新检查命令'], reason: '按新的验证流程执行。',
+      original: { spec_tests: [{ ...definition, timeout_ms: timeout ?? 0 }] }, changes: { spec_tests: [{ ...changes.spec_tests[0], timeout_ms: 1_800_000 }] },
+      base_intent_hash: 'hash', base_type: 'story', base_parent: null, status: 'pending', decision_id: `${key}-prop-1`, channel_id: 'project-channel' }]
     const before = JSON.stringify(stored)
     writeFileSync(path, before)
     const mtime = statSync(path).mtimeMs
     await withIpc(async client => {
       const result = await client.request<MethodResult<'ticket.get'>>('ticket.get', { key })
-      expect(result.spec_tests[0]).toEqual(proposed.spec_tests[0])
-      expect(result.proposals![0].original).toEqual(proposed.proposals![0].original)
-      expect(result.proposals![0].changes).toEqual(proposed.proposals![0].changes)
+      expect(result.spec_tests[0]).toEqual(current)
+      expect(result.proposals![0].original).toEqual(original)
+      expect(result.proposals![0].changes).toEqual(changes)
     })
     expect(readFileSync(path, 'utf8')).toBe(before)
     expect(statSync(path).mtimeMs).toBe(mtime)
-    const resolved = TicketBoard.run(workspace, false, board => board.resolveProposal(key, proposed.proposals![0].id, 'accept', 'local'))
-    expect(resolved.proposals![0].status).toBe(timeout === null ? 'accepted' : 'stale')
-    expect(resolved.spec_tests[0].command).toBe(timeout === null ? 'false' : 'true')
   })
 
   it.each(['gol', 'gol/project'])('fast-forwards an approved %s ticket after only its own ordered gates', async project => {

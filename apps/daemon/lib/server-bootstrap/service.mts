@@ -4,6 +4,7 @@ import { isMainThread, workerData } from 'node:worker_threads'
 import { DATABASE_WORKER_ROLE } from '../db/worker-protocol.mts'
 import { loadWrenyardServiceConfig, resolveWrenyardConfigPath, type WrenyardServiceConfig } from '../config/index.mts'
 import { WrenyardDaemon, writeDaemonLog, type WrenyardDaemonDeps } from '../daemon/daemon.mts'
+import { inheritUserEnvironment } from './user-environment.mts'
 
 function requireNoPositionals(positionals: string[], usage: string): void {
   if (positionals.length > 0) {
@@ -31,7 +32,8 @@ function loadServiceConfigForDaemon(configPathValue: unknown, values: Record<str
   return { config, resolvedConfigPath }
 }
 
-export async function runWrenyardService(args = process.argv.slice(2), deps?: WrenyardDaemonDeps): Promise<number> {
+export async function runWrenyardService(args = process.argv.slice(2), deps?: WrenyardDaemonDeps,
+  inheritEnvironment: () => Promise<void> = inheritUserEnvironment): Promise<number> {
   if (!isMainThread && workerData === DATABASE_WORKER_ROLE) {
     await import('../db/database-worker.mts')
     return 0
@@ -98,6 +100,9 @@ export async function runWrenyardService(args = process.argv.slice(2), deps?: Wr
     if (msg === 'shutdown') daemon.requestShutdown('process shutdown message')
   })
   process.on('disconnect', () => { daemon.requestShutdown('parent disconnected') })
+
+  // Every command the daemon starts later derives its environment from process.env.
+  await inheritEnvironment()
 
   // run() owns start -> await shutdown request -> drain -> close -> exit code.
   const exitCode = await daemon.run()

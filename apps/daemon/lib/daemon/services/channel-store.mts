@@ -31,9 +31,8 @@ import { TicketBoard } from '../../core/ticket/store.mts'
 import { resolveEnvName } from '../../config/env-name.mts'
 import { isProjectVisible, resolveHostVisibleProjects } from '../../core/project/visibility.mts'
 import { isTicketNotificationVisible } from '../../core/ticket/visibility.mts'
-import { TICKET_STATUSES, type TicketView } from '../../core/ticket/types.mts'
-import type { ThreadDecision } from '../../core/ticket/thread-feed.mts'
-import { DECISION_OPTION_LABEL_MAX_LENGTH, DECISION_PROMPT_MAX_LENGTH, DECISION_SUMMARY_MAX_LENGTH, PROPOSAL_DECISIONS, TICKET_BOT_AUTHOR_PREFIX, channelMessageSummary, projectBotId, rootProjectOf } from '@wrenyard/protocol/channel'
+import type { TicketView } from '../../core/ticket/types.mts'
+import { DECISION_OPTION_LABEL_MAX_LENGTH, DECISION_PROMPT_MAX_LENGTH, DECISION_STALE, DECISION_SUMMARY_MAX_LENGTH, TICKET_BOT_AUTHOR_PREFIX, channelMessageSummary, projectBotId, rootProjectOf } from '@wrenyard/protocol/channel'
 import { publishWrenyardEvent } from '../../events/event-bus.mts'
 import type {
   ChannelAttachment,
@@ -54,7 +53,6 @@ import type {
   ChannelThreadSummary,
   ChannelUpdateParams,
   DecisionCardPayload,
-  DecisionOption,
   EvidenceArtifactMediaType,
   EvidenceCardPayload,
   ExternalChannelMeta,
@@ -116,13 +114,20 @@ interface ChannelFeed {
   latestMessage?: ChannelMessage
   latestUnreadCandidate?: ChannelMessage
   readonly decisionMessages: Set<string>
-  /** Escalations already answered by an Owner Bot card, keyed by thread and author. */
-  readonly resolvedEscalations: Set<string>
+  /** When the latest settled question was posted, keyed by its ticket and author. */
+  readonly settledDecisions: Map<string, string>
   /** Message ids in append order. Card edits preserve feed and thread positions. */
   readonly roots: string[]
   readonly threads: Map<string, string[]>
   readonly pendingTicketReplies: Map<string, string>
   readonly privateVisibility: Map<string, PrivateChannelVisibility>
+}
+
+/** A decision card that a message settles. It is stored in the record of that message, so both take effect together. */
+interface DecisionSettlement {
+  messageId: string
+  cardIndex: number
+  optionId: string
 }
 
 interface ChannelsFile {
@@ -474,11 +479,8 @@ export class ChannelStore {
     let hiddenTickets: Set<string> | undefined
     return (feed: ChannelFeed, message: ChannelMessage): boolean => {
       const keys = messageTicketKeys(message)
-      for (const rootId of [message.threadRootId, ...message.cards?.flatMap(card =>
-        card.kind === 'decision' && card.escalationThreadRootId ? [card.escalationThreadRootId] : []) ?? []]) {
-        const root = rootId ? feed.byId.get(rootId) : undefined
-        if (root) keys.push(...messageTicketKeys(root))
-      }
+      const root = message.threadRootId ? feed.byId.get(message.threadRootId) : undefined
+      if (root) keys.push(...messageTicketKeys(root))
       if (!keys.length) return true
       hiddenTickets ??= new Set(board.list()
         .filter(ticket => !isTicketNotificationVisible(ticket, projects, localEnv)).map(ticket => ticket.key))
@@ -687,7 +689,7 @@ export class ChannelStore {
   }
 
   /** Post one rich card to the main feed or, with `threadRootId`, into a thread. */
-  postCard(input: ChannelCardPostParams, hops?: number, messageId?: string, sourceThreadRootId?: string): Promise<ChannelMessage> {
+  postCard(input: ChannelCardPostParams, hops?: number, messageId?: string): Promise<ChannelMessage> {
     return this.#exclusive(async () => {
       const fields = expectObject(input, CARD_POST_FIELDS, 'channel.card.post')
       if (fields.card === undefined) throw new ChannelStoreError('card_invalid', 'card is required')
@@ -697,7 +699,7 @@ export class ChannelStore {
         authorKind: fields.authorKind,
         text: fields.text,
         cards: [fields.card],
-      }, messageId, { sourceThreadRootId })
+      }, messageId)
     })
   }
 
@@ -706,9 +708,7 @@ export class ChannelStore {
       const message = feed.byId.get(id)!
       for (const cardIndex of pendingDecisionCards(channel, message)) {
         const card = message.cards![cardIndex]! as DecisionCardPayload
-        const root = message.threadRootId ? feed.byId.get(message.threadRootId) : undefined
-        const escalationKey = escalationTicketKey(root)
-        yield { message, cardIndex, card, ticketKey: card.ticketKey ?? escalationKey, escalationThreadRootId: decisionEscalationThread(card, root) }
+        yield { message, cardIndex, card, ticketKey: decisionTicketKey(feed, message, card) }
       }
     }
   }
@@ -733,48 +733,42 @@ export class ChannelStore {
     })
   }
 
-  /** Every decision card raised for one ticket, resolved or not, in append order. */
-  async ticketDecisions(channel: ChannelRecord, ticketKey: string): Promise<ThreadDecision[]> {
+  /** Whether a decision card posted for this ticket at or after `since` still waits for a human. */
+  async awaitsDecisionSince(channelId: string, ticketKey: string, since: string): Promise<boolean> {
+    const channel = await this.getChannel(channelId)
     const feed = await this.#loadFeed(channel.id)
-    const decisions: ThreadDecision[] = []
-    for (const message of feed.byId.values()) {
-      if (message.authorKind !== 'bot') continue
-      const root = message.threadRootId ? feed.byId.get(message.threadRootId) : undefined
-      for (const [cardIndex, card] of (message.cards ?? []).entries()) {
-        if (card.kind !== 'decision' || (card.ticketKey ?? escalationTicketKey(root)) !== ticketKey) continue
-        decisions.push({ channelId: channel.id, ...(message.threadRootId && { threadRootId: message.threadRootId }), messageId: message.id,
-          author: channel.rootProject ? `#${channel.rootProject}` : message.authorId, text: message.text, cardIndex, card, createdAt: message.createdAt })
-      }
+    for (const { message, ticketKey: key } of this.ownerDecisions(feed, channel)) {
+      if (key === ticketKey && message.createdAt >= since) return true
     }
-    return decisions
+    return false
   }
 
-  async pendingDecision(channel: ChannelRecord, threadRootId: string | undefined, ticketKey: string, proposalId?: string, reviewMessageId?: string) {
+  /** The latest question about a ticket that still waits for a human. */
+  async pendingDecision(channel: ChannelRecord, ticketKey: string) {
     const feed = await this.#loadFeed(channel.id)
-    for (const decision of this.ownerDecisions(feed, channel)) {
-      const { message, cardIndex, card } = decision
-      if (proposalId ? card.decisionId !== proposalId : card.options.some(o => o.action?.type === 'ticket.proposal.resolve')) continue
-      if (decision.ticketKey !== ticketKey || decision.escalationThreadRootId !== threadRootId || card.reviewMessageId !== reviewMessageId) continue
-      const evidence = message.cards!.filter((item): item is EvidenceCardPayload => item.kind === 'evidence' && item.ticketKey === ticketKey)
-      return { channelId: channel.id, messageId: message.id, text: message.text, cardIndex, card, evidence }
-    }
+    const decision = [...this.ownerDecisions(feed, channel)].findLast(item => item.ticketKey === ticketKey)
+    if (!decision) return
+    const { message, cardIndex, card } = decision
+    const evidence = message.cards!.filter((item): item is EvidenceCardPayload => item.kind === 'evidence' && item.ticketKey === ticketKey)
+    return { channelId: channel.id, threadRootId: message.threadRootId ?? message.id, messageId: message.id, text: message.text, cardIndex, card, evidence }
   }
 
-  async hasResolvedEscalation(channel: ChannelRecord, threadRootId: string): Promise<boolean> {
+  /** Whether the owner asked about this ticket at or after `since` and that question is settled. */
+  async hasSettledDecision(channel: ChannelRecord, ticketKey: string, since: string): Promise<boolean> {
     const feed = await this.#loadFeed(channel.id)
-    return feed.resolvedEscalations.has(JSON.stringify([threadRootId, channel.ownerBotId]))
+    return (feed.settledDecisions.get(JSON.stringify([ticketKey, channel.ownerBotId])) ?? '') >= since
   }
 
   async hasReviewResponse(channel: ChannelRecord, ticket: TicketView): Promise<boolean> {
     const escalation = ticket.meta?.escalation
-    if (await this.pendingDecision(channel, escalation?.threadRootId, ticket.key)) return true
+    if (await this.awaitsDecisionSince(channel.id, ticket.key, escalation?.escalatedAt ?? '')) return true
     if (!escalation) return false
+    if (await this.hasSettledDecision(channel, ticket.key, escalation.escalatedAt)) return true
     const feed = await this.#loadFeed(channel.id)
-    return feed.resolvedEscalations.has(JSON.stringify([escalation.threadRootId, channel.ownerBotId])) ||
-      (feed.threads.get(escalation.threadRootId) ?? []).some(id => {
-        const reply = feed.byId.get(id)!
-        return reply.authorKind === 'bot' && reply.authorId === channel.ownerBotId
-      }) || ticket.comments.some(comment => comment.author === `bot:${channel.ownerBotId}` && comment.created_at >= escalation.escalatedAt)
+    return (feed.threads.get(escalation.threadRootId) ?? []).some(id => {
+      const reply = feed.byId.get(id)!
+      return reply.authorKind === 'bot' && reply.authorId === channel.ownerBotId
+    }) || ticket.comments.some(comment => comment.author === `bot:${channel.ownerBotId}` && comment.created_at >= escalation.escalatedAt)
   }
 
   async getMessage(channelId: string, messageId: string): Promise<ChannelMessage> {
@@ -790,8 +784,8 @@ export class ChannelStore {
     return card
   }
 
-  resolveDecision(channelId: string, messageId: string, cardIndex: number, optionId: string,
-    execute?: (card: DecisionCardPayload, option: DecisionOption, escalationThreadRootId?: string) => void | Promise<void>): Promise<DecisionCardPayload> {
+  /** Record a person's choice as their reply in the thread of the card, which wakes only the owner. Repeating the same choice changes nothing. */
+  answerDecision(channelId: string, messageId: string, cardIndex: number, optionId: string, reply?: string): Promise<DecisionCardPayload> {
     return this.#exclusive(async () => {
       const channel = await this.getChannel(channelId)
       const feed = await this.#loadFeed(channel.id)
@@ -799,17 +793,13 @@ export class ChannelStore {
       const card = message?.cards?.[cardIndex]
       if (!message || card?.kind !== 'decision') throw cardError('card', 'must be a decision')
       const option = card.options.find(item => item.id === optionId)
-      const expired = !execute && optionId === 'stale' && card.options.some(o => o.action?.type === 'ticket.proposal.resolve')
-      if (!option && !expired) throw cardError('optionId', 'names no decision option')
+      if (!option) throw cardError('optionId', 'names no decision option')
       if (card.resolvedOptionId === optionId) return card
       if (card.resolvedOptionId !== undefined) throw cardError('decision', 'has already been resolved')
-      const root = message.threadRootId ? feed.byId.get(message.threadRootId) : undefined
-      if (option) await execute?.(card, option, decisionEscalationThread(card, root))
-      const event = { type: 'decision_resolved', messageId, cardIndex, optionId }
-      await this.#appendRecord(channel.id, feed, event)
-      const resolved = indexResolution(feed, message, card, cardIndex, optionId)
-      this.#decisionChanged(channel.id, card.ticketKey ?? message.ticketKey ?? escalationTicketKey(root))
-      return resolved
+      await this.#append(channel.id, undefined, { threadRootId: message.threadRootId ?? message.id, authorKind: 'user', authorId: 'user',
+        text: [`已决定：${option.label}`, reply?.trim()].filter(Boolean).join('\n'), cards: undefined,
+      }, `decision_reply_${messageId}_${cardIndex}`, { answer: { messageId, cardIndex, optionId } })
+      return feed.byId.get(messageId)!.cards![cardIndex] as DecisionCardPayload
     })
   }
 
@@ -879,7 +869,7 @@ export class ChannelStore {
     hops: number | undefined,
     input: { threadRootId?: unknown; authorId: unknown; authorKind: unknown; origin?: unknown; text: unknown; cards: unknown; uploads?: unknown },
     messageId?: string,
-    delivery?: { sourceThreadRootId?: string; ownerOnly?: boolean; suppressWake?: boolean; attachments?: ChannelAttachment[] },
+    delivery?: { answer?: DecisionSettlement; ownerOnly?: boolean; suppressWake?: boolean; attachments?: ChannelAttachment[] },
   ): Promise<ChannelMessage> {
     const channels = await this.#loadChannels()
     const channel = await this.getChannel(channelId)
@@ -895,44 +885,17 @@ export class ChannelStore {
     if (existing) return existing
     const cards = parseCards(input.cards)
     const decisions = cards.filter((card): card is DecisionCardPayload => card.kind === 'decision')
-    const root = typeof input.threadRootId === 'string' ? feed.byId.get(input.threadRootId) : undefined
-    const source = delivery?.sourceThreadRootId ? feed.byId.get(delivery.sourceThreadRootId) : undefined
     for (const card of decisions) {
-      validateDecisionLength(card)
-      if (card.options.some(({ action }) => action?.type === 'ticket.transition' && action.to === 'blocked')) {
-        throw cardError('decision', 'cannot set a ticket to blocked. Use ticket.instruct with kind approve for delivery approval.')
-      }
-      const proposal = card.options.some(option => option.action?.type === 'ticket.proposal.resolve')
-      if (proposal && (!messageId || card.decisionId !== messageId)) throw cardError('proposal', 'is assigned by the ticket board')
-      if (!channel.rootProject || authorKind !== 'bot' || (!proposal && authorId !== channel.ownerBotId)) {
+      validateNewDecision(card)
+      if (!channel.rootProject || authorKind !== 'bot' || authorId !== channel.ownerBotId) {
         throw cardError('decision', 'requires the channel Owner Bot')
       }
     }
-    if (decisions.length && escalationTicketKey(root)) throw cardError('decision', 'post the decision in the root project channel main feed')
-    if (decisions.some(card => card.ticketKey || card.escalationThreadRootId || card.reviewMessageId)) await TicketBoard.read(this.#workspace, board => {
-      const tickets = board.list()
-      for (const [index, card] of cards.entries()) {
-        if (card.kind !== 'decision') continue
-        const ticket = tickets.find(row => row.key === card.ticketKey?.trim().toUpperCase())
-        if (ticket?.project && channel.rootProject !== rootProjectOf(ticket.project)) throw cardError('decision', 'requires the ticket project PM')
-        if (card.options.some(option => option.action?.type === 'ticket.proposal.resolve')) continue
-        const review = ticket?.meta?.review_summary?.channelMessageId
-        if (card.reviewMessageId !== undefined && card.reviewMessageId !== review) throw cardError('decision', 'This ticket review is no longer active.')
-        if (review) {
-          if (input.threadRootId !== undefined) throw cardError('decision', 'post the decision in the root project channel main feed')
-          cards[index] = { ...card, reviewMessageId: review }
-        }
-        const active = ticket?.meta?.escalation?.threadRootId
-        const context = ticket && escalationTicketKey(source) === ticket.key ? source?.id : undefined
-        if ((card.escalationThreadRootId !== undefined && card.escalationThreadRootId !== active) ||
-          (context !== undefined && context !== active)) {
-          throw cardError('decision', 'This escalation is no longer active.')
-        }
-        if (active && input.threadRootId !== undefined) throw cardError('decision', 'post the decision in the root project channel main feed')
-        if (active) {
-          if (card.ticketKey !== ticket?.key) throw cardError('decision', 'requires the exact ticketKey for this escalation')
-          cards[index] = { ...card, escalationThreadRootId: active }
-        }
+    if (decisions.filter(card => !card.resolvedOptionId).length > 1) throw cardError('decision', 'must be the only open question of a message')
+    if (decisions.some(card => card.ticketKey)) await TicketBoard.read(this.#workspace, board => {
+      for (const card of decisions) {
+        const project = card.ticketKey && board.findView(card.ticketKey.trim().toUpperCase())?.project
+        if (project && channel.rootProject !== rootProjectOf(project)) throw cardError('decision', 'requires the ticket project PM')
       }
     })
     const escalationCard = cards.find(card => card.kind === 'ticket' && card.escalation !== undefined)
@@ -963,17 +926,25 @@ export class ChannelStore {
     // Seed legacy history before an incoming message can become part of the baseline.
     await this.#loadReadState(channels)
     await mkdir(join(this.dir, 'messages'), { recursive: true })
-    const replyTarget = channel.rootProject && !delivery?.suppressWake ? ticketReplyTarget(feed, message) : undefined
+    // A person's message answers the open questions of its thread, and a new question replaces them.
+    const settles = threadRootId && (authorKind === 'user' || decisions.some(card => !card.resolvedOptionId))
+      ? threadSettlements(feed, threadRootId, delivery?.answer) : []
+    const answersOwner = authorKind === 'user' && settles.length > 0
+    const replyTarget = channel.rootProject && !delivery?.suppressWake && !answersOwner ? ticketReplyTarget(feed, message) : undefined
     const ticketReplyTo = replyTarget && await TicketBoard.read(this.#workspace, board => !!board.findView(replyTarget))
       ? replyTarget : undefined
     const notify = channel.rootProject && escalation?.reason !== 'review_requested' && (authorKind === 'bot' || escalation) &&
       await TicketBoard.read(this.#workspace, board => this.#notificationMatcher(resolveHostVisibleProjects(this.#workspace), board)(feed, message))
-    await this.#appendRecord(channel.id, feed, { ...message, ...(ticketReplyTo && { ticketReplyTo }) })
+    await this.#appendRecord(channel.id, feed, { ...message, ...(ticketReplyTo && { ticketReplyTo }), ...(settles.length > 0 && { settles }) })
     this.#uploads.consume(tokens)
     indexMessage(feed, message)
     if (ticketReplyTo) feed.pendingTicketReplies.set(message.id, ticketReplyTo)
-    for (const decision of decisions) this.#decisionChanged(channel.id, decision.ticketKey ?? message.ticketKey ??
-      escalationTicketKey(threadRootId ? feed.byId.get(threadRootId) : undefined))
+    const changed = new Set(decisions.map(card => decisionTicketKey(feed, message, card)))
+    for (const settlement of settles) {
+      const settled = applySettlement(feed, settlement)
+      if (settled) changed.add(decisionTicketKey(feed, settled.message, settled.card))
+    }
+    for (const key of changed) this.#decisionChanged(channel.id, key)
     const ticketBot = authorKind === 'bot' && authorId.startsWith(TICKET_BOT_AUTHOR_PREFIX)
     if (notify) void publishWrenyardEvent({
       id: message.id, kind: 'channel.bot_message', source: 'channel', severity: 'info', occurredAt: message.createdAt,
@@ -985,7 +956,7 @@ export class ChannelStore {
     })
     // The ticket bridge delivers escalation cards to the owner after the write.
     if (!delivery?.suppressWake && !(ticketBot && escalation)) for (const listener of this.#listeners) {
-      listener(channel, message, hops ?? (authorKind === 'bot' ? 1 : 0), delivery?.ownerOnly)
+      listener(channel, message, hops ?? (authorKind === 'bot' ? 1 : 0), delivery?.ownerOnly || answersOwner)
     }
     return message
   }
@@ -1080,7 +1051,8 @@ export class ChannelStore {
     if (!feed) {
       feed = (async () => {
         const loaded: ChannelFeed = { needsNewline: false, byId: new Map(), order: new Map(), decisionMessages: new Set(),
-          resolvedEscalations: new Set(), roots: [], threads: new Map(), pendingTicketReplies: new Map(), privateVisibility: new Map() }
+          settledDecisions: new Map(), roots: [], threads: new Map(), pendingTicketReplies: new Map(), privateVisibility: new Map() }
+        const proposals = new Set<string>()
         let raw = ''
         try {
           raw = await readFile(this.#messagesPath(channelId), 'utf8')
@@ -1094,16 +1066,9 @@ export class ChannelStore {
           let entry: unknown
           try { entry = JSON.parse(line) } catch { continue }
           if (isRecord(entry) && entry.type === 'decision_resolved') {
-            const { messageId, cardIndex, optionId } = entry
-            const message = typeof messageId === 'string' ? loaded.byId.get(messageId) : undefined
-            if (!message || typeof cardIndex !== 'number' || typeof optionId !== 'string') continue
-            const card = message.cards?.[cardIndex]
-            if (card?.kind !== 'decision' || card.resolvedOptionId) continue
-            const proposal = card.options.some(o => o.action?.type === 'ticket.proposal.resolve')
-            const resolved = proposal && optionId.startsWith('accept_') ? 'accept' : optionId
-            if (card.options.some(option => option.id === resolved) || (resolved === 'stale' && proposal)) {
-              indexResolution(loaded, message, card, cardIndex, resolved)
-            }
+            const settlement = readSettlement(entry)
+            if (settlement && proposals.has(settlement.messageId) && settlement.optionId.startsWith('accept_')) settlement.optionId = 'accept'
+            if (settlement) applySettlement(loaded, settlement)
             continue
           }
           if (isRecord(entry) && entry.type === 'ticket_reply_delivered' && typeof entry.messageId === 'string') {
@@ -1115,10 +1080,16 @@ export class ChannelStore {
             if (target && entry.reason.trim()) loaded.byId.set(entry.messageId, { ...target, deliveryError: entry.reason.trim() })
             continue
           }
+          const proposal = isRecord(entry) && retireDecisionFields(entry.cards)
           const message = restoreMessage(entry, channelId)
           if (!message || loaded.byId.has(message.id)) continue
           if (message.threadRootId !== undefined && !loaded.byId.get(message.threadRootId)) continue
           indexMessage(loaded, message)
+          if (proposal) proposals.add(message.id)
+          if (isRecord(entry) && Array.isArray(entry.settles)) for (const item of entry.settles) {
+            const settlement = readSettlement(item)
+            if (settlement) applySettlement(loaded, settlement)
+          }
           if (isRecord(entry) && typeof entry.ticketReplyTo === 'string') loaded.pendingTicketReplies.set(message.id, entry.ticketReplyTo)
           if (isRecord(entry) && isRecord(entry.privateVisibility)) {
             if (entry.privateVisibility.kind === 'dm') loaded.privateVisibility.set(message.id, { kind: 'dm' })
@@ -1126,6 +1097,10 @@ export class ChannelStore {
               loaded.privateVisibility.set(message.id, { kind: 'ticket', rootProject: entry.privateVisibility.rootProject })
             }
           }
+        }
+        // Story proposals are retired: one left unanswered has expired and no longer waits for a person.
+        for (const id of proposals) {
+          loaded.byId.get(id)!.cards!.forEach((_card, cardIndex) => applySettlement(loaded, { messageId: id, cardIndex, optionId: DECISION_STALE }))
         }
         return loaded
       })()
@@ -1143,7 +1118,7 @@ export class ChannelStore {
 }
 
 function ticketReplyTarget(feed: ChannelFeed, message: ChannelMessage): string | undefined {
-  if (message.authorKind !== 'user' || !message.threadRootId || message.id.startsWith('decision_reply_')) return
+  if (message.authorKind !== 'user' || !message.threadRootId) return
   const root = feed.byId.get(message.threadRootId)!
   return root.cards?.find(card => card.kind === 'ticket' && (card.escalation || root.id === `ticket-message:${card.ticketKey}` ||
     feed.threads.get(root.id)?.some(id => {
@@ -1157,24 +1132,24 @@ function escalationTicketKey(root?: ChannelMessage): string | undefined {
   return root?.cards?.find(card => card.kind === 'ticket' && card.escalation)?.ticketKey
 }
 
-/**
- * The indexes of the decision cards of one message that still wait for a human: the channel Owner Bot's own
- * cards, and board-issued proposals, which keep the PM authorization recorded at submission.
- */
+/** The indexes of the channel Owner Bot's decision cards in one message that still wait for a human. */
 export function pendingDecisionCards(channel: ChannelRecord, message: ChannelMessage): number[] {
-  if (message.authorKind !== 'bot') return []
-  return (message.cards ?? []).flatMap((card, cardIndex) => card.kind === 'decision' && !card.resolvedOptionId &&
-    (message.authorId === channel.ownerBotId || card.options.some(option => option.action?.type === 'ticket.proposal.resolve')) ? [cardIndex] : [])
+  if (message.authorKind !== 'bot' || message.authorId !== channel.ownerBotId) return []
+  return (message.cards ?? []).flatMap((card, cardIndex) => card.kind === 'decision' && !card.resolvedOptionId ? [cardIndex] : [])
 }
 
-function decisionEscalationThread(card: DecisionCardPayload, root?: ChannelMessage): string | undefined {
-  return card.escalationThreadRootId ?? (escalationTicketKey(root) ? root?.id : undefined)
+/** The ticket a question is about: the one it names, or the escalated ticket its thread discusses. */
+function decisionTicketKey(feed: ChannelFeed, message: ChannelMessage, card: DecisionCardPayload): string | undefined {
+  const root = message.threadRootId ? feed.byId.get(message.threadRootId) : undefined
+  return (card.ticketKey ?? escalationTicketKey(root))?.trim().toUpperCase()
 }
 
 // ─── Rich card validation ───────────────────────────────────────────────────
 
-/** Length limits apply only to new cards. Older messages use the same shape without the limits. */
-function validateDecisionLength(card: DecisionCardPayload): void {
+/** These limits apply only to new cards. Older messages use the same shape without them. */
+export function validateNewDecision(card: DecisionCardPayload): void {
+  if (card.resolvedOptionId === DECISION_STALE) throw cardError('decision', `reserves the resolved option id ${DECISION_STALE}`)
+  if (card.options.some(option => option.id === DECISION_STALE)) throw cardError('decision', `reserves the option id ${DECISION_STALE}`)
   const check = (field: string, text: string, max: number) => {
     if (Array.from(text).length > max) throw cardError(field, `must be at most ${max} characters`)
   }
@@ -1260,51 +1235,28 @@ export function parseRichCard(value: unknown, label = 'card'): RichCardPayload {
       }
     }
     case 'decision': {
-      allow(['decisionId', 'ticketKey', 'escalationThreadRootId', 'reviewMessageId', 'prompt', 'summary', 'options', 'resolvedOptionId'])
+      allow(['decisionId', 'ticketKey', 'prompt', 'summary', 'options', 'resolvedOptionId'])
       if (!Array.isArray(value.options) || value.options.length === 0) throw cardError(label, 'options must be a non-empty array')
       const seen = new Set<string>()
       const options = value.options.map((option: unknown, index: number) => {
-        if (!isRecord(option) || Object.keys(option).some(key => !['id', 'label', 'action'].includes(key))) {
+        if (!isRecord(option) || Object.keys(option).some(key => key !== 'id' && key !== 'label')) {
           throw cardError(label, `options[${index}] has invalid fields`)
         }
         const id = requireCardString(option, 'id', `${label}.options[${index}]`)
         if (seen.has(id)) throw cardError(label, `options[${index}].id ${id} is duplicated`)
         seen.add(id)
-        const name = requireCardString(option, 'label', `${label}.options[${index}]`)
-        if (option.action === undefined) return { id, label: name }
-        const action = option.action
-        if (value.ticketKey && isRecord(action) && action.type === 'ticket.proposal.resolve' && Object.keys(action).every(key => ['type', 'proposalId', 'decision'].includes(key))) {
-          const decision = PROPOSAL_DECISIONS.find(d => d === action.decision)
-          if (!decision) throw cardError(label, 'invalid proposal decision')
-          return { id, label: name, action: { type: 'ticket.proposal.resolve' as const, proposalId: requireCardString(action, 'proposalId', label), decision } }
-        }
-        if (value.ticketKey && isRecord(action) && action.type === 'ticket.instruct' && action.kind === 'approve' &&
-          Object.keys(action).every(key => ['type', 'kind', 'text'].includes(key))) {
-          const text = action.text === undefined ? undefined : requireCardString(action, 'text', label)
-          return { id, label: name, action: { type: 'ticket.instruct' as const, kind: 'approve' as const, ...(text && { text }) } }
-        }
-        if (!value.ticketKey || !isRecord(action) || action.type !== 'ticket.transition' || Object.keys(action).some(key => !['type', 'to', 'reason'].includes(key))) {
-          throw cardError(label, 'a decision action requires a ticketKey and a valid ticket action')
-        }
-        const to = TICKET_STATUSES.find(status => status === action.to)
-        if (!to) throw cardError(label, 'invalid transition target')
-        const reason = action.reason === undefined ? undefined : requireCardString(action, 'reason', label)
-        return { id, label: name, action: { type: 'ticket.transition' as const, to, ...(reason && { reason }) } }
+        return { id, label: requireCardString(option, 'label', `${label}.options[${index}]`) }
       })
       const ticketKey = optStr('ticketKey')
-      const reviewMessageId = optStr('reviewMessageId')
-      const escalationThreadRootId = optStr('escalationThreadRootId')
       const summary = value.summary === undefined ? undefined : requireCardText(value, 'summary', label)
       const resolvedOptionId = optStr('resolvedOptionId')
-      if (resolvedOptionId !== undefined && !seen.has(resolvedOptionId)) {
+      if (resolvedOptionId !== undefined && resolvedOptionId !== DECISION_STALE && !seen.has(resolvedOptionId)) {
         throw cardError(label, `resolvedOptionId ${resolvedOptionId} names no option`)
       }
       return {
         kind,
         decisionId: str('decisionId'),
         ...(ticketKey === undefined ? {} : { ticketKey }),
-        ...(escalationThreadRootId === undefined ? {} : { escalationThreadRootId }),
-        ...(reviewMessageId === undefined ? {} : { reviewMessageId }),
         prompt: str('prompt'),
         ...(summary === undefined ? {} : { summary }),
         options,
@@ -1479,26 +1431,49 @@ function resolveThreadRoot(feed: ChannelFeed, threadRootId: unknown): ChannelMes
   return root
 }
 
-function indexResolution(feed: ChannelFeed, message: ChannelMessage, card: DecisionCardPayload, index: number, optionId: string): DecisionCardPayload {
-  const resolved = { ...card, resolvedOptionId: optionId }
-  const cards = [...message.cards!]
-  cards[index] = resolved
-  feed.byId.set(message.id, { ...message, cards })
-  if (!cards.some(item => item.kind === 'decision' && !item.resolvedOptionId)) feed.decisionMessages.delete(message.id)
-  indexResolvedEscalation(feed, message, resolved)
-  return resolved
+/** Every open question of a thread, including one on its root: the answered card takes the choice and the rest go stale. */
+function threadSettlements(feed: ChannelFeed, threadRootId: string, answer?: DecisionSettlement): DecisionSettlement[] {
+  return [...feed.decisionMessages].flatMap(id => {
+    const message = feed.byId.get(id)!
+    if ((message.threadRootId ?? message.id) !== threadRootId) return []
+    return message.cards!.flatMap((card, cardIndex) => card.kind !== 'decision' || card.resolvedOptionId ? []
+      : [answer?.messageId === id && answer.cardIndex === cardIndex ? answer : { messageId: id, cardIndex, optionId: DECISION_STALE }])
+  })
 }
 
-function indexResolvedEscalation(feed: ChannelFeed, message: ChannelMessage, card: DecisionCardPayload): void {
-  const root = message.threadRootId ? feed.byId.get(message.threadRootId) : undefined
-  const thread = decisionEscalationThread(card, root)
-  if (thread && message.authorKind === 'bot') feed.resolvedEscalations.add(JSON.stringify([thread, message.authorId]))
+function readSettlement(value: unknown): DecisionSettlement | undefined {
+  if (!isRecord(value)) return undefined
+  const { messageId, cardIndex, optionId } = value
+  if (typeof messageId !== 'string' || typeof cardIndex !== 'number' || typeof optionId !== 'string') return undefined
+  return { messageId, cardIndex, optionId }
+}
+
+/** Settle one open card. A card that is already settled, or offers no such option, stays as it is. */
+function applySettlement(feed: ChannelFeed, { messageId, cardIndex, optionId }: DecisionSettlement) {
+  const current = feed.byId.get(messageId)
+  const open = current?.cards?.[cardIndex]
+  if (!current || open?.kind !== 'decision' || open.resolvedOptionId) return
+  if (optionId !== DECISION_STALE && !open.options.some(option => option.id === optionId)) return
+  const card: DecisionCardPayload = { ...open, resolvedOptionId: optionId }
+  const cards = current.cards!.with(cardIndex, card)
+  const message: ChannelMessage = { ...current, cards }
+  feed.byId.set(messageId, message)
+  if (!cards.some(item => item.kind === 'decision' && !item.resolvedOptionId)) feed.decisionMessages.delete(messageId)
+  indexSettledDecision(feed, message, card)
+  return { message, card }
+}
+
+function indexSettledDecision(feed: ChannelFeed, message: ChannelMessage, card: DecisionCardPayload): void {
+  const ticketKey = decisionTicketKey(feed, message, card)
+  if (!ticketKey || message.authorKind !== 'bot') return
+  const key = JSON.stringify([ticketKey, message.authorId])
+  if ((feed.settledDecisions.get(key) ?? '') < message.createdAt) feed.settledDecisions.set(key, message.createdAt)
 }
 
 function indexMessage(feed: ChannelFeed, message: ChannelMessage): void {
   for (const card of message.cards ?? []) {
     if (card.kind !== 'decision') continue
-    if (card.resolvedOptionId) indexResolvedEscalation(feed, message, card)
+    if (card.resolvedOptionId) indexSettledDecision(feed, message, card)
     else feed.decisionMessages.add(message.id)
   }
   feed.order.set(message.id, feed.byId.size)
@@ -1526,7 +1501,7 @@ function isAfterCursor(feed: ChannelFeed, message: ChannelMessage, cursor: Chann
 
 function countsAsUnread(message: ChannelMessage): boolean {
   if (message.authorKind === 'user') return false
-  // The board keeps a transcript receipt when it edits a proposal decision card.
+  // Older versions posted a transcript receipt when a proposal decision card was settled.
   return !(message.authorKind === 'system' && (message.authorId === 'system' || message.authorId === 'ticket-board') &&
     message.threadRootId && message.id === proposalResultMessageId(message.threadRootId))
 }
@@ -1616,6 +1591,24 @@ function restoreChannel(entry: unknown): ChannelRecord | undefined {
   }
 }
 
+/** Drop what older versions stored on decision cards, so the message and its replies stay readable. Reports whether a Story proposal was found. */
+function retireDecisionFields(cards: unknown): boolean {
+  let proposal = false
+  if (Array.isArray(cards)) for (const card of cards) {
+    if (card?.kind !== 'decision') continue
+    delete card.escalationThreadRootId
+    delete card.reviewMessageId
+    if (Array.isArray(card.options)) card.options = card.options.flatMap((option: unknown) => {
+      if (!isRecord(option)) return [option]
+      const { action, ...rest } = option
+      if (!isRecord(action) || action.type !== 'ticket.proposal.resolve') return [rest]
+      proposal = true
+      return action.decision === 'accept' || action.decision === 'reject' ? [rest] : []
+    })
+  }
+  return proposal
+}
+
 function restoreMessage(entry: unknown, channelId: string): ChannelMessage | undefined {
   if (!isRecord(entry) || entry.channelId !== channelId) return undefined
   const { id, threadRootId, text, cards, attachments, createdAt, ticketKey, authorName, deliveryError } = entry
@@ -1624,14 +1617,6 @@ function restoreMessage(entry: unknown, channelId: string): ChannelMessage | und
   if (typeof id !== 'string' || typeof authorId !== 'string' || typeof text !== 'string' || typeof createdAt !== 'string') return undefined
   if (!AUTHOR_KINDS.includes(authorKind as ChannelAuthorKind)) return undefined
   if (threadRootId !== undefined && typeof threadRootId !== 'string') return undefined
-  // A retired proposal option must not discard the whole message and its replies on reload.
-  if (Array.isArray(cards)) for (const card of cards) {
-    if (card?.kind !== 'decision' || !Array.isArray(card.options)) continue
-    card.options = card.options.filter((option: unknown) => {
-      const action = isRecord(option) && option.action
-      return !isRecord(action) || action.type !== 'ticket.proposal.resolve' || PROPOSAL_DECISIONS.some(decision => decision === action.decision)
-    })
-  }
   let restoredCards: RichCardPayload[] = []
   try { restoredCards = parseCards(cards) } catch { return undefined }
   const files = restoreChannelAttachments(attachments)

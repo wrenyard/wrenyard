@@ -240,7 +240,7 @@ describe('mobile primary tab navigation and edge-swipe guard', () => {
     await click(tabButton('项目'));
     expect(location.pathname).toBe('/projects');
     expect(pushSpy).toHaveBeenCalledTimes(1);
-    const noEpicToggle = host.querySelector<HTMLButtonElement>('button[aria-label="展开 无项目 无 Epic"]');
+    const noEpicToggle = host.querySelector<HTMLButtonElement>('button[aria-label="展开 无项目 未分类"]');
     await click(noEpicToggle!);
     const storyOpener = host.querySelector<HTMLButtonElement>(`[data-intent-row] button[title="${story.title}"]`)!;
     await click(storyOpener);

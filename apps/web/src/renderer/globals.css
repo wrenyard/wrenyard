@@ -670,6 +670,17 @@ html[data-ios-standalone][data-layout="compact"] .mobile-top-bar {
   position: sticky;
   top: 0;
 }
+/* The regular shell has no full-width header, so this strip replaces the gap above its columns.
+   WebKit ignores surfaces that are 10px thick or less, and pseudo-elements. */
+html[data-ios-standalone][data-layout="regular"] [data-shell-top-edge] {
+  display: block;
+  position: sticky;
+  top: 0;
+  height: calc(env(safe-area-inset-top, 0px) + 12px);
+}
+html[data-ios-standalone][data-layout="regular"] [data-shell-content] > * {
+  padding-block: 0 max(8px, env(safe-area-inset-bottom, 0px));
+}
 [data-layout="compact"][data-keyboard="open"] { --composer-padding: 8px; }
 /* body is not a scroll container, so the viewport itself ends overscroll chains. */
 [data-layout="compact"] { overscroll-behavior: none; }

@@ -7,7 +7,7 @@ import { agentLedgerEvents } from '@wrenyard/protocol/agent'
 import type { AgentConnectorSummary, AgentEventsResult, AgentPermissionBot, AgentPermissionUpdateParams, BotPermission } from '@wrenyard/protocol/agent'
 import { userMessageBody, type BotActivity, type MessageOrigin } from '@wrenyard/protocol/common'
 import { readOrigin } from '../../../protocol/methods/message-origin.mts'
-import { isRequestedTicketReview, projectBotId, rootProjectOf, TICKET_BOT_AUTHOR_PREFIX, type ChannelAttachment, type ChannelBotActivity, type ChannelMessage, type ChannelRecord, type RichCardPayload, type TicketCardPayload } from '@wrenyard/protocol/channel'
+import { isRequestedTicketReview, projectBotId, rootProjectOf, TICKET_BOT_AUTHOR_PREFIX, type ChannelAttachment, type ChannelBotActivity, type ChannelMessage, type ChannelRecord, type DecisionCardPayload, type RichCardPayload, type TicketCardPayload } from '@wrenyard/protocol/channel'
 import type { ProjectListResult } from '../../../protocol/methods/project.mts'
 import type { TicketCommentEvent, TicketEvent, TicketEventBus } from '../../../core/ticket/event-bus.mts'
 import { ticketCard } from '../../../core/ticket/channel-events.mts'
@@ -28,13 +28,13 @@ import { createAgentTasks, readAgentTask, readRemoteAgentTask, type AgentTask, t
 import type { AgentTaskMesh, RemoteTaskHandlers } from './remote-agent-tasks.mts'
 import { conversationPrompt, HISTORY_MESSAGE_LIMIT, privateHistory } from './conversation-context.mts'
 import type { RpcRouter } from '../../../server/rpc-router.mts'
-import { CHANNEL_MESSAGE_TEXT_MAX_LENGTH, restoreReplyCards, type ChannelStore } from '../channel-store.mts'
+import { CHANNEL_MESSAGE_TEXT_MAX_LENGTH, parseRichCard, restoreReplyCards, validateNewDecision, type ChannelStore } from '../channel-store.mts'
 import { openBotTools } from './pi-tools.mts'
 import { createToolLoading, isBotToolGroup, LOAD_TOOLS, type BotToolGroup } from './tool-loading.mts'
 import { restoreChannelAttachments } from '../channel-attachments.mts'
 import type { MessageAttachmentScope } from './message-attachments.mts'
 import { channelEvidenceTool, channelEvidenceViewer, channelImageContext } from './channel-evidence.mts'
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { realpath, mkdir, readFile, rename, unlink, writeFile } from 'node:fs/promises'
 import { KEY_PATTERN } from '../../../core/ticket/persistence.mts'
 import { join, relative, sep } from 'node:path'
@@ -76,12 +76,14 @@ import {
   type GroupMessage,
 } from './group.mts'
 import {
+  ASK_QUESTION_TOOL,
   agentToolSpecs,
   createAgentToolRunner,
   projectAllowed,
   REPLY_FILES_TOOL,
   REPLY_TICKETS_TOOL,
   type AgentToolContext,
+  type UserQuestion,
 } from './tools.mts'
 import { readExternalMeta, type ExternalChatType, type ExternalReplyRecord, type ExternalWakeMeta } from './connectors/types.mts'
 import type { ExternalWakeRequest } from './connectors/manager.mts'
@@ -251,15 +253,22 @@ export function projectBotRole(rootProject: string): string {
   return [
     projectBotRoleHeading(rootProject),
     '',
-    '- 和用户讨论 Epic 与 Story 的范围，需要改动 Story 时用 ticket_proposal_create 提交修订提案。summary 写一句标题，认得出是哪张单据、要拍板什么；impact 写一句完整说明，可分为 1–3 段，用「原：…」→「改：…」短引文讲清改什么和原因，让用户在卡片内直接拍板。',
+    '- 和用户讨论 Epic 与 Story 的范围，改动 Story 前先和用户商量并得到同意。',
     '- 新建 Task、Bug 和 Subtask 时省略 status，建单即进入 todo，Router 自动接单。backlog 仅用于 Story 和 Epic。',
     '- 用单据和频道工具跟进任务与验收。Task 由 Router 编排执行。',
     '- 用中文回复。',
   ].join('\n')
 }
 
+/** Part of the fixed prompt, so it also reaches project bots whose identity file predates it. */
+const STORY_CHANGE_POLICY = 'Before changing the requirements of a backlog Story, use ask_question to tell the user what changes and why, quoting each change as 「原：…」→「改：…」. When the changes do not fit in the question, list them in your reply. Only after the user agrees, apply exactly the agreed change with ticket_update (title, story_fields) or ticket_spec (spec test definitions). A [ticket.enrichment] request is already the user’s consent to fill in that Story, so write it directly. A Story in in_progress, done or cancelled cannot be modified: create a new Story and ask the user to set supersedes to the old one. Only a human can edit Epics.'
+
+/** When a project channel asks the user, and what an answer means. */
+const HUMAN_DECISION_CARD_POLICY = 'Whenever a reply requires the user to decide, approve, confirm or choose, you MUST call ask_question and send a decision card. Never ask such a question only in plain text, including in a channel message or the final reply. This covers changing acceptance commands, adding rework, approving delivery and choosing scope. Plain text is only for progress updates or conclusions about work already completed that do not require a response.'
+const QUESTION_POLICY = `${HUMAN_DECISION_CARD_POLICY} Use ask_question before you approve a delivery that waits for human judgment, grant rework beyond the round limit, change Story requirements or close a ticket. Set ticketKey when the question is about an open ticket. When the evidence is sufficient and the existing Spec covers the matter, rule directly without asking. After asking, end the turn. An answer arrives as a user message in the thread of the question: 「已决定：…」 names the chosen option, and any other text is the user’s own answer in place of the options. The answer changes no ticket, so carry it out with your own tools.`
+
 /** How a project channel handles a report from a ticket channel of its project. */
-const REPORT_DISPOSITION = 'A ticket channel reports to this channel with message, and the report carries an envelope naming its source #<KEY>, title, status, candidate commit, gate summary, evidence, category and review. Handle every report. When the existing Spec, parent Story or project conventions settle the matter, send the ruling and any next action directly with message to: "#<KEY>". The message is the record of the ruling, so skip ticket_comment for this handoff. Reply in the channel thread with one sentence giving the outcome. If the user must make a product decision or review media, post a compact decision card on the main feed and then send the outcome to "#<KEY>" with message.'
+const REPORT_DISPOSITION = 'A ticket channel reports to this channel with message, and the report carries an envelope naming its source #<KEY>, title, status, candidate commit, gate summary, evidence, category and review. Handle every report. When the existing Spec, parent Story or project conventions settle the matter, send the ruling and any next action directly with message to: "#<KEY>". The message is the record of the ruling, so skip ticket_comment for this handoff. Reply in the channel thread with one sentence giving the outcome. If the user must make a product decision or review media, use ask_question with ticketKey set and send a decision card, then end the turn. Never ask that question only in plain text or message "#<KEY>" that a decision is pending: the ticket Bot has nothing to do until the user decides. Only after the user has decided, send the final ruling to "#<KEY>" with message. A message never delivers or restarts a ticket that waits for a ruling: apply an approval or a rework ruling with ticket_instruct instead.'
 
 export interface KernelConnectors {
   start(): Promise<void>
@@ -395,12 +404,14 @@ function botSystemPrompt(entry: BotAgentEntry, all: Iterable<BotAgentEntry>, pro
       ? 'Use ticket_show for ticket status, acceptance results and review summaries. Address a ticket channel as "#<KEY>" with message to ask the ticket Bot to check its fact pack or to deliver a ruling. Use Wrenyard business tools for these tasks even when older identity or memory instructions suggest a different workflow.'
       : 'Use ticket keys to hand off work and ticket workflow tools to update status. Use ticket_comment for a conclusion that needs to stay on the ticket or to answer a user comment there. Apply this workflow when older bot instructions describe another way to track work.',
     ...(projectRoot ? [
+      QUESTION_POLICY,
+      STORY_CHANGE_POLICY,
       'When planning Story work or ruling on ticket reports, prioritize completing the declared requirements and passing the acceptance criteria with the smallest change that satisfies them. Accept a verified delivery that meets those criteria without a material defect. Keep minor suggestions and out-of-scope improvements out of active tickets. Omit them or file them as separate follow-up work without delaying delivery.',
       ...(messageEnabled ? [REPORT_DISPOSITION] : []),
     ] : []),
     `For ticket writing, follow the template in the ticket_create tool description (workspace document ${TICKET_AUTHORING_PATH}).`,
     'Your memories record how you are to work: when the user corrects you, record that correction with the memory tool and follow it from then on.',
-    'When you are unsure, or an instruction, a memory and the current state disagree, ask the user in your reply instead of guessing, and act on the answer.',
+    `When you are unsure, or an instruction, a memory and the current state disagree, ask the user ${projectRoot ? 'with ask_question' : 'in your reply'} instead of guessing, and act on the answer.`,
     ...(entry.config && resolveBotProjectScope(entry.config, projectRoot) === '*'
       ? ['With the workspace_vcs tools you may commit and push workspace changes you made yourself; name the exact files and never commit files you did not change.']
       : []),
@@ -422,9 +433,9 @@ function botSystemPrompt(entry: BotAgentEntry, all: Iterable<BotAgentEntry>, pro
       }),
     ].join('\n')
   const body = identity?.body ?? ''
-  // Older project identities may still instruct the owner to plan Stories.
+  // Older project identities may still instruct the owner to plan Stories or to submit change proposals.
   const role = projectRoot && body.split('\n', 1)[0] === projectBotRoleHeading(projectRoot)
-    ? body.split('\n').filter(line => !line.includes('ticket.sync')).join('\n')
+    ? body.split('\n').filter(line => !line.includes('ticket.sync') && !line.includes('ticket_proposal_create')).join('\n')
     : body
   const parts = [fixed]
   if (role.trim() !== '') parts.push(role)
@@ -670,6 +681,7 @@ export function defineBotAgent(
   const tools = agentToolSpecs(entry.config?.tools ?? [])
     .map(tool => projectRoot && tool.name === MESSAGE_TOOL.name ? projectChannelMessageTool() : tool)
   tools.push(LOAD_TOOLS, instructionTool)
+  if (projectRoot) tools.push(ASK_QUESTION_TOOL)
   return { system: botSystemPrompt(entry, peers, projectRoot), tools }
 }
 
@@ -811,6 +823,7 @@ export function createBotAgentKernel(options: CreateBotAgentKernelOptions): BotA
   function toolContext(botId: string, wake: Wake, channel: AgentToolContext['channel']): AgentToolContext {
     const entry = requireBot(botId)
     const scope = channel
+    const projectRoot = projectBotRoots.get(botId)
     return {
       botId,
       // An external message is its sender talking to the Bot, like a user message in its DM.
@@ -845,13 +858,41 @@ export function createBotAgentKernel(options: CreateBotAgentKernelOptions): BotA
           throw error
         }
       },
+      ...(projectRoot && !isRoutine(wake) && { askQuestion: (question, callId) => askQuestion(projectRoot, wake, scope, question, callId) }),
       messageScope: () => scopeOf(messageSender(botId)),
-      message: trigger => {
+      message: async trigger => {
         if (wake.source === 'agent-task') throw new Error('Report the background task result in your final reply to this conversation.')
         if (!isRunnable(entries.get(botId))) throw new Error('The sender is unavailable.')
+        const { address } = trigger
+        // A wake queued before its card was posted cannot carry the user's answer to that card.
+        const channelId = scope?.channelId ?? (await options.channels.getChannelByRootProject(projectRoot))?.id
+        if (address.kind === 'ticket' && channelId && await options.channels.awaitsDecisionSince(channelId, address.key, wake.createdAt)) {
+          throw new Error(`The question about #${address.key} is waiting for the user. Send nothing to "#${address.key}" now. Send the final ruling after the user decides.`)
+        }
         return deliverMessage(messageSender(botId), trigger)
       },
     }
+  }
+
+  /** Ask in the current thread, else in the thread of the ticket, else below the message that woke the Bot. */
+  async function askQuestion(root: string, wake: Wake, scope: AgentToolContext['channel'], { ticketKey, ...question }: UserQuestion, callId?: string) {
+    const channel = await options.channels.getChannelByRootProject(root)
+    if (!channel) throw new Error(`The #${root} project channel is unavailable.`)
+    // A tool call that is repeated after an interruption finds its own question.
+    const id = `question-${createHash('sha256').update(JSON.stringify([wake.id, callId ?? randomUUID()])).digest('hex').slice(0, 32)}`
+    const card = parseRichCard({ kind: 'decision', decisionId: id, ...question, ...(ticketKey && { ticketKey }) }, 'question') as DecisionCardPayload
+    validateNewDecision(card)
+    const ticket = ticketKey ? await TicketBoard.readLatest(options.workspaceRoot, board => board.findView(ticketKey)) : undefined
+    if (ticketKey) {
+      const advice = 'Leave out ticketKey and name the ticket in prompt.'
+      if (!ticket || rootProjectOf(ticket.project) !== root || !projectAllowed(await botProjectScope(wake.botId), ticket.project)) {
+        throw new Error(`Ticket ${ticketKey} does not exist in #${root}. ${advice}`)
+      }
+      if (ticket.status === 'done' || ticket.status === 'cancelled') throw new Error(`Ticket ${ticketKey} is already closed. ${advice}`)
+    }
+    const threadRootId = scope?.threadRootId ?? (ticket ? await options.channels.ticketMessageThread(channel.id, ticket) : scope?.messageId)
+    const message = await options.channels.postCard({ channelId: channel.id, threadRootId, authorKind: 'bot', authorId: wake.botId, card }, (wake.hops ?? 0) + 1, id)
+    return { messageId: message.id, threadRootId: message.threadRootId ?? message.id }
   }
 
   // ─── State helpers ───────────────────────────────────────────────────────
@@ -1326,7 +1367,7 @@ export function createBotAgentKernel(options: CreateBotAgentKernelOptions): BotA
         ticketKeys.add(key)
         const ticket = await ticketView(key)
         if (ticket?.meta?.review_summary?.channelMessageId === item.id && isRequestedTicketReview(ticket)) {
-          prompts.push(`Ticket ${key} requests a decision on a verified candidate. If a human decision is needed, post the decision card on this channel's main feed with ticketKey ${key}. Use ticket.instruct with kind approve for delivery approval. Send the outcome to "#${key}" with message and give the channel thread a one-sentence result.`)
+          prompts.push(`Ticket ${key} requests a decision on a verified candidate. If a human decision is needed, use ask_question with ticketKey ${key}. After asking, do not message "#${key}" until the user has decided. Once the user has decided, or if no human decision is needed, use ticket_instruct with kind approve to deliver the candidate, or with kind rework and the concrete changes in text. Send any other outcome to "#${key}" with message. Give the channel thread a one-sentence result.`)
         }
       }
     }
@@ -1560,9 +1601,8 @@ export function createBotAgentKernel(options: CreateBotAgentKernelOptions): BotA
     const canReplyWithTickets = () => external && connectorsBridge?.canReplyWithTickets(external.connectorId, entry.id)
     const replyTools: ToolSpec[] = external ? [REPLY_FILES_TOOL] : []
     if (canReplyWithTickets()) replyTools.push(REPLY_TICKETS_TOOL)
-    const enrichmentWrite = target?.type === 'story' ? 'ticket_proposal_create' : 'ticket_update'
-    const available = silent ? agent.tools.filter(tool => tool.name !== 'message' && tool.name !== 'channel_post_card') : agent.tools
-    const tools = target ? [...available.filter(tool => tool.name === enrichmentWrite || enrichmentTools.has(tool.name)), enrichmentAttachmentTool]
+    const available = silent ? agent.tools.filter(tool => !['message', 'channel_post_card', ASK_QUESTION_TOOL.name].includes(tool.name)) : agent.tools
+    const tools = target ? [...available.filter(tool => tool.name === 'ticket_update' || enrichmentTools.has(tool.name)), enrichmentAttachmentTool]
       : viewChannelEvidence ? [...available, ...replyTools, channelEvidenceTool] : available
     const preloaded: BotToolGroup[] = silent ? ['routine'] : target ? ['history', 'docs_read'] : []
     if (wake.source === 'ticket-trigger' || (wake.source === 'message-trigger' && wake.ticketKeys?.length)) {
@@ -1570,7 +1610,7 @@ export function createBotAgentKernel(options: CreateBotAgentKernelOptions): BotA
     }
     const loading = createToolLoading({
       tools, preloaded, restored: wake.loadedToolGroups ?? [], currentPermissions: ctx.currentPermissions,
-      ...(external && { coreNames: ['message', LOAD_TOOLS.name, instructionTool.name, ...replyTools.map(tool => tool.name)] }),
+      ...(external && { coreNames: ['message', LOAD_TOOLS.name, instructionTool.name, ASK_QUESTION_TOOL.name, ...replyTools.map(tool => tool.name)] }),
       async save(groups) {
         const previous = wake.loadedToolGroups
         wake.loadedToolGroups = groups
@@ -2306,8 +2346,8 @@ export function createBotAgentKernel(options: CreateBotAgentKernelOptions): BotA
         const instructions = (entry.config.triggers ?? []).filter(trigger => trigger.channelId === channel.id && matchesTrigger(trigger, event))
           .map(trigger => triggerPrompt(trigger, event))
         const disposition = review
-          ? 'Review the verified ticket and decide how to proceed. Read the current ticket and its evidence. If the remaining judgment is within your authority and the evidence supports delivery, use ticket_transition to done. If rework is needed, use ticket_reopen with a concrete reason. If a human must decide, the existing inbox card accepts approval or rework. Post a decision card on the root project channel main feed only if a distinct choice is needed. Reply in this channel thread with one sentence giving the outcome.'
-          : 'Handle this ticket in this thread. Reopen it for rework, split it into linked tickets, or close it as wontfix as appropriate. Reply in this thread with one sentence giving the outcome. Only if a human decision is necessary, call channel_post_card with ticketKey and actionable options on the root project channel main feed. Omit threadRootId. Write prompt as one title sentence naming the ticket and the decision, and summary as one self-contained explanation sentence, so the user decides from the card without opening the ticket; use 2–3 options with 2–8 characters per label. For delivery approval on a verified ticket in review, use action {"type":"ticket.instruct","kind":"approve"}. The ticket Bot takes over delivery from review. Never use a blocked status as a handoff.'
+          ? ['Review the verified ticket and decide how to proceed. Read the current ticket and its evidence. If the remaining judgment is within your authority and the evidence supports delivery, use ticket_instruct with kind approve. If rework is needed, use ticket_instruct with kind rework and the concrete changes in text.', HUMAN_DECISION_CARD_POLICY, 'If a human must decide, call ask_question with ticketKey, then apply the decision with ticket_instruct once the user has decided. Reply in this channel thread with one sentence giving the outcome.'].join(' ')
+          : ['Handle this ticket in this thread. Send it back with ticket_instruct, kind rework and the concrete changes in text, which also grants a new Worker round budget, split it into linked tickets, or close it as wontfix as appropriate. Reply in this thread with one sentence giving the outcome.', HUMAN_DECISION_CARD_POLICY, 'If a human decision is necessary, use ask_question with ticketKey. Once the user has decided, or if no human decision is needed, apply delivery approval on a verified ticket in review with ticket_instruct and kind approve, or rework with ticket_instruct, kind rework and the concrete changes in text. The ticket Bot takes over delivery from review. Never use a blocked status as a handoff.'].join(' ')
         enqueue(owner, { source: 'ticket-trigger', channel: { channelId: channel.id, threadRootId: message.id },
           ...(review && { reviewTicketKey: event.ticketKey }), ticketKeys: [event.ticket.key],
           text: [`[ticket.escalated] ${disposition}`, 'After correcting spec commands or resolving a transient failure, use ticket_retry_delivery to recheck and deliver the same candidate without a Worker round.', JSON.stringify(message.cards), ...instructions].join('\n') })

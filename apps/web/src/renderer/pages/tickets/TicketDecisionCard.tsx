@@ -28,8 +28,8 @@ export function TicketDecisionCard({ ticket, api, generation, refresh, media, in
   const { key, meta } = ticket;
   const summary = meta?.review_summary;
   const headline = summary?.headline || ticket.title;
-  const context = summary?.whatChanged?.trim() || ticket.decisionCard?.card.summary?.trim();
-  const question = summary?.reason?.trim() || ticket.decisionCard?.card.prompt.trim() || '请确认是否接受本次交付。';
+  const context = summary?.whatChanged?.trim();
+  const question = summary?.reason?.trim() || '请确认是否接受本次交付。';
   const explanation = summary?.question?.trim() ? summary.question : [...new Set([context, question].filter(Boolean))].join('；');
   const options = (summary?.options ?? defaultOptions).slice(0, 4);
   function useOption({ id, label, kind }: typeof options[number]) {

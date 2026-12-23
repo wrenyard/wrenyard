@@ -7,10 +7,9 @@
  * are a closed discriminated union of five kinds.
  */
 
-import { CHANNEL_ATTACHMENT_TYPES, MAX_CHANNEL_ATTACHMENT_BYTES, MAX_CHANNEL_VIDEO_BYTES, DECISION_OPTION_LABEL_MAX_LENGTH, DECISION_PROMPT_MAX_LENGTH, DECISION_REPLY_MAX_LENGTH, DECISION_SUMMARY_MAX_LENGTH, PROPOSAL_DECISIONS } from '@wrenyard/protocol/channel'
+import { CHANNEL_ATTACHMENT_TYPES, MAX_CHANNEL_ATTACHMENT_BYTES, MAX_CHANNEL_VIDEO_BYTES, DECISION_OPTION_LABEL_MAX_LENGTH, DECISION_PROMPT_MAX_LENGTH, DECISION_REPLY_MAX_LENGTH, DECISION_SUMMARY_MAX_LENGTH } from '@wrenyard/protocol/channel'
 import { messageOriginSchema } from './message-origin.mts'
 import { BOT_ACTIVITY_STATUSES, MAX_TICKET_ATTACHMENTS_PER_UPLOAD, TICKET_IMAGE_TYPES } from '@wrenyard/protocol/common'
-import { TICKET_STATUSES } from '../../core/ticket/types.mts'
 import type { JsonSchema } from '../jsonrpc.mts'
 
 export type {
@@ -129,44 +128,29 @@ const liveRunCardSchema = {
   additionalProperties: false,
 } as const satisfies JsonSchema
 
-const decisionCard = (transitionTargets: readonly string[]) => ({
+const decisionCardSchema = {
   type: 'object',
   required: ['kind', 'decisionId', 'prompt', 'options'],
   properties: {
     kind: { const: 'decision' },
     decisionId: nonEmpty,
     ticketKey: nonEmpty,
-    reviewMessageId: { ...idString, description: 'Ticket review message assigned by the daemon. Omit when posting a new decision.' },
-    escalationThreadRootId: { ...idString, description: 'Escalation discussion root assigned by the daemon. Omit when posting a new decision.' },
-    prompt: { ...nonEmpty, description: `One plain-language title sentence stating the decision and identifying the linked ticket, if any, up to ${DECISION_PROMPT_MAX_LENGTH} characters when posted.` },
-    summary: { type: 'string', description: `One plain-language sentence with the context the owner needs to decide from the card without opening the ticket, up to ${DECISION_SUMMARY_MAX_LENGTH} characters when posted. Omit when the title alone is enough.` },
+    prompt: { ...nonEmpty, description: `The question, up to ${DECISION_PROMPT_MAX_LENGTH} characters when posted.` },
+    summary: { type: 'string', description: `Context for the question, up to ${DECISION_SUMMARY_MAX_LENGTH} characters when posted.` },
     options: {
       type: 'array',
       minItems: 1,
-      description: 'Offer 2–3 options.',
       items: {
         type: 'object',
         required: ['id', 'label'],
-        properties: { id: nonEmpty, label: { ...nonEmpty, description: `Use 2–8 characters for the button text, up to ${DECISION_OPTION_LABEL_MAX_LENGTH} when posted.` }, action: { oneOf: [{
-          type: 'object', required: ['type', 'kind'], additionalProperties: false,
-          properties: { type: { const: 'ticket.instruct' }, kind: { const: 'approve' },
-            text: { ...nonEmpty, description: 'Optional delivery instructions for the ticket Bot.' } },
-        }, {
-          type: 'object', required: ['type', 'to'], additionalProperties: false,
-          properties: { type: { const: 'ticket.transition' }, to: { type: 'string', enum: transitionTargets }, reason: nonEmpty },
-        }, {
-          type: 'object', required: ['type', 'proposalId', 'decision'], additionalProperties: false,
-          properties: { type: { const: 'ticket.proposal.resolve' }, proposalId: nonEmpty, decision: { type: 'string', enum: PROPOSAL_DECISIONS } },
-        }] } },
+        properties: { id: nonEmpty, label: { ...nonEmpty, description: `Button text, up to ${DECISION_OPTION_LABEL_MAX_LENGTH} characters when posted.` } },
         additionalProperties: false,
       },
     },
     resolvedOptionId: nonEmpty,
   },
   additionalProperties: false,
-} as const satisfies JsonSchema)
-
-const decisionCardSchema = decisionCard(TICKET_STATUSES)
+} as const satisfies JsonSchema
 
 const diffTbdCardSchema = {
   type: 'object',
@@ -183,12 +167,6 @@ const diffTbdCardSchema = {
 export const richCardPayloadSchema = {
   description: "One rich card, discriminated on kind: 'ticket', 'evidence', 'live-run', 'decision' or 'diff-tbd'.",
   oneOf: [ticketCardSchema, evidenceCardSchema, liveRunCardSchema, decisionCardSchema, diffTbdCardSchema],
-} as const satisfies JsonSchema
-
-const postableRichCardSchema = {
-  ...richCardPayloadSchema,
-  oneOf: [ticketCardSchema, evidenceCardSchema, liveRunCardSchema,
-    decisionCard(TICKET_STATUSES.filter(status => status !== 'blocked')), diffTbdCardSchema],
 } as const satisfies JsonSchema
 
 // ─── Records ─────────────────────────────────────────────────────────
@@ -349,7 +327,7 @@ const postProperties = {
   authorKind: authorKindProperty,
   origin: messageOriginSchema,
   text: { type: 'string', maxLength: 40_000 },
-  cards: { type: 'array', maxItems: 20, items: postableRichCardSchema },
+  cards: { type: 'array', maxItems: 20, items: richCardPayloadSchema },
   uploads: { type: 'array', maxItems: MAX_TICKET_ATTACHMENTS_PER_UPLOAD, items: idString },
 } as const
 
@@ -388,13 +366,13 @@ export const channelCardActionResultSchema = {
 
 export const channelCardPostParamsSchema = {
   type: 'object',
-  description: 'Post one typed rich card. Post decision cards directly to the root project channel main feed by omitting threadRootId. Write prompt as one title sentence identifying the decision and any linked ticket. Write summary as one sentence that gives the owner enough context to decide in the card. Set ticketKey for decisions about a ticket so the card can show its current evidence images. Offer 2–3 options with 2–8 characters each. For delivery approval, set ticketKey and use action {"type":"ticket.instruct","kind":"approve"} so the ticket Bot completes delivery or closes the review. The ticket stays in review when the user clicks. Keep technical details and disposition notes in the discussion thread.',
+  description: 'Post one typed rich card to the channel main feed or, with threadRootId, into a thread. Only the Owner Bot of a root project channel can post a decision card.',
   required: ['channelId', 'authorId', 'authorKind', 'card'],
   properties: {
     channelId: idString,
     authorId: nonEmpty,
     authorKind: authorKindProperty,
-    card: postableRichCardSchema,
+    card: richCardPayloadSchema,
     text: { type: 'string', maxLength: 40_000 },
     threadRootId: idString,
   },

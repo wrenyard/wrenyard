@@ -423,8 +423,8 @@ it('returns a refused review to the Bot as a tool error, with no session record 
   expect(turns().flatMap(row => row.batch?.triggers ?? []).filter((trigger: { kind: string }) => trigger.kind === 'reviewer.reported')).toEqual([])
 })
 
-// Source: Unified Bot, Worker, Messaging and Review Architecture §3.2: the Worker guards stay as they were. A Worker the
-// Bot starts behind the Router's main Worker is refused to the Bot, and no session is recorded for it.
+// A Router-managed ticket changes its code only through the main Worker, whether that Worker still runs or has handed off its
+// candidate: a session outside the Router would move the worktree past the recorded candidate.
 it('refuses a Worker session the Bot starts behind the Router’s main Worker, without recording a session', async () => {
   writeFileSync(join(root, 'hold-worker'), '')
   const { key } = await call('ticket.create', { title: 'Start a worker session behind the Router', project: 'sample' })
@@ -436,12 +436,19 @@ it('refuses a Worker session the Bot starts behind the Router’s main Worker, w
   // A human message wakes the Bot while the main Worker still holds the worktree.
   await chat(key, 'Start a worker session')
   await idle(key)
-  expect(lines(join(root, 'worker-sessions'))).toEqual([{ status: 400, text: expect.stringContaining('main Worker is running') }])
+  const refused = { status: 400, text: expect.stringContaining('pi_session op "resume" without a sessionId') }
+  expect(lines(join(root, 'worker-sessions'))).toEqual([refused])
   expect((await call('ticket.session.list', { key })).map(ref => [ref.kind, ref.status])).toEqual([['router-worker', 'running']])
   expect((await call('ticket.get', { key })).meta?.worker_rounds).toBeUndefined()
   writeFileSync(join(root, 'release-worker'), '')
   await expect.poll(async () => { await call('router.tick', {}); return (await call('ticket.get', { key })).meta?.candidate_commit }, poll).toBeTruthy()
   await idle(key)
+  const candidate = (await call('ticket.get', { key })).meta?.candidate_commit
+  await chat(key, 'Start a worker session')
+  await idle(key)
+  expect(lines(join(root, 'worker-sessions'))).toEqual([refused, refused])
+  expect((await call('ticket.session.list', { key })).map(ref => ref.kind)).toEqual(['router-worker'])
+  expect((await call('ticket.get', { key })).meta?.candidate_commit).toBe(candidate)
 })
 
 // Full durable execution spec §1 and Unified Bot, Worker, Messaging and Review Architecture §3.1: a drain stops the

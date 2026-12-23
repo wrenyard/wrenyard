@@ -7,7 +7,7 @@ import { inspectPi } from '@wrenyard/client-pi'
 import { effectiveEndpoint, loadWrenyardConfigData, loadWrenyardServiceConfig, type WrenyardServiceConfig } from '@wrenyard/daemon/config'
 import { discoverProjects, resolveHostPath } from '@wrenyard/daemon/core/project/loader'
 import { checkEvidencePrograms } from '@wrenyard/daemon/core/router/evidence-programs'
-import { runGitSync } from '@wrenyard/daemon/core/vcs/git'
+import { runGit } from '@wrenyard/daemon/core/vcs/git'
 import { fetchEndpointModels } from '@wrenyard/daemon/daemon/services/endpoint-models'
 import { runningFromBundle } from '@wrenyard/daemon/layout/suite-root'
 import { resolveWrenyardStateRoot } from '@wrenyard/paths'
@@ -33,7 +33,7 @@ function checkDirectory(path: string) {
   }
 }
 
-function checkProjects(root: string, configArg: string) {
+async function checkProjects(root: string, configArg: string) {
   const issues: { name: string; path: string; error: string; fix: string }[] = []
   const unmerged = new Set<string>()
   const host = hostname()
@@ -53,13 +53,13 @@ function checkProjects(root: string, configArg: string) {
       continue
     }
     if (!config.git) continue
-    const repository = runGitSync(path, ['rev-parse', '--path-format=absolute', '--git-common-dir', '--show-prefix'])
+    const repository = await runGit(path, ['rev-parse', '--path-format=absolute', '--git-common-dir', '--show-prefix'])
     const [commonDir, prefix] = repository.stdout.split(/\r?\n/)
     if (repository.code !== 0 || prefix) {
       issues.push({ name: id, path, error: 'not a Git checkout root', fix })
       continue
     }
-    const branches = runGitSync(path, ['for-each-ref', `--no-merged=refs/heads/${config.git.default_branch ?? 'main'}`, '--format=%(refname:short)', 'refs/heads/wrenyard/'])
+    const branches = await runGit(path, ['for-each-ref', `--no-merged=refs/heads/${config.git.default_branch ?? 'main'}`, '--format=%(refname:short)', 'refs/heads/wrenyard/'])
     if (branches.code !== 0) continue
     for (const branch of branches.stdout.trim().split('\n').filter(Boolean)) unmerged.add(`${commonDir}\0${branch}`)
   }
@@ -192,7 +192,7 @@ export async function handleDoctor(args: string[] = []): Promise<number> {
     }
 
     try {
-      const projects = checkProjects(root, configArg)
+      const projects = await checkProjects(root, configArg)
       record('projects', 'Projects', projects, `${projects.count} discovered`)
       for (const issue of projects.issues) print(`  ${issue.name} (${issue.path}): ${issue.error}\n  Fix: ${issue.fix}`)
       print(`Unmerged managed branches: ${projects.unmerged_managed_branches}`)

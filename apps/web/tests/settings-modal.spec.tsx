@@ -271,7 +271,7 @@ describe('Desktop centered settings modal', () => {
     const story = await api.ticket.create({ type: 'story', project: 'reports', title: 'Preserve workspace context' });
     await mount('/projects', 'regular');
 
-    await click(host.querySelector<HTMLButtonElement>('button[aria-label="展开 reports 无 Epic"]')!);
+    await click(host.querySelector<HTMLButtonElement>('button[aria-label="展开 reports 未分类"]')!);
     const tree = host.querySelector<HTMLElement>('ul[aria-label="项目页面"]')!;
     const scroller = tree.closest<HTMLElement>('[data-page-scroller]')!;
     await click(host.querySelector<HTMLButtonElement>(`button[aria-label="打开 ${story.key}"]`)!);

@@ -11,7 +11,7 @@
 import type { BotActivity, BotActivityStatus } from './common/bot-activity.ts'
 import type { MessageOrigin } from './common/message-origin.ts'
 import type { RpcMethod } from './common/methods.ts'
-import { canPlanTicket, type TicketStatus, type TicketType } from './common/ticket-status.ts'
+import { canPlanTicket, type TicketType } from './common/ticket-status.ts'
 import { TICKET_ATTACHMENT_TYPES, TICKET_IMAGE_TYPES } from './common/ticket-attachment.ts'
 
 // ─── Channel ────────────────────────────────────────────────────────
@@ -29,7 +29,7 @@ export function projectBotId(rootProject: string): string {
 }
 
 type ReviewTicket = {
-  proposals?: readonly { status: string }[]; type?: TicketType;
+  type?: TicketType;
   status: string; labels?: readonly string[]; spec_summary?: { pending: number }; inboxVisible?: false;
   meta?: { worktree_id?: string | null; escalation?: { threadRootId: string; reason?: string }; pending_instruction?: unknown;
     review_required?: boolean; review_summary?: { decisionNeeded: boolean; channelMessageId?: string } } | null
@@ -47,7 +47,6 @@ export function isRequestedTicketReview(ticket: ReviewTicket): boolean {
 
 /** Whether the ticket is at a stage where it can receive a human decision. */
 export function canRequestHumanDecision(ticket: ReviewTicket): boolean {
-  if (ticket.proposals?.some(p => p.status === 'pending')) return true
   if (ticket.meta?.pending_instruction || ticket.meta?.review_required) return false
   if (ticket.type && canPlanTicket(ticket.type)) return ticket.status === 'backlog' || ticket.status === 'in_progress'
   if (ticket.status === 'in_review') return !ticket.spec_summary?.pending || isRequestedTicketReview(ticket)
@@ -62,9 +61,10 @@ export function needsReview(ticket: ReviewTicket): boolean {
 export function hasInboxDecision(ticket: ReviewTicket & {
   needsHumanDecision?: boolean; decisionCard?: { card: Pick<DecisionCardPayload, 'resolvedOptionId'> };
 }): boolean {
-  if (ticket.inboxVisible === false || !canRequestHumanDecision(ticket)) return false
-  if (ticket.decisionCard) return ticket.decisionCard.card.resolvedOptionId === undefined
-  return ticket.needsHumanDecision === true
+  if (ticket.inboxVisible === false) return false
+  // A question waits for its answer at every stage of an open ticket.
+  if (ticket.decisionCard) return ticket.status !== 'done' && ticket.status !== 'cancelled' && ticket.decisionCard.card.resolvedOptionId === undefined
+  return ticket.needsHumanDecision === true && canRequestHumanDecision(ticket)
 }
 
 export type ExternalChatType = 'dm' | 'group'
@@ -142,10 +142,7 @@ export interface LiveRunCardPayload {
   readonly elapsedMs?: number
 }
 
-export const PROPOSAL_DECISIONS = ['accept', 'reject'] as const
-export type ProposalDecision = typeof PROPOSAL_DECISIONS[number]
-export const PROPOSAL_LABELS: Record<ProposalDecision, string> = { accept: '同意修改', reject: '保持原样' }
-
+/** The one-line summary of a stored Story proposal, shown in the ticket discussion history. */
 export function proposalSummary(proposal: { summary?: string; reason: string; original: { title?: string }; base_type: string }, title: string): string {
   if (proposal.summary?.trim()) return proposal.summary.trim()
   const first = Array.from(proposal.reason.trim().split(/[。！？\r\n]/, 1)[0].trim())
@@ -154,37 +151,30 @@ export function proposalSummary(proposal: { summary?: string; reason: string; or
   return `建议修改 ${proposal.base_type === 'epic' ? 'Epic' : 'Story'}：${proposal.original.title ?? title}`
 }
 
-/** The impact points of a proposal as the one explanation of its decision card; older proposals without impact give nothing. */
-export function proposalImpact(proposal: { impact?: readonly string[] }): string | undefined {
-  const points = proposal.impact?.map(point => point.trim()).filter(Boolean) ?? []
-  return points.length ? points.join('；') : undefined
-}
-
 export interface DecisionOption {
   readonly id: string
   readonly label: string
-  /** Applies to the enclosing card's ticket when this option is confirmed. */
-  readonly action?: { readonly type: 'ticket.instruct'; readonly kind: 'approve'; readonly text?: string }
-    | { readonly type: 'ticket.transition'; readonly to: TicketStatus; readonly reason?: string }
-    | { readonly type: 'ticket.proposal.resolve'; readonly proposalId: string; readonly decision: ProposalDecision }
 }
+
+/** Settles a card that a later message in its thread replaced. No option may use this id. */
+export const DECISION_STALE = 'stale'
+export const DECISION_MIN_OPTIONS = 2
+export const DECISION_MAX_OPTIONS = 4
 
 export const DECISION_PROMPT_MAX_LENGTH = 120
 export const DECISION_SUMMARY_MAX_LENGTH = 200
 export const DECISION_OPTION_LABEL_MAX_LENGTH = 16
 export const DECISION_REPLY_MAX_LENGTH = 500
 
+/** A question of the project channel Bot. The answer only wakes that Bot, which then acts on it. */
 export interface DecisionCardPayload {
   readonly kind: 'decision'
   readonly decisionId: string
   readonly ticketKey?: string
-  /** The escalation this decision belongs to, assigned by the daemon on posting. */
-  readonly escalationThreadRootId?: string
-  readonly reviewMessageId?: string
   readonly prompt: string
   readonly summary?: string
   readonly options: readonly DecisionOption[]
-  /** Selected option, or 'stale' for a superseded proposal. */
+  /** Selected option, or `DECISION_STALE` once a later message in the thread replaced the question. */
   readonly resolvedOptionId?: string
 }
 

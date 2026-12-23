@@ -12,6 +12,8 @@ export interface FmprojConfig {
   git?: { remote: string; default_branch?: string }
   hosts?: Record<string, string>
   automation?: { ci: CiCommand[] }
+  /** Variables for gate and Worker commands, before inheritance and placeholder expansion. */
+  env?: Record<string, string>
   worktree?: { pool?: number; prewarm?: string[]; bootstrap?: { copy?: string[]; symlink?: string[] } }
 }
 

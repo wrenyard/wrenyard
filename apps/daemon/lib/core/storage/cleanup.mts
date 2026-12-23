@@ -9,7 +9,7 @@ import { canPlanTicket, TICKET_TYPES, type TicketType } from '@wrenyard/protocol
 import { STORAGE_CLEANUP_CATEGORIES } from '@wrenyard/protocol/storage'
 import { KEY_PATTERN } from '../ticket/persistence.mts'
 import { ticketAttachmentRetentionDays } from '../ticket/attachments.mts'
-import { DAEMON_LOG_ARCHIVE_RE } from '../../daemon/daemon-log.mts'
+import { DAEMON_LOG_ARCHIVE_RE, writeDaemonLog } from '../../daemon/daemon-log.mts'
 import { loadWorktreeRootConfig } from '../../config/reader.mts'
 import { managedWorktreeRoots, matchesWorktreePath, type ManagedWorktreeRoot } from '../../config/worktree-roots.mts'
 import { getDb, runIncrementalVacuum } from '../../db/connection.mts'
@@ -2051,6 +2051,12 @@ async function runManagedCleanupInner(options: ManagedCleanupOptions, db: Wrenya
   // is issued at all.
   if (cleanupDbUsable(db)) await updateRunRecord(db, record.id, auditPayload, currentFinishedAt)
   const finishedRecord = { ...record, finishedAt: currentFinishedAt }
+
+  try {
+    await pm?.sweepWorkerTemps()
+  } catch (error) {
+    writeDaemonLog('warn', 'worker temporary directory cleanup failed during storage cleanup', error)
+  }
 
   return {
     runId: `${startedAt}#${trigger}`,

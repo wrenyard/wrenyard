@@ -677,7 +677,7 @@ describe('external connector contract', () => {
     expect(observed.foreignCreate).toBe("Project 'hidden-proj' is not registered")
     expect(observed.foreignUpdate).toBe('Ticket [hidden] does not exist.')
     expect((JSON.parse(observed.ownUpdate) as { title: string }).title).toBe('Renamed from the external conversation')
-    expect(observed.storyUpdate).toContain('提案')
+    expect((JSON.parse(observed.storyUpdate) as { title: string }).title).toBe('Story renamed from the external conversation')
     expect(await harness.rpc.invoke('ticket.get', { key: hidden.key })).toMatchObject({ title: 'Hidden project ticket' })
     expect(harness.connectors.getMock('mock-main')!.sent).toEqual([expect.objectContaining({
       chatId: 'dm-alice', replyToMessageId: 'project-1', text: '已建单并改好标题。',

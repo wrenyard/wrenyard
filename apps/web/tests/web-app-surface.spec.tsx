@@ -192,8 +192,7 @@ async function postReviewCards() {
     { kind: 'evidence', ticketKey: key, summary: 'Export preview', artifacts: [{ uri: `data:image/png;base64,${preview.toString('base64')}`, mediaType: 'image' }] },
     { kind: 'diff-tbd', ticketKey: key, commitCount: 1, summary: 'Export changes' },
   ] });
-  await rpc.invoke('ticket.proposal.create', { key: storyKey, actor: `bot:${channel.ownerBotId}`, summary: '只导出选中的列',
-    impact: ['报告保留用户选中的列'], reason: '导出之后无需手动删列', changes: { title: '按选择导出报告' } });
+  await api.channel.card.post({ ...postAddress(), card: { ...decision, decisionId: 'story-choice', ticketKey: storyKey } });
 }
 
 async function waitFor(check: () => void) {

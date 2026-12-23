@@ -3,8 +3,8 @@
  * A non-zero exit is returned to the caller.
  */
 
-import { execFile, spawnSync, type ExecFileException } from 'node:child_process'
-import { execBatchFile, spawnBatchSync, type BatchExecOptions } from '@wrenyard/execution'
+import { execFile, type ExecFileException } from 'node:child_process'
+import { execBatchFile, type BatchExecOptions } from '@wrenyard/execution'
 
 /** Captured result of one `git` invocation. */
 export interface GitRunResult {
@@ -65,34 +65,4 @@ export async function runGit(
       child.stdin?.end(opts.input)
     }
   })
-}
-
-/**
- * Synchronous counterpart of `runGit`: run `git` with an explicit `cwd` and
- * argument vector (no shell) and return the exit code and captured streams.
- * Never throws on a non-zero exit; `code` is `0` on success and the process
- * exit code otherwise.
- */
-export function runGitSync(
-  cwd: string,
-  args: readonly string[],
-  opts?: { maxBuffer?: number; gitBin?: string; input?: string; env?: NodeJS.ProcessEnv; work?: 'git' },
-): GitRunResult {
-  const file = opts?.gitBin ?? 'git'
-  const options = {
-    cwd,
-    input: opts?.input,
-    env: opts?.env,
-    encoding: 'utf8' as const,
-    maxBuffer: opts?.maxBuffer ?? 64 * 1024 * 1024,
-    windowsHide: true,
-  }
-  const result = opts?.work ? spawnBatchSync(file, args, options, opts.work) : spawnSync(file, args, options)
-  const rawCode = result.status
-  const code = typeof rawCode === 'number' ? rawCode : 1
-  return {
-    stdout: typeof result.stdout === 'string' ? result.stdout : '',
-    stderr: typeof result.stderr === 'string' ? result.stderr : '',
-    code,
-  }
 }

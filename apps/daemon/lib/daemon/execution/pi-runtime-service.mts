@@ -11,6 +11,7 @@ import { boundWindowsOutputDrain, childHasExited, closeExitedWindowsOutput, sign
 import { posixGateShell } from '../../adapters/shell/shell.mts'
 import { resolveRoleLaunchModel, type ModelRoleSlot } from '../../config/endpoint.mts'
 import type { ModelChoice, WrenyardServiceConfig } from '../../config/types.mts'
+import { mergeEnv } from '../../core/project/env.mts'
 import type { Lease, LeaseOwner, ResourceBudgetManager } from '../../core/resources/budget-manager.mts'
 import { BASH_TOKEN, BASH_URL, ManagedBashGateway } from '../../core/resources/managed-bash/gateway.mts'
 import { formatSkillIndex, type WorkspaceSkill } from '../../core/workspace/skills.mts'
@@ -533,7 +534,7 @@ class PiRun implements PiRuntimeHandle {
     let fallbackOutput: PassThrough[] | undefined
     try {
       checkCancelled()
-      const env = { ...this.env, ...spec.env }
+      const env = mergeEnv(this.env, spec.env)
       if (spec.readOnly || spec.owner?.kind === 'bot-task' || env.WRENYARD_SCOPE === 'ticket') {
         for (const key of ['WRENYARD_BOT_TOOL_URL', 'WRENYARD_BOT_TOOL_TOKEN']) {
           // Ticket bots receive only the bridge minted for this launch. Workers
@@ -768,7 +769,7 @@ class PiRun implements PiRuntimeHandle {
   private async sessionFile(attempt: AttemptObservation): Promise<string | null> {
     const session = { id: attempt.piSessionId ?? this.spec.resumeSessionId, dir: sessionDirectory(this.spec) }
     if (!session.id && !session.dir) return null
-    try { return await findPiSession(this.spec.cwd, session, { ...this.env, ...this.spec.env }) ?? null } catch { return null }
+    try { return await findPiSession(this.spec.cwd, session, mergeEnv(this.env, this.spec.env)) ?? null } catch { return null }
   }
 
   private async finish(attempt: AttemptRecord, error?: string): Promise<PiRunResult> {
@@ -958,7 +959,7 @@ export class PiRuntimeService {
         delete env.WRENYARD_INSTRUCTION_DIRS
         delete env.WRENYARD_SKILL_FILES
       }
-      const executable = await this.resolveExecutable({ ...env, ...spec.env })
+      const executable = await this.resolveExecutable(mergeEnv(env, spec.env))
       checkAdmission()
       mkdirSync(dirname(spec.resultFilePath), { recursive: true })
       rmSync(spec.resultFilePath, { force: true })
@@ -967,7 +968,7 @@ export class PiRuntimeService {
         if (!gateway) throw new PiRuntimeError('pi_invalid_launch', 'managed bash requires a resource budget')
         const { owner } = spec.managedBash
         const { url, token } = await gateway.register({ root: spec.cwd, workspace, record,
-          owner: { ...owner, priority: spec.priority, class: 'worker', runId: spec.runId }, env: { ...env, ...spec.env } },
+          owner: { ...owner, priority: spec.priority, class: 'worker', runId: spec.runId }, env: mergeEnv(env, spec.env) },
           new ToolEffects(workspace, spec.runId, this.env))
         const runId = spec.runId
         unregisterBash = () => gateway.unregister(runId)
@@ -980,7 +981,7 @@ export class PiRuntimeService {
       if (budget || reservation) {
         const bot = botTask || planner || !!spec.bot || spec.role === 'bots'
         const lease = reservation ?? await budget!.acquire(reviewer || bot ? 'reviewer' : 'pi-worker',
-          { class: bot ? 'bot' : reviewer ? 'reviewer' : 'worker', priority: spec.priority,
+          { class: bot ? 'bot' : reviewer ? 'reviewer' : 'worker', ...(planner && { flow: 'intake' as const }), priority: spec.priority,
             ticketKey: spec.env?.WRENYARD_TICKET_KEY ?? spec.retentionTicketKeys?.[0] ?? spec.owner?.ref, runId: spec.runId }, { signal })
         session = reviewer ? { lease, maxToolCalls: config.router?.reviewerMaxToolCalls ?? DEFAULT_REVIEWER_MAX_TOOL_CALLS } : { lease }
         checkAdmission()

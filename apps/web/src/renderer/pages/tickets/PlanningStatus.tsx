@@ -19,7 +19,8 @@ export function PlanningStatusBadge({ status, className, interactive = true }: {
   return <span className={cn('inline-flex min-w-0 items-center gap-1.5', className)}>
     <StatusDot tone={statusTone(status)} />
     <span className="truncate">{columnLabels[status]}</span>
-    {interactive && <ChevronDown size={13} aria-hidden="true" />}
+    {interactive && <ChevronDown size={13} aria-hidden="true"
+      className="shrink-0 text-faint-foreground/70 transition-colors group-hover/status:text-muted-foreground group-aria-expanded/status:text-foreground" />}
   </span>;
 }
 
@@ -94,11 +95,12 @@ export function PlanningStatus({ api, generation, node, children, className }: {
     setOpen(next);
   }}>
     <PopoverTrigger aria-label={`状态 ${node.key}：${label}`}
-      className={cn('inline-flex shrink-0 items-center rounded-md hover:brightness-95', touch, className)}>
+      className={cn('group/status inline-flex shrink-0 items-center rounded-md px-2 text-muted-foreground transition-colors hover:bg-surface-container hover:text-foreground focus-visible:bg-surface-container focus-visible:text-foreground aria-expanded:bg-surface-container aria-expanded:text-foreground', touch, className)}>
       {children}
     </PopoverTrigger>
-    <PopoverContent aria-label="流转状态" align="start" className="w-fit max-w-[calc(100vw-2rem)] gap-2">
-      {cancelling ? <form className="grid w-64 max-w-full gap-2" onSubmit={event => {
+    <PopoverContent aria-label="流转状态" align="start" className="min-w-44 max-w-[calc(100vw-2rem)] gap-1.5 p-1">
+      <p className="px-2 pt-1 pb-0.5 text-[11px] font-medium text-faint-foreground">流转状态</p>
+      {cancelling ? <form className="grid w-64 max-w-full gap-2 p-1" onSubmit={event => {
         event.preventDefault();
         if (cancellationReason) move('cancelled', cancellationReason);
       }}>
@@ -114,20 +116,20 @@ export function PlanningStatus({ api, generation, node, children, className }: {
           <Button type="submit" variant="destructive" size="sm" className={touch}
             disabled={!cancellationReason || transition.isPending}>确认取消</Button>
         </div>
-      </form> : <div className="flex flex-col items-stretch gap-1">
-        {destinations.includes('in_progress') && <Button variant="ghost" size="sm" className={touch} disabled={transition.isPending}
+      </form> : <div className="flex flex-col items-stretch gap-0.5">
+        {destinations.includes('in_progress') && <Button variant="ghost" size="sm" className={cn('w-full justify-start gap-2 px-2 text-left', touch)} disabled={transition.isPending}
           onPointerDown={event => { event.preventDefault(); event.stopPropagation(); }}
-          onClick={event => { event.preventDefault(); event.stopPropagation(); move('in_progress'); }}>开始进行</Button>}
-        {destinations.includes('done') && <Button variant="ghost" size="sm" className={touch} disabled={transition.isPending}
+          onClick={event => { event.preventDefault(); event.stopPropagation(); move('in_progress'); }}><StatusDot tone={statusTone('in_progress')} />开始进行</Button>}
+        {destinations.includes('done') && <Button variant="ghost" size="sm" className={cn('w-full justify-start gap-2 px-2 text-left', touch)} disabled={transition.isPending}
           onPointerDown={event => { event.preventDefault(); event.stopPropagation(); }}
-          onClick={event => { event.preventDefault(); event.stopPropagation(); move('done'); }}>标记完成</Button>}
-        {destinations.includes('backlog') && <Button variant="ghost" size="sm" className={touch} disabled={transition.isPending}
+          onClick={event => { event.preventDefault(); event.stopPropagation(); move('done'); }}><StatusDot tone={statusTone('done')} />标记完成</Button>}
+        {destinations.includes('backlog') && <Button variant="ghost" size="sm" className={cn('w-full justify-start gap-2 px-2 text-left', touch)} disabled={transition.isPending}
           onPointerDown={event => { event.preventDefault(); event.stopPropagation(); }}
-          onClick={event => { event.preventDefault(); event.stopPropagation(); move('backlog'); }}>退回未启动</Button>}
-        {destinations.includes('cancelled') && <Button variant="ghost" size="sm" className={cn('text-destructive', touch)} disabled={transition.isPending} onClick={() => {
+          onClick={event => { event.preventDefault(); event.stopPropagation(); move('backlog'); }}><StatusDot tone={statusTone('backlog')} />退回未启动</Button>}
+        {destinations.includes('cancelled') && <Button variant="ghost" size="sm" className={cn('w-full justify-start gap-2 px-2 text-left text-destructive', touch)} disabled={transition.isPending} onClick={() => {
           transition.reset();
           setCancelling(true);
-        }}>取消…</Button>}
+        }}><StatusDot tone={statusTone('cancelled')} />取消…</Button>}
       </div>}
       {errorMessage ? <p role="alert" className="max-w-64 wrap-anywhere text-xs text-destructive">{errorMessage}</p> : null}
     </PopoverContent>

@@ -115,14 +115,14 @@ async function reviewTicket(title: string, pending = false, project?: string, la
 }
 
 describe('Work queue decisions', () => {
-  it('keeps the technical history in the ticket and sends delivery approval to its Bot', async () => {
+  it('keeps the technical history in the ticket and answers its channel question in the thread without changing the ticket', async () => {
     const key = await reviewTicket('Inspect export', false, 'exporter');
     await channels.reconcileProjectChannels(['exporter']);
     const channel = (await channels.getChannelByRootProject('exporter'))!;
     TicketBoard.run(dir, false, board => board.addSession(key, { sessionId: 'export-run', model: 'worker' }, 'local'));
-    await api.channel.card.post({ channelId: channel.id, authorKind: 'bot', authorId: channel.ownerBotId,
+    const { message } = await api.channel.card.post({ channelId: channel.id, authorKind: 'bot', authorId: channel.ownerBotId,
       card: { kind: 'decision', decisionId: 'export', ticketKey: key, prompt: 'Accept the export?',
-        options: [{ id: 'yes', label: 'Accept', action: { type: 'ticket.transition', to: 'done' } }] } });
+        options: [{ id: 'yes', label: 'Accept' }] } });
     vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
     const container = document.body.appendChild(document.createElement('div'));
     root = createRoot(container);
@@ -142,16 +142,17 @@ describe('Work queue decisions', () => {
     await React.act(() => attention()!.click());
     const canvas = container.querySelector('aside')!;
     await wait(() => expect(canvas.querySelector('h3')?.textContent).toBe('Inspect export'));
-    const review = canvas.querySelector('[aria-label="单据决策"]')!;
+    const review = canvas.querySelector('[aria-label="决策请求"]')!;
     expect(review.querySelector('details, a[title*="Transcript"]')).toBeNull();
-    const accept = Array.from(container.querySelectorAll('button')).find(button => button.textContent === '批准交付')!;
+    const accept = Array.from(container.querySelectorAll('button')).find(button => button.textContent === 'Accept')!;
     await React.act(async () => {
       accept.click();
-      await expect.poll(() => ticket.get({ key })).toMatchObject({ status: 'done' });
+      await expect.poll(async () => (await ticket.get({ key })).decisionCard).toBeUndefined();
     });
     await wait(() => expect(attention()).toBeNull());
     expect(canvas.querySelector('h3')?.textContent).toBe('Inspect export');
-    expect((await ticket.chat.list({ key })).messages.find(message => message.authorKind === 'user')).toMatchObject({ authorKind: 'user', text: '批准交付' });
+    expect((await ticket.get({ key })).status).toBe('in_review');
+    expect((await api.channel.thread.list({ channelId: channel.id, threadRootId: message.id })).replies).toMatchObject([{ authorKind: 'user', text: '已决定：Accept' }]);
     expect(await attentionCards()).toBe('');
   });
 
@@ -191,15 +192,15 @@ describe('Work queue decisions', () => {
     for (const html of [await attentionCards('regular'), await attentionCards('compact')]) {
       expect(html).toContain('<video');
       expect(html).toContain(`/api/evidence/${key}/${artifact.sha256}`);
-      for (const text of ['Updated playback', 'Confirm the playback quality', '批准交付']) expect(html).toContain(text);
-      expect(html).not.toMatch(/Transcript|工作会话|技术细节|Video recorded|Accept playback\?/);
+      for (const text of ['Accept playback?', 'Approve', 'Wait']) expect(html).toContain(text);
+      expect(html).not.toMatch(/Transcript|工作会话|技术细节|批准交付|打回返工/);
       expect(html).not.toContain(history.sha256);
       expect(html).not.toContain(artifact.uri);
     }
     cache.setQueryData(['workspace', generation, 'ticket-evidence', key, todo.id, candidate], []);
     const summaryOnly = await attentionCards();
     expect(summaryOnly).not.toMatch(/<video|<img/);
-    for (const text of ['Updated playback', 'Confirm the playback quality']) expect(summaryOnly).toContain(text);
+    expect(summaryOnly).toContain('Accept playback?');
 
     // Human To-Do evidence contract: the owner can attach the latest capture directly to the decision.
     await api.channel.card.action({ channelId: channel.id, messageId: firstDecision.message.id, action: 'resolve_decision', optionId: 'wait' });
@@ -217,7 +218,7 @@ describe('Work queue decisions', () => {
         expect(html).toContain(`src="${capture}"`);
         expect(html).not.toMatch(/Unrelated capture|<video|git-log\.png/);
         expect(html).not.toContain(history.sha256);
-        expect(html).toContain('Updated playback');
+        expect(html).toContain('Accept the revision?');
       }
     }
   });

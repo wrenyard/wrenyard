@@ -508,48 +508,21 @@ describe('Telegram decision buttons', () => {
     ])
   })
 
-  it('ST-2 (proposal): a pressed button of a proposal card carries out that proposal decision', async ({ onTestFinished }) => {
-    const harness = await fixture(onTestFinished)
-    const { peer } = harness
-    const { key } = await harness.call<{ key: string }>('ticket.create', { title: 'Export the report', project: PROJECT, type: 'story',
-      description: '导出报表。\n\n## 验收标准\n- [ ] The report can be exported' })
-    await harness.call('ticket.proposal.create', { key, actor: `bot:${PROJECT_BOT}`,
-      changes: { title: '导出带筛选的报表' }, summary: '导出报表增加日期筛选', impact: ['原：全部导出', '改：可按日期范围导出'], reason: '用户只需要某一段的报表。' })
-    const proposed = await harness.call<{ decisionCard: { messageId: string; card: DecisionCardPayload } }>('ticket.get', { key })
-    expect(proposed.decisionCard.card.options.map(option => option.label)).toEqual(['同意修改', '保持原样'])
-    await until(() => peer.sent.length >= 2)
-    expect(peer.sent[0]!.body.text).toBe(`待拍板 · #${PROJECT} · ${key}\n导出报表增加日期筛选\n原：全部导出；改：可按日期范围导出`)
-    expect(buttonsOf(peer.sent[0]!.body).map(button => button.text)).toEqual(['同意修改', '保持原样'])
-
-    // Bob keeps the story as it is.
-    const bobCopy = peer.sent.find(sent => sent.body.chat_id === bob.id)!
-    peer.click(bob, buttonsOf(bobCopy.body)[1]!.callback_data, bobCopy.messageId)
-    await until(() => peer.edits.length === 1)
-    expect(peer.answers[0]).toEqual({ callback_query_id: 'cb-1', text: '已提交', show_alert: false })
-    expect(peer.edits[0]).toEqual({ chat_id: bob.id, message_id: bobCopy.messageId, text: `${bobCopy.body.text}\n\n✅ 已选择：保持原样`, reply_markup: { inline_keyboard: [] } })
-    expect(await harness.cardOf({ id: proposed.decisionCard.messageId })).toMatchObject({ resolvedOptionId: 'reject' })
-    const ticket = await harness.call<{ title: string; proposals: { status: string; resolution?: string }[] }>('ticket.get', { key })
-    expect(ticket.title).toBe('Export the report')
-    expect(ticket.proposals).toMatchObject([{ status: 'rejected', resolution: 'reject' }])
-  })
-
   it('ST-3: refuses outsiders and removed members, and settles a repeated or already handled press without running the decision twice', async ({ onTestFinished }) => {
     const harness = await fixture(onTestFinished)
     const { peer, projectChannel } = harness
     const { key } = await harness.call<{ key: string }>('ticket.create', { title: 'Rename the export', project: PROJECT, type: 'task' })
-    const archive = (reason: string) => ({ type: 'ticket.transition' as const, to: 'backlog' as const, reason })
     const outsider = await harness.postDecision('outsider', { prompt: '外部人点得到吗？', ticketKey: key,
-      options: [{ id: 'yes', label: '可以', action: archive('可以') }, { id: 'no', label: '不可以' }] })
+      options: [{ id: 'yes', label: '可以' }, { id: 'no', label: '不可以' }] })
     const repeated = await harness.postDecision('repeated', { prompt: '改名方案？', ticketKey: key,
-      options: [{ id: 'plain', label: '直接改名', action: archive('直接改名') }, { id: 'later', label: '稍后再说', action: archive('稍后改名') }] })
+      options: [{ id: 'plain', label: '直接改名' }, { id: 'later', label: '稍后再说' }] })
     const webFirst = await harness.postDecision('web-first', { prompt: '网页会先处理', ticketKey: key, options: [{ id: 'a', label: 'A' }, { id: 'b', label: 'B' }] })
     await until(() => peer.sent.length >= 6)
     const copyOf = (chatId: number, prompt: string) => peer.sent.find(sent => sent.body.chat_id === chatId && String(sent.body.text).includes(prompt))!
-    /** Each decision the ticket carried out so far, by the message that asked for it and the option chosen. */
-    const executions = async () => {
-      const ticket = await harness.call<{ history: { decision?: { id: string; optionId: string } }[] }>('ticket.get', { key })
-      return ticket.history.filter(entry => entry.decision).map(entry => [JSON.parse(entry.decision!.id)[1], entry.decision!.optionId])
-    }
+    /** The answers the channel recorded so far, by the message that asked and the reply it received. */
+    const answers = async () => (await Promise.all([outsider, repeated, webFirst].map(async ({ id }) =>
+      (await harness.channels.listThread({ channelId: projectChannel.id, threadRootId: id })).replies
+        .filter(reply => reply.authorKind === 'user').map(reply => [id, reply.text])))).flat()
 
     // Someone outside the list presses Alice's button: refused, and the card does not move.
     const outsiderCopy = copyOf(alice.id, '外部人点得到吗？')
@@ -558,7 +531,7 @@ describe('Telegram decision buttons', () => {
     expect(peer.answers[0]).toEqual({ callback_query_id: 'cb-1', text: '你没有权限处理该决策', show_alert: true })
     expect(peer.edits).toEqual([])
     expect(await harness.cardOf(outsider)).not.toHaveProperty('resolvedOptionId')
-    expect(await executions()).toEqual([])
+    expect(await answers()).toEqual([])
 
     // A member taken off the list meanwhile is refused the same way.
     await harness.configure({ members: [{ id: String(bob.id), displayName: 'Bob' }] })
@@ -567,7 +540,7 @@ describe('Telegram decision buttons', () => {
     await until(() => peer.answers.length === 2)
     expect(peer.answers[1]).toEqual({ callback_query_id: 'cb-2', text: '你没有权限处理该决策', show_alert: true })
     expect(await harness.cardOf(repeated)).not.toHaveProperty('resolvedOptionId')
-    expect(await executions()).toEqual([])
+    expect(await answers()).toEqual([])
     await harness.configure({ members: CONNECTOR.members })
 
     // The same button pressed twice: the first press decides, the second is told it was handled, and the buttons go.
@@ -584,7 +557,7 @@ describe('Telegram decision buttons', () => {
       [removedCopy.messageId, `${removedCopy.body.text}\n\n已处理：直接改名`, { inline_keyboard: [] }],
     ])
     expect(await harness.cardOf(repeated)).toMatchObject({ resolvedOptionId: 'plain' })
-    expect(await executions()).toEqual([[repeated.id, 'plain']])
+    expect(await answers()).toEqual([[repeated.id, '已决定：直接改名']])
 
     // Decided in the Web App first: a press afterwards is handled the same way and nothing runs a second time.
     await harness.call('channel.card.action', { channelId: projectChannel.id, messageId: webFirst.id, action: 'resolve_decision', optionId: 'b' })
@@ -594,7 +567,7 @@ describe('Telegram decision buttons', () => {
     expect(peer.answers[4]).toEqual({ callback_query_id: 'cb-5', text: '该决策已处理', show_alert: true })
     expect(peer.edits[2]).toEqual({ chat_id: bob.id, message_id: webCopy.messageId, text: `${webCopy.body.text}\n\n已处理：B`, reply_markup: { inline_keyboard: [] } })
     expect(await harness.cardOf(webFirst)).toMatchObject({ resolvedOptionId: 'b' })
-    expect(await executions()).toEqual([[repeated.id, 'plain']])
+    expect(await answers()).toEqual([[repeated.id, '已决定：直接改名'], [webFirst.id, '已决定：B']])
     expect(harness.actCalls.map(call => [call.messageId, call.optionId, call.answersBefore])).toEqual([[repeated.id, 'plain', 3]])
     expect((await harness.pushes()).map(push => push.status)).toEqual(['delivered', 'delivered', 'collapsed', 'delivered', 'delivered', 'collapsed'])
   })
@@ -634,32 +607,6 @@ describe('Telegram decision buttons', () => {
     expect(plain.sent).toHaveLength(4)
   })
 
-  it('ST-3 (expired proposal): a press on a card whose proposal expired is told the decision was handled', async ({ onTestFinished }) => {
-    const harness = await fixture(onTestFinished)
-    const { peer } = harness
-    const { key } = await harness.call<{ key: string }>('ticket.create', { title: 'Import the feed', project: PROJECT, type: 'story',
-      description: '导入订阅。\n\n## 验收标准\n- [ ] The feed can be imported' })
-    const propose = (title: string, summary: string, impact: string) => harness.call('ticket.proposal.create', { key,
-      actor: `bot:${PROJECT_BOT}`, changes: { title }, summary, impact: ['原：导入订阅', `改：${impact}`], reason: '名称更准确。' })
-    await propose('导入订阅源', '导入订阅改为订阅源', '导入订阅源')
-    await propose('导入订阅列表', '导入订阅改为订阅列表', '导入订阅列表')
-    // The newer proposal supersedes the first, which expires its card; the newer one still waits.
-    const ticket = await harness.call<{ decisionCard: { messageId: string }; proposals: { status: string }[] }>('ticket.get', { key })
-    expect(ticket.proposals.map(proposal => proposal.status)).toEqual(['stale', 'pending'])
-    const expired = (await harness.channels.listMessages({ channelId: harness.projectChannel.id })).messages
-      .find(message => message.id !== ticket.decisionCard.messageId && message.cards?.some(card => card.kind === 'decision'))!
-    expect(await harness.cardOf(expired)).toMatchObject({ prompt: '导入订阅改为订阅源', resolvedOptionId: 'stale' })
-    await until(() => peer.sent.length >= 4)
-    const staleCopy = peer.sent.find(sent => sent.body.chat_id === alice.id && String(sent.body.text).includes('导入订阅改为订阅源'))!
-    peer.click(alice, buttonsOf(staleCopy.body)[0]!.callback_data, staleCopy.messageId)
-    await until(() => peer.edits.length === 1)
-    expect(peer.answers).toEqual([{ callback_query_id: 'cb-1', text: '该决策已处理', show_alert: true }])
-    expect(peer.edits[0]).toEqual({ chat_id: alice.id, message_id: staleCopy.messageId, text: `${staleCopy.body.text}\n\n已处理：提案已过期`, reply_markup: { inline_keyboard: [] } })
-    const after = await harness.call<{ title: string; proposals: { status: string }[] }>('ticket.get', { key })
-    expect(after.title).toBe('Import the feed')
-    expect(after.proposals).toMatchObject([{ status: 'stale' }, { status: 'pending' }])
-  })
-
   it('ST-4: the mapping survives a restart, a refused push fails alone without holding back replies, and a decision that cannot be recorded keeps its buttons', async ({ onTestFinished }) => {
     const harness = await fixture(onTestFinished)
     const { peer, logs } = harness
@@ -696,9 +643,9 @@ describe('Telegram decision buttons', () => {
     expect(peer.edits[0]).toEqual({ chat_id: alice.id, message_id: aliceCopy.messageId, text: `${aliceCopy.body.text}\n\n✅ 已选择：绿色`, reply_markup: { inline_keyboard: [] } })
     expect(await harness.cardOf(decision)).toMatchObject({ resolvedOptionId: 'green' })
 
-    // An option the workshop cannot carry out leaves the decision open and says so; the buttons stay for another try.
-    const failing = await harness.postDecision('failing', { prompt: '这条会落盘失败', ticketKey: 'NOPE-1',
-      options: [{ id: 'a', label: 'A', action: { type: 'ticket.transition', to: 'backlog' } }, { id: 'b', label: 'B' }] })
+    // An answer the workshop cannot record leaves the decision open and says so; the buttons stay for another try.
+    const failing = await harness.postDecision('failing', { prompt: '这条会落盘失败', options: [{ id: 'a', label: 'A' }, { id: 'b', label: 'B' }] })
+    vi.spyOn(harness.channels, 'answerDecision').mockRejectedValueOnce(new Error('disk full'))
     await until(() => peer.sent.length >= 4)
     const failingCopy = peer.sent.find(sent => sent.body.chat_id === alice.id && String(sent.body.text).includes('这条会落盘失败'))!
     peer.click(alice, buttonsOf(failingCopy.body)[0]!.callback_data, failingCopy.messageId)

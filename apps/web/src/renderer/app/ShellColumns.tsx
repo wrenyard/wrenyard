@@ -9,10 +9,19 @@ const DIRECTORY_MAX = 400;
 const DIRECTORY_WIDTH = 'wrenyard.directory-width';
 const DETAIL_PANEL_IDS = ['main', 'detail'];
 const DEFAULT_SPLIT = { main: 56, detail: 44 };
-const MIN_SPLIT_WIDTH = 1200;
+const MIN_SPLIT_WIDTH = 860;
+// A portrait display needs more width before two wide columns read comfortably side by side.
+const MIN_PORTRAIT_SPLIT_WIDTH = 1200;
 const MIN_PANE_WIDTH = 420;
 // Beside the directory, both panes still fit within MIN_SPLIT_WIDTH at the narrowest directory.
 const MIN_DIRECTORY_PANE_WIDTH = (MIN_SPLIT_WIDTH - DIRECTORY_MIN) / 2;
+
+type ShellSpace = 'narrow' | 'portrait' | 'wide';
+
+function shellSpace(width: number, height: number): ShellSpace {
+  if (width < MIN_SPLIT_WIDTH) return 'narrow';
+  return height > width && width < MIN_PORTRAIT_SPLIT_WIDTH ? 'portrait' : 'wide';
+}
 
 /** The channel directory column: it stays beside the conversation, also while a thread is open. */
 function directoryColumn(page: ShellPage, directoryOpen: boolean) {
@@ -39,24 +48,26 @@ export function ShellColumns({ page, open, fullscreen, directoryOpen, directory,
   directory: ReactNode; main: ReactNode; detail: (full: boolean, narrow: boolean) => ReactNode; workEmpty: ReactNode; parkedPage: ReactNode;
 }) {
   const group = useRef<HTMLDivElement>(null);
-  const [narrow, setNarrow] = useState(false);
+  const [space, setSpace] = useState<ShellSpace>('wide');
   const leftPanel = usePanelRef();
   const [directoryWidth, setDirectoryWidth] = useState(readDirectoryWidth);
   const layout = useDefaultLayout({ id: 'wrenyard.detail-layout', panelIds: DETAIL_PANEL_IDS, onlySaveAfterUserInteractions: true });
   useLayoutEffect(() => {
     const element = group.current;
     if (!element) return;
-    function measure(width: number) {
-      if (width > 0) setNarrow(width < MIN_SPLIT_WIDTH);
+    function measure(width: number, height: number) {
+      if (width > 0) setSpace(shellSpace(width, height));
     }
-    measure(element.clientWidth);
-    const observer = new ResizeObserver(([entry]) => measure(entry.contentRect.width));
+    measure(element.clientWidth, element.clientHeight);
+    const observer = new ResizeObserver(([entry]) => measure(entry.contentRect.width, entry.contentRect.height));
     observer.observe(element);
     return () => observer.disconnect();
   }, []);
 
-  const columns = shellColumns(page, open, fullscreen, narrow, directoryOpen);
   const work = page === 'work';
+  // The work page pairs a slim queue with the detail, so a portrait display still fits both.
+  const narrow = space === 'narrow' || (space === 'portrait' && !work);
+  const columns = shellColumns(page, open, fullscreen, narrow, directoryOpen);
   const split = !work && columns.main && columns.detail;
   const paneMin = split ? (columns.left ? MIN_DIRECTORY_PANE_WIDTH : MIN_PANE_WIDTH) : undefined;
   const fullDetail = columns.detail && !columns.main && !columns.left && (narrow || fullscreen || !work);

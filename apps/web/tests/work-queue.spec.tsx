@@ -1,7 +1,7 @@
 // @vitest-environment happy-dom
 // @vitest-environment-options {"url":"https://127.0.0.1:1/work"}
 // Source: three-column workbench spec §§3.2, 4, 6.3 and 10; work queue recent completion spec.
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { defaultScheduler, notifyManager, QueryClient, QueryClientProvider } from '@tanstack/react-query';
@@ -211,8 +211,8 @@ it('puts each execution ticket in one group and reserves attention for blocked w
   await channels.reconcileProjectChannels(['reports']);
   const channel = (await channels.getChannelByRootProject('reports'))!;
   const story = await api.ticket.create({ type: 'story', project: 'reports', title: 'Report options' });
-  await rpc.invoke('ticket.proposal.create', { key: story.key, actor: `bot:${channel.ownerBotId}`, summary: '在报表中增加合计',
-    impact: ['在导出的表格中增加合计'], reason: '读者需要看到合计。', changes: { title: 'Totals and options' } });
+  await api.channel.card.post({ channelId: channel.id, authorId: channel.ownerBotId, authorKind: 'bot',
+    card: { kind: 'decision', decisionId: 'totals', ticketKey: story.key, prompt: 'Add totals?', options: [{ id: 'yes', label: 'Yes' }] } });
   const prerequisite = TicketBoard.run(dir, false, board => {
     board.create({ type: 'epic', title: 'Routine planning' });
     const blocked = board.create({ title: 'Waiting for access' });
@@ -254,6 +254,38 @@ it('puts each execution ticket in one group and reserves attention for blocked w
   expect(host.querySelector('section[aria-label="已归档"]')).toBeNull();
   expect(new Set(['需要关注', '工作中', '排队中', recent].flatMap(titles)).size).toBe(7);
   expect(queue().textContent).not.toContain('Routine planning');
+});
+
+// Channel ask_question and tiered Bot authority contract.
+it('ST-4 reads a Story with an unanswered stored proposal and keeps it out of attention', async () => {
+  await channels.reconcileProjectChannels(['reports']);
+  const channel = (await channels.getChannelByRootProject('reports'))!;
+  const { key } = await api.ticket.create({ type: 'story', project: 'reports', title: 'Report options' });
+  const path = join(dir, 'tickets', `${key}.json`);
+  const stored = JSON.parse(await readFile(path, 'utf8'));
+  const id = `${key}-prop-1`;
+  const createdAt = stored.created_at;
+  const proposal = { id: 'prop-1', author: channel.ownerBotId, created_at: createdAt, summary: '在报表中增加合计', impact: ['在导出的表格中增加合计'],
+    reason: '读者需要看到合计。', original: { title: 'Report options' }, changes: { title: 'Totals and options' }, base_intent_hash: 'hash',
+    base_type: 'story', base_parent: null, status: 'pending', decision_id: id, channel_id: channel.id };
+  await writeFile(path, JSON.stringify({ ...stored, proposals: [proposal] }));
+  await mkdir(join(channels.dir, 'messages'), { recursive: true });
+  await writeFile(join(channels.dir, 'messages', `${channel.id}.jsonl`), `${JSON.stringify({ id, channelId: channel.id, authorKind: 'bot',
+    authorId: channel.ownerBotId, text: '', createdAt, cards: [{ kind: 'decision', decisionId: id, ticketKey: key, prompt: proposal.summary,
+      options: [['accept', '同意修改'], ['reject', '保持原样']].map(([decision, label]) => ({ id: decision, label,
+        action: { type: 'ticket.proposal.resolve', proposalId: 'prop-1', decision } })) }] })}\n`);
+  const waiting = await api.ticket.create({ title: 'Waiting for access' });
+  await api.ticket.transition({ key: waiting.key, to: 'blocked', reason: 'Credentials are pending' });
+
+  const ticket = await api.ticket.get({ key });
+  expect(ticket).toMatchObject({ title: 'Report options', description: stored.description, status: 'backlog', proposals: [proposal] });
+  expect(ticket.needsHumanDecision).toBeFalsy();
+  expect(ticket.decisionCard).toBeUndefined();
+  expect((await api.ticket.summaries()).find(row => row.key === key)).not.toHaveProperty('reviewNeeded');
+  expect((await api.channel.list({ includeDecisions: true })).decisions ?? []).toEqual([]);
+  await mount();
+  expect(titles('需要关注')).toEqual(['Waiting for access']);
+  expect(groupWork([ticket]).attention).toEqual([]);
 });
 
 it('shows unfinished prerequisites in the clock tooltip until they are completed or cancelled', async () => {

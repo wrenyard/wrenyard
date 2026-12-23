@@ -51,8 +51,6 @@ const threadMessage = { type: 'object', required: ['id', 'authorId', 'authorKind
   id: text, authorId: text, authorKind: { enum: ['user', 'bot', 'system'] }, authorName: text, text: { type: 'string' },
   created_tasks: { type: 'array', items: text }, covered_tasks: { type: 'array', items: text },
   cards: { type: 'array', items: richCardPayloadSchema }, event: threadEvent,
-  address: { type: 'object', required: ['channelId', 'messageId', 'cardIndex'], properties: {
-    channelId: text, threadRootId: text, messageId: text, cardIndex: { type: 'integer', minimum: 0 } } },
   attachments: { type: 'array', items: text }, sessions: { type: 'array', items: sessionLink }, createdAt: text,
 } }
 /** The ticket Bot at work: typing or failed only. */

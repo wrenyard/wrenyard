@@ -125,7 +125,7 @@ function DecisionInline({ card, address, text, evidence, disabled = false, onOpe
   const hint = disabled ? DEVICE_OFFLINE_NOTICE : undefined;
   return <div data-surface="card" data-card-kind="decision" className={cn('w-full min-w-0 max-w-md px-3 py-2.5', cardSurfaces.card)}>
     {resolved !== undefined ? <p role="status" className="text-sm font-medium wrap-anywhere text-foreground">
-      {resolved === 'stale' && !selected ? '提案已过期' : `已决定：${selected ?? resolved}`}
+      {resolved === 'stale' && !selected ? '已由后续消息取代' : `已决定：${selected ?? resolved}`}
     </p> : <>
       <DecisionCard card={card} />
       {evidence}

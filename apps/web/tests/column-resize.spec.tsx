@@ -92,6 +92,7 @@ it('places creation and collapse in the work queue header', async () => {
 // Source: three-column workbench spec §§3.2 and 6, adjustable split and single detail header.
 it('resizes the detail with mouse and arrow keys and remembers its width after switching to one pane', async () => {
   let available = 1200;
+  let height = 600;
   const observers = new Map<Element, Set<ResizeObserverCallback>>();
   vi.stubGlobal('ResizeObserver', class {
     constructor(private callback: ResizeObserverCallback) {}
@@ -110,7 +111,7 @@ it('resizes the detail with mouse and arrow keys and remembers its width after s
       case 'main': return new DOMRect(0, 0, mainWidth(), 600);
       case 'detail-divider': return new DOMRect(mainWidth(), 0, 1, 600);
       case 'detail': return new DOMRect(mainWidth() + 1, 0, available - mainWidth() - 1, 600);
-      default: return new DOMRect(0, 0, available, 600);
+      default: return new DOMRect(0, 0, available, height);
     }
   }
   vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(function (this: HTMLElement) { return bounds(this); });
@@ -145,14 +146,15 @@ it('resizes the detail with mouse and arrow keys and remembers its width after s
   const preferred = percentage();
   expect(preferred).toBeGreaterThan(49);
   const address = location.href;
-  function resize(width: number) {
+  function resize(width: number, nextHeight = 600) {
     return act(() => {
       available = width;
+      height = nextHeight;
       const entry = { target: group(), contentRect: bounds(group()), borderBoxSize: [] } as unknown as ResizeObserverEntry;
       for (const callback of [...observers.get(group())!]) callback([entry], {} as ResizeObserver);
     });
   }
-  await resize(1100);
+  await resize(1024, 1800);
   expect(separator()).toBeNull();
   expect(detail()?.hasAttribute('data-panel-fullscreen')).toBe(true);
   expect(detail()?.querySelector('header button[aria-label="返回"]')).not.toBeNull();
@@ -170,7 +172,7 @@ it('resizes the detail with mouse and arrow keys and remembers its width after s
   expect(separator()).not.toBeNull();
   expect(detail()?.querySelector('header button[aria-label="全屏展开"]')).not.toBeNull();
   await act(() => detail()?.querySelector<HTMLButtonElement>('header button[aria-label="全屏展开"]')?.click());
-  await resize(1100);
+  await resize(1024, 1800);
   expect(detail()?.querySelector('header button[aria-label="还原宽度"]')).toBeNull();
   await act(() => detail()?.querySelector<HTMLButtonElement>('header button[aria-label="返回"]')?.click());
   expect(detail()).toBeNull();
@@ -184,4 +186,33 @@ it('resizes the detail with mouse and arrow keys and remembers its width after s
   await act(() => root.render(<QueryClientProvider client={cache}><AppShell /></QueryClientProvider>));
   await open();
   expect(percentage()).toBeCloseTo(preferred);
+});
+
+it.each([
+  { name: 'landscape tablet work', page: 'work', width: 1120, height: 820, split: true },
+  { name: 'landscape tablet projects', page: 'projects', width: 1120, height: 820, split: true },
+  { name: 'portrait display work', page: 'work', width: 1024, height: 1800, split: true },
+  { name: 'portrait display projects', page: 'projects', width: 1024, height: 1800, split: false },
+  { name: 'wide portrait display projects', page: 'projects', width: 1200, height: 1800, split: true },
+  { name: 'minimum landscape work', page: 'work', width: 860, height: 600, split: true },
+  { name: 'minimum landscape projects', page: 'projects', width: 860, height: 600, split: true },
+  { name: 'narrow work', page: 'work', width: 859, height: 600, split: false },
+  { name: 'narrow projects', page: 'projects', width: 859, height: 600, split: false },
+] as const)('opens a ticket with the right columns: $name', async ({ page, width, height, split }) => {
+  vi.spyOn(HTMLElement.prototype, 'clientWidth', 'get').mockReturnValue(width);
+  vi.spyOn(HTMLElement.prototype, 'clientHeight', 'get').mockReturnValue(height);
+  cache.setQueryData(ticketSummaryKey(0), [ticketQueueRow(ticket)]);
+  await navigate(page);
+  await act(() => root.render(<QueryClientProvider client={cache}><AppShell /></QueryClientProvider>));
+  await act(() => openSidePanel({ view: 'ticket', ticketKey: ticket.key, generation: 0 }));
+  const list = () => host.querySelector(`[data-shell-column="${page === 'work' ? 'queue' : 'projects'}"]`);
+  const detail = () => host.querySelector('aside[data-side-panel="ticket"]');
+  const back = () => detail()?.querySelector<HTMLButtonElement>('header button[aria-label="返回"]');
+  expect(detail()).not.toBeNull();
+  expect(detail()?.hasAttribute('data-panel-fullscreen')).toBe(!split);
+  expect(list() !== null).toBe(split);
+  if (split) return expect(back()).toBeFalsy();
+  await act(() => back()!.click());
+  expect(detail()).toBeNull();
+  expect(list()).not.toBeNull();
 });

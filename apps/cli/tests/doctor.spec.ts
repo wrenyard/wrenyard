@@ -6,7 +6,7 @@ import { handleDoctor } from '../src/commands/doctor.mts'
 
 const { connect, git } = vi.hoisted(() => ({ connect: vi.fn(), git: vi.fn() }))
 vi.mock('@wrenyard/daemon/control/ipc-client', () => ({ connectIpcWrenyardClient: connect }))
-vi.mock('@wrenyard/daemon/core/vcs/git', () => ({ runGitSync: git }))
+vi.mock('@wrenyard/daemon/core/vcs/git', () => ({ runGit: git }))
 vi.mock('@wrenyard/client-pi', () => ({ inspectPi: async () => ({ installation: { version: '1.0', executable: 'pi' } }) }))
 vi.mock('@wrenyard/daemon/core/router/evidence-programs', () => ({ checkEvidencePrograms: async () => ({ ffmpeg: true, ffprobe: true }) }))
 vi.mock('node:child_process', async original => ({ ...await original<typeof import('node:child_process')>(), execFileSync: vi.fn() }))

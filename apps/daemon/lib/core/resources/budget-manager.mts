@@ -12,7 +12,9 @@ export type { PoolName, ResourceSnapshot } from '@wrenyard/protocol/workspace'
 type PoolResources = ResourceSnapshot['pools'][PoolName]
 
 export type LeaseClass = 'worker' | 'reviewer' | 'bot' | 'router'
-export interface LeaseOwner { class: LeaseClass; priority?: TicketPriority; ticketKey?: string; todoId?: string; runId?: string }
+/** `exit` work finishes a delivery and frees its worktree and memory. `intake` work claims a new ticket or plans one. */
+export type LeaseFlow = 'exit' | 'intake'
+export interface LeaseOwner { class: LeaseClass; flow?: LeaseFlow; priority?: TicketPriority; ticketKey?: string; todoId?: string; runId?: string }
 
 export interface Lease {
   readonly id: string
@@ -82,7 +84,8 @@ export class ResourceBudgetManager {
   private machine = initialMachine()
   private ledger = emptyLedger()
   private sequence = 0
-  private routerWaiting?: PoolName
+  private routerWaiting?: { pool: PoolName; flow?: LeaseFlow }
+  private exiting: ReadonlySet<string> = new Set()
   private controllerDir?: string
   private timer?: NodeJS.Timeout
   private pending?: Promise<void>
@@ -126,8 +129,9 @@ export class ResourceBudgetManager {
 
   /** Router work cannot block the tick on a lease. Retry deferred work on the next free sample. */
   takeWakeup(): boolean {
-    if (!this.routerWaiting || !this.admission().open) return false
-    if (this.routerWaiting === 'bash' ? !this.canGrant('bash', { class: 'router' }) : !this.availableWorkerSlots()) return false
+    if (!this.routerWaiting) return false
+    const { pool, flow } = this.routerWaiting
+    if (pool === 'bash' ? !this.canGrant('bash', { class: 'router', flow }) : !(flow === 'intake' ? this.dispatchCapacity([]) : this.availableWorkerSlots())) return false
     this.routerWaiting = undefined
     return true
   }
@@ -173,20 +177,42 @@ export class ResourceBudgetManager {
     return Math.max(0, Math.min(limit - active, 2 * (limit - this.leases.bash.size) - active))
   }
 
-  /** Keep a place for the handoff between a Worker's exit and its Bot entering the Pi queue.
+  /** Tickets whose delivery can run now. Each holds back one place from intake until it has freed its resources.
+   * One place always stays open: deliveries have their own lane, so a delivery that keeps deferring cannot stop all intake. */
+  setExiting(tickets: Iterable<string>): void {
+    this.exiting = new Set(tickets)
+    this.drainQueues()
+  }
+
+  /** Keep a place for the handoff between a Worker's exit and its Bot entering the Pi queue, and for each delivery.
    * Deduplicate against real reservations so a ticket never pays twice for that transition. */
   dispatchCapacity(handoffs: Iterable<string>): number {
-    const pending = new Set(handoffs)
+    const pending = this.unleased(handoffs)
+    return this.availableWorkerSlots(this.activePi + pending.size + this.exitReserve(pending))
+  }
+
+  private exitReserve(counted?: ReadonlySet<string>): number {
+    const exits = [...this.unleased(this.exiting)].filter(key => !counted?.has(key))
+    return Math.min(exits.length, this.controller.limit - 1)
+  }
+
+  private unleased(tickets: Iterable<string>): Set<string> {
+    const pending = new Set(tickets)
     for (const pool of ['pi-worker', 'reviewer'] as const) for (const { lease } of this.leases[pool].values()) {
       if (lease.owner.ticketKey) pending.delete(lease.owner.ticketKey)
     }
-    return this.availableWorkerSlots(this.activePi + pending.size)
+    return pending
   }
 
   canDispatch(handoffs: Iterable<string>): boolean {
     if (this.dispatchCapacity(handoffs)) return true
-    this.routerWaiting = 'pi-worker'
+    this.awaitWakeup('pi-worker', 'intake')
     return false
+  }
+
+  /** Other work never replaces a waiting delivery. */
+  private awaitWakeup(pool: PoolName, flow?: LeaseFlow): void {
+    if (this.routerWaiting?.flow !== 'exit') this.routerWaiting = { pool, flow }
   }
 
   private congested(): boolean {
@@ -345,6 +371,7 @@ export class ResourceBudgetManager {
   private canGrant(pool: PoolName, owner: LeaseOwner, bashClass: BashRequestClass = 'regular'): boolean {
     const shell = pool === 'bash'
     const router = owner.class === 'router'
+    if (shell && owner.flow === 'exit') return this.canExit()
     // One child can always drain its parent, even after a multiplicative decrease.
     if (shell && !this.leases.bash.size) return !router || this.admission().open
     const { open, limit, zone, reason } = this.admission()
@@ -366,14 +393,22 @@ export class ResourceBudgetManager {
     // leave room for their commands without estimating shell resource peaks.
     const cost = units(pool)
     if (!open || this.activePi + 2 * this.leases.bash.size + cost > 2 * limit) return false
-    if (!shell) return this.activePi < limit && !this.congested()
+    if (!shell) return this.activePi + (owner.flow === 'intake' ? this.exitReserve() : 0) < limit && !this.congested()
     return !router || ![...this.leases.bash.values()].some(entry => entry.lease.owner.class === 'router')
+  }
+
+  /** One delivery command runs beside the session budget. CPU load and event-loop delay come from the work it must outlive,
+   * so neither closes this lane. Under any other pressure it needs the single command place that a session also keeps. */
+  private canExit(): boolean {
+    const { zone, reason } = this.controller
+    if (this.closed || [...this.leases.bash.values()].some(entry => entry.lease.owner.flow === 'exit')) return false
+    return zone !== 'brake' || reason === 'cpu' || !this.leases.bash.size
   }
 
   tryAcquire(pool: PoolName, owner: LeaseOwner, bashClass: BashRequestClass = 'regular'): Lease | undefined {
     if (this.closed) return undefined
     if (this.canGrant(pool, owner, bashClass)) return this.grant(pool, owner, Date.now(), bashClass)
-    if (owner.class === 'router' || pool !== 'bash' && owner.todoId) this.routerWaiting = pool
+    if (owner.class === 'router' || pool !== 'bash' && owner.todoId) this.awaitWakeup(pool, owner.flow)
     return undefined
   }
 
@@ -423,7 +458,7 @@ export class ResourceBudgetManager {
       get active() { return leases.has(id) },
       startCi: () => {
         if (!lease.active) return false
-        ciStarted ||= this.admission().open
+        ciStarted ||= owner.flow === 'exit' || this.admission().open
         return ciStarted
       },
       attach: pgid => {

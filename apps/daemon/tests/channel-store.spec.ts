@@ -1,14 +1,16 @@
 // Source: Spec 03 Feature 7 (project-agnostic channels, mandatory Owner Bot,
 // threads and the five typed rich card payloads).
-import { appendFileSync, existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { workspaceHash } from '@wrenyard/paths'
-import { channelAttachmentUrl, type ChannelMessage, type RichCardPayload } from '@wrenyard/protocol/channel'
+import { channelAttachmentUrl, type ChannelMessage, type DecisionCardPayload, type RichCardPayload } from '@wrenyard/protocol/channel'
 import { createVerifiedEvidenceHandler } from '@wrenyard/paths/evidence'
 import { renderTerminalPng } from '../lib/core/router/acceptance.mts'
-import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { CHANNEL_MESSAGE_LIST_DEFAULT_LIMIT, ChannelStore } from '../lib/daemon/services/channel-store.mts'
+import { ChannelTicketBridge } from '../lib/daemon/services/channel-ticket-bridge.mts'
+import { TicketBoard } from '../lib/core/ticket/store.mts'
 import { registerChannelHandlers } from '../lib/server/handlers/channel.mts'
 import { RpcRouter } from '../lib/server/rpc-router.mts'
 
@@ -303,7 +305,7 @@ describe('rich cards', () => {
     const card = { kind: 'decision' as const, decisionId: 'lengths', prompt: '🗂'.repeat(120), summary: '格'.repeat(200),
       options: [{ id: 'go', label: '格'.repeat(16) }, { id: 'wait', label: 'Wait' }] }
     const posted = await store.postCard({ ...address, card })
-    const long = { ...card, prompt: `${card.prompt}？`, summary: `${card.summary}。`, options: [{ id: 'go', label: '格'.repeat(17) }] }
+    const long = { ...card, prompt: `${card.prompt}？`, summary: `${card.summary}。`, options: [{ id: 'go', label: '格'.repeat(17) }, { id: 'wait', label: 'Wait' }] }
     for (const [overlong, error] of [
       [{ ...card, prompt: long.prompt }, /prompt.*120 characters/],
       [{ ...card, summary: long.summary }, /summary.*200 characters/],
@@ -322,6 +324,77 @@ describe('rich cards', () => {
   it('refuses a decision card resolved to an option it does not offer', async () => {
     const channel = await store.createChannel({ name: 'general', ownerBotId: 'coordinator' })
     expect(await rejection(router.invoke('channel.card.post', { channelId: channel.id, ...user, card: { ...CARDS.decision, resolvedOptionId: 'later' } }))).toMatchObject({ code: 'card_invalid' })
+  })
+})
+
+// Source: Channel ask_question and tiered Bot authority spec, sections 3.2 and 3.7.
+describe('提问收口', () => {
+  const options = [{ id: 'csv', label: 'CSV' }, { id: 'json', label: 'JSON' }]
+  async function setup() {
+    await store.reconcileProjectChannels(['reports'])
+    const channel = (await store.getChannelByRootProject('reports'))!
+    const address = { channelId: channel.id, authorId: channel.ownerBotId, authorKind: 'bot' as const }
+    const ask = (decisionId: string, threadRootId?: string) => store.postCard({ ...address, ...(threadRootId && { threadRootId }),
+      card: { kind: 'decision', decisionId, prompt: `${decisionId}?`, options } })
+    const state = async (target: ChannelStore, id: string) => (await target.getCard(channel.id, id, 0) as DecisionCardPayload).resolvedOptionId
+    const open = async (target: ChannelStore) => (await target.listStandaloneDecisions([channel])).map(row => row.messageId)
+    return { channel, address, ask, state, open }
+  }
+
+  it('ST-5 点选、文字回复和新提问取代的收口状态在重启后保持', async () => {
+    const { channel, ask, state, open } = await setup()
+    const answered = await ask('answered'), replied = await ask('replied')
+    const topic = await store.postMessage({ channelId: channel.id, ...user, text: 'Another topic' })
+    const replaced = await ask('replaced', topic.id)
+    expect(await open(store)).toEqual([answered.id, replied.id, replaced.id])
+    // The main feed holds other conversations: neither a message nor a question there touches a thread.
+    await store.postMessage({ channelId: channel.id, ...user, text: 'Unrelated news' })
+    await store.replyInThread({ channelId: channel.id, threadRootId: replied.id, authorId: channel.ownerBotId, authorKind: 'bot', text: 'A Bot reply answers nothing' })
+    expect(await open(store)).toEqual([answered.id, replied.id, replaced.id])
+
+    await store.answerDecision(channel.id, answered.id, 0, 'json')
+    await store.replyInThread({ channelId: channel.id, threadRootId: replied.id, ...user, text: 'Neither, use XML' })
+    const current = await ask('current', topic.id)
+    for (const reader of [store, reopen()]) {
+      expect(await Promise.all([answered, replied, replaced, current].map(message => state(reader, message.id)))).toEqual(['json', 'stale', 'stale', undefined])
+      expect(await open(reader)).toEqual([current.id])
+    }
+  })
+
+  it('ST-6 旧决策卡可读且点选后只唤醒频道 Bot', async () => {
+    const { channel, address, open } = await setup()
+    const key = TicketBoard.run(workspaceRoot, false, board => board.create({ title: 'Export reports', project: 'reports', status: 'todo' }).key)
+    const createdAt = '2026-12-01T00:00:00.000Z'
+    const card = { kind: 'decision', decisionId: 'legacy', ticketKey: key, prompt: 'Deliver?', options: [
+      { id: 'go', label: 'Deliver', action: { type: 'ticket.instruct', kind: 'approve', text: 'Deliver it' } },
+      { id: 'back', label: 'Rework', action: { type: 'ticket.transition', to: 'todo', reason: 'Fix it' } },
+      { id: 'hold', label: 'Hold', action: { type: 'ticket.transition', to: 'blocked' } },
+    ], reviewMessageId: 'review-of-an-older-round', escalationThreadRootId: 'ticket_expired' }
+    const lines = [{ ...address, id: 'legacy', text: 'Please decide', createdAt, cards: [card] },
+      { ...user, channelId: channel.id, id: 'legacy-reply', threadRootId: 'legacy', text: 'Let me think', createdAt }]
+    mkdirSync(join(store.dir, 'messages'), { recursive: true })
+    appendFileSync(join(store.dir, 'messages', `${channel.id}.jsonl`), lines.map(line => `${JSON.stringify(line)}\n`).join(''))
+    store = reopen()
+    const plain = { kind: 'decision', decisionId: 'legacy', ticketKey: key, prompt: 'Deliver?', options: card.options.map(({ id, label }) => ({ id, label })) }
+    expect(await store.listThread({ channelId: channel.id, threadRootId: 'legacy' })).toMatchObject({ totalReplies: 1, replies: [{ id: 'legacy-reply', text: 'Let me think' }] })
+    expect((await store.getMessage(channel.id, 'legacy')).cards).toEqual([plain])
+    expect(await store.pendingDecision(channel, key)).toMatchObject({ messageId: 'legacy', threadRootId: 'legacy' })
+    expect(await open(store)).toEqual([])
+
+    const woken: [string, boolean | undefined][] = []
+    store.subscribeMessages((_channel, message, _hops, ownerOnly) => { woken.push([message.text, ownerOnly]) })
+    const ticketReplies = vi.fn()
+    const ticketFile = () => readFileSync(join(workspaceRoot, 'tickets', `${key}.json`), 'utf8')
+    const before = ticketFile()
+    const bridge = new ChannelTicketBridge(workspaceRoot, store, error => { throw error })
+    const answer = { channelId: channel.id, messageId: 'legacy', action: 'resolve_decision' as const, optionId: 'hold' }
+    expect(await bridge.act(answer)).toEqual({ card: { ...plain, resolvedOptionId: 'hold' } })
+    await bridge.act(answer)
+    await store.flushTicketReplies(ticketReplies)
+    expect(woken).toEqual([['已决定：Hold', true]])
+    expect(ticketReplies).not.toHaveBeenCalled()
+    expect(ticketFile()).toBe(before)
+    expect(await reopen().pendingDecision(channel, key)).toBeUndefined()
   })
 })
 

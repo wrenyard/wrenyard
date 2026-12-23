@@ -22,17 +22,12 @@ export function IntentIconButton({ label, description, className, children, ...b
   </Tooltip>;
 }
 
-export function useIntentMutation(generation: number, key: string, refresh?: () => Promise<unknown>) {
+export function useIntentMutation(generation: number, key: string) {
   const cache = useQueryClient();
   return useMutation({
     mutationFn: (run: () => Promise<unknown>) => run(), retry: false,
-    // A stale decision commits its expiration before reporting an error. Keep the notice after its card disappears.
     onError: async error => (await import('../../lib/notify')).toast(error.message, { level: 'error' }),
-    onSettled: () => {
-      const queries = [['intent-tree'], ['ticket', key], ['messages']];
-      if (!refresh) queries.push(['tickets'], ['channels']);
-      return Promise.all([refresh?.(), ...queries.map(suffix =>
-        cache.invalidateQueries({ queryKey: ['workspace', generation, ...suffix], exact: suffix[0] === 'ticket' }))]);
-    },
+    onSettled: () => Promise.all([['intent-tree'], ['ticket', key], ['messages'], ['tickets'], ['channels']].map(suffix =>
+      cache.invalidateQueries({ queryKey: ['workspace', generation, ...suffix], exact: suffix[0] === 'ticket' }))),
   });
 }

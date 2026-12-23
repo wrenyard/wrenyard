@@ -2,7 +2,7 @@ import { createHash, randomUUID } from 'node:crypto'
 import { publishTicketBoardChanged } from '../../events/event-bus.mts'
 import { portableTicketText } from '../../core/ticket/portable-text.mts'
 import { journalEntry, ticketThreadFeed } from '../../core/ticket/thread-feed.mts'
-import { existsSync, mkdirSync, readdirSync } from 'node:fs'
+import { existsSync, mkdirSync } from 'node:fs'
 import { readFile, readdir, stat } from 'node:fs/promises'
 import { join, resolve } from 'node:path'
 import type { ToolSpec } from '@wrenyard/ai/transport'
@@ -11,12 +11,13 @@ import { rootProjectOf } from '@wrenyard/protocol/channel'
 import { verifiedTicketArtifacts } from '@wrenyard/protocol/common'
 import { assertCandidate } from '../../core/project/worktree-driver.mts'
 import { runGit } from '../../core/vcs/git.mts'
-import { KEY_PATTERN, persist, readJson } from '../../core/ticket/persistence.mts'
+import { KEY_PATTERN, persistAsync, readJson, readJsonIfPresent } from '../../core/ticket/persistence.mts'
 import { declaresE2E } from '../../core/ticket/e2e.mts'
 import { heldWorktree, TicketBoard } from '../../core/ticket/store.mts'
 import { channelEscalationPolicy, escalationCategories, localReworkPolicy, reworkBrief, ticketReworkTool } from '../../core/ticket/rework-policy.mts'
 import { ticketThreadBrief } from '../../core/ticket/thread-brief.mts'
 import { approvalMatches, reviewIntentHash } from '../../core/ticket/intent-tree.mts'
+import { instructionActor, isProjectBot } from '../../core/ticket/intent.mts'
 import { ciFailureTail } from '../../core/router/ci.mts'
 import { formatSkillIndex, instructionTool, readInstruction, workspaceSkills } from '../../core/workspace/skills.mts'
 import { resolveWorkspaceSpecPath } from '../../core/workspace/doc-paths.mts'
@@ -66,14 +67,16 @@ export function resolveSpecRetryRequest(input: {
   return failureId ? { useSpecRetry: true, failureId } : { useSpecRetry: false }
 }
 
-const deliverTool: ToolSpec = { name: 'ticket_deliver', description: 'Deliver the candidate under the current human approval using the ticket delivery target. A delivery_deferred result keeps the approval in effect and the router retries the delivery by itself: report its reason and never ask for another approval.',
+const deliverTool: ToolSpec = { name: 'ticket_deliver', description: 'Deliver the candidate under the current approval using the ticket delivery target. A delivery_deferred result keeps the approval in effect and the router retries the delivery by itself: report its reason and never ask for another approval.',
   parameters: { type: 'object', properties: {}, additionalProperties: false } }
 
 const WORKER_NOTE_LIMIT = 60
 const WORKER_REWORK_NOTICE = '已让 Worker 继续处理，要求见会话记录。'
+/** A coding session outside the Router would move the worktree past the recorded candidate. */
+const ROUTER_REWORK_ONLY = 'The Router manages this ticket, so its code changes only through the main Worker. Request rework with pi_session op "resume" without a sessionId (or with the main Worker’s sessionId) so that the Router records the new candidate.'
 /** One scheduling tool for every external Pi session of the ticket: the coding Worker and the read-only reviewers. */
 const piSessionOp = { type: 'string', enum: ['list', 'start', 'resume', 'interrupt'] }
-const piSessionTool: ToolSpec = { name: 'pi_session', description: 'Run the external Pi sessions of this ticket through one interface. list: show every Worker and reviewer session with its status. start: open a read-only reviewer (role reviewer, focus code, alignment or evidence) or a coding Worker (role worker) with a prompt. resume: continue the main Worker of the current attempt, or the session with the given sessionId, with a new prompt. interrupt: stop a running session. Reviewer reports return to this ticket channel.', parameters: {
+const piSessionTool: ToolSpec = { name: 'pi_session', description: 'Run the external Pi sessions of this ticket through one interface. list: show every Worker and reviewer session with its status. start: open a read-only reviewer (role reviewer, focus code, alignment or evidence) or, only on a ticket without a Router record (no meta.todo_id), a coding Worker (role worker) with a prompt. On a Router-managed ticket start refuses role worker: request rework with resume and no sessionId. resume: continue the main Worker of the current attempt, or the session with the given sessionId, with a new prompt. interrupt: stop a running session. Reviewer reports return to this ticket channel.', parameters: {
   type: 'object', properties: {
     op: piSessionOp, role: { type: 'string', enum: ['worker', 'reviewer'] }, sessionId: { type: 'string' },
     prompt: { type: 'string', description: 'Full instructions for the session.' },
@@ -188,10 +191,10 @@ export class TicketChatService {
     this.root = join(resolveWrenyardStateRoot(), 'ticket-chats', workspaceHash(tickets.workspace))
     // Every reviewer report returns to this channel as soon as it is filed, whichever call started the run.
     if (sessions) {
-      sessions.onReviewReport = key => this.dispatchReviews(key)
-      sessions.resumeQueuedReview = (key, ref, envName) => {
-        if (!this.reviewJobs(key).some(job => (job.request.resume ?? job.id) === ref.sessionId)) return false
-        this.dispatchReviews(key, { ref, envName })
+      sessions.onReviewReport = key => { void this.dispatchReviews(key) }
+      sessions.resumeQueuedReview = async (key, ref, envName) => {
+        if (!(await this.reviewJobs(key)).some(job => (job.request.resume ?? job.id) === ref.sessionId)) return false
+        await this.dispatchReviews(key, { ref, envName })
         return true
       }
       sessions.onSessionSettled = (key, ref) => { void this.wakeSession(key, ref).catch(console.warn) }
@@ -205,7 +208,6 @@ export class TicketChatService {
     const ticket = await TicketBoard.read(this.tickets.workspace, board => board.view(inputKey, board.visibleProjects()))
     assertSessionTarget(ticket)
     const { key } = ticket
-    const decisions = this.tickets.channelBridge ? await this.tickets.channelBridge.ticketDecisions(ticket) : []
     const subjects = await this.commitSubjects(ticket)
     const journal = await this.history(key)
     const instruction = ticket.meta?.pending_instruction
@@ -216,7 +218,6 @@ export class TicketChatService {
     const messages = ticketThreadFeed(ticket, {
       journal,
       sessions: await this.sessions?.listForDiscussion(ticket) ?? ticket.sessions,
-      decisions,
       subjects,
     })
     const activity = this.activities.get(key)
@@ -366,8 +367,9 @@ export class TicketChatService {
     this.receiving.set(key, write)
     try {
       const queued = await write
-      if (queued || (!this.active.has(key) && (channel.binding().turn || (await channel.pending()).length))) {
-        this.dispatch(key, completeDuringDrain)
+      const binding = await channel.readBinding()
+      if (queued || (!this.active.has(key) && (binding.turn || (await channel.pending()).length))) {
+        this.dispatch(key, completeDuringDrain, binding)
       }
     } finally {
       if (this.receiving.get(key) === write) this.receiving.delete(key)
@@ -396,29 +398,31 @@ export class TicketChatService {
     const original = `gate-${failureId}`
     let id = original
     if (await channel.enqueued(original)) {
-      const binding = channel.binding()
-      if (ticket.status !== 'in_progress' || this.isActive(key) || binding.turn || (await channel.pending()).length ||
-        ticket.meta?.pending_instruction || ticket.meta?.escalation || ticket.meta?.pending_cleanup || this.reviewJobs(key).length ||
+      if (ticket.status !== 'in_progress' || this.isActive(key) || ticket.meta?.pending_instruction || ticket.meta?.escalation || ticket.meta?.pending_cleanup ||
         ticket.sessions?.some(ref => ref.status === 'running' || ref.status === 'queued')) return
+      if ((await channel.pending()).length || (await this.reviewJobs(key)).length) return
+      // Read the binding last: this path changes and saves it.
+      const binding = await channel.readBinding()
+      if (this.isActive(key) || binding.turn) return
       // Consuming a wake does not dispose of the failure. Track the same history ID across restarts.
       const now = Date.now()
       if (binding.unresolved?.id !== failureId) {
         binding.unresolved = { id: failureId, checkAt: now + REWAKE_COOLING_MS[0], wakes: 0 }
-        channel.save(binding)
+        await channel.save(binding)
         return
       }
       const pending = binding.unresolved
       if (now < pending.checkAt || pending.wakes > REWAKE_COOLING_MS.length) return
       if (pending.wakes === REWAKE_COOLING_MS.length) {
         pending.wakes++
-        channel.save(binding)
+        await channel.save(binding)
         void this.tickets.engine.decideFailure(key, failureId, '门禁失败后未获得处置决定，请项目负责人检查证据并决定下一步。')
           .catch(error => this.setActivity(key, 'failed', String(error)))
         return
       }
       id = `${original}-w${++pending.wakes}`
       pending.checkAt = now + REWAKE_COOLING_MS[Math.min(pending.wakes, REWAKE_COOLING_MS.length - 1)]
-      channel.save(binding)
+      await channel.save(binding)
     }
     return this.enqueue(key, { kind: 'gate.failed', id, failureId, failure, factPack,
       ...(integration?.code === failure.code && { integration_failure: integration }) }, completeDuringDrain)
@@ -461,16 +465,16 @@ export class TicketChatService {
     if (this.stopping) return
     const channel = this.channel(ticket.key)
     if (!await channel.enqueued(workerTriggerId(ticket, candidate))) return this.workerFinished(ticket, candidate)
-    const pending = await channel.pending()
+    const [pending, jobs] = await Promise.all([channel.pending(), this.reviewJobs(ticket.key)])
+    const binding = await channel.readBinding()
     if (this.stopping) return
-    const binding = channel.binding()
     // Another candidate starts the count over. The trigger numbers keep growing, so a trigger id is never reused.
     if (binding.stalled && !sameCandidate(binding.stalled.candidate, candidate)) binding.stalled = restartLedger(binding.stalled, candidate)
-    if (!this.candidateStalled(ticket, candidate, pending, binding)) {
+    if (jobs.length || !this.candidateStalled(ticket, candidate, pending, binding)) {
       // A stall lasts only while nobody is at work; its clock starts again once they are done.
       if (binding.stalled?.stalledSince !== undefined) {
         delete binding.stalled.stalledSince
-        channel.save(binding)
+        await channel.save(binding)
       }
       return
     }
@@ -482,7 +486,7 @@ export class TicketChatService {
       if (!previous || previous.stalledSince !== since) {
         ledger.stalledSince = since
         binding.stalled = ledger
-        channel.save(binding)
+        await channel.save(binding)
       }
       return
     }
@@ -493,7 +497,7 @@ export class TicketChatService {
       const latest = channel.binding()
       if (latest.stalled && !latest.stalled.stopped && sameCandidate(latest.stalled.candidate, candidate) && latest.stalled.rewakes >= REWAKE_COOLING_MS.length) {
         latest.stalled.stopped = true
-        channel.save(latest)
+        await channel.save(latest)
       }
       return
     }
@@ -502,7 +506,7 @@ export class TicketChatService {
     ledger.seq++
     // The next cooling starts when the turn of this re-wake has ended.
     delete ledger.stalledSince
-    channel.save(binding)
+    await channel.save(binding)
     await this.workerFinished(ticket, candidate, undefined, ledger.seq)
   }
 
@@ -515,9 +519,9 @@ export class TicketChatService {
     const summary = meta.review_summary
     if (meta.pending_instruction || meta.escalation || isRequestedTicketReview(ticket) || meta.worker_request || meta.last_failure ||
       summary?.candidate_commit === candidate.commit && summary.intent_hash === candidate.intent) return false
-    // A queued round of the channel counts through its durable request, any other reviewer through its session on the ticket.
+    // The caller counts a queued round of the channel through its durable request. Any other reviewer shows as a session on the ticket.
     const reviewers = ticket.sessions ?? []
-    return !this.reviewJobs(ticket.key).length && !reviewers.some(ref => ref.kind === 'reviewer' && (ref.status === 'queued' || ref.status === 'running'))
+    return !reviewers.some(ref => ref.kind === 'reviewer' && (ref.status === 'queued' || ref.status === 'running'))
   }
 
   isActive(key: string) { return this.receiving.has(key) || this.active.has(key) }
@@ -529,13 +533,15 @@ export class TicketChatService {
     const todo = instruction.kind === 'approve' && ticket.meta?.todo_id ? this.tickets.engine.state.readTodo(ticket.meta.todo_id) : undefined
     const round = todo?.worker_round ? todo.verification_round : undefined
     const id = round ? `${instruction.id}-r${round}` : instruction.id
-    const message = { id, role: 'user' as const, text: instruction.text, createdAt: instruction.at, attachments: instruction.attachments }
+    // The project channel Bot speaks as its channel, so its instruction never reads as the user's.
+    const author = isProjectBot(ticket.project, instructionActor(ticket, instruction.id) ?? '') ? `#${rootProjectOf(ticket.project)}` : undefined
+    const message = { id, role: 'user' as const, text: instruction.text, createdAt: instruction.at, attachments: instruction.attachments, ...(author && { author }) }
     return this.enqueue(ticket.key, { id, kind: 'human.message', message, instruction })
   }
 
-  private async wakeSession(key: string, ref: TicketSessionRef): Promise<void> {
+  private async wakeSession(key: string, ref: TicketSessionRef, waiting?: NonNullable<TicketBotBinding['waiting']>[number]): Promise<void> {
     if (this.stopping || ref.kind === 'reviewer' || ref.status === 'running' || ref.status === 'queued' || restartPending(ref)) return
-    const waiting = this.channel(key).binding().waiting?.find(item => item.sessionId === ref.sessionId)
+    waiting ??= (await this.channel(key).readBinding()).waiting?.find(item => item.sessionId === ref.sessionId)
     if (waiting) await this.enqueue(key, { id: `${ref.sessionId}@${waiting.turn}`, kind: 'session.finished', sessionId: ref.sessionId, status: ref.status })
   }
 
@@ -543,7 +549,8 @@ export class TicketChatService {
   private async wakeSettledSessions(key: string, waiting: TicketBotBinding['waiting']) {
     if (!waiting?.length) return
     for (const ref of await this.sessions?.list(key) ?? []) {
-      if (waiting.some(item => item.sessionId === ref.sessionId)) this.wakeSession(key, ref)
+      const item = waiting.find(item => item.sessionId === ref.sessionId)
+      if (item) void this.wakeSession(key, ref, item).catch(console.warn)
     }
   }
 
@@ -581,13 +588,18 @@ export class TicketChatService {
       } else await this.gateFailed(ticket, id)
     }
     for (const key of keys) {
-      await this.wakeSettledSessions(key, this.channel(key).binding().waiting)
-      if (!this.active.has(key) && Date.now() >= (this.failures.get(key)?.retryAt ?? 0)) {
-        const channel = this.channel(key)
-        // An idle journal scan should never look like a running turn. A due turn is marked before the tick returns.
-        if (channel.binding().turn || (await channel.pending()).length) this.dispatch(key)
+      if (this.stopping || this.tickets.engine.draining) return
+      const channel = this.channel(key)
+      let binding = await channel.readBinding()
+      if (binding.waiting?.length) {
+        await this.wakeSettledSessions(key, binding.waiting)
+        binding = await channel.readBinding()
       }
-      this.dispatchReviews(key)
+      if (!this.active.has(key) && Date.now() >= (this.failures.get(key)?.retryAt ?? 0)) {
+        // An idle journal scan should never look like a running turn. A due turn is marked before the tick returns.
+        if (binding.turn || (await channel.pending()).length) this.dispatch(key, false, binding)
+      }
+      await this.dispatchReviews(key)
     }
   }
 
@@ -658,7 +670,8 @@ export class TicketChatService {
 
   upstreamPause(key: string) { return this.channel(key).binding().turn?.paused }
 
-  private dispatch(key: string, completeDuringDrain = false): void {
+  /** The poll passes the binding that it has read. */
+  private dispatch(key: string, completeDuringDrain = false, binding?: TicketBotBinding): void {
     if (this.stopping || (this.tickets.engine.draining && !completeDuringDrain) || this.botPause.signal.aborted) return
     if (this.active.has(key)) {
       this.redispatch.add(key)
@@ -669,7 +682,7 @@ export class TicketChatService {
     if (failure && Date.now() < failure.retryAt) return
     const channel = this.channel(key)
     // A turn paused by an upstream model outage resumes on its own only after the saved time.
-    const paused = channel.binding().turn?.paused
+    const paused = (binding ?? channel.binding()).turn?.paused
     if (paused && Date.now() < Date.parse(paused.resume_after)) return
     const signal = this.botPause.signal
     this.setActivity(key, 'typing')
@@ -682,7 +695,7 @@ export class TicketChatService {
           const triggers = await channel.pending()
           const current = channel.binding()
           // A closed turn stays bound until this scan, so a queued turn never looks idle between two turns of one dispatch.
-          if (current.turn?.finished && !triggers.length) { delete current.turn; channel.save(current) }
+          if (current.turn?.finished && !triggers.length) { delete current.turn; await channel.save(current) }
           if (!signal.aborted && triggers.length) await this.applyWorkerBudgetReset(channel)
           return triggers
         })
@@ -696,7 +709,7 @@ export class TicketChatService {
       }
       // A closed turn left bound would keep the Bot looking busy until its next dispatch.
       const current = channel.binding()
-      if (current.turn?.finished) { delete current.turn; channel.save(current) }
+      if (current.turn?.finished) { delete current.turn; await channel.save(current) }
     }).catch(async error => {
       if (!isStageInterrupted(error) && !signal.aborted && !this.stopping) {
         this.setActivity(key, 'failed', error instanceof Error ? error.message : String(error))
@@ -734,18 +747,18 @@ export class TicketChatService {
     // A person who steps in starts the count of re-wakes for the stalled candidate over.
     if (binding.stalled && pending.some(trigger => trigger.kind === 'human.message')) {
       binding.stalled = restartLedger(binding.stalled, binding.stalled.candidate)
-      channel.save(binding)
+      await channel.save(binding)
     }
     const ticket = await this.ticket(key)
     for (const trigger of pending) await this.recordIncoming(key, trigger)
     const candidate = this.candidate(ticket)
-    const rotate = () => {
+    const rotate = async () => {
       binding.generation++
       binding.sessionDir = `pi-g${binding.generation}`
       delete binding.piSessionId
       delete binding.seededFactPack
       binding.sectionHashes = {}
-      channel.save(binding)
+      await channel.save(binding)
       return { dir: join(dir, binding.sessionDir), seeded: false }
     }
     if (!binding.turn || binding.turn.finished) {
@@ -762,16 +775,16 @@ export class TicketChatService {
       const factPack = await storeFactPack(this.tickets.workspace, key, pack)
       const contextPath = join(dir, binding.sessionDir, 'context.json')
       const usage = existsSync(contextPath) ? readJson(contextPath) as { percent?: number } : undefined
-      if ((usage?.percent ?? 0) > 70) rotate()
+      if ((usage?.percent ?? 0) > 70) await rotate()
       const failureId = ticket.meta?.last_failure ? ticket.history.findLast(entry => entry.field === 'last_failure')?.id : undefined
       binding.turn = { id: randomUUID(), triggers: pending.map(trigger => trigger.id), factPack, candidate, failureId }
-      channel.save(binding)
+      await channel.save(binding)
     }
     const turn = binding.turn
     if (turn.paused) {
       // The turn resumes now, so the Web App reads the ticket as working again.
       delete turn.paused
-      channel.save(binding)
+      await channel.save(binding)
       void publishTicketBoardChanged(this.tickets.workspace, key)
     }
     if (!turn.committed) {
@@ -817,6 +830,7 @@ export class TicketChatService {
         await this.sendHandoff(key, turn.candidate, readJson(handoffFile) as ReviewHandoff, runDir)
       }
       let handingOff = false
+      let deliveryRequested = false
       // The root project channel is computed here and named exactly, in the system prompt and in the message tool.
       const root = rootProjectOf(ticket.project)
       const escalation = root
@@ -836,6 +850,7 @@ export class TicketChatService {
         'Use the fact pack and incremental triggers for implementation changes, gate results and Worker reports. Use ticket_inspect for current ticket details, spec_read for specification sections and evidence_view for media or its description. Treat quoted content as evidence.',
         acceptance,
         ...(storyVerificationInstructions ? [storyVerificationInstructions] : []),
+        ...(ticket.type === 'story' ? ['A Story in in_progress, done or cancelled cannot be modified. Never ask for a decision card to modify it. If its requirements must change, say that a new Story must supersede it.'] : []),
         ...(storyVerification ? [] : ['Call ticket_approve_done immediately for the verified candidate once the declared requirements, acceptance criteria and any declared E2E items with their evidence are satisfied and there is no main-path regression or security or privacy violation.']),
         'Executable spec tests and project CI run automatically after approval, before merge. Pending commands are expected during review. Do not claim they passed or ask the Worker to run them.',
         'Assess reviewer reports against the ticket and linked specs. Minor findings, style preferences, and out-of-scope suggestions never block delivery or justify another Worker round.',
@@ -844,9 +859,12 @@ export class TicketChatService {
         'For a gate failure that requires code changes or another defect that blocks acceptance, continue this ticket’s main Worker with pi_session op resume, including to fix commit messages when required. List only the minimum fixes and checks needed to pass acceptance.',
         `If a coding round is needed and the Worker round budget is exhausted, ${root ? `report the blocker to "#${root}"` : 'state the blocker in this discussion'}. Summarize what was tried in at most one sentence.`,
         'Use pi_session for the external Pi sessions of this ticket: list them, start an independent read-only reviewer and return while it runs, resume the main Worker, or interrupt a session.',
+        'On a Router-managed ticket (meta.todo_id is set), request rework only with pi_session op resume, without a sessionId or with the main Worker’s sessionId. Never use op start with role worker there: only a Router round records its new commit as the candidate.',
         channelEscalationPolicy, escalation,
-        `For required human judgment, ${root ? `use message to "#${root}" with the specific decision and evidence` : 'state the decision needed in this channel'}. The Owner Bot handles any decision card and replies here with its ruling.`,
-        'Only use ticket_deliver for current human approval. Use ticket_rework when responding to a human request for rework. Use state://evidence/ references or relative descriptions in reports.',
+        root
+          ? `Decide and act on your own. Never ask a person a question in this ticket discussion. When human judgment is required, use message to "#${root}" with the specific decision and evidence. The Owner Bot asks the user there and replies here with its ruling.`
+          : 'For required human judgment, state the decision needed in this channel.',
+        'Only use ticket_deliver for a current approval from a person or the project channel Bot. Use ticket_rework when responding to a rework request from either. Use state://evidence/ references or relative descriptions in reports.',
         'Use the acceptance report or the Worker note to give the outcome. Avoid repeating it in a separate message.',
         '', formatSkillIndex(skills), '', HUMAN_REPLY_GUIDANCE,
       ].join('\n')
@@ -907,8 +925,9 @@ export class TicketChatService {
           }
           case 'ticket_deliver': {
             if (input?.kind !== 'approve' || current.meta?.pending_instruction?.id !== input.id) throw new Error('Delivery requires current human approval.')
-            if (existsSync(deliveryFile)) throw new Error('Delivery was already requested in this turn.')
-            persist(runDir, { 'delivery.json': { instruction: input.id, callId: call.id } })
+            if (deliveryRequested || existsSync(deliveryFile)) throw new Error('Delivery was already requested in this turn.')
+            deliveryRequested = true
+            await persistAsync(runDir, { 'delivery.json': { instruction: input.id, callId: call.id } })
             const result = await this.tickets.engine.deliverInstruction(key, input.id, actionSignal)
             deliveryDeferred = result.status === 'delivery_deferred'
             return done(result)
@@ -943,7 +962,7 @@ export class TicketChatService {
                 // Persist the proposed handoff. A formal retry or Worker request in this turn takes precedence.
                 if (turn.report && turn.report.id !== trigger.id) throw new Error('A failure report is already pending in this turn.')
                 turn.report = trigger
-                channel.save(binding)
+                await channel.save(binding)
                 return done({ id: trigger.id, status: 'pending_disposition' })
               }
               await this.deliverMessage({ kind: 'ticket', key }, trigger)
@@ -977,14 +996,14 @@ export class TicketChatService {
           const prompt = [marker, JSON.stringify({ triggers, factPack: factPackDelta(pack, binding.sectionHashes),
             workerRounds: { used: ticket.meta?.worker_rounds ?? 0, limit: this.tickets.maxWorkerRounds }, ...(inherited.length && { previousDecisions: inherited }) })]
           if (recovery) prompt.push(recovery)
-          else if (input?.kind === 'approve') prompt.push('Call ticket_deliver for the human approval if it still applies.')
+          else if (input?.kind === 'approve') prompt.push('Call ticket_deliver for the approval if it still applies.')
           if (input?.kind === 'rework') prompt.push('Use ticket_rework for this rework request. If details are missing, ask what should change.')
           return prompt.join('\n')
         }, rotate, signal)
         if (result.pause) {
           turn.paused = result.pause
           if (result.id) binding.piSessionId = result.id
-          channel.save(binding)
+          await channel.save(binding)
           void publishTicketBoardChanged(this.tickets.workspace, key)
           return result.pause
         }
@@ -1024,7 +1043,7 @@ export class TicketChatService {
           await this.deliverMessage({ kind: 'ticket', key }, turn.report)
         }
         turn.committed = true
-        channel.save(binding)
+        await channel.save(binding)
         if (error) this.setActivity(key, 'failed', error)
         else if (!(await channel.pending()).some(trigger => !turn.triggers.includes(trigger.id))) this.activities.delete(key)
         for (const trigger of triggers) {
@@ -1040,7 +1059,7 @@ export class TicketChatService {
     if (turn.instruction) await this.finishHumanInstruction(key, turn.instruction)
     await this.wakeSettledSessions(key, binding.waiting)
     turn.finished = true
-    channel.save(binding)
+    await channel.save(binding)
   }
 
   private async finishHumanInstruction(key: string, { id, answer }: NonNullable<TicketBotTurn['instruction']>) {
@@ -1090,7 +1109,7 @@ export class TicketChatService {
     // An Owner may already have acted on a handoff before the sending turn resumes.
     if (ticket.meta?.review_summary?.channelMessageId !== trigger.id) this.requireCandidate(ticket, candidate, trigger.id)
     await this.deliverMessage?.({ kind: 'ticket', key }, trigger, async () => {
-      persist(runDir, { 'handoff.json': handoff })
+      await persistAsync(runDir, { 'handoff.json': handoff })
       await this.recordDecision(key, candidate, { ...summary, decisionNeeded: true, channelMessageId: trigger.id }, decisionId)
     })
   }
@@ -1118,6 +1137,7 @@ export class TicketChatService {
         if (args.role === 'worker') {
           if (ticket.type === 'story') throw new Error('Story channels cannot start coding Worker sessions.')
           if (args.focus !== undefined) throw new Error('Only a reviewer session has a review focus.')
+          if (ticket.meta?.todo_id != null) throw new Error(ROUTER_REWORK_ONLY)
           this.requireWorkerRoundBudget(ticket)
           const ref = await sessions.start(key, { message: prompt, role: 'worker', origin: { by: 'ticket-bot', turns: [turn.id] } })
           await this.chargeWorkerRound(key)
@@ -1150,6 +1170,8 @@ export class TicketChatService {
           }
           return this.queueReview(ticket, turn, callId, { focus: target.focus }, prompt, target.sessionId)
         }
+        // Every remaining session can write to the worktree without a Router handoff.
+        if (ticket.meta?.todo_id != null) throw new Error(ROUTER_REWORK_ONLY)
         const worker = sessionRole(target) === 'worker'
         if (worker) this.requireWorkerRoundBudget(ticket)
         const ref = await sessions.send(key, target.sessionId, prompt, { by: 'ticket-bot', turns: [turn.id] })
@@ -1223,7 +1245,7 @@ export class TicketChatService {
     // The reviewer reads the candidate where it lives: a verified candidate in its worktree, else the held worktree,
     // else the project checkout. A delivered ticket keeps no candidate to assert: its worktree is held or released.
     let cwd = await sessions.reviewerCwd(ticket)
-    const jobs = this.reviewJobs(key)
+    const jobs = await this.reviewJobs(key)
     if (jobs.some(job => job.id === id)) return { sessionId: resume ?? id, role: 'reviewer', status: 'queued' }
     if (jobs.filter(job => job.request.turn === turn.id).length >= 2 || jobs.length >= 2) {
       throw new Error('At most two reviews can run in parallel or be launched in one turn.')
@@ -1240,13 +1262,13 @@ export class TicketChatService {
     // The service admits the session before the request outlives this turn: a start it would refuse, for a reason of
     // argument or state, is refused to the caller here and never queued. Only a launch that fails after admission is
     // reported to the channel as a failed review.
-    await sessions.queueReview(key, { message: question, role: 'reviewer', sessionId: resume ?? id, focus, cwd, origin: { by: 'ticket-bot', turns: [turn.id] } }, () => {
+    await sessions.queueReview(key, { message: question, role: 'reviewer', sessionId: resume ?? id, focus, cwd, origin: { by: 'ticket-bot', turns: [turn.id] } }, async () => {
       // Another review may have queued while its session admission was checking the registry.
-      if (this.reviewJobs(key).length >= 2) throw new Error('At most two reviews can run in parallel or be launched in one turn.')
+      if ((await this.reviewJobs(key)).length >= 2) throw new Error('At most two reviews can run in parallel or be launched in one turn.')
       // A restart dispatches every review whose report has not reached this channel yet.
-      persist(this.reviewDir(key), { [`${id}.json`]: { turn: turn.id, focus, question, factPack: turn.factPack, cwd, candidate: turn.candidate, ...(resume && { resume }) } satisfies ReviewRequest })
+      await persistAsync(this.reviewDir(key), { [`${id}.json`]: { turn: turn.id, focus, question, factPack: turn.factPack, cwd, candidate: turn.candidate, ...(resume && { resume }) } satisfies ReviewRequest })
     })
-    this.dispatchReviews(key)
+    await this.dispatchReviews(key)
     return { sessionId: resume ?? id, role: 'reviewer', status: 'queued' }
   }
 
@@ -1257,14 +1279,21 @@ export class TicketChatService {
   }
 
   /** Every queued review whose report has not reached this channel yet. */
-  private reviewJobs(key: string): { id: string; request: ReviewRequest }[] {
+  private async reviewJobs(key: string): Promise<{ id: string; request: ReviewRequest }[]> {
     const dir = join(this.channel(key).dir, 'reviews')
-    return (existsSync(dir) ? readdirSync(dir) : []).flatMap(name => {
-      const match = /^(reviewer-[0-9a-f]{32})\.json$/.exec(name)
-      if (!match || existsSync(join(dir, `${match[1]}.reported.json`))) return []
-      const request = readJson(join(dir, name)) as ReviewRequest
-      return isReviewFocus(request.focus) ? [{ id: match[1], request }] : []
-    })
+    const names = new Set(await ifSessionFile(() => readdir(dir)))
+    const jobs: { id: string; request: ReviewRequest }[] = []
+    for (const name of names) {
+      const id = /^(reviewer-[0-9a-f]{32})\.json$/.exec(name)?.[1]
+      if (!id || names.has(`${id}.reported.json`)) continue
+      const request = await readJsonIfPresent(join(dir, name)) as ReviewRequest | undefined
+      if (request && isReviewFocus(request.focus)) jobs.push({ id, request })
+    }
+    return jobs
+  }
+
+  private async reviewReported(key: string, id: string): Promise<boolean> {
+    return await readJsonIfPresent(join(this.channel(key).dir, 'reviews', `${id}.reported.json`)) !== undefined
   }
 
   /** The run a queued review round started, recorded as soon as it launches. */
@@ -1278,7 +1307,7 @@ export class TicketChatService {
   /** Bring a filed report back to the ticket channel and record that this run reached it. */
   private async reportReview(sessions: TicketSessionService, key: string, triggerId: string, sessionId: string, settled: ReviewerOutcome, candidate: Candidate | undefined) {
     await this.enqueue(key, { id: triggerId, kind: 'reviewer.reported', sessionId, candidate, report: settled.report })
-    sessions.markReviewDelivered(key, sessionId, settled.run)
+    await sessions.markReviewDelivered(key, sessionId, settled.run)
   }
 
   /** A review whose Pi run could not launch still reports once: the Bot hears why, and the round frees its parallel slot. */
@@ -1291,24 +1320,33 @@ export class TicketChatService {
       const settled = launched && filed && (await filed).run === current ? await filed
         : await sessions.failReview(key, sessionId, request.focus, error instanceof Error ? error.message : String(error))
       await this.reportReview(sessions, key, id, sessionId, settled, request.candidate)
-      persist(this.reviewDir(key), { [`${id}.reported.json`]: { id } })
+      await persistAsync(this.reviewDir(key), { [`${id}.reported.json`]: { id } })
     } catch (reportError) {
       if (!this.stopping) console.warn(`Ticket reviewer failure report failed for ${key}`, reportError)
     }
   }
 
   /** Run every queued review round whose report is still due, and bring each filed report back to the ticket channel. */
-  private dispatchReviews(key: string, restart?: { ref: TicketSessionRef; envName: string }) {
-    if (this.stopping || this.tickets.engine.draining || this.botPause.signal.aborted || !this.sessions) return
+  private async dispatchReviews(key: string, restart?: { ref: TicketSessionRef; envName: string }): Promise<void> {
+    const paused = () => this.stopping || this.tickets.engine.draining || this.botPause.signal.aborted
+    if (paused() || !this.sessions) return
     const sessions = this.sessions
+    let jobs: Awaited<ReturnType<TicketChatService['reviewJobs']>>
+    try { jobs = await this.reviewJobs(key) } catch (error) {
+      console.warn(`Could not load ticket reviews for ${key}`, error)
+      return
+    }
+    if (paused()) return
     const signal = this.botPause.signal
-    for (const { id, request } of this.reviewJobs(key)) {
+    for (const { id, request } of jobs) {
       if (restart && restart.ref.sessionId !== (request.resume ?? id)) continue
       if (this.reviews.has(id) || this.reviewSessions.has(request.resume ?? id)) continue
       const sessionId = request.resume ?? id
       const previousRun = sessions.reviewRun(sessionId)
       this.reviewSessions.add(sessionId)
       const task = Promise.resolve().then(async () => {
+        // An earlier task of this round can have ended after the jobs were listed.
+        if (await this.reviewReported(key, id)) return
         const factPackPath = await storedFactPack(this.tickets.workspace, key, request.factPack)
         if (!factPackPath) throw new Error('The review fact pack is unavailable.')
         // The run this round started is identified on disk. A report from an earlier run of the session, or none at all,
@@ -1321,7 +1359,7 @@ export class TicketChatService {
             restart,
             origin: { by: 'ticket-bot', turns: [request.turn] } })
           const run = sessions.reviewRun(sessionId)
-          if (run) persist(this.reviewDir(key), { [`${id}.run.json`]: { run } })
+          if (run) await persistAsync(this.reviewDir(key), { [`${id}.run.json`]: { run } })
           outcome = sessions.reviewReport(key, sessionId)
         }
         if (!outcome) throw new Error('The reviewer session produced no report.')
@@ -1331,7 +1369,7 @@ export class TicketChatService {
         // instead of bringing an empty report to this channel.
         if (settled.interrupted) return
         await this.reportReview(sessions, key, id, sessionId, settled, request.candidate)
-        persist(this.reviewDir(key), { [`${id}.reported.json`]: { id } })
+        await persistAsync(this.reviewDir(key), { [`${id}.reported.json`]: { id } })
       }).catch(error => {
         if (signal.aborted || isStageInterrupted(error)) return
         console.warn(`Ticket reviewer failed for ${key}`, error)

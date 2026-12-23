@@ -15,7 +15,18 @@ type MediaRequest = { result: Promise<MediaBlob>; users: number; controller: Abo
 const active = new Map<string, MediaRequest>();
 // Only idle URLs are evictable. A mounted image or video still owns its URL.
 const idle = new Map<string, MediaBlob>();
+const blobsByUrl = new Map<string, Blob>();
 let idleBytes = 0;
+
+/** Return the in-memory Blob backing an active object URL, avoiding a CSP-gated fetch on `blob:`. */
+export function cachedMediaBlob(url: string): Blob | undefined {
+  return blobsByUrl.get(url);
+}
+
+function revokeMediaBlob(url: string): void {
+  blobsByUrl.delete(url);
+  URL.revokeObjectURL(url);
+}
 
 function mediaKey(path: string, target: Target | undefined) {
   return JSON.stringify([transport.workspaceGeneration(), target?.name, target?.base, target?.route, target?.token, path]);
@@ -27,7 +38,9 @@ async function fetchBlob(path: string, key: string, signal: AbortSignal, priorit
   const blob = await response.blob();
   signal.throwIfAborted();
   if (key !== mediaKey(path, transport.mediaTarget(path).target)) throw new Error('工作区或设备线路已切换');
-  return { url: URL.createObjectURL(blob), bytes: blob.size };
+  const url = URL.createObjectURL(blob);
+  blobsByUrl.set(url, blob);
+  return { url, bytes: blob.size };
 }
 
 function acquireBlob(path: string, key: string, priority?: RequestPriority) {
@@ -48,7 +61,7 @@ function acquireBlob(path: string, key: string, priority?: RequestPriority) {
   // A cancelled request can settle after another preview has started a retry.
   const forget = () => { if (active.get(key) === request) active.delete(key); };
   if (!cached) void result.then(blob => {
-    if (!request.users) { URL.revokeObjectURL(blob.url); return; }
+    if (!request.users) { revokeMediaBlob(blob.url); return; }
     request.blob = blob;
     if (!contentAddressed.test(path)) forget();
   }, forget);
@@ -64,7 +77,7 @@ function releaseBlob(path: string, key: string, request: MediaRequest) {
   }
   if (!blob) return;
   if (blob.bytes > maxBytes || !contentAddressed.test(path) || key !== mediaKey(path, transport.mediaTarget(path).target)) {
-    URL.revokeObjectURL(blob.url);
+    revokeMediaBlob(blob.url);
     return;
   }
   idle.set(key, blob);
@@ -73,7 +86,7 @@ function releaseBlob(path: string, key: string, request: MediaRequest) {
     const [oldest, removed] = idle.entries().next().value!;
     idle.delete(oldest);
     idleBytes -= removed.bytes;
-    URL.revokeObjectURL(removed.url);
+    revokeMediaBlob(removed.url);
   }
 }
 

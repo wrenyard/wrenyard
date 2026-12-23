@@ -110,7 +110,7 @@ describe('structured ticket creation', () => {
     await fill(dialog.querySelector<HTMLTextAreaElement>('textarea[name="user_value"]')!, '用户可以导出报表');
     for (const field of ['given', 'when', 'then']) await fill(dialog.querySelector<HTMLTextAreaElement>(`textarea[name="${field}"]`)!, `first-${field}`);
     expect([...dialog.querySelectorAll('button')].find(button => button.textContent === '删除')?.disabled).toBe(true);
-    expect([...dialog.querySelectorAll('datalist option')].map(option => option.value)).toContain(epic.key);
+    await vi.waitFor(() => expect([...dialog.querySelectorAll('datalist option')].map(option => option.value)).toContain(epic.key));
     await React.act(() => [...dialog.querySelectorAll<HTMLButtonElement>('button')].find(button => button.textContent === '新增验收标准')!.click());
     for (const field of ['given', 'when', 'then']) await fill(dialog.querySelectorAll<HTMLTextAreaElement>(`textarea[name="${field}"]`)[1]!, `second-${field}`);
     expect(dialog.querySelectorAll('textarea[name="given"]')).toHaveLength(2);

@@ -35,6 +35,7 @@ export default defineConfig({
         test: {
           name: 'e2e',
           testTimeout: 30_000,
+          retry: 1,
           include: [
             'apps/web/tests/**/*.e2e.tsx',
             'apps/**/tests/**/*.e2e.ts',

@@ -1,43 +1,42 @@
 import { randomBytes, randomUUID } from 'node:crypto'
-import { isRequestedTicketReview, projectBotId, PROPOSAL_LABELS, rootProjectOf, type ProposalDecision } from '@wrenyard/protocol/channel'
+import { isRequestedTicketReview, projectBotId, rootProjectOf } from '@wrenyard/protocol/channel'
 import type { PlannerState, SyncTaskLists } from '@wrenyard/protocol/workspace'
 import { canPlanTicket, isReviewMedia, ticketStatusDestinations, verifiedTicketArtifacts, type TicketDeliveryTarget } from '@wrenyard/protocol/common'
 import { assertWorktreeAvailable, RouterStateStore } from '../router/state-store.mts'
 import { currentTicketLabels, normalizeLegacyDelivery } from './delivery-migration.mts'
-import { checkProposalCopy, guardIntent, proposalCard, proposalFields, proposalSpecs, requireHuman } from './proposals.mts'
 import { resolveEnvName } from '../../config/env-name.mts'
 import { orderSyncWork } from './sync-plan.mts'
 import { DEFAULT_PI_SESSION_TIMEOUT_MS, type WrenyardServiceConfig } from '../../config/types.mts'
-import type { IntentChanges, IntentChangeProposal, ProposalCopy, SyncIssue, SyncWorkInput } from './types.mts'
+import type { SyncIssue, SyncWorkInput } from './types.mts'
 import { existsSync, readdirSync, realpathSync, watch, type FSWatcher } from 'node:fs'
-import { realpath } from 'node:fs/promises'
+import { readdir, realpath } from 'node:fs/promises'
 import { setImmediate as yieldToEventLoop, setTimeout as delay } from 'node:timers/promises'
-import { fileIdentity } from '../file-identity.mts'
+import { fileIdentity, fileIdentityAsync } from '../file-identity.mts'
 import { dirname, join } from 'node:path'
 import { publishWrenyardEvent } from '../../events/event-bus.mts'
 import type { WrenyardEvent } from '../../events/event-types.mts'
 import { discoverProjects, discoverProjectsAsync, hostDisplayName } from '../project/loader.mts'
-import { localBranch, localBranchAsync, type MissingTargetBranch } from '../project/local-branch.mts'
+import { localBranchAsync, type MissingTargetBranch } from '../project/local-branch.mts'
 import { resolveProject } from '../project/worktree-driver.mts'
-import { nativeRealpath, sameResolvedPath } from '../../config/worktree-roots.mts'
-import { runGit, runGitSync } from '../vcs/git.mts'
-import { gitOperationInProgress } from '../vcs/worktree-state.mts'
+import { sameResolvedPath } from '../../config/worktree-roots.mts'
+import { runGit } from '../vcs/git.mts'
+import { gitOperationInProgress, gitOperationInProgressAsync } from '../vcs/worktree-state.mts'
 import { hostVisibleProjects, isProjectVisible } from '../project/visibility.mts'
 import { isLocalPlanner, matchesTicketEnv } from './visibility.mts'
 import { selectTicketHost } from './environment.mts'
 import { resolveWrenyardAttachmentsDir } from '@wrenyard/paths'
-import { proposalResultMessageId, readChannelEvents, readChannelEventsAsync, ticketCard, type ChannelTicketEvent } from './channel-events.mts'
-import { acquireBoardLockAsync, boardTransactionPending, boardWriter, CHANNEL_EVENTS_FILE, KEY_PATTERN, persist, persistAsync, readJson, underLock } from './persistence.mts'
+import { readChannelEvents, readChannelEventsAsync, ticketCard, type ChannelTicketEvent } from './channel-events.mts'
+import { acquireBoardLockAsync, boardTransactionPending, boardWriter, CHANNEL_EVENTS_FILE, KEY_PATTERN, localBoardWriter, persist, persistAsync, readJson, readJsonIfPresent, underLock } from './persistence.mts'
 import { commentEvent, escalationEvent, type TicketEvent, type TicketEventBus } from './event-bus.mts'
 import { editSpecs, specSummary } from './spec-items.mts'
-import { checkEnrichmentRequest, checkEnrichmentUpdate, pendingEnrichment, type EnrichmentRequest } from './enrichment.mts'
+import { checkEnrichmentUpdate, pendingEnrichment, type EnrichmentRequest } from './enrichment.mts'
 import { portableTicketText } from './portable-text.mts'
 import { checkDescriptionExpansion, checkHumanInput, checkTicketDescription, checkTicketTitle, normalizeStoryFields, placeholderTitle, projectEpicDescription, projectStoryDescription, validateEpicFields } from './authoring.mts'
 import { ticketAttachmentFor, validTicketAttachment, writeTicketAttachment, writeTicketAttachmentAsync, type AttachmentSource, type PreparedTicketUpload } from './attachments.mts'
 import { bindTicketE2EEvidence, evidenceFileId, migrateTicketE2E, portableE2ENote, pruneDanglingEvidence, resetTicketE2E, retainBoundEvidence, ticketE2EItems, validTicketE2E } from './e2e.mts'
 import { approvalMatches, buildIntentTree, intentHash, intentProgress, isArchivedTicket, isCancelledTicket, reviewIntentHash, storySyncState, syncIssue, syncRoundDeadline, testsPassed,
   type IntentTreeFilter } from './intent-tree.mts'
-import { ancestors, executionUnitOf, isHumanActor, storyOf } from './intent.mts'
+import { ancestors, executionUnitOf, guardIntent, isHumanActor, isProjectBot, requireHuman, storyOf } from './intent.mts'
 import { exceptionalClose, initialStatus, reopen, transition } from './state-machine.mts'
 import type { CommitMessageRules } from '../project/commit-hygiene.mts'
 import {
@@ -125,9 +124,18 @@ function validEnrichment(value: TicketEnrichment | undefined): boolean {
     (value.error === undefined || typeof value.error === 'string')
 }
 
-function readTicket(dir: string, name: string): StoredTicket {
+function readTicketSync(dir: string, name: string): StoredTicket {
   const path = join(dir, name)
-  const ticket = readJson(path) as StoredTicket | null
+  return parseTicket(path, name, readJson(path))
+}
+
+async function readTicket(dir: string, name: string): Promise<StoredTicket> {
+  const path = join(dir, name)
+  return parseTicket(path, name, await readJsonIfPresent(path))
+}
+
+function parseTicket(path: string, name: string, record: unknown): StoredTicket {
+  const ticket = record as StoredTicket | null | undefined
   if (ticket?.key !== name.slice(0, -5) || !TICKET_TYPES.includes(ticket.type) || !TICKET_STATUSES.includes(ticket.status) ||
       (ticket.project != null && typeof ticket.project !== 'string') ||
       (ticket.env !== undefined && typeof ticket.env !== 'string') ||
@@ -209,101 +217,92 @@ function publishSnapshot(dir: string, snapshot?: BoardSnapshot) {
   if (snapshot) snapshots.set(dir, snapshot)
   else snapshots.delete(dir)
 }
-const refreshes = new Map<string, Promise<BoardSnapshot>>()
+interface BoardRefresh { canonical?: string; snapshot: Promise<BoardSnapshot | undefined> }
+const refreshes = new Map<string, BoardRefresh>()
 const committedTickets = new WeakSet<StoredTicket>()
 const legacyTickets = new WeakSet<StoredTicket>()
 const batchSize = 64
 
-function* indexBoard(dir: string): Generator<undefined, Map<string, string>> {
-  const index = new Map<string, string>()
-  for (const name of readdirSync(dir)) {
-    if (!name.endsWith('.json') || !KEY_PATTERN.test(name.slice(0, -5))) continue
-    const identity = fileIdentity(join(dir, name))
-    if (identity !== undefined) index.set(name, identity)
-    if (index.size % batchSize === 0) yield
+function isTicketFile(name: string): boolean {
+  return name.endsWith('.json') && KEY_PATTERN.test(name.slice(0, -5))
+}
+
+/** Bounds the open files and keeps the input order, which is the order of the board. */
+async function mapInBatches<T, R>(items: readonly T[], action: (item: T) => Promise<R>): Promise<R[]> {
+  const results: R[] = []
+  for (let start = 0; start < items.length; start += batchSize) {
+    results.push(...await Promise.all(items.slice(start, start + batchSize).map(action)))
   }
-  return index
+  return results
+}
+
+async function indexBoard(dir: string): Promise<Map<string, string>> {
+  const entries = await mapInBatches((await readdir(dir)).filter(isTicketFile),
+    async name => [name, await fileIdentityAsync(join(dir, name))] as const)
+  return new Map(entries.filter((entry): entry is readonly [string, string] => entry[1] !== undefined))
 }
 
 function matchesIndex(files: SnapshotFiles, index: Map<string, string>): boolean {
   return files.size === index.size && [...index].every(([name, identity]) => files.get(name)?.identity === identity)
 }
 
-function* loadSnapshot(dir: string, index: Iterable<[string, string]>): Generator<undefined, SnapshotFiles> {
+/** The scan of a synchronous transaction in a fixture or an offline tool. */
+function loadSnapshotSync(dir: string): SnapshotFiles {
   const previous = snapshots.get(dir)?.files
   const next = new Map<string, SnapshotEntry>()
-  let parsed = 0
-  for (const [name, identity] of index) {
+  for (const name of readdirSync(dir).filter(isTicketFile)) {
+    const identity = fileIdentity(join(dir, name))
+    if (identity === undefined) continue
     const entry = previous?.get(name)
-    if (entry?.identity === identity) {
-      next.set(name, entry)
-    } else {
-      next.set(name, { identity, ticket: readTicket(dir, name) })
-      if (++parsed % batchSize === 0) yield
-    }
+    next.set(name, entry?.identity === identity ? entry : { identity, ticket: readTicketSync(dir, name) })
   }
   return next
 }
 
-function finishSync<T>(work: Generator<undefined, T>): T {
-  let step = work.next()
-  while (!step.done) step = work.next()
-  return step.value
+async function requireStableWorkspace(root: string): Promise<void> {
+  if (await gitOperationInProgressAsync(root)) throw workspaceUpdating()
 }
 
-function finishInBatches<T>(work: Generator<undefined, T>): T | Promise<T> {
-  const first = work.next()
-  return first.done ? first.value : continueInBatches(work)
+function requireStableWorkspaceSync(root: string): void {
+  if (gitOperationInProgress(root)) throw workspaceUpdating()
 }
 
-async function continueInBatches<T>(work: Generator<undefined, T>): Promise<T> {
-  await yieldToEventLoop()
-  let step = work.next()
-  while (!step.done) {
-    await yieldToEventLoop()
-    step = work.next()
-  }
-  return step.value
-}
+function workspaceUpdating() { return new TicketError('board_locked', 'Git is updating the workspace. Retry shortly.') }
 
-function requireStableWorkspace(root: string): void {
-  if (gitOperationInProgress(root)) throw new TicketError('board_locked', 'Git is updating the workspace. Retry shortly.')
-}
-
-/** Recheck file identities after a batched parse, including edits made without the board lock. */
-async function loadStableSnapshot(dir: string, root: string, index: Map<string, string>): Promise<SnapshotFiles> {
-  const next = await finishInBatches(loadSnapshot(dir, index))
-  if (!matchesIndex(next, await finishInBatches(indexBoard(dir)))) {
+/** Recheck file identities after the parse, including edits made without the board lock. */
+async function loadStableSnapshot(dir: string, root: string, index: Map<string, string>, previous?: SnapshotFiles): Promise<SnapshotFiles> {
+  if (previous && matchesIndex(previous, index)) return previous
+  const next: SnapshotFiles = new Map(await mapInBatches([...index], async ([name, identity]) => {
+    const entry = previous?.get(name)
+    return [name, entry?.identity === identity ? entry : { identity, ticket: await readTicket(dir, name) }] as const
+  }))
+  if (!matchesIndex(next, await indexBoard(dir))) {
     throw new TicketError('board_locked', 'The ticket files changed during the read. Retry shortly.')
   }
-  requireStableWorkspace(root)
+  await requireStableWorkspace(root)
   return next
 }
 
 /** The board lock fences ticket transactions and replays an abandoned journal before the read. */
 async function snapshotUnderLock(dir: string, root: string): Promise<BoardSnapshot> {
-  requireStableWorkspace(root)
-  const projects = await discoverProjectsAsync(root, true)
-  const index = await finishInBatches(indexBoard(dir))
-  const previous = snapshots.get(dir)?.files
-  const files = previous && matchesIndex(previous, index) ? previous
-    : index.size < batchSize ? finishSync(loadSnapshot(dir, index)) : await loadStableSnapshot(dir, root, index)
-  requireStableWorkspace(root)
+  await requireStableWorkspace(root)
+  const [projects, index] = await Promise.all([discoverProjectsAsync(root, true), indexBoard(dir)])
+  const files = await loadStableSnapshot(dir, root, index, snapshots.get(dir)?.files)
+  await requireStableWorkspace(root)
   return { files, projects }
 }
 
 async function refreshSnapshot(dir: string, root: string): Promise<BoardSnapshot> {
   for (;;) {
-    const identity = fileIdentity(dir)
-    const pending = boardTransactionPending(dir)
-    const writer = boardWriter(dir)
+    const identity = await fileIdentityAsync(dir)
+    const [writer, pending, updating] = await Promise.all([boardWriter(dir), boardTransactionPending(dir), gitOperationInProgressAsync(root)])
     const previous = snapshots.get(dir)
     if (writer) {
       if (previous) return previous
       // A cold reader can scan atomic ticket replacements. A partial transaction
       // or checkout needs to finish before the first snapshot is safe to use.
       const unknownPeer = writer.operation === 'unknown' && writer.pid !== process.pid
-      if (pending || unknownPeer || writer.operation === 'workspace.integrate' || gitOperationInProgress(root)) {
+      if (pending || unknownPeer || writer.operation === 'workspace.integrate' || updating) {
         await delay(15)
         continue
       }
@@ -312,26 +311,33 @@ async function refreshSnapshot(dir: string, root: string): Promise<BoardSnapshot
       const release = await acquireBoardLockAsync(dir, true, 'board.write')
       await release()
       continue
-    } else if (previous) {
-      if (gitOperationInProgress(root)) return previous
-    } else requireStableWorkspace(root)
-    const unchanged = () => fileIdentity(dir) === identity && !boardTransactionPending(dir)
+    } else if (updating) {
+      if (previous) return previous
+      throw workspaceUpdating()
+    }
+    const unchanged = async () => {
+      const [current, pending] = await Promise.all([fileIdentityAsync(dir), boardTransactionPending(dir)])
+      return current === identity && !pending
+    }
     try {
-      const projects = await discoverProjectsAsync(root, true)
-      const scan = finishInBatches(indexBoard(dir))
-      const index = scan instanceof Promise ? await scan : scan
-      if (unchanged()) {
-        const files = previous && matchesIndex(previous.files, index) ? previous.files
-          : index.size < batchSize ? finishSync(loadSnapshot(dir, index)) : await loadStableSnapshot(dir, root, index)
-        if (unchanged()) {
-          requireStableWorkspace(root)
-          const snapshot = { files, projects }
-          publishSnapshot(dir, snapshot)
-          return snapshot
+      const [projects, index] = await Promise.all([discoverProjectsAsync(root, true), indexBoard(dir)])
+      if (previous && matchesIndex(previous.files, index) || await unchanged()) {
+        const files = await loadStableSnapshot(dir, root, index, previous?.files)
+        const [stable] = await Promise.all([unchanged(), requireStableWorkspace(root)])
+        if (stable) {
+          // The checks above wait for the disk. Never replace a version that a commit or another read published meanwhile.
+          const current = snapshots.get(dir)
+          if (current === previous) {
+            const snapshot = { files, projects }
+            publishSnapshot(dir, snapshot)
+            return snapshot
+          }
+          if (current && current.projects === projects && matchesIndex(current.files, index)) return current
+          continue
         }
       }
     } catch (error) {
-      if (unchanged() && !(error instanceof TicketError && error.code === 'board_locked')) throw error
+      if (await unchanged() && !(error instanceof TicketError && error.code === 'board_locked')) throw error
     }
     const committed = snapshots.get(dir)
     if (committed) return committed
@@ -496,26 +502,22 @@ export class TicketBoard {
     if (this.channelEvents.length) this.writes[CHANNEL_EVENTS_FILE] = [...await readChannelEventsAsync(this.dir), ...this.channelEvents]
     for (const [path, bytes] of this.attachmentWrites) await writeTicketAttachmentAsync(resolveWrenyardAttachmentsDir(dirname(this.dir)), path, bytes)
     if (Object.keys(this.writes).length) {
-      requireStableWorkspace(dirname(this.dir))
+      await requireStableWorkspace(dirname(this.dir))
       await persistAsync(this.dir, this.writes)
     }
   }
 
-  private committedSnapshot(dir: string, snapshot: BoardSnapshot, writes = this.writes): BoardSnapshot | undefined {
-    const names = Object.keys(writes).filter(name => KEY_PATTERN.test(name.slice(0, -5)))
-    if (!names.length) return undefined
+  /** The snapshot after a commit reads back only the tickets it wrote. */
+  private async committedSnapshot(dir: string, snapshot: BoardSnapshot, writes = this.writes): Promise<BoardSnapshot> {
+    const names = Object.keys(writes).filter(isTicketFile)
+    if (!names.length) return snapshot
     const files = new Map(snapshot.files)
     for (const name of names) {
-      const identity = fileIdentity(join(dir, name))
-      if (identity === undefined) { files.delete(name); continue }
-      files.set(name, { identity, ticket: readTicket(dir, name) })
+      const identity = await fileIdentityAsync(join(dir, name))
+      if (identity === undefined) files.delete(name)
+      else files.set(name, { identity, ticket: await readTicket(dir, name) })
     }
     return { ...snapshot, files }
-  }
-
-  private updateCommittedSnapshot(dir: string, snapshot: BoardSnapshot, writes = this.writes) {
-    const next = this.committedSnapshot(dir, snapshot, writes)
-    if (next) publishSnapshot(dir, next)
   }
 
   private publishEvents() {
@@ -525,30 +527,30 @@ export class TicketBoard {
     })
   }
 
+  /** A synchronous transaction for fixtures and offline tools. It never waits for the lock or runs Git; the daemon uses `mutateAsync`. */
   static run<T>(root: string, readOnly: boolean, action: (board: TicketBoard) => T, events?: TicketEventBus,
     isRegisteredBot?: (id: string) => boolean, config?: DeviceConfig): T {
     const dir = join(root, 'tickets')
     if (readOnly && !existsSync(dir)) return action(new TicketBoard(dir))
-    requireStableWorkspace(root)
+    requireStableWorkspaceSync(root)
     let committed: TicketBoard | undefined
     const result = underLock(dir, () => {
-      requireStableWorkspace(root)
+      requireStableWorkspaceSync(root)
       const canonical = realpathSync.native(dir)
-      const files = finishSync(loadSnapshot(canonical, finishSync(indexBoard(canonical))))
-      const snapshot = { files, projects: discoverProjects(root, true) }
-      requireStableWorkspace(root)
+      const snapshot = { files: loadSnapshotSync(canonical), projects: discoverProjects(root, true) }
+      requireStableWorkspaceSync(root)
       publishSnapshot(canonical, snapshot)
       const board = new TicketBoard(dir, snapshot, events, isRegisteredBot, config)
       let result: T
       try { result = action(board) } catch (error) {
         if (board.rejectedWrites) {
           persist(dir, board.rejectedWrites)
-          board.updateCommittedSnapshot(canonical, snapshot, board.rejectedWrites)
+          publishSnapshot(canonical, { ...snapshot, files: loadSnapshotSync(canonical) })
         }
         throw error
       }
       board.commit()
-      board.updateCommittedSnapshot(canonical, snapshot)
+      if (Object.keys(board.writes).some(isTicketFile)) publishSnapshot(canonical, { ...snapshot, files: loadSnapshotSync(canonical) })
       committed = board
       return result
     }, readOnly ? 'board.read' : 'board.write')
@@ -556,19 +558,26 @@ export class TicketBoard {
     return result
   }
 
-  private static readSnapshot(root: string, dir: string) {
-    if (!existsSync(dir)) return
-    const canonical = realpathSync.native(dir)
-    let refresh = refreshes.get(canonical)
-    if (refresh) {
-      // A concurrent refresh may itself be recovering an interrupted write.
-      const previous = snapshots.get(canonical)
-      if (previous && (boardWriter(canonical) || gitOperationInProgress(root))) return previous
-    } else {
-      refresh = refreshSnapshot(canonical, root).finally(() => refreshes.delete(canonical))
-      refreshes.set(canonical, refresh)
+  private static async canonicalDir(dir: string): Promise<string | undefined> {
+    try { return await realpath(dir) } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
     }
-    return refresh
+  }
+
+  /** Overlapping reads join one refresh and resume in call order, which keeps the events that they answer in order. */
+  private static readSnapshot(root: string, dir: string): Promise<BoardSnapshot | undefined> {
+    const current = refreshes.get(dir)
+    if (current) {
+      // A concurrent refresh may itself be recovering an interrupted write.
+      const previous = current.canonical && snapshots.get(current.canonical)
+      return previous && localBoardWriter(current.canonical!) ? Promise.resolve(previous) : current.snapshot
+    }
+    const refresh: BoardRefresh = { snapshot: TicketBoard.canonicalDir(dir).then(canonical => {
+      refresh.canonical = canonical
+      return canonical ? refreshSnapshot(canonical, root) : undefined
+    }).finally(() => refreshes.delete(dir)) }
+    refreshes.set(dir, refresh)
+    return refresh.snapshot
   }
 
   static async read<T>(root: string, action: (board: TicketBoard) => T | Promise<T>): Promise<T> {
@@ -597,9 +606,8 @@ export class TicketBoard {
   /** Start a fresh check for workflows, using the last committed version during a write. */
   static async readLatest<T>(root: string, action: (board: TicketBoard) => T): Promise<T> {
     const dir = join(root, 'tickets')
-    if (!existsSync(dir)) return action(new TicketBoard(dir))
-    const snapshot = await refreshSnapshot(realpathSync.native(dir), root)
-    return action(new TicketBoard(dir, snapshot))
+    const canonical = await TicketBoard.canonicalDir(dir)
+    return action(new TicketBoard(dir, canonical ? await refreshSnapshot(canonical, root) : undefined))
   }
 
   static snapshotRevision(root: string) {
@@ -678,12 +686,12 @@ export class TicketBoard {
       try { result = await action(board) } catch (error) {
         if (board.rejectedWrites) {
           await persistAsync(dir, board.rejectedWrites)
-          committed = board.committedSnapshot(canonical, snapshot, board.rejectedWrites) ?? snapshot
+          committed = await board.committedSnapshot(canonical, snapshot, board.rejectedWrites)
         }
         throw error
       }
       await board.commitAsync()
-      committed = board.committedSnapshot(canonical, snapshot) ?? snapshot
+      committed = await board.committedSnapshot(canonical, snapshot)
     } finally {
       await release(() => { if (committed) publishSnapshot(canonical, committed) })
     }
@@ -737,7 +745,7 @@ export class TicketBoard {
     return { branch, push: false, isDefault: branch === defaultBranch }
   }
 
-  private normalizeDeliveryTarget(type: Ticket['type'], project: string | null, target: string | null | undefined, checks = this.deliveryChecks): string | undefined {
+  private normalizeDeliveryTarget(type: Ticket['type'], project: string | null, target: string | null | undefined, checks?: (() => Promise<void>)[]): string | undefined {
     if (target === undefined) return undefined
     if (canPlanTicket(type) || !project && target !== null) {
       throw new TicketError('invalid_delivery_target', 'Delivery targets require a Task, Bug or Subtask with a project.')
@@ -751,15 +759,20 @@ export class TicketBoard {
       throw new TicketError('unsupported_delivery_target', `'${target}' is a remote delivery target. Choose a local branch.`)
     }
     if (target === branch && target !== 'HEAD') return undefined
-    const args = ['check-ref-format', '--branch', target]
-    const validate = (name: { code: number; stdout: string }) => {
+    const required = checks ?? this.requireDeliveryChecks()
+    required.push(async () => {
+      const name = await runGit(dirname(this.dir), ['check-ref-format', '--branch', target])
       if (name.code !== 0 || name.stdout !== `${target}\n`) {
         throw new TicketError('unsupported_delivery_target', `'${target}' is not a valid Git branch name.`)
       }
-    }
-    if (checks) checks.push(async () => validate(await runGit(dirname(this.dir), args)))
-    else validate(runGitSync(dirname(this.dir), args))
+    })
     return target
+  }
+
+  /** Git runs only in an asynchronous transaction, which completes these checks before it commits. */
+  private requireDeliveryChecks(): (() => Promise<void>)[] {
+    if (!this.deliveryChecks) throw new Error('A custom delivery target requires an asynchronous board transaction.')
+    return this.deliveryChecks
   }
 
   private checkLocalDeliveryTarget(ticket: Pick<Ticket, 'type' | 'project' | 'deliver_to'>, env: string | undefined): void {
@@ -777,26 +790,15 @@ export class TicketBoard {
       if (!this.projectGit(project)) throw checkoutError()
       return resolveProject(workspace, project).checkout
     }
-    const args = ['rev-parse', '--show-toplevel']
-    if (this.deliveryChecks) {
-      this.deliveryChecks.push(async () => {
-        let checkout: string
-        try {
-          checkout = checkoutPath()
-          const root = await runGit(checkout, args)
-          if (root.code !== 0 || !sameResolvedPath(await realpath(root.stdout.trimEnd()), await realpath(checkout))) throw checkoutError()
-        } catch { throw checkoutError() }
-        if (!await localBranchAsync(checkout, target.branch)) throw branchError()
-      })
-    } else {
+    this.requireDeliveryChecks().push(async () => {
       let checkout: string
       try {
         checkout = checkoutPath()
-        const root = runGitSync(checkout, args)
-        if (root.code !== 0 || !sameResolvedPath(nativeRealpath(root.stdout.trimEnd()), nativeRealpath(checkout))) throw checkoutError()
+        const root = await runGit(checkout, ['rev-parse', '--show-toplevel'])
+        if (root.code !== 0 || !sameResolvedPath(await realpath(root.stdout.trimEnd()), await realpath(checkout))) throw checkoutError()
       } catch { throw checkoutError() }
-      if (!localBranch(checkout, target.branch)) throw branchError()
-    }
+      if (!await localBranchAsync(checkout, target.branch)) throw branchError()
+    })
   }
 
   /** Every prefix the board's tickets use. */
@@ -897,8 +899,9 @@ export class TicketBoard {
       .map(ticket => summary(ticket, this.deliveryTarget(ticket)))
   }
 
-  activityTickets() {
-    return [...this.tickets.values()].filter(ticket => ticket.type !== 'epic').map(ticket => ({ ticket: structuredClone(ticket), review: summary(ticket, this.deliveryTarget(ticket)) }))
+  /** The full records are shared with the board snapshot, so callers must not change or return them. Copying every history blocks the event loop. */
+  activityTickets(): { ticket: Readonly<Ticket>; review: TicketSummary }[] {
+    return [...this.tickets.values()].filter(ticket => ticket.type !== 'epic').map(ticket => ({ ticket, review: summary(ticket, this.deliveryTarget(ticket)) }))
   }
 
   tree(project?: string | null, rootProject?: string, projects: ReadonlySet<string> | null = null, filter: IntentTreeFilter = {}) {
@@ -1326,71 +1329,6 @@ export class TicketBoard {
     this.channelEvents.push(event)
   }
 
-  createProposal(key: string, changes: IntentChanges, copy: ProposalCopy, actor: string, channel?: { ownerBotId: string; id: string }, enrichment?: EnrichmentRequest): TicketView {
-    const ticket = this.get(key)
-    if (ticket.type === 'epic') throw new TicketError('invalid_argument', 'Epic 不可提议，必须由人亲自编辑')
-    if (!channel) throw new TicketError('forbidden_actor', '需要根项目频道的 PM Bot 提交提案。')
-    if (actor.startsWith('planner:')) this.requirePlanner(key, actor)
-    else if (actor !== `bot:${channel.ownerBotId}`) throw new TicketError('forbidden_actor', '只有根项目频道的 PM Bot 可以提交提案。')
-    if (ticket.type !== 'story') throw new TicketError('invalid_argument', '请选择 Story。')
-    if (enrichment) checkEnrichmentRequest(ticket, enrichment, actor)
-    const { summary, impact, reason } = copy
-    if (!reason?.trim() || !/\p{Script=Han}/u.test(reason)) throw new TicketError('invalid_argument', '请用中文说明修改理由。')
-    checkProposalCopy(copy)
-    const fields = proposalFields(ticket, changes, this.now)
-    this.expirePending(ticket, actor, '已被新提案取代')
-    const id = `prop-${randomBytes(4).toString('hex')}`
-    const proposal: IntentChangeProposal = { id, author: channel.ownerBotId, created_at: this.now, summary, impact, reason: reason.trim(), ...fields,
-      base_intent_hash: intentHash(ticket), base_type: ticket.type, base_parent: ticket.parent, status: 'pending', decision_id: `${ticket.key}-${id}`, channel_id: channel.id }
-    ticket.proposals ??= []
-    ticket.proposals.push(proposal)
-    if (enrichment) this.settleEnrichment(ticket, actor, { wordsChanged: false, detailsWritten: false, done: true })
-    this.record(ticket, actor, { action: 'updated', field: 'proposals', summary: `Submitted ${id}` })
-    const view = this.view(key)
-    this.enqueue({ id: proposal.decision_id, channelId: channel.id, ticket: ticketCard(view),
-      proposalCard: { author: proposal.author, card: proposalCard(ticket, proposal) } })
-    return view
-  }
-
-  private expirePending(ticket: Ticket, actor: string, reason: string) {
-    const pending = ticket.proposals?.find(proposal => proposal.status === 'pending')
-    if (pending) this.finishProposal(ticket, pending, 'stale', actor, reason)
-  }
-
-  private finishProposal(ticket: Ticket, proposal: IntentChangeProposal, decision: ProposalDecision | 'stale', actor: string, reason: string) {
-    proposal.status = decision === 'stale' ? 'stale' : decision === 'reject' ? 'rejected' : 'accepted'
-    if (decision !== 'stale') proposal.resolution = decision
-    proposal.resolved_at = this.now
-    proposal.resolved_by = actor
-    this.record(ticket, actor, { action: 'updated', field: 'proposals', summary: `${proposal.id}: ${decision}` })
-    this.enqueue({ id: proposalResultMessageId(proposal.decision_id), channelId: proposal.channel_id, ticket: ticketCard(this.view(ticket.key)), reason,
-      proposalResult: { decisionId: proposal.decision_id, optionId: decision } })
-  }
-
-  resolveProposal(key: string, proposalId: string, decision: ProposalDecision, actor: string): TicketView {
-    const ticket = this.get(key)
-    requireHuman(actor, this.isRegisteredBot)
-    const proposal = ticket.proposals?.find(p => p.id === proposalId)
-    if (!proposal) throw new TicketError('invalid_argument', '提案不存在。')
-    if (proposal.status === 'stale') return this.view(key)
-    if (proposal.resolution === decision) return this.view(key)
-    if (proposal.status !== 'pending') throw new TicketError('proposal_resolved', '提案已经处理。')
-    if (decision !== 'reject') {
-      if (proposal.base_type !== ticket.type || proposal.base_parent !== ticket.parent || proposal.base_intent_hash !== intentHash(ticket)) {
-        this.finishProposal(ticket, proposal, 'stale', actor, '需求已修改，提案已过期')
-        return this.view(key)
-      }
-      const { title, description, story_fields, spec_tests } = proposal.changes
-      this.update(key, { title, description, story_fields }, actor)
-      if (spec_tests) {
-        ticket.spec_tests = proposalSpecs(ticket, spec_tests, this.now)
-        this.record(ticket, actor, { action: 'spec_updated', field: 'spec_tests', summary: `Applied ${proposalId} spec definitions` })
-      }
-    }
-    this.finishProposal(ticket, proposal, decision, actor, PROPOSAL_LABELS[decision])
-    return this.view(key)
-  }
-
   private normalizeStoryAcIds(type: TicketType, parent: string | null, requested: unknown, e2e: readonly { story_ac_id?: unknown }[]): string[] | undefined {
     const requestedIds = Array.isArray(requested) ? requested.filter((id): id is string => typeof id === 'string' && !!id.trim()).map(id => id.trim()) : []
     const e2eIds = e2e.flatMap(item => typeof item.story_ac_id === 'string' && item.story_ac_id.trim() ? [item.story_ac_id.trim()] : [])
@@ -1578,10 +1516,14 @@ export class TicketBoard {
     }
     const supersedes = input.supersedes === undefined || input.supersedes === null
       ? undefined : this.validateSupersedes({ key: ticket.key, type, project: ticket.project }, input.supersedes).key
-    // Test results (status and evidence) are execution data. Only a person can edit the definitions.
-    if ([input.title, input.description, input.human_input, input.type, input.parent, input.acceptance, input.e2e, input.epic_fields, input.story_fields, input.supersedes].some(field => field !== undefined) ||
-      input.addPaths?.length || input.removePaths?.length || input.specs?.replace || input.specs?.add?.length || input.specs?.remove?.length) {
+    // Test results (status and evidence) are execution data. The definitions are intent: the project Bot may edit
+    // the title, structured fields and spec definitions of a Story, and everything else belongs to a person.
+    if ([input.description, input.human_input, input.type, input.parent, input.acceptance, input.e2e, input.epic_fields, input.supersedes].some(field => field !== undefined) ||
+      input.addPaths?.length || input.removePaths?.length) {
       guardIntent(ticket, actor, this.isRegisteredBot)
+    } else if (input.title !== undefined || input.story_fields !== undefined ||
+      input.specs?.replace || input.specs?.add?.length || input.specs?.remove?.length) {
+      if (!isProjectBot(ticket.project, actor) || ticket.type !== 'story') guardIntent(ticket, actor, this.isRegisteredBot)
     }
     if (input.type && canPlanTicket(input.type) && ticket.status === 'in_review') {
       throw new TicketError('invalid_transition', 'A ticket in in_review cannot become an Epic or Story. Move it out of review first.')
@@ -1800,8 +1742,20 @@ export class TicketBoard {
     return sources
   }
 
-  instruct(key: string, input: TicketInstructionInput, actor: string, decision?: TicketHistoryEntry['decision'], commentId?: string) {
-    requireHuman(actor, this.isRegisteredBot)
+  /** A person may send any instruction. The project channel Bot may approve or rework execution tickets under its root project. */
+  authorizeInstruction(key: string, { kind, text }: Pick<TicketInstructionInput, 'kind' | 'text'>, actor: string): void {
+    if (isHumanActor(actor, this.isRegisteredBot)) return
+    const ticket = this.get(key)
+    if ((kind !== 'approve' && kind !== 'rework') || canPlanTicket(ticket.type) || !isProjectBot(ticket.project, actor)) {
+      throw new TicketError('forbidden_actor', 'Only a person or the channel Bot of the root project can instruct the ticket bot.')
+    }
+    if (kind === 'rework' && (!text?.trim() || text.trim() === '打回返工')) {
+      throw new TicketError('invalid_argument', 'Supply the concrete changes to make when requesting rework as the project Bot.')
+    }
+  }
+
+  instruct(key: string, input: TicketInstructionInput, actor: string, commentId?: string) {
+    this.authorizeInstruction(key, input, actor)
     const ticket = this.get(key)
     const pending = ticket.meta?.pending_instruction
     const previous = ticket.history.findLast(entry => entry.instruction)?.instruction
@@ -1827,7 +1781,7 @@ export class TicketBoard {
       throw new TicketError('invalid_transition', 'Rework requires a reviewed, blocked or completed ticket.')
     }
     if (!text) throw new TicketError('invalid_argument', 'Supply instruction text or an option.')
-    if (input.kind === 'approve') this.markHumanE2ERelease(ticket)
+    if (input.kind === 'approve') this.markE2ERelease(ticket, actor)
     const instruction: TicketInstruction = { ...input, id: randomUUID(), at: this.now, text, ...(commentId && { comment_id: commentId }),
       intent_hash: hash, candidate_commit: ticket.meta?.candidate_commit ?? null }
     const meta = ticket.meta ??= emptyMeta()
@@ -1836,7 +1790,7 @@ export class TicketBoard {
     if (pending?.kind === 'approve') delete meta.human_approval
     if (instruction.kind === 'approve') meta.human_approval = { instruction_id: instruction.id,
       intent_hash: hash, delivery_target: this.deliveryTarget(ticket) }
-    this.record(ticket, actor, { action: 'updated', field: 'pending_instruction', instruction, decision, summary: `Ticket instruction: ${instruction.kind}` })
+    this.record(ticket, actor, { action: 'updated', field: 'pending_instruction', instruction, summary: `Ticket instruction: ${instruction.kind}` })
     return { ticket: this.view(key), instruction }
   }
 
@@ -2496,16 +2450,19 @@ export class TicketBoard {
     return ticket
   }
 
-  private markHumanE2ERelease(ticket: Ticket): void {
+  private markE2ERelease(ticket: Ticket, actor: string): void {
+    const human = isHumanActor(actor, this.isRegisteredBot)
+    const checkedBy = human ? 'user' : actor
     let changed = false
     for (const item of ticket.e2e ?? []) {
       if (item.status === 'passed') continue
-      item.note = '人工放行'
-      item.checked_by = 'user'
+      item.note = human ? '人工放行' : '频道 Bot 放行'
+      item.checked_by = checkedBy
       item.updated_at = this.now
       changed = true
     }
-    if (changed) this.record(ticket, 'user', { action: 'updated', field: 'e2e', summary: 'Released unmet E2E items by human approval' })
+    if (changed) this.record(ticket, checkedBy, { action: 'updated', field: 'e2e',
+      summary: `Released unmet E2E items by ${human ? 'human' : 'project channel Bot'} approval` })
   }
 
   recordReview(key: string, commit: string, hash: string, summary: TicketReviewSummary, artifacts: AcceptanceArtifactMeta[]): TicketView {
@@ -2606,7 +2563,7 @@ export class TicketBoard {
     if (ticket.meta?.last_failure && !ticket.meta.pending_cleanup) {
       throw new TicketError(ticket.meta.last_failure.code, ticket.meta.last_failure.detail)
     }
-    if (input.actor && isHumanActor(input.actor, this.isRegisteredBot)) this.markHumanE2ERelease(ticket)
+    if (input.actor && isHumanActor(input.actor, this.isRegisteredBot)) this.markE2ERelease(ticket, input.actor)
     // Only a verified candidate delivers a managed ticket from in_progress. An unmanaged manual completion needs
     // no review; a managed one still has to pass through in_review.
     transition({ ...ticket, spec_tests: beforeCi ? reviewSpecs(ticket) : ticket.spec_tests }, 'done', other => this.get(other),

@@ -5,6 +5,7 @@ import * as React from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { ticketPreviewUrl } from '../src/ticket-evidence';
+import { lightboxState, setLightboxState } from '../src/renderer/components/lightbox-store';
 import { closeSidePanel, backSidePanel, getSidePanelState, openSidePanel } from '../src/renderer/lib/side-panel';
 import { renderPanelContent } from '../src/renderer/app/side-panel/views';
 import { StructuredTicketDescription } from '../src/renderer/pages/tickets/StructuredTicketDescription';
@@ -107,7 +108,6 @@ beforeEach(() => {
     disconnect() {}
     unobserve() {}
   });
-  if (!HTMLDialogElement.prototype.showModal) Object.defineProperty(HTMLDialogElement.prototype, 'showModal', { value() { this.open = true; } });
   cache = new QueryClient({ defaultOptions: { queries: { retry: false, staleTime: Infinity } } });
   host = document.body.appendChild(document.createElement('div'));
   root = createRoot(host);
@@ -116,6 +116,7 @@ beforeEach(() => {
 
 afterEach(async () => {
   await act(() => root.unmount());
+  setLightboxState(null);
   host.remove();
   cache.clear();
   closeSidePanel();
@@ -140,7 +141,7 @@ describe('inline acceptance evidence', () => {
       `${ticketPreviewUrl(taskKey, { sha256: imageB })}?w=320`,
     ]);
     await click(thumbnails[0]);
-    expect(host.querySelector('dialog[aria-label*="first.png"]')?.hasAttribute('open')).toBe(true);
+    expect(lightboxState()).toMatchObject({ index: 0, items: [{ originalPath: ticketPreviewUrl(taskKey, { sha256: imageA }) }, { originalPath: ticketPreviewUrl(taskKey, { sha256: imageB }) }] });
     expect(ac2.querySelector('img, video')).toBeNull();
     expect(ac2.textContent).not.toMatch(/暂无证据|等待证据|已过期/);
   });

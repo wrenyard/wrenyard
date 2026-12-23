@@ -1,4 +1,4 @@
-import { cp, mkdtemp, mkdir, readFile, realpath, rm, stat, writeFile } from 'node:fs/promises'
+import { cp, mkdtemp, mkdir, readdir, readFile, realpath, rm, stat, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
@@ -8,6 +8,7 @@ import { autoRebaseWorktree } from '../lib/core/project/worktree-driver.mts'
 import { GitRepository } from '../lib/core/vcs/repository.mts'
 import { WORKTREE_METADATA_DIR } from '../lib/core/storage/legacy-state.mts'
 import { runGit } from '../lib/core/vcs/git.mts'
+import { TicketBoard } from '../lib/core/ticket/store.mts'
 import { registerProjectHandlers } from '../lib/server/handlers/project.mts'
 import { RpcRouter } from '../lib/server/rpc-router.mts'
 import { registerProject } from './worktree-git-fixture.ts'
@@ -16,7 +17,6 @@ const cleanupWorktreeProcesses = vi.hoisted(() => vi.fn(async () => undefined))
 vi.mock('../lib/core/resources/worktree-processes.mts', () => ({ cleanupWorktreeProcesses }))
 vi.mock('../lib/core/vcs/git.mts', () => ({
   runGit: vi.fn(),
-  runGitSync: () => { throw new Error('Unexpected synchronous Git call') },
 }))
 
 let root: string
@@ -159,7 +159,27 @@ it('keeps old pool slots at capacity without an expiry and retires excess slots'
   await expect(manager.poolSlotShouldRetire(slot)).resolves.toBe(true)
 })
 
-// Daemon responsiveness spec, project worktree listing and cancellation contract.
+it('clears a replaced pool slot temporary directory before reserving it again', async () => {
+  registerProject(workspace, project, checkout, { worktree: { pool: 1 } })
+  const previous = { ticket: 'APP-1', todo_id: '10000001', branch: branch(first), since: '2026-01-01T00:00:00.000Z' }
+  const replacement = { ticket: 'APP-2', todo_id: '10000002', branch: branch(first), since: '2026-01-02T00:00:00.000Z' }
+  const slot = { id: first, project, path: treePath(first), pooled: true, created_at: null, occupied_by: previous } as const
+  await writeFile(metadataPath(first), JSON.stringify(slot))
+  const temporary = join(state, 'worker-tmp', first, 'browser-profile')
+  await mkdir(temporary, { recursive: true })
+  vi.mocked(runGit).mockImplementation(async (cwd, args) => {
+    if (args.join(' ') === 'rev-parse --show-toplevel') return success(`${checkout}\n`)
+    if (args.join(' ') === 'worktree list --porcelain -z') return success(`worktree ${checkout}\0HEAD ${'a'.repeat(40)}\0branch refs/heads/main\0\0`)
+    if (args.join(' ') === 'worktree prune --expire now') return success()
+    throw new Error(`Unexpected Git command: ${args.join(' ')}`)
+  })
+
+  await manager.destroyPoolSlot(slot, replacement)
+
+  await expect(stat(temporary)).rejects.toMatchObject({ code: 'ENOENT' })
+  expect(manager.readPoolSlot(first)).toMatchObject({ occupied_by: replacement })
+})
+
 it('keeps branch, cleanliness and ID order while a later lightweight RPC passes the second tree’s Git status', async () => {
   const entered = gate()
   const resume = gate()
@@ -260,6 +280,9 @@ it('forwards cancellation to Git during removal and retains the worktree and its
 it('cleans matching processes before removing a validated worktree', async () => {
   const cwd = treePath(first)
   await writeFile(join(cwd, '.git'), 'gitdir: fixture\n')
+  const temp = join(state, 'worker-tmp', first)
+  const otherTemp = join(state, 'worker-tmp', second)
+  for (const dir of [temp, otherTemp]) await mkdir(join(dir, 'profile'), { recursive: true })
   cleanupWorktreeProcesses.mockClear()
   const git = vi.mocked(runGit).mockImplementation(async (current, args) => {
     if (args.includes('status')) return success()
@@ -272,8 +295,29 @@ it('cleans matching processes before removing a validated worktree', async () =>
 
   await expect(rpc.invoke('project.worktree.remove', { worktree_id: first })).resolves.toMatchObject({ removed: true })
   expect(cleanupWorktreeProcesses).toHaveBeenCalledWith(cwd)
+  await expect(stat(temp)).rejects.toMatchObject({ code: 'ENOENT' })
+  expect((await stat(otherTemp)).isDirectory()).toBe(true)
   const removal = git.mock.calls.findIndex(([, args]) => args.join(' ') === `worktree remove --force ${cwd}`)
   expect(cleanupWorktreeProcesses.mock.invocationCallOrder[0]).toBeLessThan(git.mock.invocationCallOrder[removal])
+})
+
+it('sweeps only the Worker temporary directories whose worktree is gone', async () => {
+  const held = '00000005'
+  const orphan = '00000006'
+  const { key } = TicketBoard.run(workspace, false, board => board.create({ type: 'task', title: 'Held', project }))
+  TicketBoard.run(workspace, false, board => board.claim(key, { todo_id: held, worktree_id: held, branch: branch(held) }))
+  // Metadata alone and a directory alone each still prove a worktree.
+  await rm(treePath(first), { recursive: true })
+  await rm(metadataPath(second))
+  const outside = join(root, 'outside')
+  await mkdir(outside)
+  await writeFile(join(outside, 'keep.txt'), 'keep')
+  for (const id of [first, second, held, orphan]) await mkdir(join(state, 'worker-tmp', id), { recursive: true })
+  await symlink(outside, join(state, 'worker-tmp', orphan, 'link'), 'junction')
+
+  await manager.sweepWorkerTemps()
+  expect((await readdir(join(state, 'worker-tmp'))).sort()).toEqual([first, second, held])
+  expect(await readFile(join(outside, 'keep.txt'), 'utf-8')).toBe('keep')
 })
 
 it('rejects pure group worktree commands while its project overview remains empty', async () => {

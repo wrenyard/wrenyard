@@ -52,8 +52,28 @@ the reported **Fix** and the [troubleshooting guide](#verification-and-troublesh
 | Windows | A Wrenyard Daemon logon task for the current user with no time limit |
 
 Run `wrenyard daemon uninstall` to stop the service and remove its definition.
-This keeps the configuration, logs and workspace. If you move the installation
-or change tool paths, uninstall the service and install it again.
+This keeps the configuration, logs and workspace. If you move the installation,
+uninstall the service and install it again.
+
+### Environment variables
+
+The daemon loads your user environment once at startup. Project checks, ticket
+tests, acceptance commands and workers all use it. **Restart the service after
+you change a shell profile or a system variable.**
+
+| | macOS and Linux | Windows |
+| --- | --- | --- |
+| Source | Your login shell (`$SHELL -l -i`) | Machine and User variables. User values override Machine values |
+| `PATH` | Login shell order, followed by any other directories the service already had | Machine then User directories, followed by any other directories the service already had |
+| Other variables | Added only if the service does not already set them | Refreshed, except session values such as `USERNAME`, `USERPROFILE` and `TEMP` |
+
+`WRENYARD_*` and `PI_*` variables are never read from your user environment.
+Set them in the service definition instead. The daemon skips loading when
+`HOME` (`USERPROFILE` on Windows) differs from the account's home directory.
+
+Loading has a five-second limit. If it times out or fails, for example because
+your shell does not support `-l -i -c`, the daemon logs a warning without
+variable values and starts with the environment it already has.
 
 ## Advanced configuration
 
@@ -80,6 +100,9 @@ worktree:
   pool: 2
   prewarm:
     - build/cache
+env:
+  AURORA_ROOT: ${worktree}
+  AURORA_MODE: test
 automation:
   ci:
     - name: Unit tests
@@ -94,6 +117,22 @@ to an absolute path on the checkout volume if needed.
 Replace `pnpm test` with the project's CI command. Wrenyard runs these checks
 before integrating into local `main`. See [Getting started](getting-started.md)
 to run a ticket.
+
+`env` sets variables for project CI, ticket spec tests, acceptance commands and
+coding workers, so commands need no `export`. Child projects inherit the `env`
+of their parents and can override individual names. Project values override the
+daemon's own environment, including `PATH`.
+
+| Placeholder | Expands to |
+| --- | --- |
+| `${worktree}`, `${WRENYARD_WORKTREE_DIR}` | The worktree running the command |
+| `${checkout}` | The project's checkout on this device |
+| `${workspace}` | The workspace root |
+
+Placeholders resolve to absolute paths for the project being run, even in values
+inherited from a parent. Any other `${...}` stays as written. Names starting
+with `WRENYARD_` or `PI_`, in any letter case, are reserved. Wrenyard ignores
+reserved or invalid entries and logs the project file and name, not the value.
 
 ### Sync the workspace
 
@@ -253,7 +292,8 @@ wrenyard router status
   If only the Web App is missing, run `pnpm build` in the installation clone
   and check that port 47821 is free for the daemon.
 - **Missing Pi or Git.** Run `pi --version` and `git --version` as the service
-  user. If you changed `PATH`, reinstall the service from that terminal.
+  user. If you changed `PATH`, restart the service and check the daemon log for
+  a [user environment](#environment-variables) warning.
 - **Workspace or project unavailable.** Check the workspace permissions and
   `wrenyard project list`. Register an unlisted checkout with `wrenyard project add .`
   from its root. For a shared project, check this device's `hosts` entry.

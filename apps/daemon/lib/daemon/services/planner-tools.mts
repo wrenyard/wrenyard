@@ -9,7 +9,7 @@ const methods = {
   ticket_list: 'ticket.list', ticket_show: 'ticket.get', ticket_tree: 'ticket.tree', project_describe: 'project.describe',
   workspace_doc_list: 'workspace.doc.list', workspace_doc_read: 'workspace.doc.read',
   workspace_doc_create: 'workspace.doc.create', workspace_doc_update: 'workspace.doc.update',
-  intent_sync_plan: 'ticket.syncPlanned', ticket_proposal_create: 'ticket.proposal.create',
+  intent_sync_plan: 'ticket.syncPlanned',
 } as const
 const tools = Object.entries(methods).map(([name, method]) => rpcToolSpec(name, method))
 

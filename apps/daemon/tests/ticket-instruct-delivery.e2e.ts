@@ -99,8 +99,10 @@ const tick = () => call('router.tick', { project: 'sample' })
 const ticket = (key: string) => call('ticket.get', { key })
 const thread = async (key: string) => (await call('ticket.chat.list', { key })).messages
 /** What people and the ticket Bot said; system events, run cards and channel decision cards are left out. */
-const speech = async (key: string) => (await thread(key)).filter(message => message.authorKind !== 'system' && !message.address?.channelId)
+const speech = async (key: string) => (await thread(key)).filter(message => message.authorKind !== 'system')
 const approve = (key: string) => call('ticket.instruct', { key, kind: 'approve' })
+/** The project channel Bot carries out the answer it received. */
+const approveAsOwner = (key: string) => rpc.invoke('ticket.instruct', { key, kind: 'approve', text: '按已验收的范围合入本地主干。' }, { actor: `bot:${ownerBotId}` })
 const poll = { timeout: 20_000, interval: 50 }
 const waitForApproval = () => writeFileSync(join(root, 'hold'), '')
 const releaseApproval = () => rmSync(join(root, 'hold'), { force: true })
@@ -163,7 +165,7 @@ async function awaitingReview() {
   }, poll).toMatchObject({ status: 'in_review', meta: { review_summary: { decisionNeeded: true } }, spec_summary: { pending: 1 } })
   await call('channel.card.post', { channelId, authorKind: 'bot', authorId: ownerBotId,
     card: { kind: 'decision', ticketKey: key, decisionId: 'review', prompt: 'Approve the text?',
-      options: [{ id: 'approve', label: '批准合入', action: { type: 'ticket.instruct', kind: 'approve', text: '按已验收的范围合入本地主干。' } }] } })
+      options: [{ id: 'approve', label: '批准合入' }] } })
   const reviewing = await ticket(key)
   expect(reviewing).toMatchObject({ needsHumanDecision: true, delivery_target: { branch: 'rsi', push: false, isDefault: true } })
   const todo = await call('ticket.runtime.get', { id: reviewing.meta!.todo_id! })
@@ -180,8 +182,9 @@ async function expectDelivery(key: string, worktree: string, remoteBefore: strin
   expect(existsSync(worktree)).toBe(false)
   expect((await call('router.status', {})).slots).toEqual([])
   await expect.poll(() => thread(key), poll).toEqual(expect.arrayContaining([
-    expect.objectContaining({ authorKind: 'user' }), expect.objectContaining({ authorKind: 'system', event: { kind: 'merged', target: `rsi@${commit.slice(0, 7)}` } }),
+    expect.objectContaining({ authorKind: 'system', event: { kind: 'merged', target: `rsi@${commit.slice(0, 7)}` } }),
   ]))
+  expect((await thread(key)).some(message => message.authorKind === 'user' || message.authorId === '#sample')).toBe(true)
   return delivered
 }
 
@@ -214,6 +217,8 @@ describe('Human instructions and ticket delivery', () => {
     let sequence = 0
     const delay = (p99Ms: number) => service.engine.budget.observeEventLoop({ sequence: ++sequence,
       sampledAt: performance.now(), count: 10, p99Ms, maxMs: p99Ms, elapsedMs: 5_000, lagMs: 0 })
+    // Another delivery holds the lane. Event-loop delay closes admission to new work throughout, but not to this delivery.
+    const held = service.engine.budget.tryAcquire('bash', { class: 'router', flow: 'exit' })!
     delay(210)
     delay(210)
     waitForApproval()
@@ -232,12 +237,10 @@ describe('Human instructions and ticket delivery', () => {
     expect((await thread(key)).some(message => message.text.includes('请重试'))).toBe(false)
     expect(main()).toBe(upstream)
     expect(existsSync(todo.worktree_path!)).toBe(true)
-    delay(99)
-    delay(99)
     await tick()
     expect(main()).toBe(upstream)
     expect((await ticket(key)).meta?.last_failure).toBeUndefined()
-    delay(99)
+    held.release()
     await expect.poll(async () => {
       try { await tick() } catch (error) {
         if ((error as { data?: { code?: string } }).data?.code !== 'board_locked') throw error
@@ -248,7 +251,7 @@ describe('Human instructions and ticket delivery', () => {
     expect(git(checkout, 'rev-parse', 'HEAD^')).toBe(upstream)
     expect(readFileSync(join(checkout, 'change.txt'), 'utf8')).toBe('ticket\n')
     expect(deliverCalls()).toHaveLength(1)
-    expect((await thread(key)).filter(message => message.authorKind === 'user')).toHaveLength(1)
+    expect((await thread(key)).filter(message => message.authorKind === 'user' || message.authorId === '#sample')).toHaveLength(1)
   }, 30_000)
 
   it('keeps approval and the candidate while the Router backs off on a busy Git lock', async () => {
@@ -281,17 +284,14 @@ describe('Human instructions and ticket delivery', () => {
     git(checkout, 'commit', '-qam', 'feat: update upstream text')
     const upstream = main()
     const release = await acquireBoardLockAsync(join(workspace, 'tickets'), true)
-    const writes = vi.spyOn(ChannelStore.prototype, 'resolveDecision')
-    const approving = call('channel.card.action', { channelId, messageId: decision.messageId, action: 'resolve_decision', optionId: 'approve' })
-    void approving.catch(() => {})
+    // The answer belongs to the channel alone, so a held board does not delay it.
     try {
-      await expect.poll(() => writes.mock.results.length).toBeGreaterThan(0)
-      await expect(writes.mock.results[0].value).rejects.toMatchObject({ code: 'board_locked' })
+      await call('channel.card.action', { channelId, messageId: decision.messageId, action: 'resolve_decision', optionId: 'approve' })
     } finally {
       await release()
-      writes.mockRestore()
     }
-    await approving
+    expect(await ticket(key)).toMatchObject({ status: 'in_review' })
+    await approveAsOwner(key)
     // The conflict retires the first approval and sends the conflict files to the Bot.
     await expect.poll(async () => {
       await tick()
@@ -331,7 +331,7 @@ describe('Human instructions and ticket delivery', () => {
     expect(toolCalls().filter(call => call.name === 'ticket_deliver')).toMatchObject([
       { status: 200, text: expect.stringContaining('change.txt') }, { status: 200, text: expect.stringContaining('"status":"done"') },
     ])
-    expect((await thread(key)).filter(message => message.authorKind === 'user')).toHaveLength(2)
+    expect((await thread(key)).filter(message => message.authorKind === 'user' || message.authorId === '#sample')).toHaveLength(2)
   }, 40_000)
 
   it('INS_1b repairs a failed spec test introduced by a clean rebase', async () => {
@@ -394,7 +394,7 @@ describe('Human instructions and ticket delivery', () => {
   }, 30_000)
 
   // Source: Compact inline channel decision card spec, December approval revision.
-  it('INS_1d records a main-feed approval once and keeps the ticket in review while the Bot takes over', async () => {
+  it('INS_1d records an answer once and keeps the ticket in review until the project Bot approves it', async () => {
     const { key, todo, decision } = await awaitingReview()
     const before = main()
     waitForApproval()
@@ -404,10 +404,12 @@ describe('Human instructions and ticket delivery', () => {
     expect(replay).toEqual(first)
     const feed = await call('channel.message.list', { channelId })
     expect(feed.messages.find(message => message.id === decision.messageId)).toMatchObject({ cards: [first.card] })
+    expect((await ticket(key)).meta).not.toHaveProperty('pending_instruction')
+    await approveAsOwner(key)
     expect(await ticket(key)).toMatchObject({ status: 'in_review', blocked_reason: null, meta: {
-      pending_instruction: { kind: 'approve', optionId: 'approve', text: '按已验收的范围合入本地主干。', candidate_commit: todo.candidate_commit },
+      pending_instruction: { kind: 'approve', text: '按已验收的范围合入本地主干。', candidate_commit: todo.candidate_commit },
     } })
-    expect(await thread(key)).toContainEqual(expect.objectContaining({ authorKind: 'user', text: '按已验收的范围合入本地主干。' }))
+    expect(await thread(key)).toContainEqual(expect.objectContaining({ authorKind: 'bot', authorId: '#sample', text: '按已验收的范围合入本地主干。' }))
     expect(main()).toBe(before)
     await Promise.all([approve(key), approve(key), approve(key)])
     releaseApproval()
@@ -415,7 +417,7 @@ describe('Human instructions and ticket delivery', () => {
     await approve(key)
     expect(delivered.history.filter(entry => entry.instruction)).toHaveLength(1)
     expect(delivered.history.some(entry => entry.to_status === 'blocked')).toBe(false)
-    expect((await thread(key)).filter(message => message.authorKind === 'user')).toHaveLength(1)
+    expect((await thread(key)).filter(message => message.authorKind === 'user' || message.authorId === '#sample')).toHaveLength(1)
     expect(git(checkout, 'reflog', 'show', '--format=%H', 'rsi').split('\n')).toEqual([delivered.meta!.commit, before])
     expect(toolCalls().filter(call => call.name === 'ticket_deliver')).toHaveLength(1)
   }, 30_000)

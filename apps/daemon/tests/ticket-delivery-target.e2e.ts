@@ -150,7 +150,9 @@ describe('Default branch delivery', () => {
     const restored = await box.rpc<TicketView>('ticket.update', { key, type: executionType, parent, actor })
     expect(restored).toMatchObject({ type: executionType, delivery_target: { branch: 'trunk', push: false, isDefault: true } })
     expect(restored).not.toHaveProperty('deliver_to')
-    expect(await ticket(key)).toEqual({ ...restored, files: [], ci: { items: [], passed: 0, total: 0 } })
+    // The update wakes the ticket Bot. Its turn shows as a live stage until it ends.
+    await expect.poll(async () => (await ticket(key)).live_stage, { timeout: 10_000 }).toBeUndefined()
+    expect(await ticket(key)).toEqual({ ...restored, projectChannelAvailable: true, files: [], ci: { items: [], passed: 0, total: 0 } })
     const restoredRecord = JSON.parse(read()) as TicketView
     expect(restoredRecord).toHaveProperty('type', executionType)
     expect(restoredRecord).not.toHaveProperty('deliver_to')

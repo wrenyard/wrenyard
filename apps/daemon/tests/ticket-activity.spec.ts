@@ -97,7 +97,7 @@ it('projects completions and current human reviews without historical starts', a
 it('applies the cutoff and limit and removes reviews that no longer need a decision', async () => {
   expect((await activity({ since: at(12).toISOString() })).items).toHaveLength(3)
   expect((await activity({ since: at(12).toISOString(), limit: 1 })).items.map(item => item.ticketKey)).toEqual([keys.closed])
-  await channels.resolveDecision(decision.channelId, decision.messageId, 0, 'ok')
+  await channels.answerDecision(decision.channelId, decision.messageId, 0, 'ok')
   expect((await activity({ since: at(12).toISOString() })).items.map(item => item.kind)).toEqual(['done', 'done'])
   await expect(activity({ since: 'invalid' })).rejects.toMatchObject({ code: -32602 })
 })

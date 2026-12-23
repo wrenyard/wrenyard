@@ -385,6 +385,7 @@ export function AppShell() {
         botModel={workspace.models.data?.effective.bots?.primary.model} channelsFailed={workspace.channels.isError}
         botsFailed={workspace.bots.isError} onSelect={workspace.select} />
     </>, channelDirectory.host)}
+    {!compact && <div data-shell-top-edge="" aria-hidden="true" className="hidden shrink-0 bg-surface-shell" />}
     {compact ? <>
       <MobileShell workspace={workspace} page={page} navigation={mobileNavigation} unreadActivity={unreadActivity}
         unreadChannels={unreadChannels.size} activityOpen={activityOverlay.open} onActivity={activityOverlay.toggle} onSelectEntry={selectEntry}>

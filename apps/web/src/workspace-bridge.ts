@@ -25,7 +25,6 @@ export const WORKSPACE_METHODS = [
   'channel.create', 'channel.list', 'channel.get', 'channel.update', 'channel.read.mark',
   'channel.attachment.upload', 'channel.message.post', 'channel.message.list', 'channel.thread.reply', 'channel.thread.list',
   'channel.card.post', 'channel.card.action',
-  'ticket.proposal.resolve',
   'ticket.tree', 'ticket.storyAc.mark', 'ticket.botReply', 'ticket.instruct', 'ticket.list', 'ticket.summaries', 'ticket.get', 'ticket.evidence', 'ticket.create', 'ticket.comment', 'ticket.update', 'ticket.transition', 'ticket.reopen', 'ticket.deliver', 'ticket.retryDelivery',
   'ticket.runtime.get', 'ticket.ci.log', 'ticket.file.read', 'ticket.changes', 'ticket.diff', 'ticket.attachment.upload', 'router.status', 'ticket.activity', 'ticket.activity.markRead', 'update.status',
   'ticket.chat.list', 'ticket.chat.send',
@@ -63,7 +62,6 @@ export function createWorkspaceBridge(invoke: <M extends WorkspaceMethod>(method
       card: { post: bind('channel.card.post'), action: bind('channel.card.action') },
     },
     ticket: {
-      proposal: { resolve: bind('ticket.proposal.resolve') },
       tree: bind('ticket.tree'), storyAc: { mark: bind('ticket.storyAc.mark') }, botReply: bind('ticket.botReply'), instruct: bind('ticket.instruct'),
       activity,
       list: (params?: Params['ticket.list'], signal?: AbortSignal) => read('ticket.list', params, signal),

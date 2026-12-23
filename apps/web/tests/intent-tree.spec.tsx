@@ -304,7 +304,7 @@ describe('Intent tree', () => {
     // Top-level Epics keep their order, and independent Stories move to the trailing group.
     expect([...gol.children].map(el => el.firstElementChild)).toEqual([
       row(project.title),
-      button(gol, '折叠 gol 无 Epic')?.parentElement,
+      button(gol, '折叠 gol 未分类')?.parentElement,
     ]);
     expect(gol.contains(row(arts.title))).toBe(true);
     expect(gol.contains(row(story.title))).toBe(true);
@@ -450,8 +450,11 @@ describe('Intent tree', () => {
             select.dispatchEvent(new Event('change', { bubbles: true }));
           });
           expect(select.value).toBe(next);
-          if (next === 'story' && parent === story.key) expect(dialog.textContent).not.toMatch(/父单 [\w-]+/);
-          else expect(dialog.textContent).toContain(`父单 ${parent}`);
+          // The form drops an invalid parent once its Epic list has loaded.
+          await wait(() => {
+            if (next === 'story' && parent === story.key) expect(dialog.textContent).not.toMatch(/父单 [\w-]+/);
+            else expect(dialog.textContent).toContain(`父单 ${parent}`);
+          });
         }
       }
       await click(button(dialog, '取消')!);

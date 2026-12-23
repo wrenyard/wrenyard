@@ -310,6 +310,82 @@ describe('resource sampling and budget leases', () => {
     } finally { await budget.close() }
   })
 
+  // Daemon nonblocking drain-first spec, principle 3.
+  describe('drain-first admission', () => {
+    const exit = { class: 'router', flow: 'exit' } as const
+    const dispatch = { class: 'worker', flow: 'intake', todoId: 'abcdef01' } as const
+    const planner = { class: 'bot', flow: 'intake' } as const
+
+    async function fixture(initialLimit: number) {
+      let load = { memory: 50, cpu: 50 }
+      const budget = new ResourceBudgetManager({ sample: async () => sample(load.memory, load.cpu) }, undefined, { initialLimit })
+      await budget.sample()
+      return { budget, async press(next: Partial<typeof load>) { load = { ...load, ...next }; await budget.sample() } }
+    }
+
+    it('runs one delivery command while CPU load or event-loop delay closes admission to new work', async () => {
+      const { budget, press } = await fixture(2)
+      try {
+        const sessions = [budget.tryAcquire('pi-worker', worker)!, budget.tryAcquire('pi-worker', worker)!]
+        const shell = budget.tryAcquire('bash', worker)!
+        await press({ cpu: 90 })
+        for (const sequence of [1, 2]) budget.observeEventLoop({ sequence, sampledAt: performance.now(), count: 100, p99Ms: 900, maxMs: 1_800, elapsedMs: 5_000, lagMs: 0 })
+        expect(budget.snapshot()).toMatchObject({ controller: { open: false, reason: 'cpu' }, eventLoop: { reason: 'event_loop_delay' } })
+        expect(budget.tryAcquire('bash', router)).toBeUndefined()
+        const delivery = budget.tryAcquire('bash', exit)!
+        expect(delivery.startCi()).toBe(true)
+        expect(budget.tryAcquire('bash', exit)).toBeUndefined()
+        expect(budget.takeWakeup()).toBe(false)
+        delivery.release()
+        expect(budget.takeWakeup()).toBe(true)
+        expect(budget.takeWakeup()).toBe(false)
+        for (const lease of [...sessions, shell]) lease.release()
+      } finally { await budget.close() }
+    })
+
+    it('keeps the memory limit to one command and lets a delivery use it', async () => {
+      const { budget, press } = await fixture(4)
+      try {
+        const shell = budget.tryAcquire('bash', worker)!
+        await press({ memory: 90 })
+        expect(budget.tryAcquire('bash', exit)).toBeUndefined()
+        shell.release()
+        const delivery = budget.tryAcquire('bash', exit)!
+        expect(delivery.active).toBe(true)
+        expect(budget.tryAcquire('bash', worker)).toBeUndefined()
+        expect(budget.tryAcquire('pi-worker', dispatch)).toBeUndefined()
+      } finally { await budget.close() }
+    })
+
+    it('holds back dispatch and planners for pending deliveries but not the sessions that finish work', async () => {
+      const { budget } = await fixture(3)
+      try {
+        expect(budget.dispatchCapacity([])).toBe(3)
+        budget.setExiting(['APP-1', 'APP-2'])
+        expect(budget.dispatchCapacity([])).toBe(1)
+        // A handoff of a delivering ticket is the same ticket, not a second one.
+        expect(budget.dispatchCapacity(['APP-1'])).toBe(1)
+        expect(budget.tryAcquire('pi-worker', dispatch)?.active).toBe(true)
+        expect(budget.tryAcquire('pi-worker', dispatch)).toBeUndefined()
+        const planning = budget.acquire('reviewer', planner)
+        expect(budget.snapshot().pools.reviewer.queued).toBe(1)
+        expect(budget.tryAcquire('reviewer', bot)?.active).toBe(true)
+        budget.setExiting([])
+        expect((await planning).active).toBe(true)
+      } finally { await budget.close() }
+    })
+
+    it('always leaves one place for new work, however many deliveries wait', async () => {
+      const { budget } = await fixture(1)
+      try {
+        budget.setExiting(['APP-1', 'APP-2', 'APP-3'])
+        expect(budget.dispatchCapacity([])).toBe(1)
+        expect(budget.tryAcquire('pi-worker', dispatch)?.active).toBe(true)
+        expect(budget.tryAcquire('bash', exit)?.active).toBe(true)
+      } finally { await budget.close() }
+    })
+  })
+
   it.each([
     ['git status --short', 'quick'],
     ['ls -la', 'quick'],

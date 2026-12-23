@@ -189,16 +189,20 @@ describe('Story and Epic planning lifecycle', () => {
     await wait(() => expect(row(s1)).toBeTruthy());
 
     const projectList = main().querySelector<HTMLElement>('[aria-label="alpha 项目意图"]')!;
-    const noEpic = button(projectList, '折叠 alpha 无 Epic')!;
+    const noEpic = button(projectList, '折叠 alpha 未分类')!;
     expect([...projectList.children].map(item => item.firstElementChild)).toEqual([
       row(epic), noEpic.parentElement,
     ]);
     expect(noEpic.getAttribute('aria-expanded')).toBe('true');
     expect(noEpic.textContent).toContain('2');
+    expect(noEpic.classList).toContain('font-semibold');
+    expect(noEpic.querySelector('svg.lucide-inbox')).toBeTruthy();
+    expect(noEpic.querySelector('span.truncate')?.classList).toContain('text-sm');
     expect(noEpic.closest('[data-intent-row]')).toBeNull();
     expect(noEpic.parentElement?.textContent).not.toContain(s1.key);
     expect(noEpic.parentElement?.querySelector('[aria-label^="状态 "]')).toBeNull();
-    const independent = main().querySelector<HTMLElement>('[aria-label="alpha 无 Epic"]')!;
+    const independent = main().querySelector<HTMLElement>('[aria-label="alpha 未分类"]')!;
+    expect(independent.classList).toContain('border-l');
     expect(independent.querySelectorAll('[data-intent-row]')).toHaveLength(2);
     for (const story of [s1, s2]) expect(status(independent, story, '未启动')).toBeTruthy();
   });
@@ -209,11 +213,11 @@ describe('Story and Epic planning lifecycle', () => {
     await api.ticket.transition({ key: archived.key, to: 'done' });
     await mount();
     await wait(() => expect(row(archived)).toBeUndefined());
-    expect(main().textContent).not.toContain('无 Epic');
+    expect(main().textContent).not.toContain('未分类');
 
     await click(button(document, '显示已归档')!);
-    await wait(() => expect(button(main(), '折叠 alpha 无 Epic')).toBeTruthy());
-    expect(button(main(), '折叠 alpha 无 Epic')?.textContent).toContain('1');
+    await wait(() => expect(button(main(), '折叠 alpha 未分类')).toBeTruthy());
+    expect(button(main(), '折叠 alpha 未分类')?.textContent).toContain('1');
     expect(row(archived)).toBeTruthy();
   });
 
@@ -221,7 +225,7 @@ describe('Story and Epic planning lifecycle', () => {
     const story = await api.ticket.create({ title: 'S1', type: 'story', project: 'alpha' });
     await mount();
     await wait(() => expect(row(story)).toBeTruthy());
-    await click(button(main(), '折叠 alpha 无 Epic')!);
+    await click(button(main(), '折叠 alpha 未分类')!);
     expect(row(story)).toBeUndefined();
     expect(JSON.parse(localStorage.getItem('wrenyard.intent-tree-collapse:default')!)).toMatchObject({
       overrides: { 'no-epic:alpha': true },
@@ -229,7 +233,7 @@ describe('Story and Epic planning lifecycle', () => {
 
     await React.act(() => root.render(null));
     await mount();
-    await wait(() => expect(button(main(), '展开 alpha 无 Epic')).toBeTruthy());
+    await wait(() => expect(button(main(), '展开 alpha 未分类')).toBeTruthy());
     expect(row(story)).toBeUndefined();
   });
 
@@ -238,13 +242,13 @@ describe('Story and Epic planning lifecycle', () => {
     const s2 = await api.ticket.create({ title: 'S2', type: 'story', project: 'alpha' });
     await mount();
     await wait(() => expect(row(s1)).toBeTruthy());
-    await click(button(main(), '折叠 alpha 无 Epic')!);
+    await click(button(main(), '折叠 alpha 未分类')!);
     expect(row(s2)).toBeUndefined();
 
     await React.act(() => root.render(null));
     await mount('regular', { storyKey: s2.key, archived: false });
     await wait(() => expect(row(s2)?.getAttribute('data-highlighted')).toBe('true'));
-    expect(button(main(), '折叠 alpha 无 Epic')?.getAttribute('aria-expanded')).toBe('true');
+    expect(button(main(), '折叠 alpha 未分类')?.getAttribute('aria-expanded')).toBe('true');
   });
 
   it('keeps nested Stories under an independent Story', async () => {
@@ -255,7 +259,7 @@ describe('Story and Epic planning lifecycle', () => {
     const nestedList = row(child)!.closest('ul')!;
     expect(nestedList.classList).toContain('border-l');
     expect(nestedList.parentElement?.firstElementChild).toBe(row(s1));
-    expect(button(main(), '折叠 alpha 无 Epic')?.textContent).toContain('1');
+    expect(button(main(), '折叠 alpha 未分类')?.textContent).toContain('1');
   });
   it('requires a cancellation reason and reopens from the detail page', async () => {
     const story = await api.ticket.create({ title: 'Optional export', type: 'story' });

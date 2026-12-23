@@ -1,10 +1,9 @@
-import type { ProposalDecision } from '../channel.ts'
 import { canPlanTicket, type TicketStatus } from '../common/index.ts'
 import type { ReadScope } from '../common/scope.ts'
 import type { ActivityReadState, TicketActivityMarkReadParams, TicketActivityParams, TicketActivityResult } from '../daemon/index.ts'
 import type { AdmissionView, ResourceSnapshot } from './router-resources.ts'
 import type { CiLogPage, RouterOptions, RuntimeTodoRecord, SlotLease, TickResult } from './ticket-router.ts'
-import type { CreateInput, DeliveryInput, IntentChanges, IntentTree, ProposalCopy, ReopenTarget, StoryAcMarkInput, SyncWorkInput,
+import type { CreateInput, DeliveryInput, IntentTree, ReopenTarget, StoryAcMarkInput, SyncWorkInput,
   TicketCiView, TicketFile, TicketFileRead, TicketFilter, TicketInstructionInput, TicketLinks, TicketMessageAttachments, TicketDeliveryMeta, TicketQueueRow, TicketResolution,
   TicketSessionInput, TicketSummary, TicketSummaryFilter, TicketSummaryResult, TicketUpload, TicketUploadRefs, TicketView, UpdateInput } from './ticket-types.ts'
 import type { TicketChangesParams, TicketChangesResult, TicketDiffParams, TicketDiffResult } from './ticket-changes.ts'
@@ -17,8 +16,6 @@ export function needsTicketAttention(row: Pick<TicketQueueRow, 'type' | 'status'
 interface Key { key: string }
 interface Actor { actor?: string }
 interface Inputs {
-  'ticket.proposal.create': Key & Actor & ProposalCopy & { changes: IntentChanges }
-  'ticket.proposal.resolve': Key & Actor & { proposalId: string; decision: ProposalDecision }
   'ticket.tree': Pick<TicketFilter, 'project' | 'includeArchived'> & { rootProject?: string; scope?: ReadScope }
   'ticket.syncPlanned': Key & Actor & { summary: string; tasks?: SyncWorkInput[]; questions?: string[] }
   'ticket.storyAc.mark': StoryAcMarkInput & Actor
