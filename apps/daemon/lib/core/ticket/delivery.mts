@@ -285,7 +285,7 @@ export class TicketDelivery {
         try {
           return await run(() => {
             options.signal?.throwIfAborted()
-            lease ??= this.budget?.tryAcquire('bash', { class: 'router', priority: ticket.priority, ticketKey: key, todoId: todoId ?? undefined })
+            lease ??= this.budget?.tryAcquire('bash', { class: 'router', flow: 'exit', priority: ticket.priority, ticketKey: key, todoId: todoId ?? undefined })
             if (this.budget && !lease) throw acceptanceBusy()
             return lease
           })
@@ -480,7 +480,7 @@ export class TicketDelivery {
               const index = run.items.filter(item => item.source === 'project').indexOf(failed)
               activity.move('project_ci', '正在复查基线 CI', atTarget)
               baseline = await withCiLease(acquire => probeBaseline(project, targetHead, configured.command, exit, fingerprint,
-                { workspace: this.workspace, signal: options.signal, ref: `${key}:baseline:${targetHead}`, key, item: failed, index, target: atTarget }, acquire()))
+                { workspace: this.workspace, signal: options.signal, ref: `${key}:baseline:${targetHead}`, todoId: id ?? undefined, key, item: failed, index, target: atTarget }, acquire()))
             }
             await verifyTarget()
             throw new IntegrationGateError({ code: 'integration_ci_failed', target: atTarget, command: failed.command,

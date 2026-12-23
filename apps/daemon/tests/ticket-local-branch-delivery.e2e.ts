@@ -40,9 +40,9 @@ function commit(cwd: string, file: string, message = 'feat: update ledger') {
   return git(cwd, 'rev-parse', 'HEAD')
 }
 
-function configureProject(path = checkout, auto_push = false) {
+function configureProject(path = checkout, auto_push = false, env?: Record<string, string>) {
   writeFileSync(join(workspace, 'projects', project, `${project}.wyproj`), JSON.stringify({
-    name: project, description: 'Ledger project', hosts: { [hostname()]: path, 'other-device': path }, git: { remote, default_branch: 'trunk', auto_push },
+    name: project, description: 'Ledger project', hosts: { [hostname()]: path, 'other-device': path }, git: { remote, default_branch: 'trunk', auto_push }, env,
   }))
   invalidateProjectCache()
 }
@@ -228,6 +228,19 @@ describe('Executing and integrating into the selected branch', () => {
     expect(git(checkout, 'status', '--porcelain', '-uall')).toBe('')
     if (owner) expect(git(owner, 'status', '--porcelain', '-uall')).toBe('')
     expect(existsSync(candidate.path)).toBe(false)
+  })
+
+  it('passes a spec test that reads a project variable in a real shell without an export', async () => {
+    configureProject(checkout, false, { LEDGER_ROOT: '${worktree}', LEDGER_CHECKOUT: '${checkout}' })
+    const command = 'test "$LEDGER_ROOT" -ef . && test "$LEDGER_CHECKOUT" -ef "' + checkout + '" && grep -qx ready "$LEDGER_ROOT/candidate.txt"'
+    const { key } = await create({ spec_tests: [{ feature: 'Ledger', rule: 'Read the project variable', example: 'The current worktree', kind: 'example', status: 'pending', command }] })
+    const candidate = await dispatch(key)
+    await tick()
+    await tick()
+    const delivered = await view(key)
+    expect(delivered.meta?.last_failure).toBeUndefined()
+    expect(delivered).toMatchObject({ status: 'done', spec_tests: [{ status: 'passed' }],
+      meta: { commit: candidate.head, ci_runs: [{ phase: 'integration', items: [{ source: 'ticket', status: 'passed', exit: 0 }] }] } })
   })
 
   it('rebases retained Router worktrees and Bot coding sessions onto the advanced target before starting', async () => {

@@ -129,7 +129,7 @@ Usage:
   wrenyard workspace doc update <project> <kind> <name> --file <f> --base <version> [--config path] [--json]
   wrenyard workspace doc edit <project> <kind> <name> --old <text> --new <text> [--base <version>] [--config path] [--json]
   wrenyard workspace doc delete <project> <kind> <name> --base <version> [--config path] [--json]
-  wrenyard ticket <create|list|tree|board|show|update|proposal|sync|comment|link|unlink|spec|session|transition|close|reopen|deliver|runtime> [--workspace dir] [--config path] [--json]
+  wrenyard ticket <create|list|tree|board|show|update|sync|comment|link|unlink|spec|session|transition|close|reopen|deliver|runtime> [--workspace dir] [--config path] [--json]
   wrenyard ticket <command> --help
   wrenyard router <status|drain|resume|tick> [--workspace dir] [--config path] [--json]
   wrenyard router todo list [--project p] [--status status] [--workspace dir] [--config path] [--json]

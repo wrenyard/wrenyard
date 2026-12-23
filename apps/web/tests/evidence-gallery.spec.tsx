@@ -138,7 +138,7 @@ describe('Evidence workbench', () => {
     const priorCard = { ...card, artifacts: [{ uri: `ticket-preview://evidence/1/${ticket.key}/${sha}`, mediaType: 'image' as const }] };
     expect(render({ view: 'evidence', card: priorCard })).toBe(gallery);
     for (const text of [`src="${url}?w=1080"`, `${artifact.width} × ${artifact.height}`, '2023-11-14T22:13:20.000Z',
-      '<dialog', '放大图片', '原始大小', '关闭']) expect(gallery).toContain(text);
+      '放大图片']) expect(gallery).toContain(text);
     for (const html of [workbench, gallery]) {
       expect(html).not.toContain(`src="${url}"`);
       expect(html).not.toContain('src="state:');
@@ -170,6 +170,5 @@ describe('Evidence workbench', () => {
     const html = renderToStaticMarkup(<EvidenceGallery items={[item]} />);
     expect(html).toMatch(/<video[^>]+controls=""[^>]+playsInline=""/i);
     expect(html).toContain('preload="metadata"');
-    expect(html).not.toContain('<dialog');
   });
 });

@@ -16,7 +16,7 @@ import { registerTicketHandlers } from '../lib/server/handlers/ticket.mts'
 import { RpcRouter } from '../lib/server/rpc-router.mts'
 import { fixedBudget } from './resource-fixtures.ts'
 
-vi.mock('../lib/core/vcs/git.mts', () => ({ runGit: vi.fn(), runGitSync: () => { throw new Error('Unexpected synchronous Git call') } }))
+vi.mock('../lib/core/vcs/git.mts', () => ({ runGit: vi.fn() }))
 
 const project = 'sample'
 const id = 'a1b2c3d4'

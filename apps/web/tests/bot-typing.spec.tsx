@@ -270,10 +270,8 @@ describe('Unified Bot typing indicator', () => {
 
   it('keeps typing out of the ticket timeline and allows dismissing failures', async () => {
     const ticket = makeTicket();
-    const runtime = {} as WorkspaceBridge['ticket']['runtime'];
     const baseProps = {
       ticket,
-      runtime,
       generation: 1,
       onRevealCi: () => {},
       onRevealSession: () => {},
@@ -296,6 +294,17 @@ describe('Unified Bot typing indicator', () => {
     ));
     expect(container.querySelector('[data-bot-activity]')).toBeNull();
     expect(container.textContent).toContain('单据助手回复');
+
+    // A device on an earlier version can still list channel decision cards in its discussion.
+    await act(() => root.render(
+      <LayoutProvider value="regular">
+        <TicketThread {...baseProps} messages={[{
+          id: 'd1', authorId: '#sample', authorKind: 'bot', authorName: '#sample', text: '', createdAt: NOW,
+          cards: [{ kind: 'decision', decisionId: 'caption', prompt: '接受这次交付？', options: [{ id: 'accept', label: '接受' }] }],
+        }]} activity={undefined} />
+      </LayoutProvider>,
+    ));
+    expect(container.querySelector('[data-card-kind="decision"], [data-message-id="d1"]')).toBeNull();
 
     // Failed turn shows one dismissible alert.
     await act(() => root.render(

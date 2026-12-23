@@ -106,6 +106,14 @@ it('offers no scroll container between a column scroller and the viewport', asyn
   for (const start of [detail, ...columns.map(column => column.firstElementChild as HTMLElement)]) expectNoScrollContainer(start);
 });
 
+it('starts the regular shell with a full-width opaque strip that only iOS standalone shows', async () => {
+  await mountShell();
+  const strip = root.querySelector<HTMLElement>('[data-app-shell]')!.firstElementChild!;
+  expect(strip.hasAttribute('data-shell-top-edge')).toBe(true);
+  for (const token of ['hidden', 'bg-surface-shell']) expect(strip.classList).toContain(token);
+  expect(strip.nextElementSibling?.hasAttribute('data-shell-content')).toBe(true);
+});
+
 it('keeps the viewport roots in place when a column reveals or focuses a control', async () => {
   await mountShell();
   // The work canvas header carries no controls until the ticket loads; the fullscreen header does.

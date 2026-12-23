@@ -1,6 +1,6 @@
 import { useEffect, useLayoutEffect, useRef, useState, type MouseEvent, type ReactNode } from 'react';
 import type { UseQueryResult } from '@tanstack/react-query';
-import { ChevronDown, ChevronRight } from 'lucide-react';
+import { ChevronDown, ChevronRight, Inbox } from 'lucide-react';
 import { cn } from 'cn';
 import { ticketStatusDestinations } from '@wrenyard/protocol/common';
 import { rootProjectOf } from '@wrenyard/protocol/channel';
@@ -202,8 +202,8 @@ export function IntentTree({ api, generation, tree, ticketsByKey, includeArchive
       <span className={cn('min-w-0 text-sm text-foreground', compact ? 'truncate' : 'break-words')}>{node.title}</span>
     </button>;
     const statusControl = <PlanningStatus api={api.ticket} generation={generation} node={node}
-      className={compact ? 'relative z-1 min-h-11 shrink-0 px-1.5' : 'w-28 justify-between px-2'}>
-      <PlanningStatusBadge status={node.status} interactive={ticketStatusDestinations(node.type, node.status).length > 0} className={compact ? 'max-w-full' : 'w-full justify-between'} />
+      className={compact ? 'relative z-1 min-h-11 shrink-0' : 'px-2'}>
+      <PlanningStatusBadge status={node.status} interactive={ticketStatusDestinations(node.type, node.status).length > 0} className="max-w-full" />
     </PlanningStatus>;
     return <div ref={node.key === storyTarget ? jumpRow : undefined} data-intent-row="" data-selected={selected}
       data-highlighted={node.key === highlight?.storyKey || undefined} className={cn(
@@ -271,18 +271,30 @@ export function IntentTree({ api, generation, tree, ticketsByKey, includeArchive
         compact
           ? 'h-11 flex-nowrap items-center gap-2.5 pl-4 pr-3'
           : 'mx-2 items-center gap-2 px-2 py-1.5 @2xl/main:min-h-9')}>
-        <button type="button" aria-label={`${expanded ? '折叠' : '展开'} ${label} 无 Epic`} aria-expanded={expanded}
+        {compact ? <>
+          <button type="button" aria-label={`${expanded ? '折叠' : '展开'} ${label} 未分类`} aria-expanded={expanded}
+            onClick={() => collapse.toggleNode(key)}
+            className={cn(toggleClass, 'relative z-1 -mx-2.5 size-11')}><Chevron size={16} aria-hidden="true" /></button>
+          <button type="button" aria-expanded={expanded}
+            onClick={() => collapse.toggleNode(key)}
+            className="flex h-full min-w-0 flex-1 items-center gap-1.5 text-left font-semibold text-foreground">
+            <Inbox size={14} className="shrink-0" aria-hidden="true" />
+            <span className="truncate text-sm text-foreground">未分类</span>
+            <span className="shrink-0 font-normal tabular-nums text-muted-foreground/70">{roots.length}</span>
+          </button>
+        </> : <button type="button" aria-label={`${expanded ? '折叠' : '展开'} ${label} 未分类`} aria-expanded={expanded}
           onClick={() => collapse.toggleNode(key)}
-          className={cn('flex min-w-0 flex-1 items-center gap-2 text-left text-muted-foreground hover:text-foreground', compact ? 'h-full' : 'min-h-7')}>
-          <span className={cn('grid shrink-0 place-items-center', compact ? '-mx-2.5 size-11' : 'size-7')}><Chevron size={16} aria-hidden="true" /></span>
-          <span className="truncate">无 Epic</span>
+          className="flex min-w-0 flex-1 items-center gap-2 text-left font-semibold text-foreground min-h-7">
+          <span className="grid shrink-0 place-items-center size-7"><Chevron size={16} aria-hidden="true" /></span>
+          <Inbox size={14} className="shrink-0" aria-hidden="true" />
+          <span className="truncate text-sm text-foreground">未分类</span>
           <span className="shrink-0 font-normal tabular-nums text-muted-foreground/70">{roots.length}</span>
-        </button>
+        </button>}
         {!compact && <span className="shrink-0 [@media(hover:hover)]:opacity-0 group-hover/no-epic:opacity-100 group-focus-within/no-epic:opacity-100">
           <CreateTicketShortcut api={api} generation={generation} project={project} />
         </span>}
       </div>
-      {expanded && <ul aria-label={`${label} 无 Epic`} className="min-w-0">{roots.map(node => renderNode(node, 1))}</ul>}
+      {expanded && <ul aria-label={`${label} 未分类`} className={cn('min-w-0 border-l border-border/60', compact ? ['ml-[27px]', 'pl-0'] : 'ml-[29px] @max-md/main:ml-3')}>{roots.map(node => renderNode(node, 1))}</ul>}
     </li>;
   }
 

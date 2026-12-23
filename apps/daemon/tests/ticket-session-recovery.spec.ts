@@ -30,6 +30,8 @@ describe('ticket session cutover', () => {
   let router: TicketRouterService, chat: TicketChatService, sessions: TicketSessionService, runtime: PiRuntimeService
   let role: 'worker' | 'reviewer'
   let launches: PiLaunchSpec[], prompts: string[]
+  /** The Bot's scripted pi_session call when a test expects its refusal, and the refusal it received. */
+  let refusedCall: Record<string, unknown> | undefined, refusal: { status: number; text: string } | undefined
   let finish: (result?: Partial<PiRunResult>) => void
   const ticket = () => TicketBoard.readLatest(workspace, board => board.view(key))
   const idle = () => vi.waitFor(() => expect(chat.isActive(key)).toBe(false))
@@ -71,9 +73,10 @@ describe('ticket session cutover', () => {
         prompts.push(spec.prompt!)
         if (prompts.length === 1) {
           const response = await fetch(spec.env!.WRENYARD_BOT_TOOL_URL!, { method: 'POST', headers: { authorization: spec.env!.WRENYARD_BOT_TOOL_TOKEN! },
-            body: JSON.stringify({ id: 'request', name: 'pi_session', arguments: JSON.stringify({ op: 'start', role, prompt: 'Check the change.',
+            body: JSON.stringify({ id: 'request', name: 'pi_session', arguments: JSON.stringify(refusedCall ?? { op: 'start', role, prompt: 'Check the change.',
               ...(role === 'reviewer' && { focus: 'code' }) }) }) })
-          if (!response.ok) throw new Error(await response.text())
+          if (refusedCall) refusal = { status: response.status, text: await response.text() }
+          else if (!response.ok) throw new Error(await response.text())
         }
         settle(result)
       } else {
@@ -104,12 +107,15 @@ describe('ticket session cutover', () => {
     writeFileSync(join(project, 'sample.wyproj'), JSON.stringify({ name: 'sample', description: 'Fixture', hosts: { [hostname()]: root }, git: { default_branch: 'main' } }))
     key = TicketBoard.run(workspace, false, board => {
       const { key } = board.create({ project: 'sample', title: 'Check the change' })
-      board.claim(key, { todo_id: '1234abcd', worktree_id: '1234abcd', branch: 'sample' })
+      // A hand-held worktree without a Router record: only here may the Bot start a coding Worker.
+      board.update(key, { worktree_id: '1234abcd' }, 'local')
+      board.move(key, 'in_progress', 'local')
       return key
     })
     launches = []
     prompts = []
     role = 'worker'
+    refusedCall = refusal = undefined
     await boot()
   })
 
@@ -157,6 +163,28 @@ describe('ticket session cutover', () => {
     await chat.reconcile()
     await idle()
     expect(prompts).toHaveLength(2)
+  })
+
+  // A commit from a session outside the Router leaves the recorded candidate behind and fails every later approval with candidate_changed.
+  it.each([
+    ['starting a Worker', { op: 'start', role: 'worker', prompt: 'Fix the caption.' }],
+    ['resuming a Worker started outside the Router', { op: 'resume', sessionId: 'outside', prompt: 'Fix the caption.' }],
+  ])('refuses %s on a Router-managed ticket and points to the main Worker', async (_name, call) => {
+    key = TicketBoard.run(workspace, false, board => {
+      const { key } = board.create({ project: 'sample', title: 'Fix the caption', status: 'todo' })
+      board.claim(key, { todo_id: 'abcd1234', worktree_id: 'abcd1234', branch: 'managed' })
+      board.addSession(key, { sessionId: 'outside', kind: 'worker', model: 'fixture/model', status: 'completed', piSessionId: 'original' }, 'session')
+      return key
+    })
+    refusedCall = call
+    const { ticket: requested, instruction } = TicketBoard.run(workspace, false, board => board.instruct(key, { kind: 'follow_up', text: 'Fix it.' }, 'local'))
+    chat.acceptInstruction(requested, instruction!)
+    await vi.waitFor(() => expect(refusal).toBeDefined())
+    await idle()
+    expect(refusal).toMatchObject({ status: 400, text: expect.stringContaining('pi_session op "resume" without a sessionId') })
+    expect(launches).toEqual([])
+    expect((await ticket()).sessions).toMatchObject([{ sessionId: 'outside', status: 'completed' }])
+    expect((await ticket()).meta?.worker_rounds ?? 0).toBe(0)
   })
 
   it('recovers a pause saved before board settlement and reports a real failure only once', async () => {

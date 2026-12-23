@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { hostname, tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
@@ -126,49 +126,88 @@ describe('Bot structured Story contract', () => {
     expect(nonHuman.human_input).toBeUndefined()
   })
 
-  it('ST-3 projects structured Story proposal changes and applies them on approval', async () => {
-    const original = await call('ticket.create', { type: 'story', project, title: '导出报表', story_fields: fields() })
-    const nextFields = fields('并显示总数')
-    const proposalTicket = await call('ticket.proposal.create', {
-      key: original.key,
-      actor: `bot:${botId}`,
-      changes: { title: '导出含合计报表', story_fields: nextFields },
-      summary: '补充报表合计信息',
-      impact: ['导出结果显示合计', '便于用户核对总数'],
-      reason: '用户需要直接核对报表总数。',
-    })
-    const proposal = proposalTicket.proposals?.at(-1)
-    expect(proposal?.original.description).toBe(original.description)
-    expect(proposal?.changes.description).toBe(projectStoryDescription({
-      user_value: nextFields.user_value,
-      acceptance_criteria: [{ id: 'ac1', ...criteria[0], status: 'pending' }],
-      notes: nextFields.notes,
-    }))
-
-    await expect(call('ticket.proposal.create', {
-      key: original.key,
-      actor: `bot:${botId}`,
-      changes: { story_fields: nextFields, description: '自由描述不应被接受' },
-      summary: '拒绝混合描述',
-      impact: ['避免重复维护字段'],
-      reason: '结构化字段应当是唯一来源。',
-    })).rejects.toMatchObject({ data: { code: 'invalid_argument' } })
-
-    const approved = await call('ticket.proposal.resolve', { key: original.key, proposalId: proposal!.id, decision: 'accept' })
-    expect(approved.title).toBe('导出含合计报表')
-    expect(approved.story_fields?.user_value).toBe(nextFields.user_value)
-    expect(approved.description).toBe(projectStoryDescription(approved.story_fields!))
-  })
-
-  it('ST-4 asks Story enrichment to submit complete structured fields', async () => {
+  it('asks Story enrichment to write complete structured fields', async () => {
     const story = await call('ticket.create', { type: 'story', project, title: '待补全报表', human_input: humanText })
     const ticket = TicketBoard.run(root, true, board => board.view(story.key))
     const prompt = enrichmentPrompt(ticket)
-    expect(prompt).toContain('ticket_proposal_create')
+    expect(prompt).toContain('Call ticket_update once')
     expect(prompt).toContain('story_fields')
     expect(prompt).toContain('用户价值描述')
     expect(prompt).toContain('Given')
     expect(prompt).toContain('When')
     expect(prompt).toContain('Then')
+  })
+})
+
+// Channel ask_question and tiered Bot authority contract.
+describe('Story requirement edits', () => {
+  const owner = `bot:${botId}`
+  const stored = (key: string) => readFileSync(join(root, 'tickets', `${key}.json`), 'utf8')
+  const tool = (name: string, args: object, context: Partial<AgentToolContext> = {}) =>
+    createAgentToolRunner({ rpc })({ name, arguments: JSON.stringify(args) }, { ...botContext(), ...context })
+
+  it('ST-1 applies the project channel Bot edits to a backlog Story at once without a card', async () => {
+    const { key, human_input } = await call('ticket.create', { ...structuredCreate('导出报表'), human_input: humanText })
+    const next = { user_value: '用户可以核对报表合计', acceptance_criteria: [{ ...criteria[0], then: '系统生成带合计行的报表' }] }
+    expect(await tool('ticket_update', { key, title: '导出含合计报表', story_fields: next })).toMatchObject({ status: 'done' })
+    const test = { id: 'SUM', feature: '导出', rule: '合计', example: '末行显示合计', kind: 'example', status: 'pending' }
+    expect(await tool('ticket_spec', { key, specs: { add: [test] } })).toMatchObject({ status: 'done' })
+
+    const ticket = await call('ticket.get', { key })
+    expect(ticket).toMatchObject({ title: '导出含合计报表', status: 'backlog', human_input, story_fields: next, spec_tests: [test] })
+    expect(ticket.description).toBe(projectStoryDescription(ticket.story_fields!))
+    expect(ticket.history.find(entry => entry.field === 'title')).toMatchObject({ actor: owner })
+    expect(ticket).not.toHaveProperty('proposals')
+    expect(ticket.needsHumanDecision).toBeFalsy()
+    expect((await call('channel.message.list', { channelId: channel.id })).messages).toEqual([])
+  })
+
+  it('ST-2 refuses protected content, other Bots and ticket Bots without changing the ticket', async () => {
+    const backlog = await call('ticket.create', { ...structuredCreate('导出报表'), human_input: humanText })
+    const other = await call('ticket.create', structuredCreate('旧版导出'))
+    const epic = await call('ticket.create', { type: 'epic', project, title: '报表计划' })
+    const started = await call('ticket.create', structuredCreate('导出明细'))
+    const closed = await call('ticket.create', structuredCreate('导出周报'))
+    TicketBoard.run(root, false, board => {
+      board.move(started.key, 'in_progress', 'local')
+      board.move(closed.key, 'cancelled', 'local', '不再需要')
+    })
+    const keys = [backlog.key, epic.key, started.key, closed.key]
+    const before = keys.map(stored)
+    const refused = async (key: string, actor: string, patch: object, code: string) =>
+      expect(rpc.invoke('ticket.update', { key, actor, ...patch }), `${actor} ${JSON.stringify(patch)}`).rejects.toMatchObject({ data: { code } })
+
+    for (const patch of [{ title: '改名' }, { story_fields: fields('改') }]) {
+      await refused(started.key, owner, patch, 'story_immutable')
+      await refused(closed.key, owner, patch, 'story_immutable')
+      for (const actor of ['bot:payments-bot', 'bot:helper', `story-bot:${backlog.key}`, 'ticket-bot', `planner:${backlog.key}`, 'worker:12345678', botId]) {
+        await refused(backlog.key, actor, patch, 'forbidden_actor')
+      }
+    }
+    await refused(epic.key, owner, { title: '改名' }, 'epic_requires_human')
+    for (const patch of [{ human_input: '改写原话' }, { supersedes: other.key }, { description: '自由描述' }, { parent: epic.key }, { type: 'task' }]) {
+      await refused(backlog.key, owner, patch, 'forbidden_actor')
+      await refused(backlog.key, owner, { title: '改名', ...patch }, 'forbidden_actor')
+    }
+    expect(await tool('ticket_update', { key: started.key, title: '改名' })).toMatchObject({ status: 'failed', result: expect.stringContaining('supersedes') })
+    expect(keys.map(stored)).toEqual(before)
+  })
+
+  it('ST-3 completes a Story from its original words in one write', async () => {
+    bridge.wakeEnrichment = async () => true
+    const { key, meta } = await call('ticket.create', { type: 'story', project, human_input: humanText })
+    expect(meta?.enrichment?.status).toBe('pending')
+    const enrichment = { key, requestedAt: meta!.enrichment!.requested_at, deadline: Date.now() + 10_000 }
+    for (const partial of [{ title: '导出含合计的报表' }, { story_fields: fields() }, { title: '导出含合计的报表', story_fields: fields(), human_input: '改写' }]) {
+      expect(await tool('ticket_update', { key, ...partial }, { enrichment })).toMatchObject({ status: 'failed' })
+    }
+    expect(await tool('ticket_update', { key, title: '导出含合计的报表', story_fields: fields() }, { enrichment })).toMatchObject({ status: 'done' })
+
+    const ticket = await call('ticket.get', { key })
+    expect(ticket).toMatchObject({ title: '导出含合计的报表', human_input: humanText, story_fields: { user_value: fields().user_value },
+      meta: { enrichment: { status: 'done', bot_id: botId } } })
+    expect(ticket.description).toBe(projectStoryDescription(ticket.story_fields!))
+    expect(ticket).not.toHaveProperty('proposals')
+    expect((await call('channel.message.list', { channelId: channel.id })).messages).toEqual([])
   })
 })

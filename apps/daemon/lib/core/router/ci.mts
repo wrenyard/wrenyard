@@ -6,6 +6,7 @@ import { canPlanTicket } from '@wrenyard/protocol/common'
 import type { CiLogPage } from '@wrenyard/protocol/workspace'
 import { ownerAlive, processIdentity } from '../../daemon/execution/run-registry.mts'
 import { publishTicketBoardChanged } from '../../events/event-bus.mts'
+import { projectCommandEnv } from '../project/env.mts'
 import { discoverProjects } from '../project/loader.mts'
 import type { Lease } from '../resources/budget-manager.mts'
 import { atomicWriteAsync } from '../ticket/persistence.mts'
@@ -175,7 +176,8 @@ export class CiExecution {
       await this.report(progress)
       let outcome: Awaited<ReturnType<typeof runCommand>>
       try {
-        outcome = await runCommand(this.worktree, input.command, [], process.env, timeout, lease, this.context,
+        const env = await projectCommandEnv(this.context.workspace, this.ticket.project, this.worktree, this.ticket.meta?.worktree_id)
+        outcome = await runCommand(this.worktree, input.command, [], env, timeout, lease, this.context,
           (stream, text) => log.append(stream, text))
       } catch (error) {
         this.context.signal?.throwIfAborted()

@@ -1,4 +1,4 @@
-// Story change proposals and managed CLI calls over IPC.
+// Story intent and managed CLI calls over IPC.
 import { execFileSync } from 'node:child_process'
 import { createRequire } from 'node:module'
 import { pathToFileURL } from 'node:url'
@@ -31,16 +31,10 @@ const role = { model: 'example/worker', reasoningEffort: 'low' }
 const config = () => normalizeWrenyardServiceConfig({ workspace: { root }, models: { default: role, worker: role, bots: role } }, { configDir: root })
 const spec = { id: 'CSV', feature: 'Export', rule: 'Format', example: 'Comma separated', kind: 'example' as const, status: 'pending' as const }
 const call = <M extends WrenyardMethod,>(method: M, params: MethodParams<M>) => rpc.invoke(method, params) as Promise<MethodResult<M>>
-const get = () => call('ticket.get', { key })
-const copy = { summary: '只导出用户选中的列', impact: ['保留当前选择的列', '让报告更容易核对'], reason: '保留用户选择的列。' }
-const propose = (title = '导出选中的列') => call('ticket.proposal.create', { key, changes: { title }, actor: 'bot:reports-bot', ...copy })
-const errorCode = (code: string) => ({ data: { code } })
 const tool = (name: string, args: object, wakeSource?: AgentToolContext['wakeSource'], botId = 'reports-bot') =>
   createAgentToolRunner({ rpc })({ name, arguments: JSON.stringify(args) },
     { botId, wakeSource, workspaceRoot: root, currentProjectScope: async (): ReturnType<AgentToolContext['currentProjectScope']> => new Set(['reports']),
       currentPermissions: async (): ReturnType<AgentToolContext['currentPermissions']> => [], channel: { channelId: channel.id } } as AgentToolContext)
-const click = (messageId: string, optionId: string) => call('channel.card.action', { channelId: channel.id, messageId, action: 'resolve_decision', optionId })
-const thread = (threadRootId: string) => call('channel.thread.list', { channelId: channel.id, threadRootId })
 
 function bind() {
   channels = new ChannelStore({ workspaceRoot: root, stateRoot: join(root, 'state') })
@@ -102,45 +96,18 @@ it('ILP_1h allows human edits and lets the Bot update Epic execution fields', as
   expect(updated.history.filter(entry => entry.field === 'title').map(entry => entry.actor)).toEqual(['local', 'local'])
 })
 
-it.each(['description', 'parent', 'type', 'acceptance', 'spec_paths'] as const)('ILP_1e commits expiration after a human changes %s', async field => {
-  const epic = await call('ticket.create', { title: '报告', type: 'epic' })
-  const p = (await propose()).proposals![0]
-  const patches = { description: { description: '## 验收标准\n保留列顺序' }, parent: { parent: epic.key }, type: { type: 'task' as const },
-    acceptance: { acceptance: { command: 'check-export' } }, spec_paths: { addPaths: ['report.md'] } }
-  await call('ticket.update', { key, ...patches[field] })
-  await expect(click(p.decision_id, 'accept')).rejects.toMatchObject(errorCode('proposal_stale'))
-  bind()
-  expect(await get()).toMatchObject({ title: '导出报告', proposals: [{ status: 'stale' }] })
-  expect((await thread(p.decision_id)).root.cards![0]).toMatchObject({ resolvedOptionId: 'stale' })
-  expect((await get()).needsHumanDecision).toBeFalsy()
-})
-
 async function connectCli() {
   rpc.register('health.ping', () => ({ ok: true as const, uptimeMs: 0, protocolVersion: WRENYARD_PROTOCOL_VERSION, identity: readProcessIdentity() }))
   ipc = await createIpcServer({ path: process.env.WRENYARD_IPC_PATH!, onMessage: request => rpc.handleMessage(request) })
 }
-
-it('lists and resolves proposals through the local CLI', async () => {
-  await connectCli()
-  const output = vi.spyOn(console, 'log').mockImplementation(() => {})
-  const first = (await propose()).proposals![0]
-  expect(await handleTicket(['proposal', 'list', '--project', 'reports', '--status', 'pending', '--json'])).toBe(0)
-  expect(JSON.parse(output.mock.lastCall![0])).toMatchObject([{ key, id: first.id }])
-  expect(await handleTicket(['proposal', 'reject', key, first.id])).toBe(0)
-  const next = (await propose()).proposals!.at(-1)!
-  expect(await handleTicket(['proposal', 'accept', key, next.id])).toBe(0)
-  expect((await thread(next.decision_id)).root.cards![0]).toMatchObject({ resolvedOptionId: 'accept' })
-})
 
 it('ILP_1b and ILP_1h enforce worker identity in CLI calls and deny the Bot shell', async () => {
   await connectCli()
   const checkout = join(root, 'checkout')
   execFileSync('git', ['init', '-qb', 'main', checkout])
   execFileSync('git', ['-c', 'user.name=Test', '-c', 'user.email=dev@example.org', 'commit', '--allow-empty', '-qm', 'init'], { cwd: checkout })
-  const p = (await propose()).proposals![0]
   const epic = await call('ticket.create', { type: 'epic', project: 'reports', title: '报告计划' })
   const commands = [['update', key, '--title', '修改报告', '--actor', 'human'], ['update', epic.key, '--title', '修改报告计划', '--actor=local'],
-    ['proposal', 'accept', key, p.id], ['proposal', 'reject', key, p.id],
     ['update', key, '--title', '修改报告'], ['update', epic.key, '--title', '修改报告计划']]
   const executable = join(root, 'model.mjs')
   // The scripted model invokes the source CLI with the exact child environment.
@@ -175,16 +142,5 @@ it('ILP_1b and ILP_1h enforce worker identity in CLI calls and deny the Bot shel
     expect(errors.slice(-2)).toEqual(Array(2).fill('Ticket-scoped agents may inspect work and report through their ticket conversation.'))
   }
   expect((await call('ticket.get', { key: epic.key })).title).toBe(epic.title)
-  expect((await get()).proposals![0].status).toBe('pending')
+  expect((await call('ticket.get', { key })).title).toBe('导出报告')
 }, 30000)
-
-it('ILP_1e preserves later results for unchanged tests and snapshots original definitions', async () => {
-  await call('ticket.spec', { key, specs: { add: [{ ...spec, id: 'TSV', example: 'Tab separated' }] } })
-  const changes = { spec_tests: [spec, { ...spec, id: 'TSV', example: 'Quoted tabs' }] }
-  const p = (await call('ticket.proposal.create', { key, changes, ...copy, reason: '保留分隔符。', actor: 'bot:reports-bot' })).proposals![0]
-  expect(p.original.spec_tests?.map(s => s.example)).toEqual(['Comma separated', 'Tab separated'])
-  await call('ticket.spec', { key, actor: 'worker:run', specs: { changes: ['CSV', 'TSV'].map(id => ({ id, status: 'passed', evidence: '旧版通过' })) } })
-  const ticket = await call('ticket.proposal.resolve', { key, proposalId: p.id, decision: 'accept' })
-  expect(ticket.spec_tests).toMatchObject([{ id: 'CSV', status: 'passed', evidence: '旧版通过' }, { id: 'TSV', status: 'pending', example: 'Quoted tabs' }])
-  expect(ticket.spec_tests[1].evidence).toBeUndefined()
-})

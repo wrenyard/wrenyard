@@ -418,7 +418,8 @@ export default function (pi) {
     expect(JSON.parse(readFileSync(journal, 'utf8'))).toEqual([unverified, keep])
   })
 
-  it('DRC_2f defers integration while the command lease is busy and runs its checks on the next tick', async () => {
+  it('DRC_2f defers integration while the delivery command lease is busy and runs its checks on the next tick', async () => {
+    const delivery = { ...router, flow: 'exit' } as const
     const key = ticket('Review lease', [{ feature: 'Review', rule: 'Executes under a lease', kind: 'example', example: 'Spec test', status: 'pending',
       command: 'touch spec-started; until [ -e spec-finish ]; do sleep 0.05; done; rm spec-started spec-finish; printf verified' }])
     calls = request => request.tools.includes('bash')
@@ -427,7 +428,7 @@ export default function (pi) {
     const run = worker(key)
     expect(await run.done).toMatchObject({ exitCode: 0 })
     const cwd = run.todo.worktree_path!
-    const held = budget.tryAcquire('bash', router)!
+    const held = budget.tryAcquire('bash', delivery)!
     await service.operations['router.tick']({})
     await service.operations['router.tick']({})
     expect(view(key)).toMatchObject({ status: 'in_progress', spec_tests: [{ status: 'pending' }] })
@@ -437,7 +438,7 @@ export default function (pi) {
     try {
       await expect.poll(() => existsSync(join(cwd, 'spec-started')), poll).toBe(true)
       expect(pool()).toMatchObject({ active: 1, queued: 0 })
-      expect(budget.tryAcquire('bash', router)).toBeUndefined()
+      expect(budget.tryAcquire('bash', delivery)).toBeUndefined()
     } finally { writeFileSync(join(cwd, 'spec-finish'), '') }
     await tick
     const checked = view(key)

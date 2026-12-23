@@ -104,7 +104,7 @@ async function claim(key: string) {
 }
 
 describe('ticket thread feed', () => {
-  it('merges status history, comments, the journal, runs, CI, delivery and channel decisions in time order', async () => {
+  it('merges status history, comments, the journal, runs, CI and delivery in time order, without channel decision cards', async () => {
     vi.useFakeTimers({ toFake: ['Date'] })
     const minute = () => vi.setSystemTime(Date.now() + 60_000)
     gitCommit('feat(export): add the caption')
@@ -136,8 +136,8 @@ describe('ticket thread feed', () => {
     TicketBoard.run(workspace, false, board => board.markE2E(key, 'e1', 'passed', 'The caption is visible in the screenshot.'))
     minute()
     const channel = (await store.getChannelByRootProject('sample'))!
-    const { message } = await call('channel.card.post', { channelId: channel.id, authorKind: 'bot', authorId: channel.ownerBotId,
-      card: { kind: 'decision', decisionId: 'caption', ticketKey: key, prompt: '接受这次交付？', options: [{ id: 'yes', label: '接受', action: { type: 'ticket.instruct', kind: 'approve' } }] } })
+    await call('channel.card.post', { channelId: channel.id, authorKind: 'bot', authorId: channel.ownerBotId,
+      card: { kind: 'decision', decisionId: 'caption', ticketKey: key, prompt: '接受这次交付？', options: [{ id: 'yes', label: '接受' }] } })
     minute()
     TicketBoard.run(workspace, false, board => board.recordCiRun(key, { seq: 2, phase: 'integration', commit: sha, target: `main@${sha.slice(0, 7)}`, started_at: new Date().toISOString(),
       items: [{ source: 'ticket', command: 'true', status: 'passed', exit: 0, duration_ms: 1500, log_uri: 'state://evidence/2.jsonl' },
@@ -151,8 +151,8 @@ describe('ticket thread feed', () => {
     const feed = await thread(key)
     // A passing CI run is the CI tab's badge and a rebase its latest target: neither reaches the thread.
     expect(feed.map(shape)).toEqual(['event:round', 'user', 'event:status', 'card:evidence', 'event:commit', 'event:e2e',
-      'card:decision', 'event:ci', 'event:merged', 'event:status'])
-    const [round, human, status, report, commit, e2e, decision, integration, merged, done] = feed
+      'event:ci', 'event:merged', 'event:status'])
+    const [round, human, status, report, commit, e2e, integration, merged, done] = feed
     expect(round.event).toMatchObject({ kind: 'round', round: 1, absorbed: ['状态：待处理 → 进行中'],
       session: { sessionId: `router-${todo}-1`, title: 'Worker', status: 'running', elapsedMs: expect.any(Number) } })
     expect(human).toMatchObject({ authorId: 'user', authorKind: 'user', authorName: '你', text: '请顺便补上测试。' })
@@ -163,9 +163,6 @@ describe('ticket thread feed', () => {
     expect(commit.text).toBe(`提交 ${sha.slice(0, 7)} feat(export): add the caption`)
     expect(e2e).toMatchObject({ event: { kind: 'e2e', title: 'Caption is visible', status: 'passed' } })
     expect(e2e.text).toBe('E2E「Caption is visible」已通过')
-    expect(decision).toMatchObject({ authorId: '#sample', authorKind: 'bot', authorName: '#sample', text: '', createdAt: message.createdAt,
-      address: { channelId: channel.id, messageId: message.id, cardIndex: 0 }, cards: [{ kind: 'decision', prompt: '接受这次交付？' }] })
-    expect(decision.event).toBeUndefined()
     expect(integration).toMatchObject({ event: { kind: 'ci', phase: 'integration', passed: 1, total: 2, duration_ms: 31_500,
       failed: { command: 'pnpm test', source: 'project', index: 0, exit: 1 } } })
     expect(integration.text).toBe('合入前 CI 未通过：`pnpm test` 退出 1')
@@ -355,9 +352,16 @@ describe('ticket thread feed', () => {
 
   it('turns proposal decisions and retained branches into system events', async () => {
     const story = await call('ticket.create', { title: 'Plan the export', type: 'story', project: 'sample' })
-    TicketBoard.run(workspace, false, board => board.createProposal(story.key, { title: 'Plan the caption export' },
-      { summary: '把导出范围缩小为字幕', impact: ['只导出字幕'], reason: '范围过大需要收敛' }, 'bot:sample-bot', { ownerBotId: 'sample-bot', id: 'channel' }))
-    TicketBoard.run(workspace, false, board => board.resolveProposal(story.key, board.view(story.key).proposals![0].id, 'accept', 'local'))
+    // Older versions stored proposals and their history on the Story.
+    const path = join(workspace, 'tickets', `${story.key}.json`)
+    const stored = JSON.parse(await readFile(path, 'utf8'))
+    const at = stored.updated_at
+    stored.proposals = [{ id: 'prop-1', author: 'sample-bot', created_at: at, summary: '把导出范围缩小为字幕', impact: ['只导出字幕'], reason: '范围过大需要收敛',
+      original: { title: story.title }, changes: { title: 'Plan the caption export' }, base_intent_hash: '', base_type: 'story', base_parent: null,
+      status: 'accepted', resolution: 'accept', decision_id: `${story.key}-prop-1`, channel_id: 'channel' }]
+    const { id: _id, ...entry } = stored.history.at(-1)
+    for (const summary of ['Submitted prop-1', 'prop-1: accept']) stored.history.push({ ...entry, id: `h-${summary}`, at, action: 'updated', field: 'proposals', summary })
+    await writeFile(path, JSON.stringify(stored))
     const task = await call('ticket.create', { title: 'Export without merge', project: 'sample' })
     await claim(task.key)
     TicketBoard.run(workspace, false, board => board.recordRetainedBranch(task.key, `wrenyard/${todo}`))

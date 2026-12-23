@@ -18,6 +18,15 @@ export const workerDeliveryPolicy = [
   "For recursive deletion, run `rm -rf -- '<exact path>'` directly in a POSIX shell or `Remove-Item -LiteralPath '<exact path>' -Recurse -Force` directly in Windows PowerShell.",
 ].join('\n')
 
+function workerTempPrompt(dir: string): string[] {
+  return [
+    `Temporary directory: ${dir}`,
+    'TMPDIR, TEMP and TMP point to it. Put every temporary file there, including test state, browser profiles, copied state directories and temporary exports. Do not write directly to the system-wide /tmp.',
+    'The system deletes this directory after the ticket is delivered or its worktree is released. Save media for the `evidence` tool in the worktree or in $WRENYARD_EVIDENCE_DIR.',
+    '',
+  ]
+}
+
 function* evidenceDirectoryComponents(dir: string) {
   const evidence = resolveWrenyardEvidenceDir()
   const name = relative(evidence, dir)
@@ -110,12 +119,12 @@ export async function readWorkerContext(workspace: string, projectId: string | n
   return { agents, ci, rootContextFiles: memory?.isFile() ? [...agents, memoryIndex] : agents, skills: await workspaceSkills(workspace, projectId) }
 }
 
-export async function workerContext(workspace: string, ticket: WorkerTicket, evidenceDir: string, attachments: AttachmentSource[] = [ticket]) {
-  return formatWorkerContext(workspace, ticket, evidenceDir, attachments, await readWorkerContext(workspace, ticket.project))
+export async function workerContext(workspace: string, ticket: WorkerTicket, evidenceDir: string, attachments: AttachmentSource[] = [ticket], tempDir?: string) {
+  return formatWorkerContext(workspace, ticket, evidenceDir, attachments, await readWorkerContext(workspace, ticket.project), tempDir)
 }
 
 export function formatWorkerContext(workspace: string, ticket: WorkerTicket, evidenceDir: string, attachments: AttachmentSource[],
-  { agents, ci, rootContextFiles, skills }: Awaited<ReturnType<typeof readWorkerContext>>) {
+  { agents, ci, rootContextFiles, skills }: Awaited<ReturnType<typeof readWorkerContext>>, tempDir?: string) {
   const env = {
     WRENYARD_AGENT_ACTOR: `worker:${ticket.meta?.todo_id ?? ticket.key}`,
     WRENYARD_SCOPE: 'ticket', WRENYARD_TICKET_KEY: ticket.key, WRENYARD_WORKSPACE: workspace,
@@ -126,6 +135,7 @@ export function formatWorkerContext(workspace: string, ticket: WorkerTicket, evi
   const systemPrompt = [
     `Workspace (read-only): ${workspace}`, 'Read applicable workspace and project context files, where present:', ...rootContextFiles,
     `Resolve workspace-relative spec paths against ${workspace}.`, '',
+    ...(tempDir ? workerTempPrompt(tempDir) : []),
     'Before committing, run only the smallest checks needed for your changes, such as affected unit tests or a targeted type check. Leave full CI to the system.',
     'The system automatically runs the configured checks before merge and will notify you of failures to fix.',
     ...ci.map(item => `- automation.ci: ${item.command}`),

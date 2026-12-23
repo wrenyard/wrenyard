@@ -20,7 +20,7 @@ export const DECISION_NO_PERMISSION = '你没有权限处理该决策'
 export const DECISION_GONE = '该决策已失效'
 export const DECISION_DONE = '该决策已处理'
 export const DECISION_SUBMITTED = '已提交'
-export const DECISION_PROPOSAL_STALE = '提案已过期'
+export const DECISION_PROPOSAL_STALE = '已由后续消息取代'
 export const DECISION_SUBMIT_FAILED = '⚠️ 未能提交，请到工坊处理'
 
 export function decisionChosenText(label: string): string {

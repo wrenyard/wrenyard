@@ -12,6 +12,7 @@ import { createBotDirectory } from '../lib/daemon/services/bot-agents/config.mts
 import { createBotAgentKernel } from '../lib/daemon/services/bot-agents/kernel.mts'
 import { ChannelStore } from '../lib/daemon/services/channel-store.mts'
 import { TicketRouterService } from '../lib/daemon/services/ticket-router-service.mts'
+import { openPlannerTools } from '../lib/daemon/services/planner-tools.mts'
 import { registerChannelHandlers } from '../lib/server/handlers/channel.mts'
 import { registerProjectHandlers } from '../lib/server/handlers/project.mts'
 import { registerTicketHandlers } from '../lib/server/handlers/ticket.mts'
@@ -57,18 +58,19 @@ async function fixture(onTestFinished: (fn: () => Promise<void>) => void, grants
   registerTicketHandlers(rpc, tickets, runtime, readConfig)
   await kernel.start()
   const { id: channelId } = await channels.createChannel({ name: 'Planning', ownerBotId: 'helper' })
+  const turn = async (wake: () => Promise<unknown>) => {
+    const next = calls.length
+    await wake()
+    await expect.poll(() => calls.length).toBe(next + 1)
+    const { spec, finish } = calls[next]
+    return { ...(await openExtension(spec)), spec, finish: async () => {
+      finish()
+      await expect.poll(() => kernel.busy).toBe(false)
+    } }
+  }
   return {
-    rpc,
-    async start(text: string) {
-      const next = calls.length
-      await channels.postMessage({ channelId, text, authorKind: 'user', authorId: 'user' })
-      await expect.poll(() => calls.length).toBe(next + 1)
-      const { spec, finish } = calls[next]
-      return { ...(await openExtension(spec)), spec, finish: async () => {
-        finish()
-        await expect.poll(() => kernel.busy).toBe(false)
-      } }
-    },
+    rpc, kernel, channels, turn, root,
+    start: (text: string, target = channelId) => turn(() => channels.postMessage({ channelId: target, text, authorKind: 'user', authorId: 'user' })),
   }
 }
 
@@ -88,7 +90,7 @@ async function openExtension(spec: PiLaunchSpec) {
     getActiveTools: () => active,
   })
   expect([...registered.keys()]).toEqual(allowed)
-  start!()
+  start?.()
   for (const [key, value] of Object.entries(spec.env ?? {})) vi.stubEnv(key, value)
   return {
     allowed,
@@ -153,4 +155,43 @@ it('omits ungranted groups from the directory and rejects a mixed request withou
   expect(await turn.call('load_tools', { groups: ['ticket_read', 'docs_read'] })).toMatchObject({ tools: expect.arrayContaining(['ticket_list', 'workspace_doc_read']) })
   expect(await turn.call('ticket_list', {})).toEqual([])
   await turn.finish()
+})
+
+// Source: Channel ask_question and tiered Bot authority spec, section 3.1.
+it('ST-1 提问工具只属于项目频道 Bot', async ({ onTestFinished }) => {
+  const { kernel, channels, turn, start, rpc, root } = await fixture(onTestFinished, BOT_PERMISSIONS)
+  await channels.reconcileProjectChannels(['reports'])
+  await kernel.ensureProjectBot('reports')
+  const channel = (await channels.getChannelByRootProject('reports'))!
+  const options = [{ id: 'csv', label: 'CSV' }, { id: 'json', label: 'JSON' }]
+
+  const owner = await start('Which format?', channel.id)
+  expect(owner.specs().map(tool => tool.name)).toEqual([...core, 'ask_question'])
+  const schema = owner.specs().find(tool => tool.name === 'ask_question')!.parameters as { properties: Record<string, { items?: { properties: object } }> }
+  expect(Object.keys(schema.properties)).toEqual(['prompt', 'summary', 'options', 'ticketKey'])
+  expect(Object.keys(schema.properties.options.items!.properties)).toEqual(['id', 'label'])
+  await owner.call('load_tools', { groups: ['card'] })
+  expect(JSON.stringify(owner.specs().find(tool => tool.name === 'channel_post_card'))).not.toContain('"decision"')
+  await expect(owner.call('channel_post_card', { channelId: channel.id, card: { kind: 'decision', decisionId: 'format', prompt: 'Which format?', options } })).rejects.toThrow('ask_question')
+  const asked = await owner.call('ask_question', { prompt: 'Which format?', options })
+  expect(await channels.getMessage(channel.id, asked.messageId)).toMatchObject({ threadRootId: asked.threadRootId, cards: [{ kind: 'decision', prompt: 'Which format?', options }] })
+  await owner.finish()
+
+  const routine = (botId: string) => turn(() => kernel.wakeRoutine({ id: '01234567', botId, prompt: 'Check the queue', intervalMinutes: 60,
+    state: 'active', createdAt: new Date().toISOString(), runCount: 0 }))
+  for (const wake of [() => routine(channel.ownerBotId), () => routine('helper'), () => start('Hello')]) {
+    const other = await wake()
+    expect(other.allowed).not.toContain('ask_question')
+    expect((await other.request('ask_question', { prompt: 'Which format?', options })).status).toBe(400)
+    await other.finish()
+  }
+
+  const { key } = await rpc.invoke('ticket.create', { title: 'Export reports', project: 'reports' }) as { key: string }
+  const ticketBot = await turn(async () => { void rpc.invoke('ticket.chat.send', { key, message: 'Check this ticket' }).catch(() => {}) })
+  expect(ticketBot.spec.owner?.kind).toBe('ticket-bot')
+  expect(ticketBot.allowed).not.toContain('ask_question')
+  await ticketBot.finish()
+  const planner = await openPlannerTools(rpc, join(root, 'planner'), root, 'reports', key, 'planner-session')
+  onTestFinished(() => planner.close())
+  expect(planner.tools).not.toContain('ask_question')
 })

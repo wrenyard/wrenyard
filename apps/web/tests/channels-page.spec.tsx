@@ -670,7 +670,7 @@ describe('Channel timeline and drawer', () => {
     const preview = review.querySelector<HTMLButtonElement>('button[aria-label="放大图片 · preview.png"]')!;
     expect(preview.querySelector('img')?.getAttribute('src')).toBe(`${src}?w=320`);
     await React.act(() => preview.click());
-    expect(review.querySelector('dialog[open] img')?.getAttribute('src')).toBe(src);
+    expect(lightboxState()?.items).toMatchObject([{ name: 'preview.png', originalPath: src }]);
   });
 
   // Source: Compact inline channel decision card spec, ST-2.

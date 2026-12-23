@@ -12,7 +12,7 @@ import type { MethodParams, MethodResult, WrenyardMethod } from '../lib/protocol
 import { registerProjectHandlers } from '../lib/server/handlers/project.mts'
 import { RpcRouter } from '../lib/server/rpc-router.mts'
 
-vi.mock('../lib/core/vcs/git.mts', () => ({ runGit: vi.fn(), runGitSync: vi.fn() }))
+vi.mock('../lib/core/vcs/git.mts', () => ({ runGit: vi.fn() }))
 
 const listeners = new Map<string, WatchListener<string>>()
 vi.mock('node:fs', async importOriginal => ({

@@ -233,6 +233,8 @@ it('opens details on selection and reconciles only changed summaries across the 
     expect(catchUp.result as TicketSummaryResult).toMatchObject({ rows: [{ key: seed.archived[0], status: 'todo' }], removed: [seed.archived[1]] });
 
     await act(() => closeSidePanel());
+    // The reopened ticket refreshed the open panel. That read ends on real file I/O, so let it settle before counting.
+    await until(() => expect(client.isFetching()).toBe(0));
     const closed = details().length;
     await act(async () => { await vi.advanceTimersByTimeAsync(30_000); });
     expect(details()).toHaveLength(closed);

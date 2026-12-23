@@ -311,6 +311,7 @@ function loadProjectFromFile(filePath: string, source: string, parent: ProjectNo
   }
   const worktree = git ? parseWorktree(raw.worktree, projectFile) : undefined
   const automation = parseAutomation(raw.automation)
+  const env = parseEnv(raw.env, projectFile)
   const parentScope = parent ? parent.id : ROOT_SCOPE
   const siblings = siblingNames.get(parentScope) ?? new Set<string>()
   if (siblings.has(name)) {
@@ -326,6 +327,7 @@ function loadProjectFromFile(filePath: string, source: string, parent: ProjectNo
     ...(displayName ? { displayName } : {}),
     ...(worktree ? { worktree } : {}),
     ...(automation ? { automation } : {}),
+    ...(env ? { env } : {}),
     git,
     hosts: parseHosts(raw.hosts),
   }
@@ -387,6 +389,24 @@ function parseAutomation(raw: unknown): FmprojConfig['automation'] {
     if (name !== undefined && (typeof name !== 'string' || !name.trim())) throw new Error(`${path}.name must be a non-empty string`)
     return { command, ...(name !== undefined && { name: name.trim() }) }
   }) }
+}
+
+/** A bad entry is dropped on its own, so a typo cannot take the project offline. Values may be private and are never logged. */
+function parseEnv(raw: unknown, projectFile: string): FmprojConfig['env'] {
+  if (raw === undefined || raw === null) return undefined
+  if (!isRecord(raw)) {
+    console.error(`Ignoring env in ${projectFile}: must be a mapping of names to strings`)
+    return undefined
+  }
+  const env: Record<string, string> = {}
+  for (const [key, value] of Object.entries(raw)) {
+    const reason = !/^[A-Za-z_][A-Za-z0-9_]*$/.test(key) ? 'invalid variable name'
+      : /^(?:WRENYARD|PI)_/i.test(key) ? 'WRENYARD_ and PI_ names are reserved'
+        : typeof value !== 'string' || value.includes('\0') ? 'the value must be a string without NUL' : undefined
+    if (reason) console.error(`Ignoring env ${JSON.stringify(key)} in ${projectFile}: ${reason}`)
+    else env[key] = value as string
+  }
+  return env
 }
 
 function normalizeWorktreePath(value: unknown): string {

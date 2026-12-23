@@ -43,7 +43,7 @@ export interface ChannelHandlerService {
   stageAttachment(input: ChannelAttachmentUploadParams): Promise<ChannelAttachmentUploadResult>
   postMessage(input: ChannelMessagePostParams): Promise<ChannelMessage>
   replyInThread(input: ChannelThreadReplyParams): Promise<ChannelMessage>
-  postCard(input: ChannelCardPostParams, relayHops?: number, messageId?: string, sourceThreadRootId?: string): Promise<ChannelMessage>
+  postCard(input: ChannelCardPostParams, relayHops?: number): Promise<ChannelMessage>
   listMessages(params: ChannelMessageListParams): Promise<ChannelMessageListResult>
   listThread(params: ChannelThreadListParams): Promise<ChannelThreadListResult>
 }
@@ -122,7 +122,7 @@ export function registerChannelHandlers(router: RpcRouter, service?: ChannelHand
     return bridge.act(params)
   }))
   router.register('channel.card.post', (params, _, context) => call(async () => {
-    const source = context as { relayHops?: number; sourceThreadRootId?: string } | undefined
-    return { message: displayAuthor(await service.getChannel(params.channelId), await service.postCard(params, source?.relayHops, undefined, source?.sourceThreadRootId)) }
+    const source = context as { relayHops?: number } | undefined
+    return { message: displayAuthor(await service.getChannel(params.channelId), await service.postCard(params, source?.relayHops)) }
   }))
 }

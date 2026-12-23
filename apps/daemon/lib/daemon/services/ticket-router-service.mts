@@ -4,7 +4,7 @@ import { realpath } from 'node:fs/promises'
 import { resolve } from 'node:path'
 import { resolveWrenyardStateRoot } from '@wrenyard/paths'
 import { isReasoningEffort } from '@wrenyard/models'
-import { projectBotId, rootProjectOf } from '@wrenyard/protocol/channel'
+import { rootProjectOf } from '@wrenyard/protocol/channel'
 import { resolveRoleLaunchModel } from '../../config/endpoint.mts'
 import { resolveEnvName } from '../../config/env-name.mts'
 import type { WrenyardServiceConfig } from '../../config/types.mts'
@@ -24,7 +24,7 @@ import type { EnrichmentRequest } from '../../core/ticket/enrichment.mts'
 import { prepareTicketUpload } from '../../core/ticket/attachments.mts'
 import { prepareSyncFiles } from '../../core/ticket/sync-plan.mts'
 import { readTicketFile, ticketFiles } from '../../core/ticket/files.mts'
-import { isHumanActor } from '../../core/ticket/intent.mts'
+import { isHumanActor, isProjectBot } from '../../core/ticket/intent.mts'
 import { editStoryTask } from './story-tools.mts'
 import { assertSessionTarget, TicketError, type TicketHistoryEntry, type TicketInstruction, type TicketView } from '../../core/ticket/types.mts'
 import type { TicketMethod, TicketParams, TicketResults } from '../../protocol/methods/ticket.mts'
@@ -116,11 +116,6 @@ async function canonical(root: string) {
   try { return await realpath(root) } catch { return resolve(root) }
 }
 
-function isProjectBot(project: string | null, actor: string): boolean {
-  const root = rootProjectOf(project)
-  return root !== undefined && actor === `bot:${projectBotId(root)}`
-}
-
 export class TicketRouterService {
   readonly engine: TicketRouter
   readonly operations: TicketOperations
@@ -188,7 +183,6 @@ export class TicketRouterService {
       return await this.requestEnrichment(ticket) ?? ticket
     }
     if (channelBridge) {
-      channelBridge.instruct = (p, decision) => this.instruct(p, decision, isRegisteredBot)
       channelBridge.reopen = p => this.operations['ticket.reopen'](p)
     }
     const state = this.engine.state
@@ -244,23 +238,6 @@ export class TicketRouterService {
     })
     const summaries = new TicketSummaryQuery(filter => list(filter, true))
     this.operations = {
-      'ticket.proposal.create': async (p, _signal, caller) => {
-        const { project } = await latest(b => b.view(p.key))
-        const channel = await channelBridge?.projectChannel(project)
-        const ticket = await board(b => {
-          if (p.actor?.startsWith('planner:')) {
-            if (!caller?.plannerSessionId || caller.actor !== p.actor) throw new TicketError('forbidden_actor', 'Inactive planner.')
-            b.requirePlanner(p.key, p.actor, caller.plannerSessionId)
-          }
-          return b.createProposal(p.key, p.changes, p, p.actor ?? 'local', channel, caller?.enrichment)
-        })
-        await channelBridge?.flushProposal(ticket.key)
-        return ticket
-      },
-      'ticket.proposal.resolve': p => {
-        if (!channelBridge) throw new TicketError('channel_unavailable', '需要根项目频道处理提案。')
-        return channelBridge.resolveProposal(p.key, p.proposalId, p.decision, p.actor ?? 'local', isRegisteredBot)
-      },
       'ticket.tree': (p, _signal, caller) => TicketBoard.read(workspace, b => b.tree(p.project, p.rootProject, p.scope === 'workspace' ? null : b.visibleProjects(),
         { includeArchived: p.includeArchived, allowedProjects: caller?.allowedProjects })),
       'ticket.syncPlanned': async (p, signal, caller) => {
@@ -281,7 +258,7 @@ export class TicketRouterService {
         if (!channelBridge) throw new TicketError('channel_unavailable', '需要根项目频道才能回复项目 Bot。')
         return channelBridge.replyToBot(await latest(b => b.view(p.key)), p.text)
       },
-      'ticket.instruct': p => this.instruct(p, undefined, isRegisteredBot),
+      'ticket.instruct': p => this.instruct(p, isRegisteredBot),
       'ticket.activity': async p => readCache.run('activity', cacheParams(p), async () => {
         const localEnv = resolveEnvName(readConfig())
         const rows = await TicketBoard.read(workspace, b => {
@@ -342,8 +319,8 @@ export class TicketRouterService {
         const { actor = 'local', workspace: _workspace, uploads, ...args } = p
         if (actor.startsWith('story-bot:')) return board(b => editStoryTask(b, actor, 'story_task_update', { ...args, ...(uploads?.length && { uploads }) }))
         const { before, ticket } = await this.uploads.use(uploads, files => board(b => ({ before: b.view(args.key), ticket: b.update(args.key, args, actor, caller?.enrichment, files) })))
-        // The first Worker reads the completed ticket directly. There is no active ticket conversation to notify yet.
-        if (caller?.enrichment && ticket.status === 'todo') return ticket
+        // Work on the completed ticket has not started, so there is no active ticket conversation to notify yet.
+        if (caller?.enrichment && (ticket.status === 'todo' || ticket.status === 'backlog')) return ticket
         const changes: Record<string, unknown> = Object.fromEntries((['description', 'spec_paths', 'spec_tests'] as const)
           .filter(field => JSON.stringify(before[field]) !== JSON.stringify(ticket[field])).map(field => [field, ticket[field] ?? null]))
         if (before.deliver_to !== ticket.deliver_to) changes.deliver_to = ticket.deliver_to ?? null
@@ -437,7 +414,7 @@ export class TicketRouterService {
             return { ticket: b.supplyReworkDetails(ticket.key, comment.body, author, comment.id), reworkReady: true }
           }
           if (!local) return { ticket }
-          return b.instruct(ticket.key, { kind: 'follow_up', text: comment.body, attachments: comment.attachments }, author, undefined, comment.id)
+          return b.instruct(ticket.key, { kind: 'follow_up', text: comment.body, attachments: comment.attachments }, author, comment.id)
         }))
         if (instruction) await chat?.acceptInstruction(ticket, instruction)
         else if (!reworkReady && human && ticket.project) await channelBridge?.dispatchComment(commentEvent(ticket, ticket.comments.at(-1)!))
@@ -529,19 +506,19 @@ export class TicketRouterService {
   }
 
   private async instruct({ key, actor = 'local', workspace: _workspace, uploads, ...input }: TicketParams['ticket.instruct'],
-    decision?: TicketHistoryEntry['decision'], isRegisteredBot?: (id: string) => boolean) {
-    if (!isHumanActor(actor, isRegisteredBot)) throw new TicketError('forbidden_actor', 'Only a person can instruct the ticket bot.')
+    isRegisteredBot?: (id: string) => boolean) {
     const chat = this.chat
     if (!chat || this.engine.draining) throw new TicketError('agent_unavailable', 'The ticket bot is unavailable.')
     const { ticket, instruction, syncReason } = await this.uploads.use(uploads, files => TicketBoard.mutateAsync(this.workspace, board => {
+      board.authorizeInstruction(key, input, actor)
       assertSessionTarget(board.view(key))
       const attachments = board.attach(key, files, actor, input.attachments)
-      const request = board.instruct(key, { ...input, ...(attachments.length && { attachments }) }, actor, decision)
+      const request = board.instruct(key, { ...input, ...(attachments.length && { attachments }) }, actor)
       const syncReason = request.ticket.type === 'story' && request.ticket.project && request.instruction?.kind === 'rework' &&
         (request.instruction.text !== '打回返工' || attachments.length) ? request.instruction.text : undefined
       if (syncReason && request.instruction) board.finishInstruction(key, request.instruction.id)
       return { ...request, syncReason }
-    }, this.events, isRegisteredBot, this.readConfig(), !decision))
+    }, this.events, isRegisteredBot, this.readConfig()))
     if (syncReason) return (await this.dispatchPlanner({ key, actor, reason: syncReason })).ticket
     if (instruction) await chat.acceptInstruction(ticket, instruction)
     return ticket
@@ -764,6 +741,7 @@ export class TicketRouterService {
       await Promise.all([this.engine.freezeStages(), this.chat?.stop(), this.workspaceSync.stop()])
       await this.reviewSweep
       await this.pending?.catch(() => {})
+      await this.engine.waitForBackground()
       await this.engine.delivery.wait()
       this.engine.dropSlotResources()
     })()

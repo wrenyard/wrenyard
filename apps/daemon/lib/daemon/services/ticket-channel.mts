@@ -1,10 +1,12 @@
 import type { UpstreamPause } from '@wrenyard/protocol/workspace'
-import { existsSync, mkdirSync } from 'node:fs'
+import { existsSync } from 'node:fs'
+import { mkdir } from 'node:fs/promises'
 import { appendSessionRecord, readSessionJournal, serializeSessionWrite } from '../execution/session-io.mts'
 
 export { readSessionJournal as readChannelJournal } from '../execution/session-io.mts'
 import { join } from 'node:path'
-import { persist, readJson } from '../../core/ticket/persistence.mts'
+import { persistAsync, readJson, readJsonIfPresent } from '../../core/ticket/persistence.mts'
+import { FileMutationQueue } from '../../core/workspace/file-io.mts'
 import type { SectionHashes } from '../../core/router/ticket-fact-pack.mts'
 import type { IntegrationFailure, TicketFailure, TicketInstruction } from '../../core/ticket/types.mts'
 import type { TicketChatMessage } from '../../protocol/methods/ticket-session.mts'
@@ -69,6 +71,10 @@ export interface TicketBotBinding {
 type TriggerEntry = { trigger: TicketTrigger; resetWorkerBudget?: true }
 type TriggerRecord = TriggerEntry | { injected: string[] }
 
+const bindingWrites = new FileMutationQueue()
+const pendingBindings = new Map<string, TicketBotBinding>()
+let bindingSaves = 0
+
 export class TicketChannel {
   private readonly journal: string
 
@@ -77,15 +83,37 @@ export class TicketChannel {
   }
 
   binding(): TicketBotBinding {
+    const pending = pendingBindings.get(this.dir)
+    if (pending) return structuredClone(pending)
     const file = join(this.dir, 'bot.json')
-    return existsSync(file) ? readJson(file) as TicketBotBinding : {
-      key: this.key, generation: 0, sessionDir: 'pi', sectionHashes: {}, rounds: { worker: 0, reviewer: 0 },
+    return existsSync(file) ? readJson(file) as TicketBotBinding : this.emptyBinding()
+  }
+
+  /** The binding for the poll, which visits every ticket channel and must not wait for the disk. */
+  async readBinding(): Promise<TicketBotBinding> {
+    for (;;) {
+      const saves = bindingSaves
+      const saved = await readJsonIfPresent(join(this.dir, 'bot.json')) as TicketBotBinding | undefined
+      const pending = pendingBindings.get(this.dir)
+      if (pending) return structuredClone(pending)
+      // A save that started and ended during the read makes the result stale.
+      if (saves === bindingSaves) return saved ?? this.emptyBinding()
     }
   }
 
-  save(binding: TicketBotBinding) {
-    mkdirSync(this.dir, { recursive: true, mode: 0o700 })
-    persist(this.dir, { 'bot.json': binding })
+  private emptyBinding(): TicketBotBinding {
+    return { key: this.key, generation: 0, sessionDir: 'pi', sectionHashes: {}, rounds: { worker: 0, reviewer: 0 } }
+  }
+
+  /** The saved binding is current for every reader at once; its ordered write follows. */
+  save(binding: TicketBotBinding): Promise<void> {
+    const snapshot = structuredClone(binding)
+    pendingBindings.set(this.dir, snapshot)
+    bindingSaves++
+    return bindingWrites.run(this.dir, async () => {
+      await mkdir(this.dir, { recursive: true, mode: 0o700 })
+      await persistAsync(this.dir, { 'bot.json': snapshot })
+    }).finally(() => { if (pendingBindings.get(this.dir) === snapshot) pendingBindings.delete(this.dir) })
   }
 
   private async pendingEntries(): Promise<TriggerEntry[]> {

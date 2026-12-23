@@ -159,13 +159,6 @@ export function parseMethodParams(method: string, params: unknown): unknown {
   if (method === 'ticket.diff' || method === 'ticket.changes') {
     throw new ProtocolError(INVALID_PARAMS, { code: 'invalid_argument', method })
   }
-  const proposalField = method === 'ticket.proposal.create' && validate.errors?.map(error =>
-    error.keyword === 'required' ? error.params.missingProperty : error.instancePath.split('/')[1],
-  ).find(field => field === 'summary' || field === 'impact')
-  if (proposalField) {
-    const message = proposalField === 'summary' ? '请填写一句话结论。' : '请填写 1–3 条非空的修改要点。'
-    throw new ProtocolError({ ...INVALID_PARAMS, message }, { code: 'invalid_argument', method })
-  }
   throw new ProtocolError(INVALID_PARAMS, {
     method,
     details: formatAjvErrors(validate.errors),

@@ -45,21 +45,42 @@ export async function checkoutIdentity(path: string) {
 
 export class WorktreeRecovery {
   private sweepDue = true
+  private sweepDeferred = false
+  private readonly removing = new Set<string>()
 
   constructor(private readonly projects: ProjectManager, private readonly state: RouterStateStore,
     private readonly active: (key: string, todo?: RuntimeTodoRecord) => boolean,
     private readonly log: (level: 'info' | 'warn', message: string, meta?: unknown) => void,
     private readonly envName = () => resolveEnvName({}),
-    private readonly busyWorktree: (id: string) => boolean = () => false) {}
+    private readonly busyWorktree: (id: string) => boolean = () => false,
+    private readonly delivering: (project: string) => boolean = () => false,
+    private readonly stopped: () => boolean = () => false) {}
 
   /** A storage cleanup round asks for one sweep. Repeated requests merge. */
   requestSweep(): void { this.sweepDue = true }
 
-  /** The caller holds the Router lock and is not draining. */
+  /** Visit again the worktrees that a sweep left to a delivery. */
+  resumeSweep(): void {
+    this.sweepDue ||= this.sweepDeferred
+    this.sweepDeferred = false
+  }
+
+  /** Whether this process is removing the worktree. A removal can outlast the tick that started it. */
+  isRemoving(id: string): boolean { return this.removing.has(id) }
+
+  /** Removal of a large worktree holds the project lock for long, so a delivery of the project goes first. */
+  private async lockProject(project: string) {
+    const lock = this.delivering(project) ? null : await this.state.tryDeliveryLock(project)
+    if (!lock) this.sweepDeferred = true
+    return lock
+  }
+
+  /** The caller runs one sweep at a time and is not draining. */
   async sweep(retire?: (slot: PoolSlot) => void): Promise<void> {
     if (!this.sweepDue) return
     this.sweepDue = false
     if (!await optionalEntry(resolveWrenyardStateRoot())) return
+    try { await this.projects.sweepWorkerTemps() } catch (error) { this.log('warn', 'Could not sweep Worker temporary directories', error) }
     const roots = await this.projects.managedWorktreeRootsAsync()
     const ids = new Set<string>()
     for (const root of roots) {
@@ -105,6 +126,7 @@ export class WorktreeRecovery {
     let removed = 0
     const retained: string[] = []
     for (const slot of slots) {
+      if (this.stopped()) return
       if (this.busyWorktree(slot.id) || !projects.some(project => project.name === slot.project)) continue
       await yieldToEventLoop()
       try {
@@ -121,6 +143,7 @@ export class WorktreeRecovery {
       }
     }
     for (const id of ids) {
+      if (this.stopped()) return
       if (pooledIds.has(id) || this.busyWorktree(id)) continue
       await yieldToEventLoop()
       try {
@@ -186,8 +209,9 @@ export class WorktreeRecovery {
       return reclaimed && { ...reclaimed, removed: !await this.projects.readPoolSlotAsync(slot.id) }
     }
     if (!occupant && (binding || !await this.projects.poolSlotShouldRetire(slot))) return
-    const lock = await this.state.tryDeliveryLock(slot.project)
+    const lock = await this.lockProject(slot.project)
     if (!lock) return
+    this.removing.add(slot.id)
     try {
       const current = await this.projects.readPoolSlotAsync(slot.id)
       if (!current || current.project !== slot.project || current.path !== slot.path) return
@@ -204,7 +228,10 @@ export class WorktreeRecovery {
       if (!removable) return
       await this.projects.destroyPoolSlot(current)
       return { removed: true }
-    } finally { await lock.release() }
+    } finally {
+      this.removing.delete(slot.id)
+      await lock.release()
+    }
   }
 
   private async recordedTodo(todoId: string, worktreeId: string): Promise<RuntimeTodoRecord | undefined> {
@@ -220,11 +247,12 @@ export class WorktreeRecovery {
     this.log('warn', message, error ?? { reason })
   }
 
-  /** The caller holds the Router lock. Reserve the binding until the board records the cleanup. */
+  /** Reserve the binding until the board records the cleanup. */
   private async reclaim(key: string, project: string, id: string, branch: string | undefined, todo: RuntimeTodoRecord | undefined,
     reportClose: boolean, recovery?: { kind: 'registered' | 'leftover'; path: string }) {
-    const lock = await this.state.tryDeliveryLock(project)
+    const lock = await this.lockProject(project)
     if (!lock) return
+    this.removing.add(id)
     try {
       if ((await this.state.listSlotsAsync()).some(slot => slot.ticket_key === key || slot.todo_id === todo?.id) ||
           todo?.worker.pid && groupExists(todo.worker.pid)) return
@@ -263,7 +291,10 @@ export class WorktreeRecovery {
       }
       await this.state.clearWorktreePath(todo?.id ?? ticket?.meta?.todo_id, id)
       return { retained }
-    } finally { await lock.release() }
+    } finally {
+      this.removing.delete(id)
+      await lock.release()
+    }
   }
 
   async reclaimClosed(ticket: Pick<TicketSummary, 'key' | 'project' | 'meta'>, env: string | undefined): Promise<void> {

@@ -406,7 +406,7 @@ describe('Ticket Bot re-wake of a stalled verified candidate', () => {
       concurrent.sessionDir = 'pi-g2'
       concurrent.turn = { id: 'turn-concurrent', triggers: ['human-1'], factPack: verified.factPack }
       concurrent.stalled = { candidate: { todoId, attempt: 1, verificationRound: 1, commit }, rewakes: 0, seq: 3 }
-      channel.save(concurrent)
+      await channel.save(concurrent)
     } finally { await unlockReset() }
     await stoppingReset
     expect(channel.binding()).toMatchObject({
@@ -421,7 +421,7 @@ describe('Ticket Bot re-wake of a stalled verified candidate', () => {
     const exhausted = channel.binding()
     delete exhausted.turn
     exhausted.stalled = { candidate: { todoId, attempt: 1, verificationRound: 1, commit }, rewakes: 3, seq: 3, stalledSince: start + 70 * 60_000 }
-    channel.save(exhausted)
+    await channel.save(exhausted)
     const unlockMeta = await acquireBoardLockAsync(join(workspace, 'tickets'), true)
     let stoppingMeta: Promise<void>
     try {
@@ -429,7 +429,7 @@ describe('Ticket Bot re-wake of a stalled verified candidate', () => {
       const concurrent = channel.binding()
       concurrent.generation = 3
       concurrent.sessionDir = 'pi-g3'
-      channel.save(concurrent)
+      await channel.save(concurrent)
     } finally { await unlockMeta() }
     await stoppingMeta
     expect(channel.binding()).toMatchObject({

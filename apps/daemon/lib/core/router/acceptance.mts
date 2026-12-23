@@ -7,6 +7,7 @@ import { Worker } from 'node:worker_threads'
 import type * as Zlib from 'node:zlib'
 import { isCommitHistoryMedia } from '@wrenyard/protocol/common'
 import { ensureEvidenceDirectoryAsync, evidenceArchivePath, workerMediaPath } from './worker-context.mts'
+import { mergeEnv, projectCommandEnv } from '../project/env.mts'
 import { isMissing } from '../workspace/file-io.mts'
 import { evidenceFingerprint, invalidEvidence, verifyAcceptanceArtifact } from './acceptance-artifact.mts'
 import { deriveEvidence, derivedDirectory } from './evidence-derivatives.mts'
@@ -23,6 +24,7 @@ import { spawnCommand } from '../../adapters/shell/shell.mts'
 export interface AcceptanceRun {
   workspace: string
   ref: string
+  todoId?: string
   signal?: AbortSignal
 }
 
@@ -434,7 +436,7 @@ async function captureBaseline(path: string) {
 }
 
 interface CaptureInput {
-  ticket: Pick<Ticket, 'key' | 'acceptance'> & Partial<Pick<Ticket, 'e2e'>>
+  ticket: Pick<Ticket, 'key' | 'acceptance'> & Partial<Pick<Ticket, 'e2e' | 'project' | 'meta'>>
   todoId: string
   worktree: string
   attempt: number
@@ -482,7 +484,8 @@ export async function captureAcceptance({ ticket, todoId, worktree, attempt, rou
     if (run && custom && !baseline && before) await atomicWriteAsync(checkpoint, `${JSON.stringify([...before], null, 2)}\n`)
     let rendered: string | undefined
     if (command) {
-      const env = { ...process.env, WRENYARD_EVIDENCE_DIR: evidenceDir, WRENYARD_WORKTREE_DIR: worktree }
+      const env = mergeEnv(run ? await projectCommandEnv(run.workspace, ticket.project, worktree, ticket.meta?.worktree_id) : process.env,
+        { WRENYARD_EVIDENCE_DIR: evidenceDir, WRENYARD_WORKTREE_DIR: worktree })
       const result = await runCommand(worktree, command, spec?.expect_output, env, CI_COMMAND_TIMEOUT_MS, lease, run)
       signal?.throwIfAborted()
       await ensureEvidenceDirectoryAsync(evidenceDir)

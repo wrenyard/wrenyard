@@ -24,8 +24,6 @@ export interface TicketThreadMessage extends Partial<SyncTaskLists> {
   /** Ticket attachment ids, resolved through the ticket's files. */
   attachments?: string[]
   evidence?: AcceptanceArtifactMeta[]
-  /** A decision card lives in the root project channel; its actions address that message. */
-  address?: { channelId: string; threadRootId?: string; messageId: string; cardIndex: number }
   /** Sessions started or resumed in this assistant reply. */
   sessions?: TicketSessionLink[]
   createdAt: string

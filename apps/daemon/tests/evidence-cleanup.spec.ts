@@ -7,6 +7,7 @@ import { resolveWrenyardRouterDir, resolveWrenyardTodosDir, workspaceHash } from
 import type { CleanupPreviewResult } from '@wrenyard/protocol/storage'
 import { defineSpecSuite, example, feature, rule } from '../../../tests/spec/_suite.ts'
 import { WORKTREE_METADATA_DIR } from '../lib/core/storage/legacy-state.mts'
+import { TicketBoard } from '../lib/core/ticket/store.mts'
 import { drainManagedCleanup, previewManagedCleanup, runManagedCleanup, scheduleManagedCleanup } from '../lib/core/storage/cleanup.mts'
 import { closeDb, getDb, initDb } from '../lib/db/connection.mts'
 import { registerStorageHandlers } from '../lib/server/handlers/storage.mts'
@@ -157,6 +158,25 @@ it('collects only expired thumbnail variants under the evidence policy', async (
 
 function ticketFile(key: string) { return join(workspaceRoot, 'tickets', `${key}.json`) }
 function stateOptions() { return { now, stateRoot, workspaceRoot } }
+
+it('direct storage cleanup reclaims orphaned Worker temporary directories safely', async () => {
+  const orphan = join(stateRoot, 'worker-tmp', '11111111')
+  const metadataHeld = join(stateRoot, 'worker-tmp', '22222222')
+  const pathHeld = join(stateRoot, 'worker-tmp', '33333333')
+  const ticketHeld = join(stateRoot, 'worker-tmp', '44444444')
+  for (const path of [orphan, metadataHeld, pathHeld, ticketHeld]) mkdirSync(join(path, 'profile'), { recursive: true })
+  put(join(stateRoot, 'worktrees', WORKTREE_METADATA_DIR, '22222222.json'), JSON.stringify({ id: '22222222', project: 'app', path: join(stateRoot, 'worktrees', '22222222') }))
+  mkdirSync(join(stateRoot, 'worktrees', '33333333'), { recursive: true })
+  const key = TicketBoard.run(workspaceRoot, false, board => board.create({ title: 'Keep the ticket temp', project: 'app' }).key)
+  TicketBoard.run(workspaceRoot, false, board => board.claim(key, { todo_id: '44444444', worktree_id: '44444444', branch: 'wrenyard/44444444' }))
+
+  await runManagedCleanup({ ...stateOptions(), categories: ['logs'] })
+
+  expect(existsSync(orphan)).toBe(false)
+  expect(existsSync(metadataHeld)).toBe(true)
+  expect(existsSync(pathHeld)).toBe(true)
+  expect(existsSync(ticketHeld)).toBe(true)
+})
 
 function ticketRecords(key: string, days: number, writeChat = true) {
   const hash = workspaceHash(workspaceRoot)

@@ -12,6 +12,7 @@ export { registerChannelHandlers } from '../../apps/daemon/lib/server/handlers/c
 export { registerModelSettingsHandlers } from '../../apps/daemon/lib/server/handlers/model-settings.mts'
 export { registerProjectHandlers } from '../../apps/daemon/lib/server/handlers/project.mts'
 export { registerTicketHandlers } from '../../apps/daemon/lib/server/handlers/ticket.mts'
+export { getWrenyardEventBus } from '../../apps/daemon/lib/events/event-bus.mts'
 export { RpcRouter } from '../../apps/daemon/lib/server/rpc-router.mts'
 export { resolveWebEvidence } from '../../apps/daemon/lib/server/web-server.mts'
 export { installFakePi } from '../../apps/daemon/tests/fake-pi.ts'

@@ -1,4 +1,4 @@
-import { runGit, runGitSync, type GitRunResult } from '../vcs/git.mts'
+import { runGit, type GitRunResult } from '../vcs/git.mts'
 import { TicketError } from '../ticket/types.mts'
 import { GitCommandError } from './git-failure.mts'
 
@@ -8,18 +8,9 @@ export class MissingTargetBranch extends TicketError {
   }
 }
 
-function branchArgs(ref: string): string[] {
-  return ['for-each-ref', '--format=%(refname)%00%(objectname)%00%(worktreepath)%00', ref]
-}
-
-export function localBranch(checkout: string, branch: string) {
-  const ref = `refs/heads/${branch}`
-  return parseBranch(ref, runGitSync(checkout, branchArgs(ref)))
-}
-
 export async function localBranchAsync(checkout: string, branch: string, signal?: AbortSignal) {
   const ref = `refs/heads/${branch}`
-  const result = await runGit(checkout, branchArgs(ref), { signal })
+  const result = await runGit(checkout, ['for-each-ref', '--format=%(refname)%00%(objectname)%00%(worktreepath)%00', ref], { signal })
   signal?.throwIfAborted()
   return parseBranch(ref, result)
 }
@@ -31,12 +22,6 @@ function parseBranch(ref: string, { code, stdout, stderr }: GitRunResult): { hea
   for (let i = 0; i + 2 < fields.length; i += 3) {
     if (fields[i].trimStart() === ref) return { head: fields[i + 1], worktree: fields[i + 2] }
   }
-}
-
-export function requireLocalBranch(checkout: string, branch: string) {
-  const local = localBranch(checkout, branch)
-  if (!local) throw new MissingTargetBranch(branch)
-  return local
 }
 
 export async function requireLocalBranchAsync(checkout: string, branch: string, signal?: AbortSignal) {

@@ -1,4 +1,6 @@
 import { workerContext, workerDeliveryPolicy, workerMediaDir } from './worker-context.mts'
+import { projectEnv } from '../project/env.mts'
+import { ensureWorkerTemp, workerTempEnv } from '../project/worker-temp.mts'
 import { writeWorkerEvidenceExtension } from './worker-evidence-extension.mts'
 import { repairWorktreeStatus, shortSha, worktreeConflictNotes, worktreeRebaseSummary, type WorktreeRebaseOutcome } from '../project/worktree-driver.mts'
 import { runGit } from '../vcs/git.mts'
@@ -32,7 +34,7 @@ const workerProtocol = [
   '## Verification before committing',
   'Check the actual results of targeted verification. Do not use stubs, placeholders or hard-coded success output to satisfy a check.',
   'Address every item under Latest instructions. In your final report, state how each item was addressed or why it could not be.', '',
-  '## Boundaries', 'Work only in this worktree. Channel communication belongs to the channel Owner Bot.',
+  '## Boundaries', 'Work only in this worktree and your temporary directory. Channel communication belongs to the channel Owner Bot.',
   'Do not merge or push. Do not change the daemon or installed app.',
   'Commit all work and leave the worktree clean.',
 ].join('\n')
@@ -162,7 +164,8 @@ export async function startWorker(workspace: string, ticket: Ticket, todo: Runti
   const dir = workerEvidenceDir(todo)
   const evidence = await workerMediaDir(ticket.key, todo.id)
   const attachments = await TicketBoard.readLatest(workspace, board => board.attachmentSources(ticket.key))
-  const context = await workerContext(workspace, ticket, evidence, attachments)
+  const tempDir = await ensureWorkerTemp(todo.worktree_id)
+  const context = await workerContext(workspace, ticket, evidence, attachments, tempDir)
   const followUp = resume?.message
   const systemPrompt = [
     workerProtocol, context.systemPrompt,
@@ -190,7 +193,8 @@ export async function startWorker(workspace: string, ticket: Ticket, todo: Runti
   }
   const evidenceExtension = join(dir, 'evidence.mjs')
   writeWorkerEvidenceExtension(evidenceExtension, evidence, (ticket.e2e ?? []).map(item => item.id), worktree)
-  const spec: PiLaunchSpec = { runId, workspace, priority: ticket.priority, owner: { kind: 'worker', ref: todo.id }, role: 'worker', env: context.env, cwd: worktree,
+  const spec: PiLaunchSpec = { runId, workspace, priority: ticket.priority, owner: { kind: 'worker', ref: todo.id }, role: 'worker', cwd: worktree,
+    env: { ...await projectEnv(workspace, ticket.project, worktree), ...workerTempEnv(tempDir), ...context.env },
     worktreePath: worktree, systemPrompt, prompt, workerPromptPath: resume?.sessionId ? undefined : promptPath, instructions: context.skills, upstreamPauses: todo.worker.upstream_pauses,
     ...(managedBash ? { managedBash } : {}),
     workerEvidence: { extension: evidenceExtension },

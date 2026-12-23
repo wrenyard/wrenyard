@@ -1,8 +1,9 @@
-import { mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { readFile } from 'node:fs/promises'
 import { hostname, tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { setImmediate as yieldToEventLoop } from 'node:timers/promises'
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi, type Mock } from 'vitest'
 import { normalizeWrenyardServiceConfig } from '../lib/config/normalize.mts'
 import { TicketBoard } from '../lib/core/ticket/store.mts'
 import type { TicketActivityResult } from '@wrenyard/protocol/daemon'
@@ -16,7 +17,11 @@ import { fixedBudget } from './resource-fixtures.ts'
 
 vi.mock('node:fs', async importOriginal => {
   const fs = await importOriginal<typeof import('node:fs')>()
-  return { ...fs, readFileSync: vi.fn(fs.readFileSync) }
+  return { ...fs, readFileSync: vi.fn(fs.readFileSync), readdirSync: vi.fn(fs.readdirSync), statSync: vi.fn(fs.statSync) }
+})
+vi.mock('node:fs/promises', async importOriginal => {
+  const files = await importOriginal<typeof import('node:fs/promises')>()
+  return { ...files, readFile: vi.fn(files.readFile) }
 })
 
 let root: string
@@ -33,8 +38,10 @@ function deferred() {
 const pathOf = (key: string) => join(dir, `${key}.json`)
 const list = () => rpc.invoke('ticket.list', {}) as Promise<TicketSummary[]>
 const view = (key: string) => rpc.invoke('ticket.get', { key }) as Promise<TicketView>
-const ticketReads = () => vi.mocked(readFileSync).mock.calls.filter(([path]) =>
+const ticketReads = () => vi.mocked(readFile).mock.calls.filter(([path]) =>
   typeof path === 'string' && path.startsWith(join(dir, 'TKT-')) && path.endsWith('.json')).length
+const syncBoardCalls = () => [readFileSync, readdirSync, statSync].flatMap(api => (api as unknown as Mock).mock.calls)
+  .map(call => String(call[0])).filter(path => path.startsWith(dir))
 
 function seed(count: number, historyLength = 1) {
   const template = join(root, 'template')
@@ -46,7 +53,7 @@ function seed(count: number, historyLength = 1) {
     const ticketKey = `TKT-${index}`
     writeFileSync(pathOf(ticketKey), JSON.stringify({ ...first, key: ticketKey, title: `Ticket ${index}`, history }))
   }
-  vi.mocked(readFileSync).mockClear()
+  vi.mocked(readFile).mockClear()
   return first
 }
 
@@ -144,6 +151,41 @@ describe('Committed ticket board reads', () => {
     rmSync(pathOf('TKT-600'))
     expect(await list()).toHaveLength(599)
     expect(ticketReads()).toBe(601)
+  })
+
+  // Daemon nonblocking drain-first spec, principle 1: a poll scans the whole board many times.
+  it('scans, reads and commits the board without a synchronous file call', async () => {
+    seed(100)
+    for (const api of [readFileSync, readdirSync, statSync]) (api as unknown as Mock).mockClear()
+    expect(await TicketBoard.readLatest(workspace, board => board.list())).toHaveLength(100)
+    expect(await TicketBoard.read(workspace, board => board.list())).toHaveLength(100)
+    await TicketBoard.mutateAsync(workspace, board => board.update('TKT-7', { title: 'Committed' }, 'fixture'))
+    expect(await TicketBoard.readLatest(workspace, board => board.view('TKT-7').title)).toBe('Committed')
+    expect(syncBoardCalls()).toEqual([])
+  })
+
+  it('never replaces a commit with an older scan that finishes after it', async () => {
+    seed(2)
+    await list()
+    const files = await vi.importActual<typeof import('node:fs/promises')>('node:fs/promises')
+    const entered = deferred()
+    const release = deferred()
+    const path = pathOf('TKT-1')
+    writeFileSync(path, JSON.stringify({ ...JSON.parse(readFileSync(path, 'utf8')), title: 'Edited' }))
+    // The scan reads the edited ticket, then waits while a commit replaces it.
+    vi.mocked(readFile).mockImplementationOnce(async (...args: Parameters<typeof readFile>) => {
+      const contents = await files.readFile(...args)
+      entered.resolve()
+      await release.promise
+      return contents
+    })
+    const scan = TicketBoard.readLatest(workspace, board => board.view('TKT-1').title)
+    await entered.promise
+    await TicketBoard.mutateAsync(workspace, board => board.update('TKT-1', { title: 'Committed' }, 'fixture'))
+    release.resolve()
+    expect(await scan).toBe('Committed')
+    const held = await TicketBoard.mutateAsync(workspace, () => TicketBoard.read(workspace, board => board.view('TKT-1').title))
+    expect(held).toBe('Committed')
   })
 
   it('yields while loading a cold board snapshot before starting the write', async () => {

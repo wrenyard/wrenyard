@@ -6,15 +6,12 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { inspectPi } from '@wrenyard/client-pi'
 import { loadWrenyardServiceConfig } from '@wrenyard/daemon/config'
 import { discoverProjects } from '@wrenyard/daemon/core/project/loader'
-import { runGitSync } from '@wrenyard/daemon/core/vcs/git'
+import { runGit } from '@wrenyard/daemon/core/vcs/git'
 import { checkPrerequisites } from '../src/commands/init.mts'
 import { runWrenyardCli } from '../src/index.mts'
 
 vi.mock('@wrenyard/client-pi', () => ({ inspectPi: vi.fn() }))
-vi.mock('@wrenyard/daemon/core/vcs/git', () => {
-  const git = vi.fn()
-  return { runGit: git, runGitSync: git }
-})
+vi.mock('@wrenyard/daemon/core/vcs/git', () => ({ runGit: vi.fn() }))
 
 let sandbox: string, workspace: string, config: string, checkout: string
 const request = vi.fn<typeof fetch>()
@@ -31,7 +28,7 @@ beforeEach(() => {
   vi.spyOn(console, 'log').mockImplementation(() => {})
   vi.spyOn(console, 'error').mockImplementation(() => {})
   vi.mocked(inspectPi).mockResolvedValue({ installation: { state: 'installed', version: '1.0', executable: 'pi' } })
-  vi.mocked(runGitSync).mockImplementation((_cwd, args) => {
+  vi.mocked(runGit).mockImplementation(async (_cwd, args) => {
     const outputs: Record<string, string> = {
       '--version': 'git version 2.45', 'rev-parse --show-toplevel': checkout,
       'for-each-ref --format=%(refname:strip=2) refs/heads': 'main\nfeature\nrelease',
@@ -56,7 +53,7 @@ describe('wrenyard init', () => {
   it('checks the minimum Node version and reports all missing tools before probing or writing', async () => {
     await expect(checkPrerequisites('24.19.0')).resolves.toMatchObject({ node: '24.19.0' })
     vi.mocked(inspectPi).mockResolvedValue({ installation: { state: 'missing' } })
-    vi.mocked(runGitSync).mockReturnValue({ code: 1, stdout: '', stderr: '' })
+    vi.mocked(runGit).mockResolvedValue({ code: 1, stdout: '', stderr: '' })
     await expect(checkPrerequisites('24.18.9')).rejects.toThrow(/Node.js >= 24.19.*\nGit unavailable.*\nPi unavailable.*npm install/)
     expect(await runWrenyardCli(['init', '--yes', '--workspace', workspace, '--endpoint-url', 'Ollama'])).toBe(1)
     expect(request).not.toHaveBeenCalled()
@@ -149,7 +146,7 @@ describe('wrenyard project add', () => {
     for (const file of ['pnpm-lock.yaml', 'Cargo.toml', 'go.mod', 'pyproject.toml']) writeFileSync(join(checkout, file), '')
     writeFileSync(join(checkout, 'package.json'), JSON.stringify({ scripts: { ci: 'verify' } }))
     expect(await runWrenyardCli(['project', 'add', nested])).toBe(0)
-    expect(runGitSync).toHaveBeenCalledWith(nested, ['rev-parse', '--show-toplevel'])
+    expect(runGit).toHaveBeenCalledWith(nested, ['rev-parse', '--show-toplevel'])
     const dir = join(workspace, 'projects', 'demo')
     expect(discoverProjects(workspace).get('demo')).toMatchObject({
       file: join(dir, 'demo.wyproj'), config: {
@@ -162,7 +159,7 @@ describe('wrenyard project add', () => {
   })
 
   it('uses the current branch for a local repository without a conventional default', async () => {
-    vi.mocked(runGitSync).mockImplementation((_cwd, [cmd]) => {
+    vi.mocked(runGit).mockImplementation(async (_cwd, [cmd]) => {
       const stdout = cmd === 'rev-parse' ? checkout : cmd === 'symbolic-ref' ? '' : 'trunk'
       return { code: stdout ? 0 : 1, stdout, stderr: '' }
     })
@@ -175,7 +172,7 @@ describe('wrenyard project add', () => {
     const args = ['project', 'add', '--name', 'service', '--pool', '3', '--branch', 'feature']
     const command = 'echo "check: #1"'
     expect(await runWrenyardCli([...args, '--ci', command, '--ci', 'cargo check'])).toBe(0)
-    expect(runGitSync).toHaveBeenCalledWith(process.cwd(), ['rev-parse', '--show-toplevel'])
+    expect(runGit).toHaveBeenCalledWith(process.cwd(), ['rev-parse', '--show-toplevel'])
     expect(await runWrenyardCli(args)).toBe(1)
     expect(discoverProjects(workspace, true).get('service')?.config).toMatchObject({
       git: { default_branch: 'feature' }, worktree: { pool: 3, prewarm: ['target'] }, automation: { ci: [{ command }, { command: 'cargo check' }] },
@@ -186,7 +183,7 @@ describe('wrenyard project add', () => {
     for (const flags of [['--name', '../outside'], ['--name', 'NUL'], ['--branch', 'unknown'], ['--pool', '17'], ['--ci', ' ']]) {
       expect(await runWrenyardCli(['project', 'add', ...flags])).toBe(1)
     }
-    vi.mocked(runGitSync).mockReturnValue({ code: 128, stdout: '', stderr: '' })
+    vi.mocked(runGit).mockResolvedValue({ code: 128, stdout: '', stderr: '' })
     expect(await runWrenyardCli(['project', 'add'])).toBe(1)
     expect(existsSync(workspace)).toBe(false)
   })

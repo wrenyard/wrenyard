@@ -1,4 +1,4 @@
-import type { DecisionCardPayload, EvidenceCardPayload, ProposalDecision } from '../channel.ts'
+import type { DecisionCardPayload, EvidenceCardPayload } from '../channel.ts'
 import type { TicketAttachment, TicketCreationStatus, TicketDeliveryTarget, TicketE2EInput, TicketE2EItem, TicketReviewFocus, TicketStatus, TicketType } from '../common/index.ts'
 
 export const TICKET_PRIORITIES = ['urgent', 'highest', 'high', 'medium', 'low', 'lowest'] as const
@@ -423,7 +423,7 @@ export interface StoryAcMarkInput {
 
 export type ProposalSpec = Omit<SpecInput, 'status' | 'evidence'> & { status?: 'pending' }
 export interface IntentChanges { title?: string; description?: string; spec_tests?: ProposalSpec[]; epic_fields?: Partial<EpicFields>; story_fields?: StoryFieldsPatch }
-export interface ProposalCopy { summary: string; impact: string[]; reason: string }
+/** A stored Story proposal from an older version. It stays readable and is never applied. */
 export interface IntentChangeProposal {
   id: string
   author: string
@@ -439,7 +439,7 @@ export interface IntentChangeProposal {
   status: 'pending' | 'accepted' | 'rejected' | 'stale'
   resolved_at?: string
   resolved_by?: string
-  resolution?: ProposalDecision
+  resolution?: 'accept' | 'reject'
   decision_id: string
   channel_id: string
 }
@@ -474,8 +474,10 @@ export interface Ticket {
   sync_thread?: SyncThread
   /** Projected from a review request, escalation, or unresolved root-channel decision. */
   needsHumanDecision?: boolean
+  /** Whether this ticket's project has a local channel Bot that can ask questions. */
+  projectChannelAvailable?: boolean
   /** The unresolved decision in the ticket's root project channel, when present. */
-  decisionCard?: { channelId: string; messageId: string; text?: string; cardIndex: number; card: DecisionCardPayload; evidence?: EvidenceCardPayload[] }
+  decisionCard?: { channelId: string; threadRootId: string; messageId: string; text?: string; cardIndex: number; card: DecisionCardPayload; evidence?: EvidenceCardPayload[] }
   acceptance: TicketAcceptanceSpec | null
   meta: TicketDeliveryMeta | null
   key: string
@@ -577,7 +579,7 @@ export interface TicketQueueRow extends Pick<TicketSummary, 'key' | 'title' | 'p
   automation?: true
   gateFailed?: true
   reviewNeeded?: true
-  decision?: { channelId: string; messageId: string; cardIndex: number; prompt?: string }
+  decision?: { channelId: string; threadRootId: string; messageId: string; cardIndex: number; prompt?: string }
   attentionSince?: string
   blockedBy?: string[]
   blockedReason?: string

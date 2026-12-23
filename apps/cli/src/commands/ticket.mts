@@ -37,7 +37,6 @@ const options = {
     'replace-spec-tests': flag, 'add-spec-test': many, 'check-spec-test': many, 'uncheck-spec-test': many, 'fail-spec-test': many, 'skip-spec-test': many,
     'spec-test-evidence': many, 'spec-test-status': many, 'remove-spec-test': many },
   deliver: { retry: flag, commit: text, todo: text, evidence: many, 'evidence-summary': text, actor: text },
-  proposal: { status: text, project: text, actor: text },
   tree: { project: text, 'include-archived': flag }, list: filters, board: filters, show: {}, transition: movement, close: movement, reopen: { to: text, reason: text, actor: text },
   comment: { author: text, body: { ...text, short: 'm' }, text, attach: many },
   link: { ...dependencies, parent: text, actor: text }, unlink: { ...dependencies, parent: flag, actor: text },
@@ -47,7 +46,6 @@ const options = {
 
 type Command = keyof typeof options
 const syntax: Record<Command, string> = {
-  proposal: 'list [--project <id>] [--status <status>] | accept <key> <proposal-id> | reject <key> <proposal-id>',
   tree: '[--project <project>] [--include-archived]', create: '[--title <title>] [--human-input <text>]', update: '<key>', list: '', board: '', show: '<key>', transition: '<key> <status>', close: '<key>',
   deliver: '<key> [--retry]', reopen: '<key> [--to <todo|backlog|in_progress>]',
   comment: '<key> [--body <text>] [--attach <file>]', link: '<key>', unlink: '<key>', spec: '<key> <add|check|uncheck|fail|skip|remove|list> [test-id]',
@@ -235,20 +233,6 @@ function mutate<M extends Exclude<Extract<TicketMethod, `ticket.${string}`>, 'ti
 
 async function dispatch(command: Command, args: string[]): Promise<void> {
   switch (command) {
-    case 'proposal': {
-      const [action, ...rest] = args
-      if (action === 'list') {
-        const { values } = parse(rest, { status: text, project: text }, 0, command)
-        const status = values.status && choice(['pending', 'accepted', 'rejected', 'stale'], values.status, 'proposal status')
-        const tickets = await ticketRequest(values, 'ticket.list', { project: projectFilter(values.project) })
-        const rows = tickets.flatMap(t => (t.proposals ?? []).filter(p => !status || p.status === status).map(p => ({ key: t.key, ...p })))
-        console.log(values.json ? JSON.stringify(rows, null, 2) : rows.map(p => `${p.key}  ${p.id}  ${p.status}  ${p.reason}`).join('\n'))
-        return
-      }
-      if (action !== 'accept' && action !== 'reject') throw new Error(`Usage: wrenyard ticket proposal ${syntax.proposal}`)
-      const { values, positionals: [key, proposalId] } = parse(rest, { actor: text }, 2, command)
-      return mutate(values, 'Resolved proposal on', 'ticket.proposal.resolve', { key, proposalId, decision: action, actor: values.actor })
-    }
     case 'create': {
       const { values: v } = parse(args, options.create, 0, command)
       const type = choice(TICKET_TYPES, v.type ?? 'task', 'type')

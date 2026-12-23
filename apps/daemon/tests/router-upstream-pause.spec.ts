@@ -2,7 +2,8 @@ import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, utimesSync, w
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { afterEach, expect, it, vi } from 'vitest'
-import { preflightWorktree } from '../lib/core/project/worktree-driver.mts'
+import * as worktrees from '../lib/core/project/worktree-driver.mts'
+import type { ResourceBudgetManager } from '../lib/core/resources/budget-manager.mts'
 import { TicketRouter, type TicketBotAgent } from '../lib/core/router/engine.mts'
 import { workerFiles } from '../lib/core/router/state-store.mts'
 import { WORKTREE_METADATA_DIR } from '../lib/core/storage/legacy-state.mts'
@@ -20,7 +21,7 @@ vi.mock('node:child_process', async original => {
   const { promisify } = await import('node:util')
   return { ...await original<typeof import('node:child_process')>(), execFile: Object.assign(vi.fn(), { [promisify.custom]: processes }) }
 })
-vi.mock('../lib/core/vcs/git.mts', () => ({ runGit: vi.fn(), runGitSync: vi.fn() }))
+vi.mock('../lib/core/vcs/git.mts', () => ({ runGit: vi.fn() }))
 const options = { model: 'fixture/model', reasoningEffort: 'low', workerTimeoutMs: 120000 }
 const id = 'abcdef12'
 const branch = `wrenyard/${id}`
@@ -73,14 +74,15 @@ async function setup(error: string) {
   const sessionDir = join(root, 'sessions', `--${worktree.replace(/^[/\\]+/, '').replace(/[/\\:]/g, '-')}--`)
   mkdirSync(sessionDir, { recursive: true })
   writeFileSync(join(sessionDir, `session_${piId}.jsonl`), JSON.stringify({ type: 'session', id: piId }) + '\n')
-  const start = async () => {
+  const start = async (budget?: ResourceBudgetManager) => {
     const pi = new PiRuntimeService({ readConfig: () => ({}) })
-    vi.spyOn(pi, 'launch').mockImplementation(async spec => {
+    vi.spyOn(pi, 'launch').mockImplementation(async (spec, launch) => {
+      await launch?.beforeSpawn?.()
       launches.push(spec)
       writeFileSync(spec.resultFilePath, JSON.stringify({ run_id: spec.runId, exit_code: 0, pi_session_id: spec.resumeSessionId, model: options.model }))
       return { runId: spec.runId, pid: 100, model: options.model, wait: vi.fn(), kill: vi.fn(), subscribe: vi.fn() }
     })
-    return new TicketRouter(workspace, await fixedBudget(), pi)
+    return new TicketRouter(workspace, budget ?? await fixedBudget(), pi)
   }
   const now = new Date().toISOString()
   const { result_file } = workerFiles(key, id, 1)
@@ -207,9 +209,9 @@ it.each(['rebase-merge', 'rebase-apply', 'MERGE_HEAD'])('protects live Git then 
   }
   const todo = router.state.readTodo(id)
   processes.mockResolvedValueOnce({ stdout: 'git\n' }).mockResolvedValueOnce({ stdout: 'node\n' })
-  await expect(preflightWorktree(router.projects, todo)).rejects.toMatchObject({ code: 'worktree_busy' })
+  await expect(worktrees.preflightWorktree(router.projects, todo)).rejects.toMatchObject({ code: 'worktree_busy' })
   expect(existsSync(lock)).toBe(true)
-  await preflightWorktree(router.projects, todo)
+  await worktrees.preflightWorktree(router.projects, todo)
   expect(existsSync(lock)).toBe(false)
   expect(runGit).toHaveBeenCalledWith(todo.worktree_path, [mark === 'MERGE_HEAD' ? 'merge' : 'rebase', '--abort'], expect.anything())
 })
@@ -236,9 +238,9 @@ it('rebuilds a damaged managed index only at the verified candidate', async () =
     return normal(cwd, args, opts)
   })
   processes.mockResolvedValueOnce({ stdout: 'node\n' })
-  await expect(preflightWorktree(router.projects, todo)).resolves.toBeUndefined()
+  await expect(worktrees.preflightWorktree(router.projects, todo)).resolves.toBeUndefined()
   expect(rebuilt).toBe(false)
-  await preflightWorktree(router.projects, todo, candidate)
+  await worktrees.preflightWorktree(router.projects, todo, candidate)
   expect(rebuilt).toBe(true)
 })
 
@@ -286,4 +288,109 @@ it('still records a worker failure for an ordinary assertion error', async () =>
   await router.tick(options)
   expect(router.state.readTodo(id).paused).toBeUndefined()
   expect(view().meta?.last_failure?.code).toBe('worker_failed')
+})
+
+/** A claimed ticket whose dispatch waits in worktree preparation while it holds a Worker reservation. */
+async function preparingDispatch() {
+  const fixture = await setup('interrupted')
+  const budget = await fixedBudget()
+  const router = await fixture.start(budget)
+  await router.state.updateTodo(id, todo => {
+    Object.assign(todo, { status: 'queued', base_sha: '' })
+    delete todo.worker.run_id
+    todo.worker.started_at = null
+  })
+  let finish!: () => void
+  const prepared = new Promise<void>(resolve => { finish = resolve })
+  const prepare = vi.spyOn(worktrees, 'prepareWorktree').mockImplementation(async () => {
+    await prepared
+    return { path: fixture.worktree, branch, base_sha: base, created: false }
+  })
+  const poll = { ...options, backgroundDispatch: true }
+  await router.tick(poll)
+  await vi.waitFor(() => expect(prepare).toHaveBeenCalledOnce())
+  expect(budget.activePi).toBe(1)
+  return { ...fixture, router, budget, poll, finish }
+}
+
+it('releases the reservation of a dispatch that a drain stops before launch and reserves again on resume', async () => {
+  const { router, budget, poll, finish, launches } = await preparingDispatch()
+  router.draining = true
+  const frozen = router.freeze()
+  finish()
+  await frozen
+  expect(await router.state.readSlot(id)).toMatchObject({ paused: true })
+  expect(router.state.readTodo(id).status).toBe('queued')
+  expect(budget.activePi).toBe(0)
+  expect(budget.snapshot().pools['pi-worker'].active).toBe(0)
+  expect(launches).toEqual([])
+
+  router.draining = false
+  router.resumeStages()
+  await router.tick(poll)
+  await router.waitForBackground()
+  expect(launches).toHaveLength(1)
+  expect(budget.activePi).toBe(1)
+  expect((await router.state.readSlot(id))?.paused).toBeUndefined()
+})
+
+it('releases the reservation when the ticket leaves progress before launch', async () => {
+  const { router, budget, finish, launches, workspace, key } = await preparingDispatch()
+  TicketBoard.run(workspace, false, board => board.move(key, 'blocked', 'local', 'Stopped by a person'))
+  finish()
+  await router.waitForBackground()
+  expect(budget.activePi).toBe(0)
+  expect(launches).toEqual([])
+})
+
+it('releases the reservation of a deferred launch and launches on a later poll', async () => {
+  const { router, budget, poll, finish, launches } = await preparingDispatch()
+  const admission = vi.spyOn(budget, 'canStartWorker').mockReturnValue(false)
+  finish()
+  await router.waitForBackground()
+  expect(router.state.readTodo(id).status).toBe('queued')
+  expect(launches).toEqual([])
+  expect(budget.activePi).toBe(0)
+  admission.mockRestore()
+  await router.tick(poll)
+  await router.waitForBackground()
+  expect(launches).toHaveLength(1)
+  expect(budget.activePi).toBe(1)
+})
+
+it('reconciles away the reservation of a paused slot', async () => {
+  const { router: { state }, workspace } = await setup('interrupted')
+  const budget = await fixedBudget()
+  const router = new TicketRouter(workspace, budget)
+  await state.updateTodo(id, todo => { todo.worker.pid = 4242 })
+  rmSync(state.readTodo(id).worker.result_file)
+  vi.spyOn(process, 'kill').mockReturnValue(true)
+  await router.restoreResources()
+  expect(budget.activePi).toBe(1)
+  state.writeSlot({ ...(await state.readSlot(id))!, paused: true })
+  await router.restoreResources()
+  expect(budget.activePi).toBe(0)
+})
+
+it('keeps the reservation of a paused Worker while its resume prepares the worktree', async () => {
+  const { start, launches } = await setup('HTTP 429 quota exceeded, Retry-After: 300')
+  const budget = await fixedBudget()
+  const router = await start(budget)
+  await router.tick(options)
+  vi.setSystemTime(Date.now() + 300_000)
+  let finish!: () => void
+  const prepared = new Promise<void>(resolve => { finish = resolve })
+  const acquire = router.state.acquireDeliveryLock.bind(router.state)
+  const lock = vi.spyOn(router.state, 'acquireDeliveryLock').mockImplementationOnce(async (...args) => {
+    await prepared
+    return acquire(...args)
+  })
+  await router.tick({ ...options, backgroundDispatch: true })
+  await vi.waitFor(() => expect(lock).toHaveBeenCalledOnce())
+  expect(await router.state.readSlot(id)).toMatchObject({ paused: true })
+  await router.restoreResources()
+  expect(budget.activePi).toBe(1)
+  finish()
+  await router.waitForBackground()
+  expect(launches).toHaveLength(1)
 })

@@ -401,7 +401,7 @@ describe('Quick jump in the Web shell', () => {
       await choose('data intake', 'project:reports/ingest');
       expect(location.pathname).toBe('/projects');
       expect(group().getAttribute('aria-expanded')).toBe('true');
-      await act(() => host.querySelector<HTMLButtonElement>('button[aria-label="展开 reports 无 Epic"]')!.click());
+      await act(() => host.querySelector<HTMLButtonElement>('button[aria-label="展开 reports 未分类"]')!.click());
       const groupItem = group().closest('li');
       expect(groupItem?.textContent).toContain(story.title);
       expect(scrolled.mock.contexts).toContain(groupItem);

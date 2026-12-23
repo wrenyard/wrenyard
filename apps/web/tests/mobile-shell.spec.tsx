@@ -91,6 +91,16 @@ it('keeps the opaque header at the iOS standalone viewport edge even with a zero
   expect(header).toContain('top: 0');
 });
 
+it('keeps an opaque strip thick enough for WebKit to sample above the regular iOS standalone shell', () => {
+  const css = source('globals.css');
+  const regular = (selector: string) => css.split(`html[data-ios-standalone][data-layout="regular"] ${selector} {`)[1]?.split('}')[0];
+  const strip = regular('[data-shell-top-edge]');
+  for (const style of ['display: block', 'position: sticky', 'top: 0']) expect(strip).toContain(style);
+  // WebKit skips surfaces up to 10px thick, and the top inset can be zero.
+  expect(Number(strip?.match(/height: calc\(env\(safe-area-inset-top, 0px\) \+ (\d+)px\)/)?.[1])).toBeGreaterThan(10);
+  expect(regular('[data-shell-content] > *')).toContain('padding-block: 0 max(8px, env(safe-area-inset-bottom, 0px))');
+});
+
 // Source: 2026-12-02-wrenyard-v2-mobile-iphone-responsive-ui.md §§5, 7.
 describe('MOB_1b compact layout and navigation', () => {
   it('resolves the first frame from the width, with overrides only for a full browser shell', () => {

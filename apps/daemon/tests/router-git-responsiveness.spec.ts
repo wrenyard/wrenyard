@@ -25,7 +25,6 @@ vi.mock('node:fs/promises', async original => {
 })
 vi.mock('../lib/core/vcs/git.mts', () => ({
   runGit: vi.fn(),
-  runGitSync: () => { throw new Error('Unexpected synchronous Git call') },
 }))
 
 const fs = await vi.importActual<typeof import('node:fs/promises')>('node:fs/promises')

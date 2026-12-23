@@ -3,7 +3,7 @@ import { reviewIntentHash } from '../../core/ticket/intent-tree.mts'
 import { canPlanTicket } from '@wrenyard/protocol/common'
 import type { TicketSessionSummary } from '@wrenyard/protocol/workspace'
 import { createHash, randomUUID } from 'node:crypto'
-import { existsSync, mkdirSync, readFileSync } from 'node:fs'
+import { existsSync, readFileSync } from 'node:fs'
 import { mkdir, open, readFile, rm, stat } from 'node:fs/promises'
 import { ifSessionFile, replaceSessionFile, sessionFileExists, sessionFileLines } from '../execution/session-io.mts'
 import { join, resolve } from 'node:path'
@@ -12,6 +12,8 @@ import { findModelSlot, resolveRoleModel } from '../../config/endpoint.mts'
 import { resolveEnvName } from '../../config/env-name.mts'
 import { isLocalPlanner } from '../../core/ticket/visibility.mts'
 import { DEFAULT_PI_SESSION_TIMEOUT_MS, type WrenyardServiceConfig } from '../../config/types.mts'
+import { projectEnv } from '../../core/project/env.mts'
+import { ensureWorkerTemp, workerTempEnv } from '../../core/project/worker-temp.mts'
 import type { ProjectManager } from '../../core/project/manager.mts'
 import { formatWorkerContext, readWorkerContext, workerDeliveryPolicy, workerMediaDir } from '../../core/router/worker-context.mts'
 import { commitMessagePrompt } from '../../core/project/commit-hygiene.mts'
@@ -22,7 +24,7 @@ import { rebaseNotice, worktreeLiveState } from '../../core/router/worker-runner
 import { writeManagedBashExtension } from '../../core/resources/managed-bash/extension.mts'
 import { assertTicketStarted, heldWorktree, normalizeKey, TicketBoard } from '../../core/ticket/store.mts'
 import { ticketThreadBrief } from '../../core/ticket/thread-brief.mts'
-import { persist, persistFile, readJsonIfPresent } from '../../core/ticket/persistence.mts'
+import { persistAsync, persistFile, readJsonIfPresent } from '../../core/ticket/persistence.mts'
 import { resolveWorkspaceSpecPath } from '../../core/workspace/doc-paths.mts'
 import { assertSessionTarget, logicalSessionId, routerSessionAttempt, ticketSessionRounds, TicketError, type ExternalSessionRole, type TicketSessionOrigin, type TicketSessionRef, type TicketSessionStatus, type TicketView } from '../../core/ticket/types.mts'
 import type { TicketSessionEventOptions, TicketSessionEventPage } from '../../protocol/methods/ticket-session.mts'
@@ -351,7 +353,7 @@ export class TicketSessionService {
   /** Called after a reviewer run files its report, so the ticket channel can bring it back without waiting for the next reconcile. */
   onReviewReport?: (key: string, sessionId: string) => void
   /** A queued review keeps its question, candidate and report identity in the ticket channel. */
-  resumeQueuedReview?: (key: string, ref: TicketSessionRef, envName: string) => boolean
+  resumeQueuedReview?: (key: string, ref: TicketSessionRef, envName: string) => Promise<boolean>
   onSessionSettled?: (key: string, ref: TicketSessionRef) => void
   /** The turn each running pi is in the middle of, which a transcript reads behind the messages pi stored. */
   private readonly live = new LiveTurns()
@@ -626,14 +628,14 @@ export class TicketSessionService {
   }
 
   /** Make an admitted review visible while its durable request is waiting to launch. */
-  async queueReview(key: string, input: TicketSessionStart & { sessionId: string }, persistRequest: () => void): Promise<void> {
+  async queueReview(key: string, input: TicketSessionStart & { sessionId: string }, persistRequest: () => Promise<void>): Promise<void> {
     const updates = await this.sessionUpdates(await TicketBoard.readLatest(this.workspace, board => board.view(key)))
-    await TicketBoard.mutateAsync(this.workspace, board => {
+    await TicketBoard.mutateAsync(this.workspace, async board => {
       const { sessionId, origin } = input
       const settled = this.settleSessions(board, board.view(key), updates)
       const { previous, review } = this.admit(settled, sessionId, input)
       const model = findModelSlot(this.readConfig(), 'reviewer')?.primary.model ?? previous?.model
-      persistRequest()
+      await persistRequest()
       // A missing model is reported by the dispatcher as a launch failure.
       if (!model || !review) return
       const record = { sessionId, model, status: 'queued', origin, focus: review.focus } as const
@@ -747,6 +749,8 @@ export class TicketSessionService {
     const worktreePath = project !== null && tree && (!preparedAdmission.reviewer || input.cwd === undefined)
       ? await this.projects.resolveWorktreePath(tree, project) : undefined
     const workerContext = preparedAdmission.worker ? await readWorkerContext(this.workspace, project) : undefined
+    const declaredEnv = !preparedAdmission.reviewer && worktreePath ? await projectEnv(this.workspace, project, worktreePath) : undefined
+    const tempDir = preparedAdmission.worker && tree && worktreePath ? await ensureWorkerTemp(tree) : undefined
     const skills = workerContext?.skills ?? await workspaceSkills(this.workspace, project)
     const docs = await this.specFiles(prepared)
     const hasPiDir = !saved || await sessionFileExists(this.files(prepared.key, id).piDir)
@@ -807,7 +811,7 @@ export class TicketSessionService {
         } else {
           const context = this.context(ticket, docs, worktreePath)
           const evidence = await workerMediaDir(ticket.key, ticket.meta?.todo_id ?? null)
-          const workerInfo = workerContext ? formatWorkerContext(this.workspace, ticket, evidence, board.attachmentSources(ticket.key), workerContext) : undefined
+          const workerInfo = workerContext ? formatWorkerContext(this.workspace, ticket, evidence, board.attachmentSources(ticket.key), workerContext, tempDir) : undefined
           const systemPrompt = [context.systemPrompt, workerInfo?.systemPrompt ?? commitMessagePrompt(ticket.key, ticket.meta?.todo_id),
             workerInfo?.taskContext].filter(Boolean).join('\n\n')
           // A coding session runs its shell through the managed bash gateway whenever the Router Worker does.
@@ -824,7 +828,7 @@ export class TicketSessionService {
             ...(role === 'manual' ? {} : { owner: { kind: 'session' as const, ref: ticket.key }, role: 'worker' as const, lease: 'pi-worker' as const, timeoutMs: this.timeoutMs }),
             ...(managedBash && { managedBash }),
             instructions: skills,
-            env: { WRENYARD_SCOPE: 'ticket', WRENYARD_TICKET_KEY: ticket.key, WRENYARD_EVIDENCE_DIR: evidence, ...workerInfo?.env, WRENYARD_AGENT_ACTOR: `worker:${ticket.key.toUpperCase()}`,
+            env: { ...declaredEnv, ...(tempDir && workerTempEnv(tempDir)), WRENYARD_SCOPE: 'ticket', WRENYARD_TICKET_KEY: ticket.key, WRENYARD_EVIDENCE_DIR: evidence, ...workerInfo?.env, WRENYARD_AGENT_ACTOR: `worker:${ticket.key.toUpperCase()}`,
               ...(hasPiDir && { PI_CODING_AGENT_SESSION_DIR: files.piDir }) },
             resultFilePath: files.result }
         }
@@ -923,7 +927,7 @@ export class TicketSessionService {
           : failedReview(review.focus, !result ? error instanceof Error ? error.message : unfinished
             : result.timedOut ? reviewerTimeoutError(spec.timeoutMs ?? this.timeoutMs).message
               : result.error || unfinished, run)
-      if (filed && !filed.interrupted) this.fileReport(files, filed)
+      if (filed && !filed.interrupted) await this.fileReport(files, filed)
       try {
         const updated = await TicketBoard.mutateAsync(this.workspace, board => board.updateSession(key, {
           sessionId: id, piSessionId: result?.piSessionId, model: result?.model, status, interrupt_reason,
@@ -957,9 +961,9 @@ export class TicketSessionService {
     } finally { this.launching.delete(files.runId) }
   }
 
-  private fileReport(files: ReturnType<TicketSessionService['files']>, outcome: ReviewerOutcome): void {
-    mkdirSync(files.dir, { recursive: true })
-    persist(files.dir, { 'report.json': { ...outcome.report, ...(outcome.error && { error: outcome.error }), run: outcome.run } })
+  private async fileReport(files: ReturnType<TicketSessionService['files']>, outcome: ReviewerOutcome): Promise<void> {
+    await mkdir(files.dir, { recursive: true })
+    await persistAsync(files.dir, { 'report.json': { ...outcome.report, ...(outcome.error && { error: outcome.error }), run: outcome.run } })
   }
 
   /** The run a reviewer session launched in this process, for the round that asked for it. */
@@ -986,7 +990,7 @@ export class TicketSessionService {
   async failReview(key: string, sessionId: string, focus: ReviewFocus, message: string): Promise<ReviewerOutcome> {
     const files = this.files(key, sessionId)
     const outcome = failedReview(focus, message, randomUUID())
-    this.fileReport(files, outcome)
+    await this.fileReport(files, outcome)
     await TicketBoard.mutateAsync(this.workspace, board => {
       if (board.findView(key)?.sessions?.some(ref => ref.sessionId === sessionId && (ref.status === 'queued' || restartPending(ref)))) {
         board.updateSession(key, { sessionId, status: 'failed' }, 'session')
@@ -1002,21 +1006,22 @@ export class TicketSessionService {
       const ticket = board.findView(key)
       return ticket && !ticket.story_key ? (ticket.sessions ?? []).filter(ref => ref.kind === 'reviewer') : []
     })
-    return refs.flatMap(ref => {
-      const files = this.files(key, ref.sessionId)
-      if (!existsSync(files.channel)) return []
-      const outcome = this.readReport(key, ref.sessionId)
-      if (!outcome) return []
-      const delivered = files.delivered
-      const last = existsSync(delivered) ? (JSON.parse(readFileSync(delivered, 'utf8')) as { run?: string }).run : undefined
-      return last === outcome.run ? [] : [{ sessionId: ref.sessionId, outcome: Promise.resolve(outcome) }]
-    })
+    const reports: { sessionId: string; outcome: Promise<ReviewerOutcome> }[] = []
+    for (const { sessionId } of refs) {
+      const files = this.files(key, sessionId)
+      if (await readJsonIfPresent(files.channel) === undefined) continue
+      // A receipt follows its report. Read it first, so that a report filed meanwhile still counts as undelivered.
+      const delivered = await readJsonIfPresent(files.delivered) as { run?: string } | undefined
+      const outcome = readReviewerOutcome(await readJsonIfPresent(files.report))
+      if (outcome && delivered?.run !== outcome.run) reports.push({ sessionId, outcome: Promise.resolve(outcome) })
+    }
+    return reports
   }
 
-  markReviewDelivered(key: string, sessionId: string, run: string): void {
+  async markReviewDelivered(key: string, sessionId: string, run: string): Promise<void> {
     const files = this.files(key, sessionId)
-    mkdirSync(files.dir, { recursive: true })
-    persist(files.dir, { 'delivered.json': { run } })
+    await mkdir(files.dir, { recursive: true })
+    await persistAsync(files.dir, { 'delivered.json': { run } })
   }
 
   /** Stop every session this process runs as a daemon stop does, and wait until each settled its record. */
@@ -1031,12 +1036,12 @@ export class TicketSessionService {
 
   /** Close an interrupted session that cannot continue by itself, so a ticket Bot waiting for its result hears of it. */
   private async abandon(key: string, ref: TicketSessionRef, detail: string) {
-    const failed = await TicketBoard.mutateAsync(this.workspace, board => {
+    const failed = await TicketBoard.mutateAsync(this.workspace, async board => {
       const ticket = board.findView(key)
       const current = ticket?.sessions?.find(item => item.sessionId === ref.sessionId)
       if (!ticket || ticket.status === 'done' || ticket.status === 'cancelled' || current?.status !== 'interrupted' ||
           current.updatedAt !== ref.updatedAt) return
-      if (current.kind === 'reviewer' && current.focus) this.fileReport(this.files(key, ref.sessionId), failedReview(current.focus, detail, randomUUID()))
+      if (current.kind === 'reviewer' && current.focus) await this.fileReport(this.files(key, ref.sessionId), failedReview(current.focus, detail, randomUUID()))
       return session(board.updateSession(key, { sessionId: ref.sessionId, status: 'failed' }, 'session'), ref.sessionId)
     }, undefined, undefined, undefined, true)
     if (!failed) return
@@ -1082,7 +1087,7 @@ export class TicketSessionService {
     const { sessionId } = ref
     const files = this.files(key, sessionId)
     if (this.preparing.has(files.runId) || this.ownsSessionRun(files.runId)) return
-    if (ref.kind === 'reviewer' && this.resumeQueuedReview?.(key, ref, envName)) return
+    if (ref.kind === 'reviewer' && await this.resumeQueuedReview?.(key, ref, envName)) return
     try {
       if (!ref.piSessionId) throw new TicketError('session_not_resumable', 'The interrupted session has no Pi session ID.')
       await this.start(key, { sessionId, restart: { ref, envName }, deliverReport: existsSync(files.channel),

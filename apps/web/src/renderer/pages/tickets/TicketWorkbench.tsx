@@ -14,7 +14,6 @@ import { backSidePanel, pushSidePanel } from '../../lib/side-panel';
 import { useIntentMutation } from './IntentControls';
 import { OfflineOwnerNotice } from './OfflineOwnerNotice';
 import { TicketReviewCard } from './TicketReviewCard';
-import { ProposalDetails } from './ProposalReview';
 import { CreateTicketShortcut } from '../board/CreateTicketButton';
 import { hasInboxDecision, needsReview } from '../board/model';
 import { AncestorPreview } from './AncestorPreview';
@@ -217,9 +216,8 @@ function WorkbenchContent({ api, ticket, generation, target, children }: Omit<Pr
   const stage = offline ? undefined : ticket.live_stage;
   // A planner can be working before the first recorded comment.
   const showDiscussion = !storyKey && (!planning || messages.length > 0 || (stage && stage.kind !== 'ticket_bot'));
-  const pendingProposal = ticket.proposals?.find(proposal => proposal.status === 'pending');
   const manualReview = !storyKey && !planning && ticket.status === 'in_review' && !meta?.todo_id && !ticket.spec_summary.pending && !ticket.spec_summary.failed;
-  const showDecision = !!pendingProposal || (!meta?.pending_instruction && !meta?.review_required && (needsReview(ticket) || hasInboxDecision(ticket) || manualReview));
+  const showDecision = !meta?.pending_instruction && !meta?.review_required && (needsReview(ticket) || hasInboxDecision(ticket) || manualReview);
   const refresh = () => Promise.all([
     cache.invalidateQueries({ queryKey: ticketQueryKey, exact: true }), cache.invalidateQueries({ queryKey: ['workspace', generation, 'tickets'] }),
     cache.invalidateQueries({ queryKey: workspaceChannelsKey(generation) }), cache.invalidateQueries({ queryKey: chatKey, exact: true }),
@@ -245,7 +243,7 @@ function WorkbenchContent({ api, ticket, generation, target, children }: Omit<Pr
   const hasComposer = showDiscussion && !planning;
   const syncKeys = [...new Set(messages.flatMap(message => [...message.created_tasks ?? [], ...message.covered_tasks ?? []]))];
   const syncTasks = useTicketSummaries(api.ticket, generation, { keys: syncKeys }, syncKeys.length > 0);
-  const discussion = showDiscussion && <TicketThread ticket={ticket} runtime={api.ticket.runtime} messages={messages} syncTasks={syncTasks.data} attachments={ticket.attachments} generation={generation}
+  const discussion = showDiscussion && <TicketThread ticket={ticket} messages={messages} syncTasks={syncTasks.data} attachments={ticket.attachments} generation={generation}
     activity={activity} pending={chatLive && chat.isPending} error={chatLive && chat.isError ? requestFailure(chat.error, '读取讨论串失败：') : undefined} offline={offline}
     hasMore={!planning && discussionHasMore} totalCount={discussionTotalCount} olderPending={olderPending} olderError={olderError} onLoadOlder={loadOlder}
     onRevealCi={target => { if (!wide) setCurrent('verification'); setReveal({ ...target }); }}
@@ -288,7 +286,6 @@ function WorkbenchContent({ api, ticket, generation, target, children }: Omit<Pr
           locked={ticket.type === 'story' && ticket.status !== 'backlog'} />}
         {offline && <div className="mt-4"><OfflineOwnerNotice owner={offline} /></div>}
         {showDecision && <div className="mt-4"><TicketReviewCard ticket={ticket} api={api} generation={generation} refresh={refresh} inWorkbench /></div>}
-        {pendingProposal && <ProposalDetails key={pendingProposal.id} proposal={pendingProposal} />}
         <TicketDescriptionSection ticket={ticket} api={api} generation={generation} offline={offline} />
         {tabs && <TicketDetailTabs ticket={ticket} offline={!!offline} current={current} setCurrent={setCurrent} discussionCount={messages.length} sessionCount={sessions.length} />}
         {(!planning || showDiscussion) && <Activity mode={showDiscussionPanel ? 'visible' : 'hidden'}>

@@ -81,8 +81,12 @@ describe('Web workspace navigation', () => {
     expect(hasInboxDecision({ status, needsHumanDecision: true })).toBe(true);
     for (const gate of [{ spec_summary: { pending: 1 } }, { meta: { ...requested.meta, pending_instruction: {} } }]) {
       expect(needsReview({ ...requested, ...gate })).toBe(false);
-      expect(hasInboxDecision({ ...card, ...gate })).toBe(false);
+      expect(hasInboxDecision({ status, needsHumanDecision: true, ...gate })).toBe(false);
+      // An unanswered question of the project Bot waits at every stage of an open ticket.
+      expect(hasInboxDecision({ ...card, ...gate })).toBe(true);
     }
+    for (const open of ['backlog', 'todo', 'in_progress', 'blocked']) expect(hasInboxDecision({ ...card, status: open })).toBe(true);
+    for (const closed of ['done', 'cancelled']) expect(hasInboxDecision({ ...card, status: closed })).toBe(false);
   });
 
   it.each(['channel', 'dm'] as const)('marks the selected %s and renders the bot role and model', page => {

@@ -1,27 +1,13 @@
-import type { DecisionCardPayload, EvidenceCardPayload } from '@wrenyard/protocol/channel'
+import type { EvidenceCardPayload } from '@wrenyard/protocol/channel'
 import { proposalSummary } from '@wrenyard/protocol/channel'
 import { ticketEventText, ticketSessionTitle, type TicketSessionLink, type TicketThreadEvent } from '@wrenyard/protocol/common'
 import type { TicketChatMessage, TicketThreadMessage } from '../../protocol/methods/ticket-session.mts'
 import { ticketSessionRounds, type AcceptanceArtifactMeta, type TicketComment, type TicketHistoryEntry, type TicketSessionRef, type TicketView } from './types.mts'
 
-/** A decision card raised in the root project channel, resolved or not. */
-export interface ThreadDecision {
-  channelId: string
-  threadRootId?: string
-  messageId: string
-  /** `#<root project>`, the sender shown on the card. */
-  author: string
-  text: string
-  cardIndex: number
-  card: DecisionCardPayload
-  createdAt: string
-}
-
 export interface ThreadSources {
   /** Journal records of the ticket channel. */
   journal: readonly TicketChatMessage[]
   sessions?: readonly TicketSessionRef[]
-  decisions?: readonly ThreadDecision[]
   /** Commit subjects by full sha. */
   subjects?: ReadonlyMap<string, string>
 }
@@ -221,12 +207,6 @@ function ciEvents(ticket: TicketView, subjects: ReadonlyMap<string, string> | un
   return out
 }
 
-function decisionEntry(decision: ThreadDecision): TicketThreadMessage {
-  return { id: `decision:${decision.messageId}:${decision.cardIndex}`, authorId: decision.author, authorKind: 'bot', authorName: decision.author, text: decision.text,
-    cards: [decision.card], createdAt: decision.createdAt,
-    address: { channelId: decision.channelId, ...(decision.threadRootId && { threadRootId: decision.threadRootId }), messageId: decision.messageId, cardIndex: decision.cardIndex } }
-}
-
 /** A worktree reclaimed without a retained branch, this close to a merge: the merge line already says it. */
 function impliedReclaim(message: TicketThreadMessage, merges: readonly number[]): boolean {
   const { event } = message
@@ -237,7 +217,8 @@ function impliedReclaim(message: TicketThreadMessage, merges: readonly number[])
 
 /**
  * Merges every record of a ticket into one time-ordered thread: speech and
- * cards from people and Bots, one capsule per system fact.
+ * cards from people and Bots, one capsule per system fact. Channel decision
+ * cards stay in the project channel.
  */
 export function ticketThreadFeed(ticket: TicketView, sources: ThreadSources, now = Date.now()): TicketThreadMessage[] {
   const items: Timed[] = []
@@ -278,7 +259,6 @@ export function ticketThreadFeed(ticket: TicketView, sources: ThreadSources, now
   }
   const rounds = attachSessions(sources.sessions ?? ticket.sessions ?? [], replies, push, now)
   for (const event of ciEvents(ticket, sources.subjects)) push(event)
-  for (const decision of sources.decisions ?? []) push(decisionEntry(decision))
   const ordered = items.sort((a, b) => a.at - b.at || a.seq - b.seq)
     .filter(({ message, at }) => !absorbRoundEvent(message, at, rounds)).map(item => item.message)
   const merges = ordered.flatMap(message => {

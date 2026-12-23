@@ -1053,7 +1053,7 @@ export async function cleanupWorktree(manager: ProjectManager, project: string, 
   }
   const retained = await retainWorktreeBranch(checkout, branch, mergedBranch, head)
   if (await manager.poolSlotShouldRetire(slot)) await manager.destroyPoolSlot(slot)
-  else if (slot.occupied_by) manager.releasePoolSlot(slot)
+  else if (slot.occupied_by) await manager.releasePoolSlot(slot)
   return retained
 }
 

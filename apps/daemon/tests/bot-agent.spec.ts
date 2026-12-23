@@ -1,5 +1,5 @@
 import { expect, it } from 'vitest'
-import { defineBotAgent } from '../lib/daemon/services/bot-agents/kernel.mts'
+import { defineBotAgent, projectBotRole } from '../lib/daemon/services/bot-agents/kernel.mts'
 import type { BotPermission } from '@wrenyard/protocol/agent'
 import type { BotAgentEntry } from '../lib/daemon/services/bot-agents/config.mts'
 
@@ -19,6 +19,22 @@ it('defines a bot agent with the configured tools', () => {
   ])
   expect(names).not.toContain('bash')
 
+})
+
+// Channel ask_question and tiered Bot authority contract.
+it('drops the retired proposal guidance of a generated identity and states the Story change policy', () => {
+  const retired = '- 和用户讨论 Epic 与 Story 的范围，需要改动 Story 时用 ticket_proposal_create 提交修订提案。'
+  const kept = '- 用中文回复。'
+  const entry = botEntry(['message'])
+  entry.identity = { name: '#reports', body: [projectBotRole('reports').split('\n', 1)[0], '', retired, kept].join('\n') }
+  const { system, tools } = defineBotAgent(entry, [], 'reports')
+  expect(system).not.toMatch(/ticket_proposal_create|提案/)
+  expect(system).toContain(kept)
+  expect(system).toContain('「原：…」→「改：…」')
+  expect(system).toContain('Only after the user agrees')
+  expect(entry.identity.body).toContain(retired)
+  expect(projectBotRole('reports')).not.toMatch(/ticket_proposal_create|提案/)
+  expect(tools.map(tool => tool.name)).not.toContain('ticket_proposal_create')
 })
 
 function botEntry(tools: BotPermission[]): BotAgentEntry {

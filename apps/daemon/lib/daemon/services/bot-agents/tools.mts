@@ -12,9 +12,10 @@ import { NOTIFY_USER_TOOL, readAlert, type UserAlert } from './alerts.mts'
 import { toolPermission } from './tool-loading.mts'
 import { MESSAGE_TOOL, messageTrigger, parseAttachmentPaths, type MessageScope, type MessageTrigger } from './message-trigger.mts'
 import { TICKET_AUTHORING_TEMPLATE } from '@wrenyard/protocol/workspace'
-import { rootProjectOf, type ChannelRecord, type TicketCardPayload } from '@wrenyard/protocol/channel'
+import { DECISION_MAX_OPTIONS, DECISION_MIN_OPTIONS, DECISION_OPTION_LABEL_MAX_LENGTH, DECISION_PROMPT_MAX_LENGTH, DECISION_STALE, DECISION_SUMMARY_MAX_LENGTH, rootProjectOf, type ChannelRecord, type DecisionOption, type TicketCardPayload } from '@wrenyard/protocol/channel'
 import { MAX_TICKET_ATTACHMENTS_PER_UPLOAD } from '@wrenyard/protocol/common'
 import { methodRegistry, type WrenyardMethod } from '../../../protocol/registry.mts'
+import { richCardPayloadSchema } from '../../../protocol/methods/channel.mts'
 import { TicketBoard } from '../../../core/ticket/store.mts'
 import { discoverProjects } from '../../../core/project/loader.mts'
 import type { TicketView } from '../../../core/ticket/types.mts'
@@ -68,6 +69,8 @@ export interface AgentToolContext {
   /** Who this turn sends as and what it may address; a refused address reports these targets. */
   messageScope(): MessageScope | Promise<MessageScope>
   notifyUser?(alert: UserAlert): Promise<void>
+  /** Ask the person in the project channel; only the Bot of a root project channel offers this. */
+  askQuestion?(question: UserQuestion, callId?: string): Promise<{ messageId: string; threadRootId: string }>
   /** Deliver an addressed message with this turn's sender authority. */
   message(trigger: MessageTrigger): void | Promise<void>
   /** Read local files into the conversation for this turn's final reply; only an external conversation offers this. */
@@ -196,11 +199,46 @@ export const REPLY_TICKETS_TOOL = {
   }, required: ['keys'], additionalProperties: false },
 } satisfies ToolSpec
 
+export interface UserQuestion {
+  prompt: string
+  summary?: string
+  options: DecisionOption[]
+  ticketKey?: string
+}
+
+/** Offered only to the Bot of a root project channel, never in a silent routine. */
+export const ASK_QUESTION_TOOL = {
+  name: 'ask_question',
+  description: 'Ask the user one question with 2–4 options and end your turn. The question appears in the current thread, or in the thread of ticketKey. Choosing an option or replying in the thread wakes you there with the answer. The choice changes nothing by itself: carry it out with your own tools. A new question replaces the open one in its thread.',
+  parameters: { type: 'object', properties: {
+    prompt: { type: 'string', minLength: 1, maxLength: DECISION_PROMPT_MAX_LENGTH, description: 'The question in one plain sentence that names the ticket, if any.' },
+    summary: { type: 'string', maxLength: DECISION_SUMMARY_MAX_LENGTH, description: 'What the user needs to know to decide without opening the ticket. Omit when the question is enough.' },
+    options: { type: 'array', minItems: DECISION_MIN_OPTIONS, maxItems: DECISION_MAX_OPTIONS, items: {
+      type: 'object', additionalProperties: false, required: ['id', 'label'],
+      properties: { id: { type: 'string', minLength: 1, description: `A short unique id other than "${DECISION_STALE}".` },
+        label: { type: 'string', minLength: 1, maxLength: DECISION_OPTION_LABEL_MAX_LENGTH, description: 'Button text, best kept to 2–8 characters.' } },
+    } },
+    ticketKey: { type: 'string', minLength: 1, description: 'The open ticket of this project that the question is about.' },
+  }, required: ['prompt', 'options'], additionalProperties: false },
+} satisfies ToolSpec
+
+function readQuestion(args: Record<string, unknown>): UserQuestion {
+  const { options } = args
+  if (!Array.isArray(options) || options.length < DECISION_MIN_OPTIONS || options.length > DECISION_MAX_OPTIONS) {
+    throw new Error(`Offer ${DECISION_MIN_OPTIONS} to ${DECISION_MAX_OPTIONS} options.`)
+  }
+  const summary = optionalString(args, 'summary')?.trim()
+  const ticketKey = optionalString(args, 'ticketKey')?.trim().toUpperCase()
+  return { prompt: requireString(args, 'prompt', 'Supply the question as prompt.').trim(), ...(summary && { summary }),
+    // The channel store checks the fields and lengths of each option.
+    options: options as DecisionOption[], ...(ticketKey && { ticketKey }) }
+}
+
 const RPC_TOOLS = {
-  ticket_proposal_create: 'ticket.proposal.create',
   ticket_tree: 'ticket.tree',
   ticket_create: 'ticket.create', ticket_update: 'ticket.update', ticket_list: 'ticket.list',
   ticket_retry_delivery: 'ticket.retryDelivery', ticket_reverify: 'ticket.retryDelivery',
+  ticket_instruct: 'ticket.instruct',
   ticket_show: 'ticket.get', ticket_deliver: 'ticket.deliver', ticket_transition: 'ticket.transition', ticket_reopen: 'ticket.reopen',
   ticket_comment: 'ticket.comment', ticket_close: 'ticket.close', ticket_link: 'ticket.link', ticket_unlink: 'ticket.unlink', ticket_spec: 'ticket.spec',
   project_list: 'project.list', project_describe: 'project.describe', project_worktree_list: 'project.worktree.list',
@@ -209,6 +247,9 @@ const RPC_TOOLS = {
   workspace_vcs_status: 'workspace.vcs.status', workspace_vcs_diff: 'workspace.vcs.diff',
   workspace_vcs_commit: 'workspace.vcs.commit', workspace_vcs_push: 'workspace.vcs.push', workspace_vcs_pull: 'workspace.vcs.pull',
 } satisfies Record<string, WrenyardMethod>
+
+/** Every card a Bot posts directly. A question goes through ask_question. */
+const POSTABLE_CARD = { oneOf: richCardPayloadSchema.oneOf.filter(card => card.properties.kind.const !== 'decision') }
 
 const rpcSpecs = Object.entries(RPC_TOOLS).map(([name, method]) => rpcToolSpec(name, method))
 
@@ -222,17 +263,22 @@ export function rpcToolSpec(name: string, method: WrenyardMethod): ToolSpec {
   if (method === 'ticket.create' || method === 'ticket.update') bound.add('supersedes')
   if (method === 'ticket.create') bound.add('enrich')
   if (method === 'ticket.update') bound.add('enrichment_done')
+  if (method === 'ticket.instruct') for (const field of ['optionId', 'attachments', 'uploads']) bound.add(field)
   const description = name === 'ticket_create'
     ? `Create a ticket. A Bot creating a Story must provide complete story_fields with 用户价值描述 and Given / When / Then acceptance criteria. Do not send human_input because the system binds the triggering human message. Omit status to start a Task, Bug or Subtask in todo for automatic router pickup, or to start a Story or Epic in backlog. Use blocked to pause execution work. Omit project for an unbound ticket. Supply a registered project name only when it applies.\n\n${TICKET_AUTHORING_TEMPLATE}`
-    : name === 'ticket_proposal_create' ? 'Propose a structured Story change for the product owner to approve. Use changes.story_fields for the complete 用户价值描述、Given、When、Then 验收标准 and optional 补充说明 / 边界, and optionally changes.title. Do not send changes.description. The decision card shows only a title and one explanation, so the owner must be able to decide from the card without opening the ticket. Write summary as ONE plain Chinese title sentence (6–40 chars) that names the ticket and states what the owner is deciding. Write one complete Chinese explanation in impact, using 1–3 entries (4–60 chars each) that read as one sentence when joined. Include what changes and why, with a short quote in the form 「原：…」→「改：…」. Never paste diffs, Markdown headings, code, file paths or spec test IDs into summary or impact. Put the full rationale in reason.'
-    : name === 'ticket_update' ? 'Update a ticket. Follow the ticket_create template for title and description. Only a human can edit Epic intent. Always use ticket_proposal_create for Story intent changes, even during a user conversation. Never use the CLI to bypass approval. Never rewrite a person’s own words (human_input); writing description completes a pending enrichment round.'
+    : name === 'ticket_update' ? 'Update a ticket. Follow the ticket_create template for title and description. Only a human can edit Epic intent. The project channel Bot may change the title, story_fields and spec test definitions of a backlog Story in its own root project. Before changing a Story, ask the user about each change as 「原：…」→「改：…」 with the reason and wait for agreement. Send story_fields for a Story, never description. A Story in in_progress, done or cancelled cannot be modified: create a new Story and ask the user to set supersedes to the old one. Never rewrite a person’s own words (human_input); writing description completes a pending enrichment round.'
     : method === 'ticket.retryDelivery' ? 'Retry delivery of the existing candidate after correcting spec commands or resolving a transient failure. Rechecks outstanding gates without starting a Worker or spending a Worker round.'
+    : name === 'ticket_instruct' ? 'Rule on an execution ticket of your root project as its project channel Bot. Use kind approve to deliver a verified candidate that waits for a decision. All delivery gates still apply, and a refused approval leaves the ticket unchanged. Use kind rework with the concrete changes in text to send it back and reset the Worker round budget, even after the budget is exhausted.'
     : name === 'ticket_comment' ? 'Leave a conclusion that needs to stay on the ticket or answer a user comment there. Give the result and any next action in one to three lines.'
+    : name === 'channel_post_card' ? 'Post one ticket, evidence, live-run or diff-tbd card to a channel. This tool cannot ask the user a question.'
     : name === 'evidence_inspect' ? 'Inspect recorded ticket acceptance artifacts and spec test evidence.'
     : name === 'intent_sync_plan' ? 'Submit a complete plan for one Story. Cite covering ticket keys in summary. Use local ref names or existing ticket keys in blocked_by.'
     : schema.description ?? name.replaceAll('_', ' ')
+  const properties = Object.fromEntries(Object.entries(params.properties ?? {}).filter(([key]) => !bound.has(key)))
+  if (method === 'ticket.instruct') properties.kind = { type: 'string', enum: ['approve', 'rework'] }
+  if (name === 'channel_post_card') properties.card = POSTABLE_CARD
   return { name, description,
-    parameters: { ...params, properties: Object.fromEntries(Object.entries(params.properties ?? {}).filter(([key]) => !bound.has(key))),
+    parameters: { ...params, properties,
       required: (params.required ?? []).filter(key => !bound.has(key)) },
   }
 }
@@ -319,7 +365,7 @@ export function createAgentToolRunner(deps: { rpc: Pick<RpcRouter, 'invoke'> }):
     try {
       const rpcSpec = rpcSpecs.find(tool => tool.name === call.name)
       const spec = rpcSpec ?? TOOL_SPECS.find(tool => tool.name === call.name) ??
-        (call.name === REPLY_FILES_TOOL.name ? REPLY_FILES_TOOL : call.name === REPLY_TICKETS_TOOL.name ? REPLY_TICKETS_TOOL : undefined)
+        (call.name === ASK_QUESTION_TOOL.name ? ASK_QUESTION_TOOL : call.name === REPLY_FILES_TOOL.name ? REPLY_FILES_TOOL : call.name === REPLY_TICKETS_TOOL.name ? REPLY_TICKETS_TOOL : undefined)
       if (spec === undefined) return failed(`unknown tool: ${call.name}`)
       const args = parseArguments(call.arguments)
       // An argument the tool does not declare is refused, never silently
@@ -379,6 +425,7 @@ export function createAgentToolRunner(deps: { rpc: Pick<RpcRouter, 'invoke'> }):
         if (method === 'ticket.comment') args.author = `bot:${ctx.botId}`
         if (method === 'channel.card.post') {
           const card = args.card as { kind?: string; ticketKey?: unknown; project?: unknown } | undefined
+          if (card?.kind === 'decision') return failed('channel_post_card cannot post a decision card. Only a project channel Bot can ask the user, with ask_question.')
           if (allowedProjects && typeof card?.ticketKey === 'string') {
             const ticket = await deps.rpc.invoke('ticket.get', { key: card.ticketKey }) as TicketView
             checkTicket(access, ticket)
@@ -386,18 +433,14 @@ export function createAgentToolRunner(deps: { rpc: Pick<RpcRouter, 'invoke'> }):
           }
           const target = await deps.rpc.invoke('channel.get', { channelId: args.channelId }) as { channel: ChannelRecord }
           if (!projectAllowed(access, target.channel.rootProject)) return failed(`No channel ${String(args.channelId)}`)
-          const decision = card?.kind === 'decision'
-          if (decision && ctx.channel?.channelId !== args.channelId) return failed('Post decisions from the owning channel.')
           if (ctx.triggerChannelId) {
             if (args.channelId !== ctx.triggerChannelId) return failed('Post the trigger response to its configured channel.')
             if (target.channel.ownerBotId !== ctx.botId) return failed('The channel owner has changed.')
           }
           args.authorKind = 'bot'
           args.authorId = ctx.botId
-          const sourceThreadRootId = ctx.channel && args.channelId === ctx.channel.channelId ? ctx.channel.threadRootId : undefined
-          // Omitting threadRootId sends a decision to the main feed, even in a thread turn.
-          if (!decision && sourceThreadRootId) args.threadRootId ??= sourceThreadRootId
-          return done(await deps.rpc.invoke(method, args, { relayHops: (ctx.relayHops ?? 0) + 1, actor: `bot:${ctx.botId}`, sourceThreadRootId }))
+          if (args.channelId === ctx.channel?.channelId && ctx.channel?.threadRootId) args.threadRootId ??= ctx.channel.threadRootId
+          return done(await deps.rpc.invoke(method, args, { relayHops: (ctx.relayHops ?? 0) + 1, actor: `bot:${ctx.botId}` }))
         }
         const invokeContext = { relayHops: (ctx.relayHops ?? 0) + 1, wakeSource: ctx.wakeSource, enrichment: ctx.enrichment,
           channelHumanInput: ctx.channelHumanInput, actor: `bot:${ctx.botId}`, signal: ctx.signal, syncProject,
@@ -430,6 +473,9 @@ export function createAgentToolRunner(deps: { rpc: Pick<RpcRouter, 'invoke'> }):
           await ctx.notifyUser(alert)
           return done({ queued: true })
         }
+        case 'ask_question':
+          if (!ctx.askQuestion) return failed('ask_question is available only to the Bot of a project channel.')
+          return done(await ctx.askQuestion(readQuestion(args), call.id))
         case 'message': {
           const trigger = messageTrigger(args, await ctx.messageScope(), { runId: ctx.runId, callId: call.id })
           await ctx.message(trigger)

@@ -1,6 +1,6 @@
 import { existsSync } from 'node:fs'
 import { join } from 'node:path'
-import type { DecisionCardPayload, ProposalDecision, TicketCardPayload } from '@wrenyard/protocol/channel'
+import type { TicketCardPayload } from '@wrenyard/protocol/channel'
 import { stat } from 'node:fs/promises'
 import { CHANNEL_EVENTS_FILE, channelEventsPath, persistAsync, readJson, readJsonIfPresent, underLockAsync } from './persistence.mts'
 import type { AcceptanceArtifactMeta, EscalationInput, TicketView } from './types.mts'
@@ -9,8 +9,9 @@ import type { AcceptanceArtifactMeta, EscalationInput, TicketView } from './type
 export interface ChannelTicketEvent {
   id: string
   channelId?: string
-  proposalCard?: { card: DecisionCardPayload; author: string }
-  proposalResult?: { decisionId: string; optionId: ProposalDecision | 'stale' }
+  /** Queued by older versions for retired Story proposals. They are acknowledged without a post. */
+  proposalCard?: unknown
+  proposalResult?: unknown
   escalation?: EscalationInput
   threadRootId?: string
   ticket: TicketCardPayload
@@ -18,6 +19,7 @@ export interface ChannelTicketEvent {
   evidence?: AcceptanceArtifactMeta[]
 }
 
+/** The transcript receipt older versions posted under a Story proposal card. */
 export function proposalResultMessageId(decisionId: string): string {
   return `${decisionId}-result`
 }

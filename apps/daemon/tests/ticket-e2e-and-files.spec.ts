@@ -81,6 +81,15 @@ describe('Ticket E2E declarations and unified files', () => {
     expect(() => board(store => store.update(key, { e2e: [{ title: 'Replacement' }] }, 'local'))).toThrow(expect.objectContaining({ code: 'e2e_locked' }))
   })
 
+  // Source: Channel ask_question and tiered Bot authority spec, section 3.4.
+  it('records the project channel Bot as the one who released unmet E2E items', () => {
+    const { key } = board(store => store.create({ title: 'Release the preview', project: 'sample/web', e2e: [{ title: 'Caption' }] }))
+    board(store => { store.move(key, 'in_progress', 'local'); store.move(key, 'in_review', 'local') })
+    const { ticket } = board(store => store.instruct(key, { kind: 'approve' }, 'bot:sample-bot'))
+    expect(ticket.e2e).toMatchObject([{ status: 'pending', note: '频道 Bot 放行', checked_by: 'bot:sample-bot' }])
+    expect(ticket.history.filter(entry => entry.field === 'e2e' || entry.instruction).map(entry => entry.actor)).toEqual(['bot:sample-bot', 'bot:sample-bot'])
+  })
+
   it('drops dangling evidence bindings when meta is rebuilt and refuses a pass without a resolvable artifact', async () => {
     const todo = '1234abcd'
     const { key } = board(store => store.create({ title: 'Drop dangling evidence', project: 'sample', e2e: [{ title: 'Caption' }] }))

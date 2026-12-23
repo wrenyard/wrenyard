@@ -70,9 +70,7 @@ if (instruction) {
   const review = /^Ticket (\S+) requests a decision/m.exec(prompt)
   if (review) {
     const [, ticketKey] = review
-    const channelId = /^Channel ([^,\s]+)/.exec(prompt)[1]
-    const response = await tool('channel_post_card', { channelId, card: { kind: 'decision', ticketKey, decisionId: 'preview-' + ticketKey,
-      prompt: 'Is the caption visible?', options: [{ id: 'approve', label: 'Accept', action: { type: 'ticket.instruct', kind: 'approve' } }, { id: 'rework', label: 'Rework' }] } })
+    const response = await tool('ask_question', { ticketKey, prompt: 'Is the caption visible?', options: [{ id: 'approve', label: 'Accept' }, { id: 'rework', label: 'Rework' }] })
     if (!response.ok) throw new Error(await response.text())
   }
 } else {
@@ -88,8 +86,8 @@ const description = 'Keep the caption visible in the preview.'
 const brief = 'Move the caption above the footer.'
 const question = 'Which gate verified the caption?'
 const answer = 'The gate checked the canvas bounds.'
-/** What people and the ticket Bot said; system events, run cards and channel decision cards are left out. */
-const speech = async (key: string) => (await call('ticket.chat.list', { key })).messages.filter(message => message.authorKind !== 'system' && !message.address?.channelId)
+/** What people and the ticket Bot said; system events and run cards are left out. */
+const speech = async (key: string) => (await call('ticket.chat.list', { key })).messages.filter(message => message.authorKind !== 'system')
 const reviewReport = { authorKind: 'bot', authorId: 'ticket-bot', text: expect.stringContaining('验收报告') }
 const poll = { timeout: 15_000, interval: 30 }
 let root: string
@@ -187,7 +185,6 @@ async function awaitingReview() {
 async function expectRework(key: string) {
   await expect.poll(() => get(key), poll).toMatchObject({ status: 'todo', description })
   const queued = await get(key)
-  expect(queued.needsHumanDecision).toBeFalsy()
   expect(queued.meta).not.toHaveProperty('escalation')
   expect(queued.meta).not.toHaveProperty('human_approval')
   expect(queued.meta).not.toHaveProperty('pending_instruction')
@@ -202,7 +199,6 @@ describe('Ticket follow-up', () => {
     expect((await get(key)).decisionCard).toBeDefined()
     writeFileSync(join(root, 'hold-reply'), '')
     await followUp(key, question)
-    expect((await get(key)).needsHumanDecision).toBeFalsy()
     expect(await speech(key)).toMatchObject([reviewReport, { authorKind: 'user', text: question }])
     rmSync(join(root, 'hold-reply'))
     await expect.poll(() => get(key), poll).toMatchObject({ status: 'in_review', needsHumanDecision: true, meta: { review_reply: answer } })
@@ -211,12 +207,10 @@ describe('Ticket follow-up', () => {
   })
 
   it('TFU_1b keeps the description and starts another attempt with the rework brief in the original branch', async () => {
-    const { key, meta, decisionCard } = await awaitingReview()
+    const { key, meta } = await awaitingReview()
     const original = await call('ticket.runtime.get', { id: meta!.todo_id! })
     await followUp(key, brief)
     const queued = await expectRework(key)
-    await expect(call('channel.card.action', { channelId: decisionCard!.channelId, messageId: decisionCard!.messageId,
-      action: 'resolve_decision', optionId: 'approve' })).rejects.toThrow('This ticket review is no longer active.')
     expect(queued.meta).toMatchObject({ branch: original.branch, worktree_id: original.worktree_id })
     expect(await speech(key)).toMatchObject([reviewReport, { authorKind: 'user', text: brief }, { authorKind: 'bot', text: brief }])
     await expect.poll(async () => {
@@ -272,12 +266,12 @@ describe('Ticket follow-up', () => {
 
   // Channel authors and local ticket rework spec, ST-1. E2E opt-in review policy spec, sections 1 and 3.
   it('routes incomplete video feedback from the ticket thread to the same worker without a channel report', async () => {
-    const { key, meta } = await awaitingReview()
+    const { key, meta, decisionCard } = await awaitingReview()
     const original = await call('ticket.runtime.get', { id: meta!.todo_id! })
     const inbox = join(dirname(original.worker.result_file), 'current')
     writeFileSync(join(inbox, 'previous.md'), 'Previous recording')
     const before = await channelFeed()
-    expect(before).toContainEqual(expect.objectContaining({ authorKind: 'bot', cards: [expect.objectContaining({ kind: 'decision', ticketKey: key })] }))
+    expect(decisionCard).toMatchObject({ card: { kind: 'decision', ticketKey: key } })
     const feedback = '视频缺少信息，请补录并展示页脚上方的字幕。'
     await call('ticket.comment', { key, body: feedback })
     const queued = await expectRework(key)

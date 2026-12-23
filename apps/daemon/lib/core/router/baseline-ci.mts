@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto'
 import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { projectCommandEnv } from '../project/env.mts'
 import { bootstrapWorktree, resolveProjectAsync } from '../project/worktree-driver.mts'
 import { runGit } from '../vcs/git.mts'
 import type { Lease } from '../resources/budget-manager.mts'
@@ -27,8 +28,9 @@ export async function probeBaseline(project: string, commit: string, command: st
     const added = await runGit(checkout, ['worktree', 'add', '--detach', tree, commit], { work: 'git', signal: run.signal })
     if (added.code !== 0) return
     await bootstrapWorktree(checkout, tree, bootstrap)
+    const env = await projectCommandEnv(run.workspace, project, tree, run.todoId)
     using live = observeBaselineCi(run.workspace, run.key, run.item, run.index, run.target)
-    const result = await runCommand(tree, command, [], process.env, CI_COMMAND_TIMEOUT_MS, lease, run, live.output)
+    const result = await runCommand(tree, command, [], env, CI_COMMAND_TIMEOUT_MS, lease, run, live.output)
     if (!result.passed && result.exit === String(exit) && diagnosticFingerprint(result.output.replaceAll(tree, '.')) === fingerprint) {
       return { commit, fingerprint }
     }

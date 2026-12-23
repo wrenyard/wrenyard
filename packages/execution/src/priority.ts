@@ -1,4 +1,4 @@
-import { spawn, spawnSync, type ChildProcess, type SpawnOptions, type SpawnSyncOptions, type SpawnSyncReturns } from 'node:child_process'
+import { spawn, type ChildProcess, type SpawnOptions } from 'node:child_process'
 import { accessSync, constants as fsConstants } from 'node:fs'
 import { constants, getPriority, setPriority } from 'node:os'
 import { isSea } from 'node:sea'
@@ -64,32 +64,25 @@ function niceCommand(file: string, args: readonly string[], work: ProcessWork): 
 }
 
 // The Windows launcher stays alive until its command exits so taskkill /T can track the tree.
-// Async callers send the native argv and quoting options over IPC after registering the root.
+// Callers send the native argv and quoting options over IPC after registering the root.
 const windowsLauncher = `
 const { spawn } = require('node:child_process')
 const { constants, getPriority, setPriority } = require('node:os')
-const { writeSync } = require('node:fs')
 function launch({ file, args, argv0, windowsVerbatimArguments, inheritStdin = false }) {
   try {
     const target = constants.priority.PRIORITY_BELOW_NORMAL
     if (getPriority() < target) setPriority(0, target)
   } catch (error) {
     const category = error.info?.code || error.code || 'UNKNOWN'
-    if (process.send) process.send({ priorityError: category })
-    else writeSync(3, category)
+    process.send({ priorityError: category })
   }
   if (process.connected) process.disconnect()
   const child = spawn(file, args, { argv0, windowsVerbatimArguments, windowsHide: true, stdio: [inheritStdin ? 0 : 'ignore', 1, 2] })
   child.once('error', error => { process.stderr.write(error.message + '\\n'); process.exitCode = 127 })
   child.once('exit', (code, signal) => { process.exitCode = code ?? 128 + (constants.signals[signal] || 0) })
 }
-if (process.send) {
-  process.once('message', launch)
-  process.once('disconnect', () => process.removeListener('message', launch))
-} else {
-  const [file, ...args] = process.argv.slice(1)
-  launch({ file, args, inheritStdin: true })
-}
+process.once('message', launch)
+process.once('disconnect', () => process.removeListener('message', launch))
 `
 
 function launcherNode(): string {
@@ -145,20 +138,6 @@ export function spawnBatch(file: string, args: readonly string[], options: Spawn
   if (command === file || child.pid) return child
   child.once('error', error => priorityFailure(work, error))
   return spawn(file, args, options)
-}
-
-export function spawnBatchSync(file: string, args: readonly string[], options: SpawnSyncOptions & { encoding: 'utf8' }, work: ProcessWork): SpawnSyncReturns<string>
-export function spawnBatchSync(file: string, args: readonly string[], options: SpawnSyncOptions, work: ProcessWork): SpawnSyncReturns<Buffer>
-export function spawnBatchSync(file: string, args: readonly string[], options: SpawnSyncOptions, work: ProcessWork): SpawnSyncReturns<string | Buffer> {
-  const windows = process.platform === 'win32'
-  const [command, argv] = windows
-    ? [launcherNode(), ['--eval', windowsLauncher, '--', file, ...args]] as const
-    : niceCommand(file, args, work)
-  const result = spawnSync(command, argv, windows ? { ...options, stdio: ['pipe', 'pipe', 'pipe', 'pipe'] } : options)
-  if (windows && result.output?.[3]?.length) priorityFailure(work, { code: String(result.output[3]) })
-  if ((!windows && command === file) || !result.error || result.pid) return result
-  priorityFailure(work, result.error)
-  return spawnSync(file, args, options)
 }
 
 export interface BatchExecOptions {

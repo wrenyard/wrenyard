@@ -7,7 +7,7 @@ export { TICKET_PRIORITIES, TICKET_RESOLUTIONS, SPEC_TEST_STATUSES, TICKET_SESSI
 export type {
   AcceptanceArtifactMeta, CiItem, CiPhase, CreateInput, DeliveryInput, DeliveryResult, EscalationInput, EpicFields,
   ExternalSessionRole, IntegrationFailure, IntentChangeProposal, IntentChanges,
-  PendingDeliveryCleanup, ProposalCopy, ProposalSpec, ReopenTarget, ReworkVerification, SpecEdits, SpecInput,
+  PendingDeliveryCleanup, ProposalSpec, ReopenTarget, ReworkVerification, SpecEdits, SpecInput,
   SpecSummary, SpecTestItem, SpecTestStatus, StorySyncState, SyncIssue, SyncThread, SyncWorkInput, Ticket,
   TicketAcceptanceSpec, TicketApproval, TicketCiResult, TicketCiRun, TicketCiView, TicketComment, TicketDeliveryMeta,
   TicketEnrichment, TicketEnrichmentStatus,

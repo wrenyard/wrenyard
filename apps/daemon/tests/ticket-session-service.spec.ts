@@ -106,7 +106,7 @@ describe('Ticket working sessions', () => {
     expect(spec.lease).toBeUndefined()
     expect(spec.managedBash).toBeUndefined()
     expect(spec.bot?.tools).toEqual(['read', 'grep', 'find', 'ls', 'ticket_list', 'ticket_show', 'ticket_tree', 'project_describe',
-      'workspace_doc_list', 'workspace_doc_read', 'workspace_doc_create', 'workspace_doc_update', 'intent_sync_plan', 'ticket_proposal_create', 'instruction'])
+      'workspace_doc_list', 'workspace_doc_read', 'workspace_doc_create', 'workspace_doc_update', 'intent_sync_plan', 'instruction'])
     expect(existsSync(join(root, 'state', 'worktrees'))).toBe(false)
     expect(await list(key)).toMatchObject([{ kind: 'planner', origin: { by: 'user' }, piSessionId: 'saved' }])
     expect(await call('ticket.get', { key })).toMatchObject({ syncState: undefined, comments: [{ author: `planner:${key}`, body: expect.stringContaining('拆单超时') }] })

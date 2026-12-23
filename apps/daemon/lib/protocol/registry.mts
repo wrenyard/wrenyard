@@ -998,7 +998,7 @@ export const methodRegistry: {
   'channel.message.list': { params: channelMessageListParamsSchema, result: channelMessageListResultSchema, description: 'List one page of the channel main feed with thread reply summaries, oldest first: the newest limit messages, or the page before a message id. hasMore tells whether earlier messages remain. Thread replies are never part of the main feed. Read-only.' },
   'channel.thread.reply': { params: channelThreadReplyParamsSchema, result: channelThreadReplyResultSchema, description: 'Reply in the thread of a main-feed message. Refuses with thread_root_not_found or thread_root_invalid (threads do not nest).' },
   'channel.thread.list': { params: channelThreadListParamsSchema, result: channelThreadListResultSchema, description: 'Read one page of a thread: its main-feed root and the newest replies, oldest first. Pass before to load earlier replies. hasMore and totalReplies describe the remaining history. Read-only.' },
-  'channel.card.action': { params: channelCardActionParamsSchema, result: channelCardActionResultSchema, description: 'Approve or reopen the ticket on a card, or select a decision option.' },
+  'channel.card.action': { params: channelCardActionParamsSchema, result: channelCardActionResultSchema, description: 'Approve or reopen the ticket on a card, or answer a decision card. An answer wakes only the channel Owner Bot.' },
   'channel.card.post': { params: channelCardPostParamsSchema, result: channelCardPostResultSchema, description: channelCardPostParamsSchema.description },
   'agent.alerts.get': { params: connectorListParamsSchema, result: botAlertSettingsSchema },
   'agent.alerts.set': { params: botAlertUpdateSchema, result: botAlertSettingsSchema },

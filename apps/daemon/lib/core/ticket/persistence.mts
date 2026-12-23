@@ -1,6 +1,6 @@
 import { randomBytes } from 'node:crypto'
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, rmdirSync, unlinkSync, writeFileSync } from 'node:fs'
-import { mkdir, mkdtemp, open, readdir, readFile, realpath, rename, rm, rmdir, unlink, writeFile } from 'node:fs/promises'
+import { access, mkdir, mkdtemp, open, readdir, readFile, realpath, rename, rm, rmdir, unlink, writeFile } from 'node:fs/promises'
 import { basename, dirname, join } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
 import { resolveWrenyardStateRoot, workspaceHash } from '@wrenyard/paths'
@@ -16,7 +16,6 @@ const JOURNAL = '.transaction.json'
 const activeLocks = new Map<string, BoardLockOwner>()
 const acquiringLocks = new Set<string>()
 const localWaiters = new Map<string, (() => void)[]>()
-const sleep = new Int32Array(new SharedArrayBuffer(4))
 
 async function waitLocalLock(canonicalDir: string, deadline?: number): Promise<void> {
   const controller = new AbortController()
@@ -67,7 +66,7 @@ function atomicWrite(dir: string, path: string, data: unknown): void {
   const tmp = join(dir, `.${basename(path)}.${process.pid}.${randomBytes(8).toString('hex')}.tmp`)
   try {
     writeFileSync(tmp, `${JSON.stringify(data, null, 2)}\n`, { flag: 'wx' })
-    retryTransientFs(() => renameSync(tmp, path))
+    renameSync(tmp, path)
   } finally {
     if (existsSync(tmp)) unlinkSync(tmp)
   }
@@ -87,6 +86,7 @@ function install(dir: string, files: Record<string, unknown>): void {
   unlinkSync(join(dir, JOURNAL))
 }
 
+/** Makes one attempt and never waits. Daemon work uses `persistAsync`, which outlasts a file scanner. */
 export function persist(dir: string, files: Record<string, unknown>): void {
   const names = Object.keys(files)
   if (names.length === 1) write(dir, names[0], files[names[0]])
@@ -136,41 +136,27 @@ function isTransientFsError(error: unknown): boolean {
   return hasCode(error, 'EPERM') || hasCode(error, 'EBUSY') || hasCode(error, 'EACCES')
 }
 
-function retryTransientFs(action: () => void): void {
-  // A Windows scanner can hold a file or directory handle briefly.
-  for (let attempt = 0; ; attempt++) {
-    try {
-      action()
-      return
-    } catch (error) {
-      if (!isTransientFsError(error) || attempt >= 50) throw error
-      Atomics.wait(sleep, 0, 0, 50)
-    }
-  }
-}
-
 function removeLockOwner(lock: string, owner: string): void {
   try {
-    retryTransientFs(() => unlinkSync(join(lock, owner)))
+    unlinkSync(join(lock, owner))
     // Another process can publish its lock as soon as this directory is empty.
-    retryTransientFs(() => rmdirSync(lock))
+    rmdirSync(lock)
   } catch (error) {
     if (!hasCode(error, 'ENOENT') && !hasCode(error, 'ENOTEMPTY')) throw error
   }
 }
 
-function recoverDeadOwner(lock: string, observe?: (owner: BoardLockOwner) => void): void {
+function recoverDeadOwner(lock: string): void {
   try {
     const entries = readdirSync(lock, { withFileTypes: true })
     if (entries.length === 0) {
       // Windows requires an absent destination when publishing the lock directory.
-      retryTransientFs(() => rmdirSync(lock))
+      rmdirSync(lock)
       return
     }
     const owner = entries.find(entry => /^owner(?:\.\d+)?\.json$/.test(entry.name))
-    if (!owner) return
     // Only the contender that removes this owner's unique file may remove the directory.
-    if (!lockOwnerAlive(join(lock, owner.name), owner.isFile() ? observe : undefined)) removeLockOwner(lock, owner.name)
+    if (owner && !lockOwnerAlive(join(lock, owner.name))) removeLockOwner(lock, owner.name)
   } catch (error) {
     if (!hasCode(error, 'ENOENT') && !hasCode(error, 'ENOTEMPTY')) throw error
   }
@@ -190,78 +176,66 @@ function lockOwnerAlive(path: string, observe?: (owner: BoardLockOwner) => void,
   return true
 }
 
-export function boardWriter(dir: string): BoardLockOwner | undefined {
-  const local = activeLocks.get(dir)
+export function localBoardWriter(dir: string): BoardLockOwner | undefined {
+  return activeLocks.get(dir) ?? (acquiringLocks.has(dir) ? { operation: 'unknown' } : undefined)
+}
+
+export async function boardWriter(dir: string): Promise<BoardLockOwner | undefined> {
+  const local = localBoardWriter(dir)
   if (local) return local
-  if (acquiringLocks.has(dir)) return { operation: 'unknown' }
   const lock = join(dir, '.lock')
-  if (!existsSync(lock)) return
+  let writer: BoardLockOwner | undefined
   try {
-    const owner = readdirSync(lock).find(name => /^owner(?:\.\d+)?\.json$/.test(name))
-    let writer: BoardLockOwner | undefined
-    if (owner) lockOwnerAlive(join(lock, owner), value => { writer = value })
-    return writer
+    const owner = (await readdir(lock)).find(name => /^owner(?:\.\d+)?\.json$/.test(name))
+    if (owner) {
+      const path = join(lock, owner)
+      lockOwnerAlive(path, value => { writer = value }, await readFile(path, 'utf8'))
+    }
   } catch (error) {
     if (!hasCode(error, 'ENOENT')) throw error
   }
+  // This process can take the lock while its files are read.
+  return localBoardWriter(dir) ?? writer
 }
 
-export function boardTransactionPending(dir: string): boolean {
-  return existsSync(join(dir, JOURNAL))
+export function boardTransactionPending(dir: string): Promise<boolean> {
+  return access(join(dir, JOURNAL)).then(() => true, () => false)
 }
 
-function* boardLock(dir: string, waitForLocal: boolean, operation?: BoardOperation): Generator<number, () => void> {
+/** Makes one attempt and never waits: a held board fails with `board_locked`. Daemon work uses `acquireBoardLockAsync`. */
+export function acquireBoardLock(dir: string, operation?: BoardOperation): () => void {
   mkdirSync(dir, { recursive: true })
   const canonicalDir = realpathSync.native(dir)
+  if (activeLocks.has(canonicalDir) || acquiringLocks.has(canonicalDir)) {
+    throw new TicketError('board_locked', 'Another board operation is in progress. Retry shortly.')
+  }
   const lock = join(canonicalDir, '.lock')
   const owner = `owner.${process.pid}.json`
+  const holder = boardLockOwner(process.pid, operation)
   const prepared = mkdtempSync(join(canonicalDir, '.lock-'))
-  const deadline = Date.now() + 3000
-  const diagnostics = operation ? stallContext : undefined
-  const holder: BoardLockOwner = { pid: process.pid, operation: operation ?? 'unknown' }
-  let waiter: ReturnType<NonNullable<typeof stallContext>['waitForBoardLock']>
   try {
     // Publish a populated lock atomically. A dead owner is always identifiable.
     writeFileSync(join(prepared, owner), JSON.stringify({ pid: process.pid, operation }), { flag: 'wx' })
-    while (true) {
-      const localHolder = activeLocks.get(canonicalDir)
-      if (localHolder || acquiringLocks.has(canonicalDir)) {
-        if (operation) waiter ??= diagnostics?.waitForBoardLock(operation)
-        if (localHolder) waiter?.observe(localHolder)
-        if (!waitForLocal) throw new TicketError('board_locked', 'Another board operation is in progress. Retry shortly.')
-      } else {
-        try {
-          renameSync(prepared, lock)
-          break
-        } catch (error) {
-          if (!hasCode(error, 'EEXIST') && !hasCode(error, 'ENOTEMPTY') && !isTransientFsError(error)) throw error
-          if (operation) waiter ??= diagnostics?.waitForBoardLock(operation)
-          if (existsSync(join(lock, owner))) removeLockOwner(lock, owner)
-          else recoverDeadOwner(lock, waiter?.observe)
-        }
-      }
-      if (Date.now() >= deadline) throw new TicketError('board_locked', `Ticket board is locked. Check ${lock} and retry.`)
-      yield 15
+    if (!publishLock(prepared, lock)) {
+      recoverDeadOwner(lock)
+      if (!publishLock(prepared, lock)) throw new TicketError('board_locked', `Ticket board is locked. Check ${lock} and retry.`)
     }
   } catch (error) {
-    waiter?.finish()
     rmSync(prepared, { recursive: true, force: true })
     throw error
   }
-  const acquiredAt = performance.now()
-  const waitMs = waiter?.finish(acquiredAt) ?? 0
   activeLocks.set(canonicalDir, holder)
-  const finish = diagnostics?.holdBoardLock(holder, waitMs, acquiredAt)
+  const finish = operation ? stallContext?.holdBoardLock(holder, 0, performance.now()) : undefined
   const release = () => {
     try {
       try {
-        retryTransientFs(() => renameSync(lock, prepared))
+        renameSync(lock, prepared)
       } catch (error) {
         if (!isTransientFsError(error)) throw error
         removeLockOwner(lock, owner)
         return
       }
-      retryTransientFs(() => rmSync(prepared, { recursive: true, force: true }))
+      rmSync(prepared, { recursive: true, force: true })
     } finally {
       activeLocks.delete(canonicalDir)
       wakeLocalLock(canonicalDir)
@@ -278,14 +252,14 @@ function* boardLock(dir: string, waitForLocal: boolean, operation?: BoardOperati
   }
 }
 
-export function acquireBoardLock(dir: string, operation?: BoardOperation): () => void {
-  const lock = boardLock(dir, false, operation)
-  let step = lock.next()
-  while (!step.done) {
-    Atomics.wait(sleep, 0, 0, step.value)
-    step = lock.next()
+function publishLock(prepared: string, lock: string): boolean {
+  try {
+    renameSync(prepared, lock)
+    return true
+  } catch (error) {
+    if (!hasCode(error, 'EEXIST') && !hasCode(error, 'ENOTEMPTY') && !isTransientFsError(error)) throw error
+    return false
   }
-  return step.value
 }
 
 function journalFiles(path: string, files: unknown): Record<string, unknown> {
@@ -313,6 +287,7 @@ export async function readJsonIfPresent(path: string): Promise<unknown> {
 }
 
 async function retryTransientFsAsync(action: () => Promise<unknown>): Promise<void> {
+  // A Windows scanner can hold a file or directory handle briefly.
   for (let attempt = 0; ; attempt++) {
     try {
       await action()

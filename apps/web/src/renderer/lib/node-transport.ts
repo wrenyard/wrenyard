@@ -105,7 +105,7 @@ const PLANNING_TYPES = new Set(['epic', 'story']);
 const OWNER_METHODS = new Set([
   'ticket.runtime.get', 'ticket.ci.log', 'ticket.file.read', 'ticket.changes', 'ticket.diff', 'ticket.session.start', 'ticket.session.send', 'ticket.session.list', 'ticket.session.events',
   'ticket.session.interrupt', 'ticket.chat.list', 'ticket.chat.send', 'ticket.instruct', 'ticket.botReply', 'ticket.deliver', 'ticket.retryDelivery', 'ticket.reopen', 'ticket.transition',
-  'ticket.update', 'ticket.comment', 'ticket.proposal.resolve',
+  'ticket.update', 'ticket.comment',
 ]);
 const CHANNEL_METHOD = /^channel\.(get$|update$|message\.|thread\.|card\.|read\.|attachment\.)/;
 const evidencePath = /^\/api\/evidence\/([A-Z][A-Z0-9]+-\d+)\//;

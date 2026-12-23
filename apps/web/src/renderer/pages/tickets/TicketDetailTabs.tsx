@@ -303,7 +303,7 @@ export function TicketInspector({ ticket, api, generation, reveal, sessions, ses
   const attachments = !tab || tab === 'attachments';
   const related = !tab || tab === 'related';
   const { artifacts } = useTicketArtifacts(id => api.ticket.runtime.get({ id }), generation, ticket, verification && !offline);
-  const seen = new Set(showDecision ? ticketReviewMedia(ticket, artifacts, true).map(evidenceIdentity) : []);
+  const seen = new Set(showDecision ? ticketReviewMedia(ticket, artifacts).map(evidenceIdentity) : []);
   const files = ticket.files ?? [];
   return <>
     {changes && !planning && <TicketChangesSection tabbed={tabbed} ticket={ticket} api={api} generation={generation} offline={offline} />}

@@ -237,7 +237,9 @@ describe('Router ledger reconcile of a ticket and its execution record', () => {
     git(checkout, '-c', 'user.name=Fixture', '-c', 'user.email=noreply@example.org', 'commit', '-q', '--allow-empty', '-m', 'fix: advance release')
     git(checkout, 'checkout', '-q', 'main')
 
-    const review = createTicket('Delivered to release', { deliver_to: 'release' })
+    // A custom delivery target reads Git, so only an asynchronous transaction accepts it.
+    const { key: review } = await TicketBoard.mutateAsync(workspace, board =>
+      board.create({ title: 'Delivered to release', project: 'app', type: 'task', status: 'todo', deliver_to: 'release' }))
     const progress = createTicket('Delivered to main')
     const missing = createTicket('Only delivered to another branch')
     const unknown = createTicket('Recorded commit unavailable')

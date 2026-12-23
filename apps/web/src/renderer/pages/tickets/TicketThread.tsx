@@ -2,7 +2,7 @@ import { useLayoutEffect, useRef, useState } from 'react';
 import type { ChannelCardActionParams, ChannelMessage } from '@wrenyard/protocol/channel';
 import { ticketElapsedLabel, type BotActivity, type TicketAttachment, type TicketSessionLink } from '@wrenyard/protocol/common';
 import { Archive, ArrowDown, ArrowRight, CircleCheck, CircleX, FileText, FolderGit2, GitBranch, GitCommitHorizontal, GitMerge, Info, Play, SquareTerminal, Timer, type LucideIcon } from 'lucide-react';
-import type { WorkspaceBridge, WorkspaceResult } from '../../../workspace-bridge';
+import type { WorkspaceResult } from '../../../workspace-bridge';
 import { cn } from 'cn';
 import { ActionSheet, sheetAction } from '../../app/mobile/ActionSheet';
 import { useShellLayout } from '../../lib/layout';
@@ -13,13 +13,12 @@ import { useDevices } from '../../lib/queries';
 import { offlineOwner, type OfflineOwner } from '../../lib/offline-owner';
 import { workStatus } from '../board/model';
 import { PRIORITY_LABELS } from '../board/PriorityIcon';
-import { openChannelPanel, pushSidePanel, type ChannelPanelTarget } from '../../lib/side-panel';
+import { pushSidePanel } from '../../lib/side-panel';
 import { CopyMessage, DayDivider, MessageRow, TimelineTime, timelineEntries, type TimelineEntry } from '../channels/ChannelTimeline';
 import { BotActivityRow, failureKey } from '../channels/ChannelReplyStatus';
 import { RichCard } from '../channels/RichCard';
 import { copyToClipboard } from '../channels/shell-actions';
 import { TicketMessageMedia } from './TicketAttachmentMedia';
-import { TicketDecisionEvidence } from './EvidenceGallery';
 import { TicketSessionCard } from './TicketSessionCard';
 
 type Ticket = WorkspaceResult<'ticket.get'>;
@@ -141,7 +140,6 @@ const nearBottom = (parent: HTMLElement) => parent.scrollHeight - parent.scrollT
 interface Props {
   split?: boolean;
   ticket: Ticket;
-  runtime: WorkspaceBridge['ticket']['runtime'];
   messages: readonly ThreadMessage[];
   syncTasks?: WorkspaceResult<'ticket.summaries'>;
   /** Only failures remain in the discussion. Typing appears above the composer. */
@@ -168,7 +166,7 @@ interface Props {
  * dividers, message rows, cards and compact press sheet as a channel Thread.
  * System events share the message gutter and never open a nested Thread.
  */
-export function TicketThread({ split = false, ticket, runtime, messages, syncTasks, activity, attachments = [], generation, onRevealCi, onRevealSession, onCardAction, onLoadOlder, hasMore = false, totalCount = messages.length, olderPending = false, olderError = false, pending, error, offline }: Props) {
+export function TicketThread({ split = false, ticket, messages, syncTasks, activity, attachments = [], generation, onRevealCi, onRevealSession, onCardAction, onLoadOlder, hasMore = false, totalCount = messages.length, olderPending = false, olderError = false, pending, error, offline }: Props) {
   const devices = useDevices();
   const tasks = new Map(syncTasks?.map(row => [row.key, row]));
   const key = ticket.key;
@@ -184,14 +182,15 @@ export function TicketThread({ split = false, ticket, runtime, messages, syncTas
   const stage = offline || ticket.live_stage?.kind === 'ticket_bot' ? undefined : ticket.live_stage;
   const failure = activity?.status === 'failed' && !dismissed.includes(failureKey(activity)) ? activity : undefined;
   const dismiss = (run: BotActivity) => setDismissed([failureKey(run)]);
-  const rows = messages.flatMap(threadRows);
+  // Channel decision cards belong to the channel, the work list and the decision area of the ticket.
+  const rows = messages.filter(message => !message.cards?.some(card => card.kind === 'decision')).flatMap(threadRows);
   const liveSessionId = stage?.inspect?.kind === 'session' ? stage.inspect.sessionId : undefined;
   const tailSession = liveSessionId ? sessionInRow(rows.at(-1), liveSessionId) : undefined;
   const hideLiveEvent = tailSession?.status === 'running';
   const originals = new Map(rows.map(message => [message.id, message]));
   // The channel timeline names a `ticket-bot` author after its ticket; this ticket supplies the key.
   const channelMessages: ChannelMessage[] = rows.map(message => ({
-    id: message.id, channelId: message.address?.channelId ?? '', authorId: message.authorId, authorKind: message.authorKind, text: message.text,
+    id: message.id, channelId: '', authorId: message.authorId, authorKind: message.authorKind, text: message.text,
     cards: message.cards, createdAt: message.createdAt, ...(message.authorId === 'ticket-bot' && { ticketKey: key }),
   }));
   const entries = timelineEntries(channelMessages).map(entry => entry.message.cards?.length ? { ...entry, continued: false } : entry);
@@ -225,14 +224,6 @@ export function TicketThread({ split = false, ticket, runtime, messages, syncTas
     const item = ticket.ci.items[target.index];
     if (item) onRevealCi({ command: item.command, source: item.source,
       index: ticket.ci.items.slice(0, target.index).filter(other => other.source === item.source).length });
-  }
-
-  function openCard(message: ThreadMessage, target: ChannelPanelTarget) {
-    if (target.view === 'evidence') return pushSidePanel({ ...target, generation });
-    const address = message.address;
-    if (address) return openChannelPanel(target.view === 'ticket' && target.card.kind === 'decision'
-      ? { view: 'thread', channelId: address.channelId, threadRootId: address.threadRootId ?? address.messageId, messageId: address.messageId, generation }
-      : { ...target, channelId: address.channelId, generation }, true);
   }
 
   function syncResults({ created_tasks: created = [], covered_tasks: covered = [] }: ThreadMessage) {
@@ -285,18 +276,14 @@ export function TicketThread({ split = false, ticket, runtime, messages, syncTas
       </li>;
     }
     const author = original.authorName ?? message.authorId;
-    const hasDecision = message.cards?.some(card => card.kind === 'decision');
-    return <MessageRow key={message.id} message={message} author={author} continued={continued} botTag layout="stacked" hideText={hasDecision}
+    return <MessageRow key={message.id} message={message} author={author} continued={continued} botTag layout="stacked"
       actions={compact || !message.text ? undefined : <CopyMessage text={message.text} />}
       onOptions={compact && message.text ? () => setSelected(original) : undefined}>
       {syncResults(original)}
       {message.cards && message.cards.length > 0 && <div className="mt-1.5 grid max-w-xl gap-2">
         {message.cards.map((card, index) => <div key={index}>
-          <RichCard card={card} channelId={original.address?.channelId ?? ''}
-          messageId={original.address?.messageId ?? message.id} cardIndex={original.address?.cardIndex ?? index}
-          text={card.kind === 'decision' ? message.text : undefined}
-          evidence={card.kind === 'decision' && card.ticketKey?.toUpperCase() === key && <TicketDecisionEvidence runtime={runtime} generation={generation} ticket={ticket} />}
-          disabled={!!offline} onOpen={target => openCard(original, target)}
+          <RichCard card={card} channelId="" messageId={message.id} cardIndex={index}
+          disabled={!!offline} onOpen={target => { if (target.view === 'evidence') pushSidePanel({ ...target, generation }); }}
           onAction={onCardAction} /></div>)}
       </div>}
       {original.attachments?.length ? <TicketMessageMedia message={original} ticketKey={key} generation={generation} attachments={[...attachments]} /> : null}

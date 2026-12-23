@@ -127,7 +127,7 @@ async function type(field: HTMLTextAreaElement, value: string) {
   });
 }
 
-/** A reviewed ticket whose thread holds two days of speech, a Worker run, system events and a decision card. */
+/** A reviewed ticket whose thread holds two days of speech, a Worker run and system events. Its decision card stays in the channel. */
 async function richTicket() {
   vi.useFakeTimers({ toFake: ['Date'] });
   vi.setSystemTime(base);
@@ -187,8 +187,7 @@ describe('Ticket thread', () => {
     expect(thread.closest('[role="tabpanel"]')).toBeTruthy();
     // Same author within the grouping window continues without a header; a new day gets a divider.
     const rows = Array.from(thread.querySelectorAll('[data-message-id]:not([data-event])'));
-    expect(rows.map(row => row.getAttribute('data-message-id'))).toEqual(['ask', 'thanks', 'next-day', 'comment:c1', 'approve',
-      `decision:${(await store.listMessages({ channelId: channel.id })).messages.at(-1)!.id}:0`]);
+    expect(rows.map(row => row.getAttribute('data-message-id'))).toEqual(['ask', 'thanks', 'next-day', 'comment:c1', 'approve']);
     expect(thread.querySelector('[data-message-id="thanks"]')?.getAttribute('data-continued')).toBe('true');
     expect(thread.querySelector('[data-message-id="ask"] strong')?.textContent).toBe('你');
     expect(thread.querySelector('[data-message-id="ask"]')?.textContent).toContain('测试');
@@ -240,12 +239,11 @@ describe('Ticket thread', () => {
       if (attempt === 1) await click(discussionTab);
     }
     await click(discussionTab);
-    // A decision card raised in the project channel resolves from the thread.
-    const decision = thread.querySelector('[data-card-kind="decision"]')!;
-    expect(decision.textContent).toContain('接受这次交付？');
-    await click(Array.from(decision.querySelectorAll('button')).find(button => button.textContent === '退回修改')!);
-    await act(async () => vi.waitFor(() => expect((thread.querySelector('[data-card-kind="decision"]')?.textContent ?? '')).toContain('已决定：退回修改')));
-    expect(thread.querySelector('[data-card-kind="decision"] input, [data-card-kind="decision"] button[data-option]')).toBeNull();
+    // A decision card raised in the project channel stays there; the ticket keeps its decision area above the thread.
+    expect((await store.listMessages({ channelId: channel.id })).messages.at(-1)?.cards).toMatchObject([{ kind: 'decision', prompt: '接受这次交付？' }]);
+    expect(await api.ticket.get({ key })).toMatchObject({ decisionCard: { card: { decisionId: 'caption' } } });
+    expect(thread.querySelector('[data-card-kind="decision"]')).toBeNull();
+    expect(panel.querySelector('[aria-label="决策请求"]')?.textContent).toContain('Confirm the caption.');
     // A folded repair record opens its full text beside the ticket.
     await click(archived.querySelector('button')!);
     const record = getSidePanelState();
@@ -419,7 +417,7 @@ describe('Ticket thread', () => {
   it('shows the gate failure beside a ticket that is still in progress', async () => {
     const { key } = await richTicket();
     const row = (await api.ticket.list({})).find(ticket => ticket.key === key)!;
-    const tickets = [{ ...row, sessions: [], status: 'in_progress' as const, meta: { ...row.meta!, last_failure: { code: 'failed_spec_tests', detail: 'x' } } }];
+    const tickets = [{ ...row, decisionCard: undefined, needsHumanDecision: false, sessions: [], status: 'in_progress' as const, meta: { ...row.meta!, last_failure: { code: 'failed_spec_tests', detail: 'x' } } }];
     const html = renderToStaticMarkup(<QueryClientProvider client={cache}><LayoutProvider>
       <WorkQueue tickets={tickets} work={groupWork(tickets)} generation={generation} />
     </LayoutProvider></QueryClientProvider>);

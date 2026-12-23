@@ -92,7 +92,7 @@ async function verify_CTX_1c() {
   const root = (await call('channel.list', {})).channels.find(channel => channel.rootProject === project)!
   const getTicket = () => call('ticket.get', { key })
   const threadRootId = `ticket-message:${key}`
-  await expect.poll(getTicket, wait).toMatchObject({ status: 'in_review', needsHumanDecision: true,
+  await expect.poll(getTicket, wait).toMatchObject({ status: 'in_review',
     meta: { pushed: false, review_summary: { decisionNeeded: true, channelMessageId: expect.stringMatching(/^msg-/) } } })
   const ticket = await getTicket()
   expect((await call('router.status', {})).slots.some(slot => slot.ticket_key === key)).toBe(false)

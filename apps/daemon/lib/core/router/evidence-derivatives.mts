@@ -8,7 +8,7 @@ import { resolveWrenyardStateRoot } from '@wrenyard/paths'
 import { evidencePath } from '@wrenyard/paths/evidence'
 import { readImageHeader } from '@wrenyard/paths/image'
 import { hasImagePayload } from '../ticket/attachments.mts'
-import { persist } from '../ticket/persistence.mts'
+import { persistAsync } from '../ticket/persistence.mts'
 import type { AcceptanceArtifactMeta } from '../ticket/types.mts'
 import { checkEvidencePrograms, evidencePrograms, type EvidencePrograms } from './evidence-programs.mts'
 import { ensureEvidenceDirectory } from './worker-context.mts'
@@ -281,12 +281,12 @@ export async function deriveEvidence(key: string, evidenceRoot: string, artifact
           signal?.throwIfAborted()
           const current = await stat(source, { bigint: true })
           if (current.ino !== original.ino || current.dev !== original.dev || current.ctimeNs !== original.ctimeNs) continue
-          persist(staging, { 'manifest.json': { ...manifest, ...images, derivativeStatus: 'available' } })
+          await persistAsync(staging, { 'manifest.json': { ...manifest, ...images, derivativeStatus: 'available' } })
           await rename(staging, join(root, name))
           continue
         } catch { signal?.throwIfAborted() }
       }
-      persist(root, { [`${name}.json`]: manifest })
+      await persistAsync(root, { [`${name}.json`]: manifest })
     } catch {
       // Derivation is optional. The original has already passed acceptance verification.
       signal?.throwIfAborted()

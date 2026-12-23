@@ -14,12 +14,13 @@ import { toast } from '@/renderer/lib/notify';
 import { getSessionBridge } from '@/renderer/lib/session';
 import { useVerifiedMedia } from '@/renderer/lib/use-evidence-source';
 import { LocalMediaLink } from './local-media-link';
+import { ShareMediaButton } from './share-media-button';
 import { lightboxState, setLightboxState, subscribeLightbox, type LightboxItem, type LightboxState } from './lightbox-store';
 
 const REVEAL_LABEL = navigator.userAgent.includes('Mac') ? '在访达中显示' : '在文件管理器中显示';
 
 /** Keep the preview visible while fetching the selected original. */
-function useOriginal(item: LightboxItem): { src: string; loading: boolean } {
+function useOriginal(item: LightboxItem): { src: string; loading: boolean; failed: boolean } {
   const verified = useVerifiedMedia(item.originalPath);
   const [original, setOriginal] = useState<{ key: string; src?: string }>({ key: '' });
   const key = item.media === undefined ? '' : `${item.media.sessionId}\u0000${item.media.path}`;
@@ -32,14 +33,14 @@ function useOriginal(item: LightboxItem): { src: string; loading: boolean } {
     );
     return () => { cancelled = true; };
   }, [key]);
-  if (item.media === undefined) return { src: verified.src ?? item.src, loading: verified.loading };
-  if (original.key !== key) return { src: item.src, loading: true };
-  return { src: original.src ?? item.src, loading: false };
+  if (item.media === undefined) return { src: verified.src ?? item.src, loading: verified.loading, failed: verified.failed };
+  if (original.key !== key) return { src: item.src, loading: true, failed: false };
+  return { src: original.src ?? item.src, loading: false, failed: original.src === undefined };
 }
 
 function LightboxView({ current }: { current: LightboxState }) {
   const item = current.items[current.index]!;
-  const { src, loading } = useOriginal(item);
+  const { src, loading, failed } = useOriginal(item);
   const [videoError, setVideoError] = useState<string>();
   const [loaded, setLoaded] = useState<string>();
   const count = current.items.length;
@@ -106,15 +107,16 @@ function LightboxView({ current }: { current: LightboxState }) {
           </>
         )}
         {!media && item.localUrl && loaded === src && <LocalMediaLink href={item.localUrl} />}
+        {!loading && !failed && loaded === src && <ShareMediaButton key={`${current.index}-${src}`} src={src} name={item.name} />}
         <Button variant="ghost" size="icon-sm" className="size-11" aria-label="关闭" title="关闭" onClick={close}>
           <X />
         </Button>
       </div>
-      <div className="relative min-h-0 flex-1 p-6 pt-0" onClick={event => { if (event.target === event.currentTarget) close(); }}
+      <div className="relative flex min-h-0 flex-1 p-6 pt-0" onClick={event => { if (event.target === event.currentTarget) close(); }}
         onLoadCapture={() => setLoaded(src)} onLoadedMetadata={() => setLoaded(src)} onErrorCapture={() => setLoaded(undefined)}>
         {item.mediaType === 'video'
           ? videoError === src
-            ? <p role="alert" className="grid h-full place-items-center text-sm text-muted-foreground">视频无法加载</p>
+            ? <p role="alert" className="grid size-full place-items-center text-sm text-muted-foreground">视频无法加载</p>
             : <video key={current.index} src={src} aria-label={item.name} controls autoPlay playsInline className="m-auto max-h-full max-w-full" onError={() => setVideoError(src)} />
           : <ImageViewer key={`${current.index}`} src={src} alt={item.name} onBackdropClick={close} />}
         {[-1, 1].map((delta) => {

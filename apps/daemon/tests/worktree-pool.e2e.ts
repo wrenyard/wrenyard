@@ -436,7 +436,7 @@ it('retires idle slots from an old custom root and drops the remaining slot when
 it('reclaims stale reservations and excludes an unregistered directory from borrowing', async () => {
   configurePool(1)
   const orphan = 'abcdef50'
-  router.projects.reservePoolSlot('app', orphan, { ticket: 'APP-99', todo_id: 'abcdef51', branch: 'wrenyard/abcdef51', since: new Date().toISOString() })
+  await router.projects.reservePoolSlot('app', orphan, { ticket: 'APP-99', todo_id: 'abcdef51', branch: 'wrenyard/abcdef51', since: new Date().toISOString() })
   await tick()
   await expectDestroyed(orphan, router.projects.worktreePath(orphan))
 

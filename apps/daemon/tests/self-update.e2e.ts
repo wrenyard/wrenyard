@@ -459,8 +459,8 @@ async function busyNode(router: Record<string, unknown>) {
     writeFileSync(join(box.workspace, 'projects', 'app', 'app.fmproj'), JSON.stringify({ name: 'app', description: 'Test project',
       hosts: { [hostname()]: checkout }, git: { remote: checkout, default_branch: 'main' } }))
     vi.stubEnv('WRENYARD_STATE_HOME', box.env.WRENYARD_STATE_HOME!)
-    const view = (key: string) => TicketBoard.run(box.workspace, true, board => board.view(key))
-    const todo = (key: string) => new RouterStateStore(box.workspace).readTodo(view(key).meta!.todo_id!)
+    const view = (key: string) => TicketBoard.read(box.workspace, board => board.view(key))
+    const todo = async (key: string) => new RouterStateStore(box.workspace).readTodo((await view(key)).meta!.todo_id!)
     const { key } = TicketBoard.run(box.workspace, false, board =>
       board.create({ title: 'Pause and resume across the update', project: 'app', type: 'task', status: 'todo' }))
     const child = await startDaemon(box, suiteRoot)
@@ -468,7 +468,7 @@ async function busyNode(router: Record<string, unknown>) {
     await box.rpc('router.tick')
     await expect.poll(() => workerCalls().length, { timeout: 15_000 }).toBe(1)
     const original = workerCalls()[0]
-    const runId = todo(key).worker.run_id!
+    const runId = (await todo(key)).worker.run_id!
     await expect.poll(async () => (await new RunRegistry().read(box.workspace, runId))?.session.id).toBe(original.id)
     return { box, key, view, todo, child, original, runId, respond }
   } catch (error) {
@@ -534,16 +534,16 @@ describe.skipIf(process.platform === 'win32')('Bundled daemon cutover of a busy 
           expect(await box.rpc<RouterStatus>('router.status')).toMatchObject({ active: 1, paused: 0 })
           expect(processAlive(original.pid)).toBe(true)
         } finally { await release() }
-        await expect.poll(() => todo(key).paused).toMatchObject({ phase: 'worker', forced: false })
+        await expect.poll(async () => (await todo(key)).paused).toMatchObject({ phase: 'worker', forced: false })
         writeFileSync(join(root, 'release-1'), '')
       } else respond()
       expect(await children.get(child)!, stderrOf.get(child)!()).toEqual([75, null])
       expect(readFileSync(join(root, 'current'), 'utf8')).toBe(`${nextVersion}\n`)
-      const paused = todo(key)
+      const paused = await todo(key)
       expect(paused).toMatchObject({ status: 'in_progress', paused: { reason: 'cutover_paused', phase: 'worker', forced: drainMode !== 'turn' } })
-      expect(view(key)).toMatchObject({ status: 'in_progress', meta: { attempts: 1 } })
-      expect(view(key).meta?.worker_rounds ?? 0).toBe(0)
-      expect(view(key).meta?.last_failure).toBeUndefined()
+      expect(await view(key)).toMatchObject({ status: 'in_progress', meta: { attempts: 1 } })
+      expect((await view(key)).meta?.worker_rounds ?? 0).toBe(0)
+      expect((await view(key)).meta?.last_failure).toBeUndefined()
       expect(JSON.parse(readFileSync(paused.worker.result_file!, 'utf8')))
         .toMatchObject({ cancelled: true, cancel_reason: drainMode === 'turn' ? 'pause' : 'shutdown' })
 
@@ -553,10 +553,10 @@ describe.skipIf(process.platform === 'win32')('Bundled daemon cutover of a busy 
       const resumed = workerCalls()[1]
       expect(resumed).toMatchObject({ id: original.id, file: original.file, resumed: true })
       expect(resumed.argv).toContain('--session')
-      expect(todo(key).worker).toMatchObject({ run_id: `${paused.worker.run_id}-r1`, resume_mode: 'session' })
-      expect(todo(key).paused).toBeUndefined()
-      expect(view(key)).toMatchObject({ status: 'in_progress', meta: { attempts: 1 } })
-      expect(view(key).meta?.last_failure).toBeUndefined()
+      expect((await todo(key)).worker).toMatchObject({ run_id: `${paused.worker.run_id}-r1`, resume_mode: 'session' })
+      expect((await todo(key)).paused).toBeUndefined()
+      expect(await view(key)).toMatchObject({ status: 'in_progress', meta: { attempts: 1 } })
+      expect((await view(key)).meta?.last_failure).toBeUndefined()
       // Work committed before the pause is still in the worktree.
       if (drainMode === 'turn') expect(git(paused.worktree_path!, 'log', '--format=%s', '-1')).toBe('feat: record round 1')
       next.kill('SIGKILL')
@@ -582,9 +582,9 @@ describe.skipIf(process.platform === 'win32')('Bundled daemon cutover of a busy 
       expect(readFileSync(join(root, 'current'), 'utf8')).toBe('2.0.7\n')
       await expect.poll(() => workerCalls().length, { timeout: 15_000 }).toBe(2)
       expect(workerCalls()[1]).toMatchObject({ id: original.id, file: original.file, resumed: true })
-      expect(todo(key).worker.run_id).toBe(`${runId}-r1`)
-      expect(view(key)).toMatchObject({ status: 'in_progress', meta: { attempts: 1 } })
-      expect(view(key).meta?.last_failure).toBeUndefined()
+      expect((await todo(key)).worker.run_id).toBe(`${runId}-r1`)
+      expect(await view(key)).toMatchObject({ status: 'in_progress', meta: { attempts: 1 } })
+      expect((await view(key)).meta?.last_failure).toBeUndefined()
       // Only a shutdown request ends this daemon.
       child.kill('SIGTERM')
       expect(await children.get(child)!, stderrOf.get(child)!()).toEqual([0, null])

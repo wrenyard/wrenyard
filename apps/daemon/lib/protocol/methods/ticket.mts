@@ -1,4 +1,3 @@
-import { PROPOSAL_DECISIONS } from '@wrenyard/protocol/channel'
 import { READ_SCOPES, TICKET_CREATION_STATUSES } from '@wrenyard/protocol/common'
 import { ACTIVITY_READ_IDS_LIMIT } from '@wrenyard/protocol/daemon'
 import { CHANGE_FILE_STATUSES, TICKET_CHANGE_NOTICES, TICKET_CHANGE_SOURCES, TICKET_DIFF_OMISSIONS, TICKET_DIFF_PATHS_LIMIT, TICKET_DIFF_SCOPES, TICKET_ACTIVE_KINDS, TICKET_LIVE_STAGE_KINDS, TICKET_SYSTEM_STAGES } from '@wrenyard/protocol/workspace'
@@ -35,7 +34,7 @@ const epicFields = object({ background: string, goals: string, in_scope: string,
 const storyAcceptanceCriterion = object({ given: string, when: string, then: string })
 const storyFields = object({ user_value: string, acceptance_criteria: array(storyAcceptanceCriterion), notes: string })
 const storyFieldsPatch = object({ user_value: string, acceptance_criteria: array(storyAcceptanceCriterion), notes: { anyOf: [string, { type: 'null' }] } })
-const proposalChanges = object({ title: text, description: string, epic_fields: epicFields, story_fields: storyFieldsPatch, spec_tests: array(object({ ...definition, status: enumeration(['pending']) }, ['feature', 'rule', 'example', 'kind'])) })
+const pendingSpecs = array(object({ ...definition, status: enumeration(['pending']) }, ['feature', 'rule', 'example', 'kind']))
 const specEdits = object({ replace: bool, add: specs, remove: strings, changes: array(object({ id: text, status: enumeration(SPEC_TEST_STATUSES), evidence: string }, ['id'])) })
 const session = { key: text, actor: text, sessionId: text, kind: enumeration(TICKET_SESSION_KINDS), model: text, status: enumeration(TICKET_SESSION_STATUSES), piSessionId: text }
 const parentDescription = 'Parent ticket key. A Story can be rooted or nested under an Epic or another Story. Epics must be root tickets.'
@@ -66,7 +65,7 @@ const queueRow = object({ key: text, title: text, project: nullable, parent: nul
   upstream_paused: object({ reason: { const: 'upstream_paused' }, pause_kind: enumeration(['upstream_quota', 'upstream_unavailable']),
     pause_detail: string, paused_at: timestamp, resume_after: timestamp, count }, ['reason', 'pause_kind', 'pause_detail', 'paused_at', 'resume_after', 'count']),
   attentionSince: timestamp, blockedBy: strings, completed_at: timestamp,
-  decision: object({ channelId: text, messageId: text, cardIndex: count, prompt: string }, ['channelId', 'messageId', 'cardIndex']),
+  decision: object({ channelId: text, threadRootId: text, messageId: text, cardIndex: count, prompt: string }, ['channelId', 'threadRootId', 'messageId', 'cardIndex']),
 }, ['key', 'title', 'project', 'type', 'priority', 'status', 'updated_at', 'labels', 'activeSessions'])
 const controller = object({ open: bool, limit: positive, zone: enumeration(ADMISSION_ZONES), reason: enumeration(PRESSURE_REASONS), changedAt: count },
   ['open', 'limit', 'zone', 'changedAt'])
@@ -77,13 +76,11 @@ const drainMethod = (draining: boolean) => method({}, [], object({
 const changeFile = object({ path: string, oldPath: string, status: enumeration(CHANGE_FILE_STATUSES), additions: count, deletions: count,
   binary: { const: true }, submodule: { const: true } }, ['path', 'status'])
 export const ticketMethods = {
-  'ticket.proposal.create': method({ key: text, actor: text, changes: proposalChanges, summary: text, impact: strings, reason: text }, ['key', 'changes', 'summary', 'impact', 'reason']),
-  'ticket.proposal.resolve': method({ key: text, actor: text, proposalId: text, decision: enumeration(PROPOSAL_DECISIONS) }, ['key', 'proposalId', 'decision']),
   'ticket.tree': method({ project: nullable, rootProject: text, includeArchived: bool, ...scope }, [], { type: 'object', required: ['roots', 'bugs'],
     properties: { roots: array({ type: 'object' }), bugs: array({ type: 'object' }) } }),
   'ticket.syncPlanned': method({ key: text, actor: text, summary: text, questions: strings,
     tasks: { type: 'array', maxItems: 20, items: object({ title: text, description: string, type: enumeration(SYNC_WORK_TYPES), status: enumeration(TICKET_CREATION_STATUSES),
-      ref: text, env: nullableString, priority: options.priority, spec_paths: strings, e2e, blocked_by: strings, attachments: strings, spec_tests: proposalChanges.properties.spec_tests,
+      ref: text, env: nullableString, priority: options.priority, spec_paths: strings, e2e, blocked_by: strings, attachments: strings, spec_tests: pendingSpecs,
       project: { ...text, description: 'Defaults to the parent Story’s project. To target another repository, supply its registered project ID under the same root.' },
       parent: { ...text, description: 'Defaults to the Story being planned. Supply a descendant Story key in the same root project with an open sync round to file work under that Story.' },
       story_ac_ids: strings }, ['title']) } }, ['key', 'summary']),

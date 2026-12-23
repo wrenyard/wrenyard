@@ -98,7 +98,7 @@ it('limits every desktop entry to its specified columns with the shortcut, split
   expect(columns()).toEqual(['queue', 'detail']);
 
   await select('项目');
-  await click(button('展开 无项目 无 Epic'));
+  await click(button('展开 无项目 未分类'));
   expect(columns()).toEqual(['projects']);
   await shortcut();
   expect(columns()).toEqual(['projects']);
@@ -204,7 +204,7 @@ it('restores project and channel positions and closes detail and resets scroll o
     enabled: true, directory: 'bots/designer', queued: 0, tools: [] };
   cache.setQueryData(agentKeys.list, { bots: [bot] });
   await mount('/projects');
-  await click(button('展开 reports 无 Epic'));
+  await click(button('展开 reports 未分类'));
   const tree = pane('projects').querySelector('ul[aria-label="项目页面"]')!;
   const list = tree.closest<HTMLElement>('[data-page-scroller]')!;
   await click(button(`打开 ${story.key}`));

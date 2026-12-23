@@ -38,7 +38,7 @@ const FILE_RULES = new Map([
   ['schedules.json', 'legacy session schedules'],
 ])
 const RETAINED_STATE = new Set([
-  'daemon.lock', 'active-slot.json', 'slots', 'router', 'runs', 'worktrees', 'evidence', 'ticket-chats',
+  'daemon.lock', 'active-slot.json', 'slots', 'router', 'runs', 'worktrees', 'worker-tmp', 'evidence', 'ticket-chats',
   'ticket-sessions', 'session', 'sessions', 'channels', 'bot-agents', 'logs', 'routines.json',
   'legacy-cleanup-v1.done',
 ])

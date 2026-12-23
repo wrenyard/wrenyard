@@ -1,5 +1,5 @@
 import { randomBytes } from 'node:crypto'
-import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, unlinkSync } from 'node:fs'
+import { existsSync, lstatSync, readdirSync, readFileSync, unlinkSync } from 'node:fs'
 import { access, lstat, mkdir, open, readdir, readFile, rm, stat, unlink, writeFile } from 'node:fs/promises'
 import { hostname as osHostname } from 'node:os'
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
@@ -23,10 +23,11 @@ import {
 import { invalidateWorktreeReads, reserveWorktree, RouterStateStore, worktreeRevision } from '../router/state-store.mts'
 import { SingleFlight } from '../vcs/single-flight.mts'
 import { TicketBoard } from '../ticket/store.mts'
-import { persist } from '../ticket/persistence.mts'
+import { persistAsync } from '../ticket/persistence.mts'
 import { TicketError } from '../ticket/types.mts'
 import { GitCommandError } from './git-failure.mts'
 import { cleanupWorktreeProcesses } from '../resources/worktree-processes.mts'
+import { listWorkerTemps, removeWorkerTemp } from './worker-temp.mts'
 import { cowWorktreeAdd, defaultCowRuntime, finishCowCheckout, planCowCheckout, prewarmCaches, type CheckoutTarget, type CowCheckoutPlan, type CowRuntime } from './worktree-cow.mts'
 import type {
   ProjectDetail,
@@ -561,7 +562,7 @@ export class ProjectManager {
           signal?.throwIfAborted()
           if (options.occupant) {
             const root = await nativeRealpathAsync(dirname(worktreePath))
-            this.writeWorktreeMetadata({ id, project: project.name, path: worktreePath, pooled: true,
+            await this.writeWorktreeMetadata({ id, project: project.name, path: worktreePath, pooled: true,
               root, created_at: new Date().toISOString(), occupied_by: options.occupant })
             metadataWritten = true
           } else if (!hasMetadata) {
@@ -571,7 +572,7 @@ export class ProjectManager {
         }
         if (options.occupant && !metadataWritten) {
           const root = await nativeRealpathAsync(dirname(worktreePath))
-          this.writeWorktreeMetadata({ id, project: project.name, path: worktreePath, pooled: true,
+          await this.writeWorktreeMetadata({ id, project: project.name, path: worktreePath, pooled: true,
             root, created_at: new Date().toISOString(), occupied_by: options.occupant })
           metadataWritten = true
         }
@@ -599,7 +600,7 @@ export class ProjectManager {
           }
         }
         if (metadataWritten) {
-          if (metadata?.pooled) this.writeWorktreeMetadata(metadata)
+          if (metadata?.pooled) await this.writeWorktreeMetadata(metadata)
           else if (existsSync(this.worktreeMetadataPath(id))) unlinkSync(this.worktreeMetadataPath(id))
         }
       })
@@ -643,11 +644,11 @@ export class ProjectManager {
     return (await this.listWorktreeMetadataAsync(project)).filter((slot): slot is PoolSlot => slot.pooled === true && !this.isRetiring(slot.id))
   }
 
-  reservePoolSlot(project: string, id: string, occupant: PoolOccupant, slot?: PoolSlot): () => void {
+  async reservePoolSlot(project: string, id: string, occupant: PoolOccupant, slot?: PoolSlot): Promise<() => Promise<void>> {
     if (!slot && worktreeEntry(this.worktreeMetadataPath(id))) throw new TicketError('worktree_mismatch', 'The pool slot ID is already in use.')
-    this.writeWorktreeMetadata(slot ? { ...slot, occupied_by: occupant } : this.poolReservation(project, id, occupant))
-    return () => {
-      if (slot) this.writeWorktreeMetadata(slot)
+    await this.writeWorktreeMetadata(slot ? { ...slot, occupied_by: occupant } : this.poolReservation(project, id, occupant))
+    return async () => {
+      if (slot) await this.writeWorktreeMetadata(slot)
       else this.cancelPoolReservation(id, occupant)
     }
   }
@@ -659,11 +660,11 @@ export class ProjectManager {
     }
   }
 
-  rollbackUnclaimedPoolSlot(id: string, occupant: PoolOccupant): void {
+  async rollbackUnclaimedPoolSlot(id: string, occupant: PoolOccupant): Promise<void> {
     const slot = this.readPoolSlot(id)
     if (slot?.occupied_by?.todo_id !== occupant.todo_id || slot.occupied_by.ticket !== occupant.ticket) return
     if (slot.created_at === null) this.cancelPoolReservation(id, occupant)
-    else this.writeWorktreeMetadata({ ...slot, occupied_by: null })
+    else await this.writeWorktreeMetadata({ ...slot, occupied_by: null })
   }
 
   private poolReservation(project: string, id: string, occupant: PoolOccupant): PoolSlot {
@@ -705,8 +706,9 @@ export class ProjectManager {
     return !limit || !this.poolSlotInCurrentRoot(slot) || (await this.listPoolSlotsAsync(slot.project)).length > limit
   }
 
-  releasePoolSlot(slot: PoolSlot): void {
-    this.writeWorktreeMetadata({ ...slot, occupied_by: null, released_at: new Date().toISOString() })
+  async releasePoolSlot(slot: PoolSlot): Promise<void> {
+    await removeWorkerTemp(slot.id, this.stateRoot)
+    await this.writeWorktreeMetadata({ ...slot, occupied_by: null, released_at: new Date().toISOString() })
   }
 
   async destroyPoolSlot(slot: PoolSlot, reserveAgain?: PoolOccupant, retirement?: AbortSignal): Promise<void> {
@@ -724,7 +726,8 @@ export class ProjectManager {
       }
       await this.destroyManagedWorktree(project.path, slot.id, slot.path, roots, !!retirement)
       if (sameMetadata(this.readPoolSlot(slot.id), slot)) {
-        if (reserveAgain) this.writeWorktreeMetadata(this.poolReservation(slot.project, slot.id, reserveAgain))
+        await removeWorkerTemp(slot.id, this.stateRoot)
+        if (reserveAgain) await this.writeWorktreeMetadata(this.poolReservation(slot.project, slot.id, reserveAgain))
         else {
           unlinkSync(this.worktreeMetadataPath(slot.id))
           if (existsSync(this.worktreePrewarmFingerprintPath(slot.id))) unlinkSync(this.worktreePrewarmFingerprintPath(slot.id))
@@ -879,6 +882,7 @@ export class ProjectManager {
       }
     }
 
+    await removeWorkerTemp(id, this.stateRoot)
     if (!await safeMetadataFile(canonicalRoot, metadataPath)) {
       return {
         worktree_id: id,
@@ -981,7 +985,23 @@ export class ProjectManager {
       const current = await this.readWorktreeMetadataAsync(id, root)
       if (metadata && current?.project === metadata.project && current.path === metadata.path) await unlink(metadataPath)
     }
+    await removeWorkerTemp(id, this.stateRoot)
     return branch
+  }
+
+  /** Remove the temporary directories whose worktree is gone, such as after an interrupted cleanup. */
+  async sweepWorkerTemps(): Promise<void> {
+    const ids = (await listWorkerTemps(this.stateRoot)).filter(id => WORKTREE_ID_RE.test(id))
+    if (!ids.length) return
+    const roots = await this.managedWorktreeRootsAsync()
+    const held = await TicketBoard.readLatest(this.workspaceRoot, board => new Set(board.list().flatMap(ticket =>
+      ticket.meta?.worktree_id !== undefined && (ticket.meta.merged_branch == null || ticket.meta.worktree_retained)
+        ? [ticket.meta.worktree_id] : [])))
+    for (const id of ids) {
+      const records = [this.worktreeMetadataPath(id), ...this.managedPathsAtId(id, roots)]
+      if (held.has(id) || (await Promise.all(records.map(worktreeEntryAsync))).some(Boolean)) continue
+      await removeWorkerTemp(id, this.stateRoot)
+    }
   }
 
   /** Git registrations, including missing on-disk directories. */
@@ -1990,13 +2010,13 @@ export class ProjectManager {
     return join(this.worktreeMetadataRoot(), `${validateWorktreeId(worktreeId)}.json`)
   }
 
-  private writeWorktreeMetadata(metadata: PoolSlot): void {
+  private async writeWorktreeMetadata(metadata: PoolSlot): Promise<void> {
     const root = this.worktreeMetadataRoot()
-    mkdirSync(dirname(root), { recursive: true })
-    if (!lstatSync(dirname(root)).isDirectory()) throw new Error('Managed worktree metadata path is unsafe')
-    mkdirSync(root, { recursive: true })
-    if (!lstatSync(root).isDirectory()) throw new Error('Managed worktree metadata path is unsafe')
-    persist(root, { [`${validateWorktreeId(metadata.id)}.json`]: metadata })
+    await mkdir(dirname(root), { recursive: true })
+    if (!(await lstat(dirname(root))).isDirectory()) throw new Error('Managed worktree metadata path is unsafe')
+    await mkdir(root, { recursive: true })
+    if (!(await lstat(root)).isDirectory()) throw new Error('Managed worktree metadata path is unsafe')
+    await persistAsync(root, { [`${validateWorktreeId(metadata.id)}.json`]: metadata })
     invalidateWorktreeReads(this.workspaceRoot, metadata.project)
   }
 

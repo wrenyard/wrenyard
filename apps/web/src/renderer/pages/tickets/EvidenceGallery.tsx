@@ -1,8 +1,8 @@
 import { cn } from 'cn';
-import { LocalMediaLink } from '../../components/local-media-link';
+import { openLightbox, useLightboxItem } from '../../components/lightbox-store';
 import { cardSurfaces } from '../../lib/card-surfaces';
 import { useShellLayout } from '../../lib/layout';
-import { Fragment, useRef, useState } from 'react';
+import { Fragment } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import type { EvidenceCardPayload } from '@wrenyard/protocol/channel';
 import { isReviewMedia } from '@wrenyard/protocol/common';
@@ -44,22 +44,10 @@ export function galleryItem(key: string, artifact: TicketArtifact & { captured_a
     capturedAt: artifact.captured_at?.trim() || (epoch ? new Date(Number(epoch)).toISOString() : undefined) };
 }
 
-function ExpandedImage({ source, label, zoom }: { source: string; label: string; zoom: boolean }) {
-  const { src, loading, error, onLoad, onError } = usePreviewMedia(source);
-  if (error) return <p role="status" className="p-6 text-center text-xs text-muted-foreground">{error}</p>;
-  return <div className="relative max-h-[80vh] overflow-auto">
-    {loading && <MediaLoading className="h-48 w-[min(32rem,80vw)]" label="正在加载预览…" />}
-    {src && <img src={src} alt={label} onLoad={onLoad} onError={onError}
-      className={loading ? 'absolute inset-0 opacity-0' : zoom ? 'max-w-none' : 'mx-auto max-h-[80vh] max-w-full object-contain'} />}
-  </div>;
-}
-
 function GalleryFigure({ item, strip, inset, thumbnails, overflow = 0 }: { item: GalleryItem; strip: boolean; inset: boolean; thumbnails: boolean; overflow?: number }) {
-  const dialog = useRef<HTMLDialogElement>(null);
-  const [expanded, setExpanded] = useState(false);
-  const [zoom, setZoom] = useState(false);
   const previewWidth = item.mediaType === 'video' ? undefined : strip || thumbnails ? 320 : 1080;
   const { src, originalPath, localUrl, loading, error, dimensions, onLoad, onError } = usePreviewMedia(item.src, previewWidth);
+  const register = useLightboxItem(src && !error && item.mediaType === 'image' ? { src, originalPath, localUrl, name: item.label } : undefined);
   const [width, height] = !originalPath && dimensions ? dimensions : [item.width, item.height];
   const compact = useShellLayout() === 'compact';
   const placeholder = loading && <MediaLoading label={strip ? undefined : '正在加载预览…'}
@@ -73,22 +61,8 @@ function GalleryFigure({ item, strip, inset, thumbnails, overflow = 0 }: { item:
   return <figure data-surface={surface} className={cn('min-w-0 overflow-hidden', cardSurfaces[surface], strip && 'w-44 shrink-0', thumbnails && (strip ? 'w-16' : 'w-full'))}>
     {error ? <p role="status" className="px-3 py-6 text-center text-xs text-muted-foreground">{error}</p> : !src ? placeholder : item.mediaType === 'video'
       ? <div className="relative">{placeholder}<video src={src} className={className} controls playsInline muted={compact} preload="metadata" aria-label={item.label} onLoadedMetadata={onLoad} onError={onError} />{overflow > 0 && <span className="pointer-events-none absolute inset-0 grid place-items-center bg-foreground/55 text-xs font-semibold text-background">+{overflow}</span>}</div>
-      : <>
-        <button type="button" className="relative block w-full cursor-zoom-in bg-surface-container-low transition-opacity hover:opacity-90" aria-label={`放大图片 · ${item.label}`} onClick={() => {
-          setExpanded(true);
-          dialog.current?.showModal();
-        }}>{placeholder}<img src={src} className={className} alt={item.label} onLoad={onLoad} onError={onError} />{overflow > 0 && <span className="pointer-events-none absolute inset-0 grid place-items-center bg-foreground/55 text-xs font-semibold text-background">+{overflow}</span>}</button>
-        <dialog ref={dialog} className="m-auto max-h-[95vh] max-w-[95vw] rounded-lg bg-popover p-3 text-popover-foreground backdrop:bg-(--overlay)"
-          aria-label={item.label} onClose={() => { setExpanded(false); setZoom(false); }}>
-          <div className="mb-2 flex items-center gap-2 text-xs">
-            <button type="button" className="mr-auto rounded-lg bg-surface-container-high px-2.5 py-1 hover:bg-surface-container" aria-pressed={zoom} onClick={() => setZoom(!zoom)}>
-              {zoom ? '适应窗口' : '原始大小'}</button>
-            {expanded && dimensions && localUrl && <LocalMediaLink href={localUrl} />}
-            <button type="button" className="rounded-lg bg-surface-container-high px-2.5 py-1 hover:bg-surface-container" onClick={() => dialog.current?.close()}>关闭</button>
-          </div>
-          {expanded && <ExpandedImage key={src} source={originalPath ?? src} label={item.label} zoom={zoom} />}
-        </dialog>
-      </>}
+      : <button ref={register} type="button" className="relative block w-full cursor-zoom-in bg-surface-container-low transition-opacity hover:opacity-90" aria-label={`放大图片 · ${item.label}`}
+        onClick={event => openLightbox(event.currentTarget)}>{placeholder}<img src={src} className={className} alt={item.label} onLoad={onLoad} onError={onError} />{overflow > 0 && <span className="pointer-events-none absolute inset-0 grid place-items-center bg-foreground/55 text-xs font-semibold text-background">+{overflow}</span>}</button>}
     {!strip && !thumbnails && <figcaption className="space-y-0.5 break-all border-t border-border/60 px-3 py-2 text-[11px] text-muted-foreground [&_strong]:block [&_strong]:text-xs [&_strong]:text-foreground"><strong>{item.label}</strong>
       {width != null && width > 0 && height != null && height > 0 && <p>分辨率 · {width} × {height}</p>}
       {item.capturedAt?.trim() && <p>采集时间 · <time dateTime={item.capturedAt}>{item.capturedAt}</time></p>}
@@ -102,7 +76,7 @@ export function EvidenceGallery({ items, strip = false, inset = false, thumbnail
   if (!items.length) return <p>暂无证据附件</p>;
   const visible = thumbnailGrid ? items.slice(0, 4) : items;
   const overflow = thumbnailGrid ? Math.max(0, items.length - visible.length) : 0;
-  return <div aria-label={ariaLabel ?? (strip ? '验收证据' : undefined)} className={thumbnailGrid ? 'grid grid-cols-4 gap-1.5' : strip ? 'flex gap-2 overflow-x-auto pb-1' : 'grid gap-3'}>{visible.map((item, index) => <Fragment key={`${index}-${item.src}`}>
+  return <div data-lightbox-root="" aria-label={ariaLabel ?? (strip ? '验收证据' : undefined)} className={thumbnailGrid ? 'grid grid-cols-4 gap-1.5' : strip ? 'flex gap-2 overflow-x-auto pb-1' : 'grid gap-3'}>{visible.map((item, index) => <Fragment key={`${index}-${item.src}`}>
     {!strip && !thumbnailGrid && index > 0 && <hr className="mx-auto w-10 border-border/70" />}
     <GalleryFigure item={item} strip={strip} inset={inset} thumbnails={thumbnails || thumbnailGrid} overflow={thumbnailGrid && index === visible.length - 1 ? overflow : 0} />
   </Fragment>)}</div>;
