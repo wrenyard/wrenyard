@@ -1,3 +1,4 @@
+import { entersReview } from './state-machine.mts'
 import type { Ticket } from './types.mts'
 
 const MAX_COMMENTS = 5
@@ -6,11 +7,11 @@ const MAX_BRIEF_LENGTH = 8000
 const HEADING = '## Latest instructions (take precedence over earlier description text)'
 
 export function ticketThreadBrief(ticket: Pick<Ticket, 'history' | 'comments'>, untrimmed = false): string | undefined {
-  // A review round starts when the ticket enters review, or when a verified candidate reaches the ticket Bot.
-  const review = ticket.history.findLast(entry => entry.action === 'transition' && entry.to_status === 'in_review' ||
+  // A review round starts when the ticket awaits a decision, or when a verified candidate reaches the ticket Bot.
+  const review = ticket.history.findLast(entry => entersReview(entry) ||
     entry.action === 'updated' && entry.field === 'candidate_commit')
-  const reopen = ticket.history.findLast(entry => entry.action === 'transition' && entry.actor !== 'router'
-    && (entry.to_status === 'todo' || entry.to_status === 'in_progress') && entry.reason?.trim())
+  const reopen = ticket.history.findLast(entry => entry.actor !== 'router' && entry.reason?.trim() &&
+    (entry.action === 'transition' && (entry.to_status === 'todo' || entry.to_status === 'in_progress') || entry.field === 'awaiting_decision' && !entry.to))
   const latestRework = ticket.history.findLast(entry => entry.to_status === 'todo' || entry.to_status === 'done' || entry.field === 'awaiting_rework_details')
   // The channel Owner Bot can release a waiting ticket with a history update alone.
   const clarification = latestRework?.action === 'updated' && latestRework.field === 'awaiting_rework_details'

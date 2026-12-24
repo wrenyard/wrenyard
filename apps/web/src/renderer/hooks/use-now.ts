@@ -39,6 +39,27 @@ export function useNow(): number {
   return useSyncExternalStore(subscribe, getSnapshot, getSnapshot);
 }
 
+/** Current epoch milliseconds, refreshed once a minute and within a second after each of `deadlines` has passed. */
+export function useNowPast(deadlines: readonly number[]): number {
+  const passed = useSyncExternalStore(subscribe, latestPassed, latestPassed);
+  return Math.max(useNowMinute(), passed);
+
+  // The value only moves when a deadline passes, so the caller does not render on every tick.
+  function latestPassed() {
+    return deadlines.reduce((latest, deadline) => deadline < current && deadline + 1 > latest ? deadline + 1 : latest, 0);
+  }
+}
+
+/** Minutes from now until `at`, rounded up. Zero once it has passed or without a time. The caller re-renders only when the count changes. */
+export function useMinutesUntil(at: string | undefined): number {
+  return useSyncExternalStore(subscribe, minutesLeft, minutesLeft);
+
+  function minutesLeft() {
+    const left = at ? Date.parse(at) - current : 0;
+    return left > 0 ? Math.ceil(left / 60_000) : 0;
+  }
+}
+
 function getMinute(): number {
   return Math.floor(current / 60_000) * 60_000;
 }

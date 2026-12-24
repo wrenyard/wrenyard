@@ -117,7 +117,6 @@ describe('channel ticket bridge', () => {
     await expect(call('channel.card.action', approve)).rejects.toMatchObject({ data: { code: 'invalid_transition' } })
     const { key } = await call('ticket.create', { type: 'task', title: 'Build export', sourceChannelId: channelId, sourceThreadId: root.id })
     await call('ticket.transition', { key, to: 'in_progress' })
-    await call('ticket.transition', { key, to: 'in_review' })
     const dir = join(stateRoot, 'evidence', key)
     await mkdir(dir, { recursive: true })
     const path = join(dir, 'export.png')
@@ -125,10 +124,10 @@ describe('channel ticket bridge', () => {
     await call('ticket.deliver', { key, evidence: [path], evidence_summary: 'Export complete' })
     const { replies } = await call('channel.thread.list', thread)
     expect(replies.map(message => message.cards?.[0])).toMatchObject([
-      { kind: 'ticket', status: 'backlog' }, { kind: 'ticket', status: 'todo' }, { kind: 'ticket', status: 'in_review' },
+      { kind: 'ticket', status: 'backlog' }, { kind: 'ticket', status: 'todo' },
       { kind: 'evidence', ticketKey: key, summary: 'Export complete', artifacts: [{ uri: `state://evidence/${key}/export.png`, mediaType: 'image' }] },
     ])
-    await call('channel.card.action', { channelId, messageId: replies[3].id, action: 'reopen' })
+    await call('channel.card.action', { channelId, messageId: replies[2].id, action: 'reopen' })
     expect(await call('ticket.get', { key })).toMatchObject({ status: 'todo', resolution: null, meta: { acceptance_evidence: [] } })
     expect((await call('channel.message.list', { channelId })).messages).toEqual([root])
   })

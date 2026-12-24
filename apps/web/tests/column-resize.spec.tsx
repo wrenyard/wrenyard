@@ -6,6 +6,7 @@ import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { KNOWN_SHORTCUTS } from '../src/shell-contract';
 import { AppShell } from '../src/renderer/app/AppShell';
+import { ShellColumns } from '../src/renderer/app/ShellColumns';
 import { GLOBAL_COMMANDS } from '../src/renderer/lib/commands';
 import { shell, useShellPage } from '../src/renderer/lib/desktop';
 import { getCurrentLocation, navigate, useCurrentLocation, useNavLocation } from '../src/renderer/lib/navigation';
@@ -34,6 +35,7 @@ let cache: QueryClient;
 beforeEach(async () => {
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
   closeSidePanel();
+  localStorage.clear();
   history.replaceState(null, '', '/projects');
   await navigate('projects');
   host = document.body.appendChild(document.createElement('div'));
@@ -48,6 +50,59 @@ afterEach(async () => {
   host.remove();
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
+});
+
+// Source: left-column persistence specification. Channel and work widths must not share state.
+it('remembers channel and work left-column widths independently across page switches and reloads', async () => {
+  const available = 1200;
+  const observers = new Map<Element, Set<ResizeObserverCallback>>();
+  vi.stubGlobal('ResizeObserver', class {
+    constructor(private callback: ResizeObserverCallback) {}
+    observe(element: Element) {
+      if (!observers.has(element)) observers.set(element, new Set());
+      observers.get(element)!.add(this.callback);
+    }
+    disconnect() { for (const callbacks of observers.values()) callbacks.delete(this.callback); }
+  });
+  const bounds = (element: HTMLElement) => {
+    const width = (available - 1) * Number(host.querySelector<HTMLElement>('#directory')?.style.flexGrow || 0) / 100;
+    if (element.id === 'directory') return new DOMRect(0, 0, width, 600);
+    if (element.id === 'directory-divider') return new DOMRect(width, 0, 1, 600);
+    if (element.id === 'main') return new DOMRect(width + 1, 0, available - 1 - width, 600);
+    return new DOMRect(0, 0, available, 600);
+  };
+  vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(function (this: HTMLElement) { return bounds(this); });
+  vi.spyOn(HTMLElement.prototype, 'offsetWidth', 'get').mockImplementation(function (this: HTMLElement) { return bounds(this).width; });
+  vi.spyOn(HTMLElement.prototype, 'offsetLeft', 'get').mockImplementation(function (this: HTMLElement) { return bounds(this).left; });
+  vi.spyOn(HTMLElement.prototype, 'clientWidth', 'get').mockImplementation(function (this: HTMLElement) { return bounds(this).width; });
+
+  localStorage.setItem('wrenyard.channel-directory-width', '280');
+  localStorage.setItem('wrenyard.work-queue-width', '340');
+  const renderColumns = async (page: 'channel' | 'work') => {
+    await act(async () => { root.render(<ShellColumns page={page} open={false} fullscreen={false} directoryOpen
+      directory={<div />} main={<div />} detail={() => null} workEmpty={<div />} parkedPage={<div />} />); });
+    await act(async () => {});
+  };
+  const width = () => Math.round(bounds(host.querySelector<HTMLElement>('#directory')!).width);
+
+  await renderColumns('channel');
+  expect(width()).toBe(280);
+  expect(localStorage.getItem('wrenyard.channel-directory-width')).toBe('280');
+  expect(localStorage.getItem('wrenyard.work-queue-width')).toBe('340');
+  await renderColumns('work');
+  expect(width()).toBe(340);
+  expect(localStorage.getItem('wrenyard.channel-directory-width')).toBe('280');
+  expect(localStorage.getItem('wrenyard.work-queue-width')).toBe('340');
+  await renderColumns('channel');
+  expect(width()).toBe(280);
+  expect(localStorage.getItem('wrenyard.channel-directory-width')).toBe('280');
+  expect(localStorage.getItem('wrenyard.work-queue-width')).toBe('340');
+  await act(() => root.unmount());
+  root = createRoot(host);
+  await renderColumns('work');
+  expect(width()).toBe(340);
+  expect(localStorage.getItem('wrenyard.channel-directory-width')).toBe('280');
+  expect(localStorage.getItem('wrenyard.work-queue-width')).toBe('340');
 });
 
 // Source: top bar and split layout unification specification (TSL_1).

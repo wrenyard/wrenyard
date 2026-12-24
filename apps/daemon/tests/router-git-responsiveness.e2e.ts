@@ -53,7 +53,6 @@ async function prepareDelivery() {
   const { key } = await call('ticket.create', { project, title: 'Deliver the reviewed change' })
   await call('ticket.update', { key, worktree_id: tree.worktree_id })
   await call('ticket.transition', { key, to: 'in_progress' })
-  await call('ticket.transition', { key, to: 'in_review' })
   writeFileSync(join(tree.path, 'tracked.txt'), 'candidate\n')
   const candidate = commit(tree.path, 'feat: change tracked file', 'tracked.txt')
   return { tree, key, candidate }
@@ -112,7 +111,7 @@ it.skipIf(process.platform === 'win32')('answers requests during a real Git reba
     const [socket] = await Promise.race([arrived, delivery.then(result => { throw new Error('Delivery finished before reaching Git rebase.', { cause: result }) })])
     try {
       await expect(call('router.status', {})).resolves.toMatchObject({ active: 0 })
-      await expect(call('ticket.get', { key })).resolves.toMatchObject({ status: 'in_review' })
+      await expect(call('ticket.get', { key })).resolves.toMatchObject({ status: 'in_progress' })
       expect(await service.engine.state.tryDeliveryLock(project)).toBeNull()
       await call('ticket.update', { key, description: 'Review the adjusted requirements.' })
     } finally { socket.end() }

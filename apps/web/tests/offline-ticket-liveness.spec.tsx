@@ -75,7 +75,7 @@ function ticket(key: string, fields: Partial<Row>): Row {
 /** DEM-7 runs a Worker on B; DEM-8 waits for a review on B. */
 const rows = (): Row[] => [
   ticket('DEM-7', { title: 'Export the caption', status: 'in_progress', sessions: [session], meta: { todo_id: '0123abcd', candidate_commit: null } }),
-  ticket('DEM-8', { title: 'Verify the caption', status: 'in_review', meta: { todo_id: null, candidate_commit: null, acceptance_evidence: [evidence] } }),
+  ticket('DEM-8', { title: 'Verify the caption', status: 'in_progress', meta: { todo_id: null, candidate_commit: null, acceptance_evidence: [evidence] } }),
 ];
 const story = (): Row => ticket('DEM-1', { type: 'story', env: undefined, title: 'Export as CSV' });
 
@@ -121,9 +121,9 @@ let boardPage: typeof import('../src/renderer/pages/board/BoardPage');
 /**
  * A fresh Web per scenario, as a page load is: it reads the cached registry and starts probing at once. This browser
  * knows devices A and B; B is online or down as asked. `hold` keeps the probe round pending until `answer` lets it through.
- * `own` overrides what this device's daemon answers, for a scenario with other tickets or another tree.
+ * `own` and `peer` override what this device's daemon and B answer, for a scenario with other tickets or another tree.
  */
-async function setup(bOnline: boolean, hold = false, own: Record<string, Handler> = {}) {
+async function setup(bOnline: boolean, hold = false, own: Record<string, Handler> = {}, peer: Record<string, Handler> = {}) {
   vi.resetModules();
   net = network({
     'ticket.list': () => [...rows(), story()],
@@ -137,6 +137,7 @@ async function setup(bOnline: boolean, hold = false, own: Record<string, Handler
     'project.catalog': () => [],
     'ticket.session.list': () => [session], 'ticket.chat.list': () => thread(),
     'ticket.ci.log': () => ({ expired: false, chunks: [{ s: 'out', d: 'checked\n' }], nextCursor: null }),
+    ...peer,
   });
   net.online[tunnelB] = bOnline;
   let answer = () => {};
@@ -233,13 +234,41 @@ it('shows the last synced state of a ticket of an offline device in place of its
     // Nothing was asked from the offline device.
     expect(net.calls.length).toBe(before);
     await deviceB(true);
-    await settle(() => expect(queueStatus(rowOf('Export the caption'))).toBe('Agent 正在干活'));
+    await settle(() => expect(queueStatus(rowOf('Export the caption'))).toBe('正在编码'));
     expect(badges(rowOf('Export the caption'))).toHaveLength(0);
-    expect(subtitle('Export the caption').textContent).toBe('DEM-7B');
+    expect(subtitle('Export the caption').textContent).toBe('DEM-7B正在编码');
     expect(storyRow()).toBe(storyBefore);
     await act(() => root.render(null));
     await deviceB(false);
   }
+});
+
+// Source: unified ticket status and work queue spec, section 4.2.
+it('ST-6 keeps an idle ticket of an offline device in progress and shows the device instead', async () => {
+  // B reported the ticket as idle half an hour ago, well past the grace period, before it went offline.
+  const idle = { ...rows()[1], run_state: { idle_since: syncedAt, topic: { channelId: 'channel', threadRootId: 'topic' } } };
+  await setup(true);
+  const page = (tickets: WorkspaceResult<'ticket.list'>) => mount(<Queue tickets={tickets} />);
+  const group = () => rowOf('Verify the caption').closest('ul')!.getAttribute('aria-label');
+  await page([idle]);
+  await settle(() => expect(group()).toBe('需要关注'));
+  expect(queueStatus(rowOf('Verify the caption'))).toBe('等待处理');
+  await deviceB(false);
+  await settle(() => expect(group()).toBe('工作中'));
+  expect(queueStatus(rowOf('Verify the caption'))).toBe('工作中');
+  expect(subtitle('Verify the caption').textContent).toBe(`DEM-8${OFFLINE_LABEL}`);
+  expect(host.textContent).not.toContain('等待处理');
+});
+
+it('ST-6 drops the progress signal from the summaries of a device that went offline', async () => {
+  const idle = ticketQueueRow({ ...rows()[1], run_state: { idle_since: syncedAt } });
+  const plain = { ...idle, run_state: undefined };
+  await setup(true, false, { 'ticket.summaries': () => ({ revision: 'a:1', rows: [plain] }) }, { 'ticket.summaries': () => ({ revision: 'b:1', rows: [idle] }) });
+  expect(await api.ticket.summaries()).toMatchObject([{ key: 'DEM-8', run_state: { idle_since: syncedAt } }]);
+  await deviceB(false);
+  const [row] = await api.ticket.summaries();
+  expect(row).toMatchObject({ key: 'DEM-8', status: 'in_progress' });
+  expect(row.run_state).toBeUndefined();
 });
 
 it('shows the trimmed environment after the queue key and omits the field when unassigned', async () => {
@@ -266,7 +295,7 @@ it('keeps the running indicator until the first probe round settles, so a device
   const probing = await setup(false, true);
   await mount(<Queue tickets={[...rows(), story()]} />);
   const running = () => rowOf('Export the caption');
-  await settle(() => expect(queueStatus(running())).toBe('Agent 正在干活'));
+  await settle(() => expect(queueStatus(running())).toBe('正在编码'));
   expect(running().textContent).not.toContain('离线');
   await probing.answer();
   await settle(() => expect(running().textContent).toContain(OFFLINE_LABEL));
@@ -282,7 +311,7 @@ it('shows a ticket of a device that is no longer listed as offline once the firs
   await mount(<Queue tickets={[gone, plan]} />);
   const running = () => rowOf('Worked on elsewhere');
   // Before the first round settles nothing is judged offline: the ticket still shows the running state it was synced with.
-  await settle(() => expect(queueStatus(running())).toBe('Agent 正在干活'));
+  await settle(() => expect(queueStatus(running())).toBe('正在编码'));
   expect(running().textContent).not.toContain('离线');
   await probing.answer();
   await settle(() => expect(running().textContent).toContain('node-gone 离线 · 上次同步 30 分钟前'));
@@ -304,7 +333,7 @@ it('judges no device offline while the Web sees no device at all', async () => {
   await mount(<Queue tickets={rows()} />);
   const running = () => rowOf('Export the caption');
   await blind.answer();
-  await settle(() => expect(queueStatus(running())).toBe('Agent 正在干活'));
+  await settle(() => expect(queueStatus(running())).toBe('正在编码'));
   expect(transport.nodes()).toEqual([]);
   expect(running().textContent).not.toContain('离线');
 });

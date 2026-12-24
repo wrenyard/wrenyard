@@ -67,7 +67,6 @@ it('ATT_2a attaches local images through create, update and comment, and opens t
     expect(updated.result.attachments.at(-1)).toMatchObject({ name: 'limit.png', bytes: MAX_TICKET_ATTACHMENT_BYTES })
 
     await client.request('ticket.transition', { key, to: 'in_progress' })
-    await client.request('ticket.transition', { key, to: 'in_review' })
     const video = readFileSync(reviewClipPath())
     const videoDir = join(state, 'evidence', key)
     mkdirSync(videoDir, { recursive: true })
@@ -77,7 +76,7 @@ it('ATT_2a attaches local images through create, update and comment, and opens t
     const uri = `state://evidence/${key}/review.webm`
     const sha = createHash('sha256').update(video).digest('hex')
     await client.request('ticket.comment', { key, body: 'Review recording', author: 'ticket-bot', attachments: [uri] })
-    expect(await client.request('ticket.chat.list', { key })).toEqual({ activeRuns: [], hasMore: false, totalCount: 5, messages: expect.arrayContaining([
+    expect(await client.request('ticket.chat.list', { key })).toEqual({ activeRuns: [], hasMore: false, totalCount: 4, messages: expect.arrayContaining([
       expect.objectContaining({ authorKind: 'bot', authorId: 'ticket-bot', cards: [expect.objectContaining({ kind: 'evidence',
         artifacts: [expect.objectContaining({ uri, mediaType: 'video' })] })] }),
     ]) })

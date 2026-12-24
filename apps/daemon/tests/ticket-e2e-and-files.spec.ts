@@ -27,15 +27,17 @@ describe('Ticket E2E declarations and unified files', () => {
   })
 
   it('declares and replaces E2E items, then locks declarations after review begins', () => {
-    const created = board(store => store.create({ title: 'Check the preview', e2e: [{ title: 'Caption', description: 'The caption is readable' }, { title: 'Second view' }] }))
+    const created = board(store => store.create({ title: 'Check the preview', project: 'sample', e2e: [{ title: 'Caption', description: 'The caption is readable' }, { title: 'Second view' }] }))
     expect(created.e2e).toMatchObject([{ id: 'e1', title: 'Caption', description: 'The caption is readable', status: 'pending', evidence: [] }, { id: 'e2', status: 'pending' }])
     const replaced = board(store => store.update(created.key, { e2e: [{ title: 'Mobile view', description: 'No clipping' }] }, 'local'))
     expect(replaced.e2e).toMatchObject([{ id: 'e1', title: 'Mobile view', status: 'pending' }])
     expect(() => board(store => store.create({ title: 'Invalid title', e2e: [{ title: '长'.repeat(41) }] }))).toThrow(expect.objectContaining({ code: 'invalid_e2e' }))
     expect(() => board(store => store.create({ type: 'story', title: 'Story', description: '## 验收标准\n- 保持原样。', e2e: [{ title: 'Not here' }] }))).toThrow(expect.objectContaining({ code: 'invalid_e2e' }))
     expect(() => board(store => store.markE2E(created.key, 'e1', 'passed', 'Too early'))).toThrow(expect.objectContaining({ code: 'invalid_transition' }))
-    board(store => store.move(created.key, 'in_progress', 'local'))
-    board(store => store.move(created.key, 'in_review', 'local'))
+    board(store => {
+      store.claim(created.key, { todo_id: '1234abcd', worktree_id: '1234abcd', branch: 'main' })
+      store.handOffFailure(created.key, 'The preview needs a decision.')
+    })
     expect(() => board(store => store.update(created.key, { e2e: [] }, 'local'))).toThrow(expect.objectContaining({ code: 'e2e_locked' }))
     expect(board(store => store.view(created.key), true).e2e).toMatchObject([{ title: 'Mobile view' }])
   })
@@ -84,7 +86,7 @@ describe('Ticket E2E declarations and unified files', () => {
   // Source: Channel ask_question and tiered Bot authority spec, section 3.4.
   it('records the project channel Bot as the one who released unmet E2E items', () => {
     const { key } = board(store => store.create({ title: 'Release the preview', project: 'sample/web', e2e: [{ title: 'Caption' }] }))
-    board(store => { store.move(key, 'in_progress', 'local'); store.move(key, 'in_review', 'local') })
+    board(store => { store.move(key, 'in_progress', 'local') })
     const { ticket } = board(store => store.instruct(key, { kind: 'approve' }, 'bot:sample-bot'))
     expect(ticket.e2e).toMatchObject([{ status: 'pending', note: '频道 Bot 放行', checked_by: 'bot:sample-bot' }])
     expect(ticket.history.filter(entry => entry.field === 'e2e' || entry.instruction).map(entry => entry.actor)).toEqual(['bot:sample-bot', 'bot:sample-bot'])
@@ -134,7 +136,7 @@ describe('Ticket E2E declarations and unified files', () => {
       const { key } = store.create({ title: 'Completed execution', spec_tests: [
         { feature: 'Preview', rule: 'Completed visual check', example: 'Already accepted', kind: 'example', status: 'passed' },
       ] })
-      store.move(key, 'in_progress', 'local'); store.move(key, 'in_review', 'local'); store.move(key, 'done', 'local')
+      store.move(key, 'in_progress', 'local'); store.move(key, 'done', 'local')
       return { key }
     })
     const story = board(store => store.create({ type: 'story', title: 'Old story', description: '## 验收标准\n- 保持原样。', spec_tests: [

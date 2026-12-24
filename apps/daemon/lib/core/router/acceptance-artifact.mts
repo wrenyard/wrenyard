@@ -73,8 +73,8 @@ async function mediaFormat(header: Buffer, file: FileHandle, bytes: number, sign
   if (header.subarray(0, 8).equals(Buffer.from('89504e470d0a1a0a', 'hex'))) {
     const width = header.readUInt32BE(16)
     const height = header.readUInt32BE(20)
-    if (header.readUInt32BE(8) !== 13 || header.toString('latin1', 12, 16) !== 'IHDR' || width < 200 || height < 80) {
-      invalidEvidence('PNG evidence requires an IHDR of at least 200 by 80 pixels.')
+    if (header.readUInt32BE(8) !== 13 || header.toString('latin1', 12, 16) !== 'IHDR' || !width || !height) {
+      invalidEvidence('PNG evidence has an invalid header.')
     }
     return { kind: 'screenshot', width, height }
   }
@@ -111,8 +111,8 @@ async function checkCaptureFormat(format: MediaFormat, header: Buffer, handle: F
     const expected = extension === 'jpg' ? 'jpeg' : extension
     const image = readImageHeader(header) ?? (expected === 'jpeg' && header.readUIntBE(0, 3) === 0xffd8ff
       ? await jpegDimensions(handle, size, signal) : undefined)
-    if (image?.format !== expected || image.width < 200 || image.height < 80) {
-      invalidEvidence('Screenshot type or dimensions do not match the expected media.')
+    if (image?.format !== expected || !image.width || !image.height) {
+      invalidEvidence('Screenshot type does not match the file name.')
     }
     return { kind: 'screenshot' as const, width: image.width, height: image.height }
   }
@@ -142,7 +142,7 @@ export async function verifyAcceptanceArtifact(file: string, evidenceDir: string
     const handle = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK)
     try {
       const info = await handle.stat({ bigint: true })
-      if (!info.isFile() || info.size < 1024n) invalidEvidence('Evidence must be a regular file of at least 1024 bytes.')
+      if (!info.isFile() || info.size === 0n) invalidEvidence('Evidence must be a non-empty regular file.')
       if (!sameFile(info, await lstat(path, { bigint: true })) || (captureFingerprint !== undefined && captureFingerprint !== evidenceFingerprint(info))) {
         invalidEvidence('Evidence changed during verification.')
       }

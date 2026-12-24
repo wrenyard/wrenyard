@@ -48,7 +48,7 @@ async function visualReview() {
     description: 'Apply the workspace gallery instructions and commit the caption. The project owner must obtain human visual approval of the gallery screenshot before delivery.',
     spec_tests: [{ feature: 'Gallery', rule: 'caption', example: 'Caption equals the supplied label', kind: 'example', status: 'pending', command: `test "$(cat caption.txt)" = '${label}'` }] })
   await expect.poll(async () => { await call('router.tick', { project }); return call('ticket.get', { key }) }, wait)
-    .toMatchObject({ status: 'in_review', meta: { review_summary: { decisionNeeded: true, reason: 'The gallery needs visual approval.' },
+    .toMatchObject({ status: 'in_progress', meta: { review_summary: { decisionNeeded: true, reason: 'The gallery needs visual approval.' },
       acceptance_evidence: [{ kind: 'screenshot' }] } })
   return key
 }
@@ -92,7 +92,7 @@ async function verify_CTX_1c() {
   const root = (await call('channel.list', {})).channels.find(channel => channel.rootProject === project)!
   const getTicket = () => call('ticket.get', { key })
   const threadRootId = `ticket-message:${key}`
-  await expect.poll(getTicket, wait).toMatchObject({ status: 'in_review',
+  await expect.poll(getTicket, wait).toMatchObject({ status: 'in_progress',
     meta: { pushed: false, review_summary: { decisionNeeded: true, channelMessageId: expect.stringMatching(/^msg-/) } } })
   const ticket = await getTicket()
   expect((await call('router.status', {})).slots.some(slot => slot.ticket_key === key)).toBe(false)

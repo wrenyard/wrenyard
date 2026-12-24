@@ -8,6 +8,16 @@ export function declaresE2E(ticket: Pick<Ticket, 'e2e'>): boolean {
   return !!ticket.e2e?.length
 }
 
+/** Whether any declared E2E item is not yet marked passed. */
+export function hasUnpassedE2E(ticket: Pick<Ticket, 'e2e'>): boolean {
+  return Boolean(ticket.e2e?.some(item => item.status !== 'passed'))
+}
+
+/** Whether declared E2E items require fresh captured media (failed items, or pending items with no bound evidence). */
+export function needsE2EMedia(ticket: Pick<Ticket, 'e2e'>): boolean {
+  return Boolean(ticket.e2e?.some(item => item.status === 'failed' || (item.status === 'pending' && item.evidence.length === 0)))
+}
+
 function clipped(value: string, limit: number): string {
   return Array.from(value.trim()).slice(0, limit).join('')
 }

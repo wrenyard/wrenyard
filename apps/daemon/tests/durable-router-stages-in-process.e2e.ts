@@ -137,7 +137,7 @@ describe.skipIf(process.platform === 'win32')('Durable Router review, instructio
     await start()
     await expect.poll(async () => (await view(key)).meta?.pending_instruction, poll).toBeUndefined()
     expect(launches('instruction')).toHaveLength(3)
-    expect(readdirSync(turnDir(key, turn.runId))).toEqual(['tools.mjs'])
+    expect(readdirSync(turnDir(key, turn.runId)).sort()).toEqual(['result.json.compaction.mjs', 'tools.mjs'])
     expect(await chat(key)).toMatchObject([
       { authorKind: 'user', text: 'Explain the checks' }, { authorKind: 'bot', text: 'Stage completed' },
       { authorKind: 'user', text: 'Summarize the risks' }, { authorKind: 'bot', text: 'Saved before the stop' },
@@ -316,7 +316,6 @@ describe.skipIf(process.platform === 'win32')('Durable Router review, instructio
     git(path, 'commit', '-qm', 'feat: prepare direct delivery')
     await rpc('ticket.update', { key, worktree_id })
     await rpc('ticket.transition', { key, to: 'in_progress' })
-    await rpc('ticket.transition', { key, to: 'in_review' })
     await rpc('ticket.deliver', { key: key.toLowerCase(), evidence_summary: 'Reviewed direct delivery' }).catch(() => {})
     expect(await child.closed).toEqual([null, 'SIGKILL'])
     const integrated = head()
@@ -344,7 +343,6 @@ describe.skipIf(process.platform === 'win32')('Durable Router review, instructio
     const original = head(path)
     await rpc('ticket.update', { key, worktree_id })
     await rpc('ticket.transition', { key, to: 'in_progress' })
-    await rpc('ticket.transition', { key, to: 'in_review' })
     writeFileSync(join(checkout, 'integration-base.txt'), 'first target\n')
     git(checkout, 'add', 'integration-base.txt')
     git(checkout, 'commit', '-qm', 'chore: advance integration base')
@@ -358,7 +356,7 @@ describe.skipIf(process.platform === 'win32')('Durable Router review, instructio
     const before = head()
     writeFileSync(fixture('manual-ci-release'), '')
     await expect(first).rejects.toMatchObject({ data: { code: 'delivery_deferred' } })
-    expect((await view(key)).status).toBe('in_review')
+    expect((await view(key)).status).toBe('in_progress')
     expect(await store().listManualDeliveries()).toEqual([key])
     expect(store().readManualDelivery(key)).toMatchObject({ candidate: original, step: 'verified',
       input: { actor: 'local', evidence_summary: 'Reviewed deferred direct delivery' } })
@@ -374,7 +372,7 @@ describe.skipIf(process.platform === 'win32')('Durable Router review, instructio
     expect(readFileSync(join(path, 'notes.txt'), 'utf8')).toBe('keep me\n')
     expect(head(path)).toBe(original)
     expect(head()).toBe(before)
-    expect((await view(key)).status).toBe('in_review')
+    expect((await view(key)).status).toBe('in_progress')
     expect(await store().listManualDeliveries()).toEqual([key])
     await expect(rpc('ticket.deliver', { key })).rejects.toMatchObject({ data: { code: 'recovery_required' } })
     expect(readFileSync(join(path, 'change.txt'), 'utf8')).toBe('manually prepared\nlocal edit\n')
@@ -461,9 +459,10 @@ describe.skipIf(process.platform === 'win32')('Durable Router review, instructio
       // No Worker ran: the ticket stays with the instruction Bot and holds no slot.
       expect(store().listSlots()).toEqual([])
     } else {
-      // Automated stages run under in_progress until a human decision is needed.
-      expect(await rpc('ticket.get', { key })).toMatchObject({ status: 'in_progress' })
-      expect(await rpc('ticket.list', { status: ['in_review'] })).toEqual([])
+      // Automated stages run without a hold until a human decision is needed.
+      const { status, meta } = await view(key)
+      expect(status).toBe('in_progress')
+      expect(meta?.awaiting_decision).toBeUndefined()
     }
     // Independent Bot Harness spec, section 9: ticket Bot exposes typing only while active.
     const discussion = await rpc<TicketChatListResult>('ticket.chat.list', { key })

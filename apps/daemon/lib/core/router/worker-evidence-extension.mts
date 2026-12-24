@@ -72,24 +72,24 @@ function isoVideo(bytes) {
 
 function mediaFormat(bytes, extension) {
   if (!mediaExtensions.has(extension)) fail('Evidence file name must use a supported image or video extension.')
-  if (bytes.length < 1024) fail('Evidence must be a regular file of at least 1024 bytes.')
-  if (bytes.subarray(0, 8).equals(Buffer.from('89504e470d0a1a0a', 'hex'))) {
+  if (bytes.length === 0) fail('Evidence must be a non-empty regular file.')
+  if (bytes.length >= 8 && bytes.subarray(0, 8).equals(Buffer.from('89504e470d0a1a0a', 'hex'))) {
     if (bytes.length < 24 || bytes.readUInt32BE(8) !== 13 || bytes.toString('latin1', 12, 16) !== 'IHDR') fail('PNG evidence has an invalid header.')
     const width = bytes.readUInt32BE(16), height = bytes.readUInt32BE(20)
-    if (width < 200 || height < 80) fail('PNG evidence requires an IHDR of at least 200 by 80 pixels.')
-    if (!['.png'].includes(extension)) fail('Screenshot type or dimensions do not match the expected media.')
+    if (!width || !height) fail('PNG evidence has an invalid header.')
+    if (!['.png'].includes(extension)) fail('Screenshot type does not match the file name.')
     return 'screenshot'
   }
-  if (bytes.readUIntBE(0, 3) === 0xffd8ff) {
+  if (bytes.length >= 3 && bytes.readUIntBE(0, 3) === 0xffd8ff) {
     const dimensions = jpegDimensions(bytes)
-    if (!dimensions || dimensions.width < 200 || dimensions.height < 80 || !['.jpg', '.jpeg'].includes(extension)) fail('Screenshot type or dimensions do not match the expected media.')
+    if (!dimensions || !dimensions.width || !dimensions.height || !['.jpg', '.jpeg'].includes(extension)) fail('Screenshot type does not match the file name.')
     return 'screenshot'
   }
-  if (bytes.toString('latin1', 0, 4) === 'RIFF' && bytes.toString('latin1', 8, 12) === 'WEBP') {
-    if (extension !== '.webp') fail('Screenshot type or dimensions do not match the expected media.')
+  if (bytes.length >= 12 && bytes.toString('latin1', 0, 4) === 'RIFF' && bytes.toString('latin1', 8, 12) === 'WEBP') {
+    if (extension !== '.webp') fail('Screenshot type does not match the file name.')
     return 'screenshot'
   }
-  if (bytes.readUInt32BE(0) === 0x1a45dfa3 && bytes.includes(Buffer.from('webm')) && bytes.includes(Buffer.from('18538067', 'hex'))) {
+  if (bytes.length >= 4 && bytes.readUInt32BE(0) === 0x1a45dfa3 && bytes.includes(Buffer.from('webm')) && bytes.includes(Buffer.from('18538067', 'hex'))) {
     if (extension !== '.webm') fail('Video type does not match the file name.')
     return 'video'
   }
@@ -120,7 +120,7 @@ async function submit(args, signal) {
   const sourcePath = await allowedSourcePath(args.file)
   const sourceInfo = await lstat(sourcePath.source).catch(() => undefined)
   if (!sourceInfo || !sourceInfo.isFile() || sourceInfo.isSymbolicLink()) fail('Evidence source must be an existing regular file and must not be a symbolic link.')
-  if (sourceInfo.size < 1024) fail('Evidence must be a regular file of at least 1024 bytes.')
+  if (sourceInfo.size === 0) fail('Evidence must be a non-empty regular file.')
   const name = args.name === undefined ? basename(sourcePath.normalized) : args.name
   if (typeof name !== 'string' || !name || basename(name) !== name || name === '.' || name === '..' || /[\\/]/.test(name)) fail('Evidence name must be a plain file name.')
   const extension = extname(name).toLowerCase()

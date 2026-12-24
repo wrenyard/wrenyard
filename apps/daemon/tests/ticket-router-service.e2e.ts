@@ -141,7 +141,6 @@ it('serves the active workspace, advances eligible tickets automatically and del
     await rpc('ticket.transition', { key: task.key, to: 'in_progress' })
     // December 4 notification decision: a start contributes no activity, but completed delivery does.
     expect(await taskActivity()).toEqual([])
-    await rpc('ticket.transition', { key: task.key, to: 'in_review' })
     await expect(rpc('ticket.deliver', { key: task.key, commit: 'abcdef0' })).rejects.toThrow('does not match')
     expect(git(checkout, 'rev-parse', 'HEAD')).toBe(base)
     await rpc('ticket.update', { key: task.key, specs: { replace: true, add: [{ ...test, command: `test "$(git rev-parse HEAD)" = '${candidate}'` }] } })
@@ -154,7 +153,6 @@ it('serves the active workspace, advances eligible tickets automatically and del
     await rpc('ticket.update', { key: task.key, specs: { replace: true, add: [{ ...test,
       command: `touch "${ready}"; while [ ! -e "${proceed}" ]; do sleep 0.1; done; ${test.command}`,
     }] } })
-    await rpc('ticket.transition', { key: task.key, to: 'in_review' })
     git(checkout, 'worktree', 'lock', worktree.path)
     const delivery = expect(rpc('ticket.deliver', { key: task.key })).rejects.toMatchObject({ data: { code: 'cleanup_failed' } })
     try {
@@ -166,7 +164,7 @@ it('serves the active workspace, advances eligible tickets automatically and del
     expect((await rpc<RouterStatus>('router.status')).resources?.pools.bash.active).toBe(0)
     const integrated = git(checkout, 'rev-parse', 'HEAD')
     expect(integrated).not.toBe(base)
-    expect(await rpc('ticket.get', { key: task.key })).toMatchObject({ status: 'in_review', meta: { pending_cleanup: { result: { commit: integrated } } } })
+    expect(await rpc('ticket.get', { key: task.key })).toMatchObject({ status: 'in_progress', meta: { pending_cleanup: { result: { commit: integrated } } } })
     git(checkout, 'worktree', 'unlock', worktree.path)
     const delivered = cli('ticket', 'deliver', task.key)
     expect(delivered).toMatchObject({ status: 'done', delivery_target: { branch: 'main', push: false, isDefault: true }, meta: { candidate_commit: candidate,

@@ -10,7 +10,7 @@ import { resolveReasoningEffort, type ReasoningEffort } from '@wrenyard/models'
 import { boundWindowsOutputDrain, childHasExited, closeExitedWindowsOutput, signalChildFallback, spawnWindowsGated } from '../../adapters/shell/process.mts'
 import { posixGateShell } from '../../adapters/shell/shell.mts'
 import { resolveRoleLaunchModel, type ModelRoleSlot } from '../../config/endpoint.mts'
-import type { ModelChoice, WrenyardServiceConfig } from '../../config/types.mts'
+import { DEFAULT_COMPACTION_THRESHOLD_TOKENS, type ModelChoice, type WrenyardServiceConfig } from '../../config/types.mts'
 import { mergeEnv } from '../../core/project/env.mts'
 import type { Lease, LeaseOwner, ResourceBudgetManager } from '../../core/resources/budget-manager.mts'
 import { BASH_TOKEN, BASH_URL, ManagedBashGateway } from '../../core/resources/managed-bash/gateway.mts'
@@ -30,8 +30,8 @@ import { cleanupWorktreeProcesses } from '../../core/resources/worktree-processe
  * sessions. Every launch runs one detached `pi --mode json` process group with
  * stdin ignored, pushes structured events to subscribers and writes a final
  * result file. The session file pi writes itself is the only record of a run.
- * A coding Worker loads a managed extension that caps its context at the
- * Worker compaction threshold,
+ * Every launch loads a managed extension that caps its context at the
+ * configured compaction threshold (default 200,000 tokens),
  * without touching the user's Pi settings.
  */
 
@@ -378,6 +378,7 @@ class PiRun implements PiRuntimeHandle {
     private readonly unregisterBash?: () => Promise<void>,
     /** The concurrency lease of an external Pi session; a reviewer also carries its tool-call budget. */
     private readonly session?: { lease: Lease; maxToolCalls?: number },
+    private readonly compactionThresholdTokens: number = DEFAULT_COMPACTION_THRESHOLD_TOKENS,
   ) {
     this.runId = spec.runId
     this.model = primary.model
@@ -512,8 +513,8 @@ class PiRun implements PiRuntimeHandle {
     const visionExtension = candidate.vision === undefined ? undefined : `${spec.resultFilePath}.vision.mjs`
     const maxToolCalls = this.session?.maxToolCalls
     const budgetExtension = maxToolCalls === undefined ? undefined : `${spec.resultFilePath}.budget.mjs`
-    // Only a coding Worker compacts at the managed threshold.
-    const compactionExtension = spec.role === 'worker' ? `${spec.resultFilePath}.compaction.mjs` : undefined
+    // Every managed Pi session compacts at the configured threshold.
+    const compactionExtension = `${spec.resultFilePath}.compaction.mjs`
     const instructionsExtension = spec.instructions ? `${spec.resultFilePath}.instructions.mjs` : undefined
     let promptDir: string | undefined
     const removeRuntimeFiles = () => {
@@ -569,7 +570,7 @@ class PiRun implements PiRuntimeHandle {
       }
       if (spec.workerEvidence) extensionArgs.unshift('--extension', spec.workerEvidence.extension)
       if (compactionExtension) {
-        writeFileSync(compactionExtension, workerCompactionExtension(), { mode: 0o600 })
+        writeFileSync(compactionExtension, workerCompactionExtension(this.compactionThresholdTokens), { mode: 0o600 })
         extensionArgs.unshift('--extension', compactionExtension)
       }
       const { command, args: entryArgs } = piLaunchCommand(this.executable, [])
@@ -988,8 +989,9 @@ export class PiRuntimeService {
       }
       await options.beforeSpawn?.()
       checkAdmission()
+      const compactionThresholdTokens = config.router?.compactionThresholdTokens ?? DEFAULT_COMPACTION_THRESHOLD_TOKENS
       const run = new PiRun(spec, executable, env, primary,
-        event => this.broadcast(event), this.log, this.registry, record, this.options.budget, unregisterBash, session)
+        event => this.broadcast(event), this.log, this.registry, record, this.options.budget, unregisterBash, session, compactionThresholdTokens)
       if (options.onEvent) run.subscribe(options.onEvent)
       this.runs.set(spec.runId, run)
       await run.start(signal)

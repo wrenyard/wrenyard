@@ -643,11 +643,20 @@ export class ChannelStore {
         if (!root.cards?.some(card => card.ticketKey === ticket.key)) throw new ChannelStoreError('thread_root_not_found', 'Choose a thread about this ticket.')
         return root.id
       }
-      const id = `ticket-message:${ticket.key}`
-      const existing = availableThread(feed, [ticket.meta?.escalation?.threadRootId, id])
+      const existing = availableThread(feed, reportThreads(ticket))
       if (existing) return existing
-      return (await this.#append(channelId, undefined, { authorId: 'system', authorKind: 'system', text: '', cards: [ticketCard(ticket)] }, id)).id
+      return (await this.#append(channelId, undefined, { authorId: 'system', authorKind: 'system', text: '', cards: [ticketCard(ticket)] }, ticketMessageId(ticket.key))).id
     })
+  }
+
+  /** The thread a ticket already reported to, without creating one. */
+  reportedThread(channelId: string, ticket: TicketView): Promise<string | undefined> {
+    return this.existingThread(channelId, reportThreads(ticket))
+  }
+
+  /** The first of these threads that this device holds. */
+  async existingThread(channelId: string, threads: readonly (string | undefined)[]): Promise<string | undefined> {
+    return availableThread(await this.#loadFeed(channelId), threads)
   }
 
   /** Reply in the thread of an existing main-feed message. */
@@ -756,14 +765,18 @@ export class ChannelStore {
   /** Whether the owner asked about this ticket at or after `since` and that question is settled. */
   async hasSettledDecision(channel: ChannelRecord, ticketKey: string, since: string): Promise<boolean> {
     const feed = await this.#loadFeed(channel.id)
-    return (feed.settledDecisions.get(JSON.stringify([ticketKey, channel.ownerBotId])) ?? '') >= since
+    const settledAt = feed.settledDecisions.get(JSON.stringify([ticketKey, channel.ownerBotId]))
+    if (!settledAt) return false
+    return !since || settledAt >= since
   }
 
   async hasReviewResponse(channel: ChannelRecord, ticket: TicketView): Promise<boolean> {
     const escalation = ticket.meta?.escalation
-    if (await this.awaitsDecisionSince(channel.id, ticket.key, escalation?.escalatedAt ?? '')) return true
+    const since = escalation?.escalatedAt ?? ''
+    if (await this.awaitsDecisionSince(channel.id, ticket.key, since)) return true
+    // A settled question answers the review even after its escalation metadata is gone.
+    if (await this.hasSettledDecision(channel, ticket.key, since)) return true
     if (!escalation) return false
-    if (await this.hasSettledDecision(channel, ticket.key, escalation.escalatedAt)) return true
     const feed = await this.#loadFeed(channel.id)
     return (feed.threads.get(escalation.threadRootId) ?? []).some(id => {
       const reply = feed.byId.get(id)!
@@ -1413,6 +1426,12 @@ function parseLimit(value: unknown, maximum = CHANNEL_MESSAGE_LIST_MAX_LIMIT): n
     throw new ChannelStoreError('channel_field_invalid', `limit must be an integer from 1 to ${maximum}`)
   }
   return value
+}
+
+function ticketMessageId(key: string): string { return `ticket-message:${key}` }
+
+function reportThreads(ticket: TicketView): (string | undefined)[] {
+  return [ticket.meta?.escalation?.threadRootId, ticketMessageId(ticket.key)]
 }
 
 function availableThread(feed: ChannelFeed, threads: readonly (string | undefined)[]): string | undefined {

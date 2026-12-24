@@ -162,7 +162,7 @@ async function awaitingReview() {
   await expect.poll(async () => {
     await tick()
     return ticket(key)
-  }, poll).toMatchObject({ status: 'in_review', meta: { review_summary: { decisionNeeded: true } }, spec_summary: { pending: 1 } })
+  }, poll).toMatchObject({ status: 'in_progress', meta: { review_summary: { decisionNeeded: true } }, spec_summary: { pending: 1 } })
   await call('channel.card.post', { channelId, authorKind: 'bot', authorId: ownerBotId,
     card: { kind: 'decision', ticketKey: key, decisionId: 'review', prompt: 'Approve the text?',
       options: [{ id: 'approve', label: '批准合入' }] } })
@@ -193,7 +193,7 @@ describe('Human instructions and ticket delivery', () => {
     const { key, todo } = await awaitingReview()
     const before = main()
     waitForApproval()
-    expect(await approve(key)).toMatchObject({ status: 'in_review', meta: {
+    expect(await approve(key)).toMatchObject({ status: 'in_progress', meta: {
       pending_instruction: { kind: 'approve', candidate_commit: todo.candidate_commit }, human_approval: { intent_hash: expect.any(String) },
     } })
     expect(main()).toBe(before)
@@ -290,7 +290,7 @@ describe('Human instructions and ticket delivery', () => {
     } finally {
       await release()
     }
-    expect(await ticket(key)).toMatchObject({ status: 'in_review' })
+    expect(await ticket(key)).toMatchObject({ status: 'in_progress' })
     await approveAsOwner(key)
     // The conflict retires the first approval and sends the conflict files to the Bot.
     await expect.poll(async () => {
@@ -305,7 +305,7 @@ describe('Human instructions and ticket delivery', () => {
     await expect.poll(async () => {
       await tick()
       const current = await ticket(key)
-      return current.status === 'in_review' && current.meta?.review_summary?.decisionNeeded ? current.meta.review_summary.candidate_commit : undefined
+      return current.status === 'in_progress' && current.meta?.review_summary?.decisionNeeded ? current.meta.review_summary.candidate_commit : undefined
     }, poll).toEqual(expect.stringMatching(/^[a-f0-9]{40}$/))
     const reviewed = await ticket(key)
     expect(reviewed.meta!.review_summary!.candidate_commit).not.toBe(todo.candidate_commit)
@@ -353,7 +353,7 @@ describe('Human instructions and ticket delivery', () => {
     await expect.poll(async () => {
       await tick()
       const current = await ticket(key)
-      return current.status === 'in_review' && current.meta?.review_summary?.decisionNeeded ? current.meta.review_summary.candidate_commit : undefined
+      return current.status === 'in_progress' && current.meta?.review_summary?.decisionNeeded ? current.meta.review_summary.candidate_commit : undefined
     }, poll).toEqual(expect.stringMatching(/^[a-f0-9]{40}$/))
     const reviewed = await ticket(key)
     expect(reviewed.meta).not.toHaveProperty('human_approval')
@@ -386,7 +386,7 @@ describe('Human instructions and ticket delivery', () => {
     await expect.poll(() => thread(key), poll).toEqual(expect.arrayContaining([
       expect.objectContaining({ authorKind: 'bot', text: expect.stringContaining('本次批准失效') }),
     ]))
-    await expect.poll(async () => { await tick(); return ticket(key) }, poll).toMatchObject({ status: 'in_review', meta: { review_summary: { decisionNeeded: true }, commit: null } })
+    await expect.poll(async () => { await tick(); return ticket(key) }, poll).toMatchObject({ status: 'in_progress', meta: { review_summary: { decisionNeeded: true }, commit: null } })
     expect(await ticket(key)).not.toHaveProperty('meta.human_approval')
     expect(toolCalls().filter(call => call.name === 'ticket_deliver')).toMatchObject([{ status: 400, text: expect.stringContaining('changed after approval') }])
     expect(main()).toBe(before)
@@ -406,7 +406,7 @@ describe('Human instructions and ticket delivery', () => {
     expect(feed.messages.find(message => message.id === decision.messageId)).toMatchObject({ cards: [first.card] })
     expect((await ticket(key)).meta).not.toHaveProperty('pending_instruction')
     await approveAsOwner(key)
-    expect(await ticket(key)).toMatchObject({ status: 'in_review', blocked_reason: null, meta: {
+    expect(await ticket(key)).toMatchObject({ status: 'in_progress', blocked_reason: null, meta: {
       pending_instruction: { kind: 'approve', text: '按已验收的范围合入本地主干。', candidate_commit: todo.candidate_commit },
     } })
     expect(await thread(key)).toContainEqual(expect.objectContaining({ authorKind: 'bot', authorId: '#sample', text: '按已验收的范围合入本地主干。' }))
@@ -431,7 +431,7 @@ describe('Human instructions and ticket delivery', () => {
     await expect(rpc.invoke('ticket.instruct', { key, kind: 'approve' }, { actor: 'bot:sample' })).rejects.toMatchObject({ data: { code: 'forbidden_actor' } })
     await call('ticket.chat.send', { key, message: 'What was verified?' })
     expect(toolCalls().filter(call => call.name === 'ticket_deliver')).toMatchObject([{ status: 400, text: 'Delivery requires current human approval.' }])
-    expect(await ticket(key)).toMatchObject({ status: 'in_review', meta: { commit: null }, needsHumanDecision: true })
+    expect(await ticket(key)).toMatchObject({ status: 'in_progress', meta: { commit: null }, needsHumanDecision: true })
     expect(main()).toBe(before)
     expect(existsSync(todo.worktree_path!)).toBe(true)
   }, 30_000)

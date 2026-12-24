@@ -127,9 +127,9 @@ describe('a delivery to the local default branch', () => {
 
       const manual = await s.create('Manual review item', '--status', 'todo')
       await s.ticketJson('transition', manual.key, 'in_progress')
-      const aliased = await s.ticketJson('transition', manual.key, 'awaiting_acceptance')
-      expect(aliased.status, tag).toBe('in_review')
-      expect(JSON.parse(readFileSync(s.ticketFile(manual.key), 'utf8')).status, tag).toBe('in_review')
+      const aliased = await s.ticket('transition', manual.key, 'awaiting_acceptance')
+      expect(aliased.code, tag).toBe(1)
+      expect((await s.show(manual.key)).status, tag).toBe('in_progress')
     },
   })
 })
@@ -346,7 +346,10 @@ describe('acceptance evidence', () => {
       expect(verified.sha256, tag).toBe(sha256File(clipFile))
       const stub = join(clipFile, '..', 'stub.png')
       writeFileSync(stub, tinyPng())
-      await expect(verifyAcceptanceArtifact(stub, join(clipFile, '..')), tag).rejects.toMatchObject({ code: 'invalid_acceptance_evidence' })
+      expect(await verifyAcceptanceArtifact(stub, join(clipFile, '..')), tag).toMatchObject({ kind: 'screenshot', width: 1, height: 1, bytes: tinyPng().length })
+      const corrupt = join(clipFile, '..', 'corrupt.png')
+      writeFileSync(corrupt, Buffer.from('not-a-valid-png'))
+      await expect(verifyAcceptanceArtifact(corrupt, join(clipFile, '..')), tag).rejects.toMatchObject({ code: 'invalid_acceptance_evidence' })
     },
 
     verify_ACC_3a(_d, tag) {

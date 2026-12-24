@@ -4,15 +4,16 @@ export const notificationKindGroups = {
   decisions: ['review', 'ticket.escalated'],
   system_critical: ['workspace_sync.failed', 'system.resource_brake', 'rsi_update.failed'],
   system_performance: ['system.resource_pressure'],
-  tickets: ['done', 'in_review', 'blocked'],
+  tickets: ['done', 'blocked'],
   channel: ['channel.bot_message'],
 } as const
 export const defaultNotificationKinds = [...notificationKindGroups.decisions, ...notificationKindGroups.system_critical] as const
 export const notificationKinds = [...defaultNotificationKinds, ...notificationKindGroups.system_performance,
   ...notificationKindGroups.tickets, ...notificationKindGroups.channel] as const
 export type NotificationKind = typeof notificationKinds[number]
-// Older clients can still save retired kinds; reading them drops these entries.
-type SavedNotificationKind = NotificationKind | 'in_progress' | 'resource.peak'
+// Older clients can still save retired kinds. A saved `in_review` keeps its group; the others are dropped.
+const retiredKinds = ['in_progress', 'in_review', 'resource.peak'] as const
+type SavedNotificationKind = NotificationKind | typeof retiredKinds[number]
 export const notificationFiltersVersion = 8
 
 export function isNotificationKinds(value: unknown): value is NotificationKind[] {
@@ -20,10 +21,10 @@ export function isNotificationKinds(value: unknown): value is NotificationKind[]
 }
 
 export function isSavedNotificationKinds(value: unknown): value is SavedNotificationKind[] {
-  return Array.isArray(value) && isNotificationKinds(value.filter(kind => kind !== 'in_progress' && kind !== 'resource.peak'))
+  return Array.isArray(value) && isNotificationKinds(value.filter(kind => !retiredKinds.includes(kind)))
 }
 
-export const taskFlowLabels = { in_review: '待验收', blocked: '已阻塞', done: '已完成' } as const
+export const taskFlowLabels = { blocked: '已阻塞', done: '已完成' } as const
 export type TaskFlowKind = keyof typeof taskFlowLabels
 export function isTaskFlowKind(kind: unknown): kind is TaskFlowKind {
   return typeof kind === 'string' && Object.hasOwn(taskFlowLabels, kind)
@@ -41,6 +42,7 @@ export function upgradeNotificationFilters(filters?: readonly SavedNotificationK
   }
   // In v6, adding channel messages alone did not opt into ticket updates.
   if (version === 6 && v7Decisions.every(kind => saved.has(kind))) saved.delete('done')
+  if (saved.has('in_review')) saved.add('done')
   // Previously one switch controlled both decisions and critical system failures.
   if (version < 8 && v7Decisions.some(kind => saved.has(kind))) {
     for (const kind of defaultNotificationKinds) saved.add(kind)

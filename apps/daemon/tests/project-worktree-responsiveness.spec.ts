@@ -301,6 +301,24 @@ it('cleans matching processes before removing a validated worktree', async () =>
   expect(cleanupWorktreeProcesses.mock.invocationCallOrder[0]).toBeLessThan(git.mock.invocationCallOrder[removal])
 })
 
+it('cleans inactive worker temporary directories at the disk brake while retaining active and unrelated worktrees', async () => {
+  const activeTodo = '10000002'
+  const inactiveTodo = '10000003'
+  const inactiveKey = TicketBoard.run(workspace, false, board => board.create({ type: 'task', title: 'Inactive Worker', project })).key
+  const activeKey = TicketBoard.run(workspace, false, board => board.create({ type: 'task', title: 'Active Worker', project })).key
+  TicketBoard.run(workspace, false, board => board.claim(inactiveKey, { todo_id: inactiveTodo, worktree_id: first, branch: branch(first) }))
+  TicketBoard.run(workspace, false, board => board.claim(activeKey, { todo_id: activeTodo, worktree_id: second, branch: branch(second) }))
+  await mkdir(join(state, 'worker-tmp', first), { recursive: true })
+  await mkdir(join(state, 'worker-tmp', second), { recursive: true })
+  await mkdir(join(state, 'worker-tmp', detached), { recursive: true })
+
+  await manager.sweepInactiveWorkerTemps(new Set(), new Set([activeKey]))
+
+  await expect(stat(join(state, 'worker-tmp', first))).rejects.toMatchObject({ code: 'ENOENT' })
+  expect((await stat(join(state, 'worker-tmp', second))).isDirectory()).toBe(true)
+  expect((await stat(join(state, 'worker-tmp', detached))).isDirectory()).toBe(true)
+})
+
 it('sweeps only the Worker temporary directories whose worktree is gone', async () => {
   const held = '00000005'
   const orphan = '00000006'

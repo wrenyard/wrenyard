@@ -36,6 +36,8 @@ export function normalizeWrenyardServiceConfig(
   if (Object.hasOwn(router, 'botTimeoutMs') && botTimeoutMs === undefined) options.warn?.('router.botTimeoutMs is invalid; the default ticket Bot turn timeout applies')
   const maxWorkerRounds = router.maxWorkerRounds === 0 ? 0 : bounded(router.maxWorkerRounds, Number.MAX_SAFE_INTEGER)
   const reviewerMaxToolCalls = bounded(router.reviewerMaxToolCalls, Number.MAX_SAFE_INTEGER - 5)
+  const compactionThresholdTokens = bounded(router.compactionThresholdTokens, Number.MAX_SAFE_INTEGER)
+  if (Object.hasOwn(router, 'compactionThresholdTokens') && compactionThresholdTokens === undefined) options.warn?.('router.compactionThresholdTokens is invalid; the default compaction threshold applies')
   const pauseGraceMs = bounded(router.pauseGraceMs, 2147483647)
   const turnTimeoutMs = bounded(record(config.bots).turnTimeoutMs, 2147483647)
   const alerts = record(config.botAlerts)
@@ -96,9 +98,9 @@ export function normalizeWrenyardServiceConfig(
         minSeverity: bark.minSeverity === 'info' || bark.minSeverity === 'critical' ? bark.minSeverity : 'warning' } }),
     } }),
     ...(turnTimeoutMs === undefined ? {} : { bots: { turnTimeoutMs } }),
-    ...(intervalMs || workerTimeoutMs || botTimeoutMs || maxWorkerRounds !== undefined || reviewerMaxToolCalls || pauseGraceMs || drainMode || worktreeRoots.worktreeRoot || worktreeRoots.worktreeRoots ? {
+    ...(intervalMs || workerTimeoutMs || botTimeoutMs || maxWorkerRounds !== undefined || reviewerMaxToolCalls || compactionThresholdTokens || pauseGraceMs || drainMode || worktreeRoots.worktreeRoot || worktreeRoots.worktreeRoots ? {
       router: { intervalMs, workerTimeoutMs, ...(botTimeoutMs && { botTimeoutMs }), ...(maxWorkerRounds !== undefined && { maxWorkerRounds }),
-        ...(reviewerMaxToolCalls && { reviewerMaxToolCalls }), ...(pauseGraceMs && { pauseGraceMs }), ...(drainMode && { drainMode }), ...worktreeRoots },
+        ...(reviewerMaxToolCalls && { reviewerMaxToolCalls }), ...(compactionThresholdTokens && { compactionThresholdTokens }), ...(pauseGraceMs && { pauseGraceMs }), ...(drainMode && { drainMode }), ...worktreeRoots },
     } : {}),
     workspaceRoot,
     ...(!stringValue(workspace.root, '') && !env.WRENYARD_WORKSPACE?.trim() && { workspaceFallback: true }),

@@ -2,7 +2,7 @@ import type { ReactNode } from 'react';
 import { cn } from 'cn';
 import { useMutation } from '@tanstack/react-query';
 import type { ChannelDecision } from '@wrenyard/protocol/channel';
-import { isReviewMedia } from '@wrenyard/protocol/common';
+import { acceptsVerdict, isReviewMedia } from '@wrenyard/protocol/common';
 import type { TicketArtifact } from '../../../ticket-evidence';
 import type { WorkspaceBridge } from '../../../workspace-bridge';
 import { TicketTypeIcon } from '../../components/TicketTypeIcon';
@@ -78,19 +78,25 @@ function DeliveryReviewCard({ ticket, api, generation, refresh, inWorkbench, off
   const { key, decisionCard, meta } = ticket;
   const media = ticketReviewMedia(ticket, artifacts);
   // A posted channel decision brings its own question and options; the default review choices only stand in without one.
-  const defaultReview = !decisionCard && ticket.projectChannelAvailable !== true && ticket.type !== 'story' && ticket.status === 'in_review';
+  const defaultReview = !decisionCard && ticket.projectChannelAvailable !== true && acceptsVerdict(ticket);
   if (defaultReview) return <TicketDecisionCard ticket={ticket} api={api} generation={generation} refresh={refresh}
     inWorkbench={inWorkbench} media={media} offline={offline} />;
-  const title = decisionCard?.card.prompt || `${key} · ${ticket.title}`;
-  const description = decisionCard?.card.summary || decisionCard?.text || meta?.escalation?.summary || meta?.review_summary?.reason || ticket.blocked_reason;
-  const channelHref = decisionCard && (() => {
+  const channelTarget = decisionCard ? { channelId: decisionCard.channelId, threadRootId: decisionCard.threadRootId, messageId: decisionCard.messageId }
+    : ticket.projectChannelId && ticket.projectThreadRootId ? { channelId: ticket.projectChannelId, threadRootId: ticket.projectThreadRootId } : undefined;
+  const channelHref = channelTarget && (() => {
     const href = workspacePageUrl('channel', new URL(window.location.href));
-    href.searchParams.set('id', decisionCard.channelId);
-    href.searchParams.set('thread', decisionCard.threadRootId);
-    href.searchParams.set('message', decisionCard.messageId);
+    href.searchParams.set('id', channelTarget.channelId);
+    href.searchParams.set('thread', channelTarget.threadRootId);
+    if (channelTarget.messageId) href.searchParams.set('message', channelTarget.messageId);
     return `${href.pathname}${href.search}`;
   })();
   const channelLink = channelHref && <a href={channelHref} className="inline-flex min-h-11 items-center text-xs text-primary hover:underline">在频道中查看</a>;
+  if (!decisionCard && ticket.projectChannelAvailable === true) return <ReviewCard surface={inWorkbench ? 'inset' : 'card'} title={inWorkbench ? '项目 Bot 正在处理' : <button type="button"
+    className="inline-flex max-w-full items-baseline gap-2 text-left hover:underline"
+    onClick={() => openSidePanel({ view: 'ticket', ticketKey: key, generation })}><TicketTypeIcon type={ticket.type} /><span className="min-w-0">项目 Bot 正在处理</span></button>}
+    media={null} choices={[]} refresh={refresh} offline={offline} notice={!inWorkbench} details={channelLink} />;
+  const title = decisionCard?.card.prompt || `${key} · ${ticket.title}`;
+  const description = decisionCard?.card.summary || decisionCard?.text || meta?.escalation?.summary || meta?.review_summary?.reason || ticket.blocked_reason;
   return <ReviewCard surface={inWorkbench ? 'inset' : 'card'} title={inWorkbench ? title : <button type="button"
     className="inline-flex max-w-full items-baseline gap-2 text-left hover:underline"
     onClick={() => openSidePanel({ view: 'ticket', ticketKey: key, generation })}><TicketTypeIcon type={ticket.type} /><span className="min-w-0">{title}</span></button>}

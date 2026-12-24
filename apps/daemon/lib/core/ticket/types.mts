@@ -18,7 +18,7 @@ export type {
 } from '@wrenyard/protocol/workspace'
 
 /** Statuses a reopen may leave from. */
-export const REOPEN_SOURCES = ['in_review', 'done', 'blocked', 'cancelled'] as const
+export const REOPEN_SOURCES = ['done', 'blocked', 'cancelled'] as const
 /** Key prefix for tickets created without a project or an explicit prefix. */
 export const DEFAULT_TICKET_PREFIX = 'TKT'
 

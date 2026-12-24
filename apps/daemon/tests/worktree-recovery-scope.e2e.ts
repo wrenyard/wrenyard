@@ -183,8 +183,7 @@ describe('Worktree recovery scope', () => {
       const id = index.toString(16).padStart(8, '0')
       const { key } = board.create({ title: `Finished ledger item ${index}`, project: 'app' })
       board.claim(key, { todo_id: id, worktree_id: id, branch: `wrenyard/${id}` })
-      board.move(key, 'in_review', 'fixture')
-      board.move(key, 'done', 'fixture')
+      board.completeDelivery(key, { actor: 'router' }, { candidate: 'abcd1234', commit: 'abcd1234', pushed: false, released: true, evidence: [] })
       return { id, key }
     }))
     // Every record still names a worktree path, and none of those directories exists.

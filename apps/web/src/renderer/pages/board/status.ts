@@ -4,7 +4,6 @@ const ticketTones: Readonly<Partial<Record<string, StatusTone>>> = {
   backlog: 'idle',
   todo: 'idle',
   in_progress: 'active',
-  in_review: 'warning',
   blocked: 'danger',
   done: 'success',
   cancelled: 'muted',

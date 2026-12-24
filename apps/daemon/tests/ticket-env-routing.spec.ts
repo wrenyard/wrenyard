@@ -104,7 +104,7 @@ it('leaves another device’s active execution and review state untouched during
   TicketBoard.run(workspace, false, board => {
     board.claim(active.key, { todo_id: '1234abcd', worktree_id: '1234abcd', branch: 'fixture/active' })
     board.claim(reviewing.key, { todo_id: '1234abce', worktree_id: '1234abce', branch: 'fixture/reviewing' })
-    board.move(reviewing.key, 'in_review', 'ticket-bot')
+    board.handOffFailure(reviewing.key, 'The candidate needs a decision.')
   })
   const before = [stored(active.key), stored(reviewing.key)]
   await expect(rpc.invoke('router.tick', {})).resolves.toMatchObject({ picked_up: [] })

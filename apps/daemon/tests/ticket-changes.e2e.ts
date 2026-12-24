@@ -132,7 +132,6 @@ it('lists the commits, the uncommitted modification, the untracked files and the
 
 it('reads a delivered ticket by its delivery base after the worktree is gone, and by a single commit', async () => {
   const { tree, key, base } = await startedTicket()
-  await call('ticket.transition', { key, to: 'in_review' })
   writeFileSync(join(tree.path, 'entry.txt'), 'entry\n')
   const entry = commit(tree.path, 'feat: add an entry', 'entry.txt')
   writeFileSync(join(tree.path, 'tracked.txt'), 'candidate\n')

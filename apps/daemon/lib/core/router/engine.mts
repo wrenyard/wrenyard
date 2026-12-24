@@ -1,5 +1,5 @@
 import { isRequestedTicketReview } from '@wrenyard/protocol/channel'
-import { canPlanTicket } from '@wrenyard/protocol/common'
+import { canPlanTicket, isAwaitingDecision } from '@wrenyard/protocol/common'
 import { ProjectManager, type PoolOccupant, type PoolSlot } from '../project/manager.mts'
 import type { WorktreeRootConfig } from '../../config/worktree-roots.mts'
 import { PiRuntimeError, type PiRuntimeService } from '../../daemon/execution/pi-runtime-service.mts'
@@ -18,7 +18,7 @@ import type { TicketEventBus } from '../ticket/event-bus.mts'
 import { approvalMatches, reviewIntentHash } from '../ticket/intent-tree.mts'
 import { instructionActor, isProjectBot } from '../ticket/intent.mts'
 import { TicketBoard } from '../ticket/store.mts'
-import { retainBoundEvidence } from '../ticket/e2e.mts'
+import { hasUnpassedE2E, needsE2EMedia, retainBoundEvidence } from '../ticket/e2e.mts'
 import type { ReworkVerification, TicketFailure, TicketSessionRef, TicketView } from '../ticket/types.mts'
 import { TICKET_PRIORITIES, TicketError, logicalSessionId, routerSessionAttempt, type AcceptanceArtifactMeta, type Ticket, type TicketInstruction, type TicketSummary } from '../ticket/types.mts'
 import { projectCi } from './ci.mts'
@@ -34,9 +34,9 @@ import { clearWorkerMedia, evidenceArchivePath } from './worker-context.mts'
 import { publishTicketBoardChanged } from '../../events/event-bus.mts'
 import { savedUpstreamPause } from '../../daemon/execution/upstream-pause.mts'
 import { interruptedRunMs, isPauseResult, resultRunMs, runResult, startWorker, stopWorker, workerEvidenceDir, workerFinished, workerRunId, workerRunResult, type WorkerResume } from './worker-runner.mts'
-import { assertCandidate, autoRebaseWorktree, commitIsMerged, prepareWorktree, preflightWorktree, inspectHandoff, RebaseConflict, resolveProjectAsync, worktreeHead, worktreeRebaseAbortEvent, worktreeRebaseEvent,
+import { assertCandidate, assertCleanWorktree, autoRebaseWorktree, commitIsMerged, isPatchEquivalentRebase, prepareWorktree, preflightWorktree, inspectHandoff, RebaseConflict, resolveProjectAsync, worktreeHead, worktreeRebaseAbortEvent, worktreeRebaseEvent,
   type WorktreeRebaseOutcome } from '../project/worktree-driver.mts'
-import { nextStep, ownsAttempt, sameExecution, type Step } from './progression.mts'
+import { isAdvancing, nextStep, ownsAttempt, sameExecution, type Step } from './progression.mts'
 import { WorktreeRecovery } from './worktree-recovery.mts'
 import { localBranchAsync, MissingTargetBranch, requireLocalBranchAsync } from '../project/local-branch.mts'
 import { GitCommandError } from '../project/git-failure.mts'
@@ -79,20 +79,20 @@ function projectOf(ticket: Pick<Ticket, 'key' | 'project'>): string {
 /** A delivery, or its cleanup, that the Router can continue now. Backoff and pending decisions do not hold back other work. */
 function canExit(ticket: TicketSummary, todo: RuntimeTodoRecord, now: number): boolean {
   const { meta } = ticket
-  if (!meta || !['in_progress', 'in_review'].includes(ticket.status) || !ownsAttempt(ticket, todo) ||
+  if (!meta || ticket.status !== 'in_progress' || !ownsAttempt(ticket, todo) ||
     ticket.sessions?.some(ref => ref.kind === 'worker' && ref.status === 'running') ||
     todo.infra_retry && todo.infra_retry.retry_at > now) return false
   if (meta.pending_cleanup) return true
   const intent = todo.delivery_intent
   return !!intent && !(intent.probe_retry_at && intent.probe_retry_at > now) &&
     !(todo.router_retry && Date.parse(todo.router_retry.retry_at) > now) &&
-    !todo.spec_retry && !meta.last_failure && !meta.escalation && !isRequestedTicketReview(ticket) &&
-    (!meta.pending_instruction || meta.pending_instruction.kind === 'approve')
+    !todo.spec_retry && !meta.last_failure && !meta.escalation &&
+    (meta.pending_instruction ? meta.pending_instruction.kind === 'approve' : !isAwaitingDecision(ticket))
 }
 
 /** An interrupted delivery without an execution record. The delivery itself repeats every gate and approval check. */
 function canRecover(ticket: TicketSummary, intent: DeliveryIntent, now: number): boolean {
-  return ['in_progress', 'in_review'].includes(ticket.status) && !ticket.meta?.pending_instruction &&
+  return ticket.status === 'in_progress' && !ticket.meta?.pending_instruction &&
     !(intent.probe_retry_at && intent.probe_retry_at > now)
 }
 
@@ -191,10 +191,9 @@ export function specRetryRejection(input: {
     ticket.history.findLast(entry => entry.field === 'last_failure')?.id !== retry.failureId) {
     return { code: 'stale_gate_failure', message: 'The requested spec-test failure is no longer current.' }
   }
-  const activeStatus = ticket.status === 'in_progress' || ticket.status === 'in_review'
   const blockingInstruction = Boolean(meta.pending_instruction &&
     !(allowInstructionId && meta.pending_instruction.id === allowInstructionId && meta.pending_instruction.kind === 'rework'))
-  if (!activeStatus || meta.pending_cleanup || meta.escalation || blockingInstruction ||
+  if (ticket.status !== 'in_progress' || meta.pending_cleanup || meta.escalation || blockingInstruction ||
     meta.review_summary || meta.worker_request && meta.worker_request.id !== todo.worker_round_id) {
     return { code: 'worker_unavailable', message: 'The ticket needs an active Router review with no other disposition.' }
   }
@@ -223,7 +222,6 @@ export interface TicketBotAgent {
   acceptInstruction(ticket: TicketView, instruction: TicketInstruction): void | Promise<void>
   instructionProgress(key: string, text: string): void | Promise<unknown>
   instructionDelivered(ticket: TicketView, id: string): void | Promise<unknown>
-  storyTaskDone?(ticket: TicketView): void | Promise<unknown>
 }
 
 type TickOptions = RouterOptions & { backgroundDispatch?: boolean }
@@ -231,6 +229,8 @@ type TickOptions = RouterOptions & { backgroundDispatch?: boolean }
 export class TicketRouter {
   draining = false
   ticketBot?: TicketBotAgent
+  /** Hands the acceptance check of a completed execution ticket to its project channel. Repeated calls are harmless. */
+  verifyStoryAc?: (ticket: TicketView) => Promise<unknown>
   private readonly workspace: string
   readonly state: RouterStateStore
 
@@ -243,6 +243,10 @@ export class TicketRouter {
   /** Tickets whose review or delivery the poll handed to its project chain. Until it ends, only the chain advances them. */
   private readonly reviewing = new Map<string, { todoId?: string | null }>()
   private readonly reviewChains = new Map<string, Promise<void>>()
+  /** Tickets whose last request for machine capacity was refused. */
+  private readonly capacityWaits = new Set<string>()
+  /** Tickets behind another review or delivery of their project. */
+  private readonly chainWaits = new Set<string>()
   private reclaiming?: Promise<void>
   /** The project of each ticket whose delivery can run now. */
   private readonly exits = new Map<string, string>()
@@ -314,6 +318,16 @@ export class TicketRouter {
     if (this.exits.delete(key)) this.budget.setExiting(this.exits.keys())
   }
 
+  /** Whether the next step of a ticket waits for machine capacity or for an earlier delivery of its project. */
+  isQueued(key: string): boolean { return this.capacityWaits.has(key) || this.chainWaits.has(key) }
+
+  private setWaiting(waits: Set<string>, key: string, waiting: boolean): void {
+    if (waits.has(key) === waiting) return
+    if (waiting) waits.add(key)
+    else waits.delete(key)
+    void publishTicketBoardChanged(this.workspace, key)
+  }
+
   async reclaimClosed(ticket: TicketView): Promise<void> {
     const release = await this.state.tryRouterLock()
     if (!release) return
@@ -357,7 +371,7 @@ export class TicketRouter {
         for (const todo of todos) {
           if (todo.status !== 'in_progress' || !leased.has(todo.id)) continue
           const ticket = board.findView(todo.ticket_key)
-          if (ticket?.status !== 'in_progress' || ticket.meta?.todo_id !== todo.id) continue
+          if (!ticket || !isAdvancing(ticket) || ticket.meta?.todo_id !== todo.id) continue
           if (!todo.worker.run_id || !this.runtime?.has(todo.worker.run_id)) await this.checkpointWorker(todo)
         }
       })
@@ -367,7 +381,7 @@ export class TicketRouter {
       for (const todo of deliveries) {
         if (this.draining || this.stagePause.signal.aborted) return true
         const ticket = await TicketBoard.readLatest(this.workspace, board => board.findView(todo.ticket_key))
-        if (!ticket || !['in_progress', 'in_review'].includes(ticket.status) || this.reviewing.has(ticket.key)) continue
+        if (ticket?.status !== 'in_progress' || this.reviewing.has(ticket.key)) continue
         await this.processReview(todo, ticket, leased.has(todo.id), {}, { picked_up: [] })
       }
       return false
@@ -431,7 +445,7 @@ export class TicketRouter {
       if (step.kind === 'run' && step.action === 'delivery' && ticket.meta?.candidate_commit === todo.delivery_intent?.candidate && todo.status !== 'ready') {
         await this.save(todo, 'ready')
       }
-      if (!valid && ticket.status === 'in_progress' && ['in_progress', 'verifying'].includes(todo.status) &&
+      if (!valid && isAdvancing(ticket) && ['in_progress', 'verifying'].includes(todo.status) &&
           (todo.worker.run_id || todo.paused || todo.worker.launch_pending) && !ticket.meta?.last_failure) {
         await this.state.writeSlotAsync({ todo_id: todo.id, ticket_key: ticket.key, attempt: todo.attempt, project: todo.project,
           started_at: todo.created_at, continuation: !!todo.worker_round_id, ...(todo.paused && { paused: true }) })
@@ -453,7 +467,7 @@ export class TicketRouter {
       const claimed = ticket?.meta?.todo_id === todo.id && ticket.meta.attempts === todo.attempt
       if (!ticket || ticket.status === 'done') continue
       // A dispatch can fail before its Worker starts. Keep its todo for gate recovery.
-      if (claimed && ticket.status === 'in_progress' && ticket.meta?.last_failure) continue
+      if (claimed && ticket.status === 'in_progress' && (ticket.meta?.last_failure || isAwaitingDecision(ticket))) continue
       if (claimed && ticket.status === 'in_progress') {
         if (!leases.has(todo.id)) {
           await this.state.writeSlotAsync({ todo_id: todo.id, ticket_key: todo.ticket_key, attempt: todo.attempt, project: todo.project, started_at: todo.created_at, continuation: false })
@@ -469,7 +483,7 @@ export class TicketRouter {
     }
     for (const ticket of board.list({ status: ['in_progress'] })) {
       const id = ticket.meta?.todo_id
-      if (id && !active.has(id) && todos.get(id)?.ticket_key !== ticket.key && board.assignedTo(ticket, envName)) {
+      if (id && !isAwaitingDecision(ticket) && !active.has(id) && todos.get(id)?.ticket_key !== ticket.key && board.assignedTo(ticket, envName)) {
         board.recoverMissingDispatch(ticket.key, id)
         await this.releaseSlot(id)
       }
@@ -481,7 +495,7 @@ export class TicketRouter {
     const now = Date.now()
     const active = this.activeTodos()
     const leased = new Set((await this.state.listSlotsAsync()).map(slot => slot.todo_id))
-    for (const item of board.list({ status: ['in_progress', 'in_review'] })) {
+    for (const item of board.list({ status: ['in_progress'] })) {
       const id = item.meta?.todo_id
       if (!id || active.has(id) || canPlanTicket(item.type) || !board.assignedTo(item, this.envName())) continue
       const todo = await this.state.readTodoIfPresent(id)
@@ -545,7 +559,7 @@ export class TicketRouter {
         meta.pending_cleanup || todo.spec_retry || !ownsAttempt(ticket, todo)) return false
     // A snapshot from before delivery can still show the candidate and its review request.
     if (todo.status === 'done') return true
-    return ticket.status === 'in_progress' && !meta.candidate_commit && !meta.escalation
+    return isAdvancing(ticket) && !meta.candidate_commit && !meta.escalation
   }
 
   private async reconcileSlots(): Promise<void> {
@@ -593,6 +607,7 @@ export class TicketRouter {
     const held = this.slotResources.get(todo.id)
     if (held?.active) return held
     const lease = this.budget.tryAcquire('pi-worker', { class: 'worker', todoId: todo.id, ticketKey: todo.ticket_key, priority })
+    this.setWaiting(this.capacityWaits, todo.ticket_key, !lease)
     if (lease) this.slotResources.set(todo.id, lease)
     return lease
   }
@@ -712,7 +727,7 @@ export class TicketRouter {
       for (const todo of await this.state.listTodosAsync()) {
         if (!leased.has(todo.id) || todo.status !== 'in_progress' || todo.paused) continue
         if (options.project && todo.project !== options.project) continue
-        if (board.view(todo.ticket_key).status !== 'in_progress') continue
+        if (!isAdvancing(board.view(todo.ticket_key))) continue
         const runId = todo.worker.run_id
         if (!runId || !runtime.get(runId)) continue
         todo.paused = { reason: 'cutover_paused', phase: 'worker', paused_at: new Date().toISOString(), forced: false, elapsed_ms: todo.worker.elapsed_ms ?? 0 }
@@ -743,7 +758,7 @@ export class TicketRouter {
     const leased = new Set((await this.state.listSlotsAsync()).map(slot => slot.todo_id))
     const todos = (await this.state.listTodosAsync()).filter(todo => leased.has(todo.id) && ['queued', 'in_progress'].includes(todo.status))
     if (!todos.length) return
-    const active = await TicketBoard.readLatest(this.workspace, board => todos.filter(todo => board.view(todo.ticket_key).status === 'in_progress'))
+    const active = await TicketBoard.readLatest(this.workspace, board => todos.filter(todo => isAdvancing(board.view(todo.ticket_key))))
     await Promise.all(active.map(async todo => {
       if (todo.status === 'queued') {
         await this.markSlot(todo, true)
@@ -762,7 +777,7 @@ export class TicketRouter {
         if (!leased.has(todo.id)) continue
         const ticket = board.view(todo.ticket_key)
         const workerResult = todo.status === 'in_progress' && !ticket.meta?.last_failure ? await workerRunResult(todo) : undefined
-        if (ticket.status === 'in_review' || todo.status === 'ready' || todo.status === 'verifying' || ticket.status === 'in_progress' &&
+        if (isAwaitingDecision(ticket) || todo.status === 'ready' || todo.status === 'verifying' || ticket.status === 'in_progress' &&
           (todo.paused?.phase === 'acceptance' || workerResult && !isPauseResult(workerResult))) {
           await this.checkpointStage(todo)
         }
@@ -846,7 +861,10 @@ export class TicketRouter {
         await this.markSlot(todo, true)
         return true
       }
-      if (!this.budget.canStartWorker(this.slotResources.get(todo.id))) return true
+      if (!this.budget.canStartWorker(this.slotResources.get(todo.id))) {
+        this.setWaiting(this.capacityWaits, todo.ticket_key, true)
+        return true
+      }
       // The session opener failed. Continue the attempt at the next recovery level.
       const truncate = worker.resume_mode === 'session' && worker.resume_can_truncate === true
       todo.paused = { reason: 'cutover_paused', phase: 'worker', paused_at: new Date().toISOString(), forced: false,
@@ -959,8 +977,10 @@ export class TicketRouter {
       if (!meta?.last_failure || ticket.history.findLast(entry => entry.field === 'last_failure')?.id !== failureId) return false
       if (ticket.status !== 'in_progress') {
         const transition = ticket.history.findLast(entry => entry.action === 'transition')
-        return transition?.actor === 'ticket-bot' && transition.reason === reason && ['in_review', 'blocked'].includes(ticket.status)
+        return transition?.actor === 'ticket-bot' && transition.reason === reason && ticket.status === 'blocked'
       }
+      const held = meta.awaiting_decision
+      if (held) return held.actor === 'ticket-bot' && held.reason === reason
       if (meta.pending_instruction || meta.escalation || meta.pending_cleanup) return false
       if (meta.todo_id) {
         const todo = await this.state.readTodoIfPresent(meta.todo_id)
@@ -997,26 +1017,80 @@ export class TicketRouter {
     }, this.events)
   }
 
+  private async syncCandidateCommit(
+    todo: RuntimeTodoRecord,
+    ticket: TicketView,
+    targetBranch: string,
+    options: { allowContentChange?: boolean } = {},
+  ): Promise<{ todo: RuntimeTodoRecord; ticket: TicketView; head: string; rebasedCleanly: boolean }> {
+    const head = await assertCleanWorktree(todo.worktree_path!, todo.branch)
+    const previous = ticket.meta?.candidate_commit ?? todo.candidate_commit
+    if (previous && head === previous) {
+      if (todo.candidate_commit !== head) {
+        todo.candidate_commit = head
+        await this.state.writeTodoAsync(todo)
+      }
+      return { todo, ticket, head, rebasedCleanly: false }
+    }
+    const rebasedCleanly = Boolean(previous && await isPatchEquivalentRebase(todo.worktree_path!, previous, head, targetBranch))
+    if (!rebasedCleanly && !options.allowContentChange) {
+      throw new TicketError('candidate_changed', 'Worktree changed beyond a clean rebase of the reviewed candidate.')
+    }
+    let nextTodo = todo
+    const nextTicket = await this.mutateBoard(async board => {
+      const current = board.view(ticket.key)
+      const latest = this.state.readTodo(todo.id)
+      if (!ownsAttempt(current, latest) || !sameExecution(latest, todo) || reviewIntentHash(current) !== reviewIntentHash(ticket)) {
+        throw stageInterrupted()
+      }
+      const hash = reviewIntentHash(current)
+      latest.candidate_commit = head
+      if (rebasedCleanly) {
+        if (latest.verified_commit === previous && latest.verified_intent === hash) latest.verified_commit = head
+      } else {
+        clearVerification(latest)
+      }
+      await this.state.writeTodoAsync(latest)
+      nextTodo = latest
+      return board.updateCandidateCommit(ticket.key, previous, head, rebasedCleanly)
+    }, this.events)
+    return { todo: nextTodo, ticket: nextTicket, head, rebasedCleanly }
+  }
+
   async retryDelivery(key: string, actor: string, instructionId?: string): Promise<TicketView> {
     if (this.draining) throw new TicketError('agent_unavailable', 'The Router is draining.')
     const ticket = await TicketBoard.readLatest(this.workspace, board => board.view(key))
     const id = ticket.meta?.todo_id
     const todo = id && await this.state.readTodoIfPresent(id)
     // A gate failure can clear the board handoff while the attempt still owns its candidate.
-    if (!todo || !ownsAttempt(ticket, todo) || !todo.worktree_path || !todo.candidate_commit || canPlanTicket(ticket.type)) {
+    if (!todo || !ownsAttempt(ticket, todo) || !todo.worktree_path || canPlanTicket(ticket.type) ||
+        !(todo.candidate_commit || ticket.meta?.candidate_commit || ticket.meta?.last_failure || ticket.meta?.integration_failure)) {
       throw new TicketError('delivery_gate_unmet', 'Retry requires a bound Task, Bug or Subtask candidate.')
     }
-    const candidate = todo.candidate_commit
-    await assertCandidate(todo.worktree_path, candidate, todo.branch)
-    const queued = await this.mutateBoard(board => {
+    const previousCandidate = ticket.meta?.candidate_commit ?? todo.candidate_commit
+    const candidate = await assertCleanWorktree(todo.worktree_path, todo.branch)
+    const targetBranch = ticket.delivery_target?.branch
+    const rebasedCleanly = Boolean(previousCandidate && candidate !== previousCandidate && targetBranch &&
+      await isPatchEquivalentRebase(todo.worktree_path, previousCandidate, candidate, targetBranch))
+    const queued = await this.mutateBoard(async board => {
       const current = board.view(key)
       const latest = this.state.readTodo(todo.id)
-      if (!ownsAttempt(current, latest) || !sameExecution(latest, todo) || latest.candidate_commit !== candidate ||
+      if (!ownsAttempt(current, latest) || !sameExecution(latest, todo) ||
           reviewIntentHash(current) !== reviewIntentHash(ticket)) throw new TicketError('candidate_changed', 'The candidate changed before retry.')
       if (!['ready', 'awaiting_bot', 'blocked'].includes(latest.status) || latest.delivery_intent || latest.spec_retry ||
           current.meta?.worker_request && current.meta.worker_request.id !== latest.worker_round_id ||
           current.sessions?.some(ref => ref.kind === 'worker' && ref.status === 'running')) {
         throw new TicketError('worker_unavailable', 'The Router is already processing this ticket.')
+      }
+      if (candidate !== latest.candidate_commit) {
+        latest.candidate_commit = candidate
+        const hash = reviewIntentHash(current)
+        if (rebasedCleanly && latest.verified_commit === previousCandidate && latest.verified_intent === hash) {
+          latest.verified_commit = candidate
+        } else {
+          clearVerification(latest)
+        }
+        await this.state.writeTodoAsync(latest)
       }
       return board.retryDelivery(key, candidate, actor, instructionId)
     }, this.events)
@@ -1039,24 +1113,30 @@ export class TicketRouter {
     const todo = todoId ? await this.state.readTodoIfPresent(todoId) : undefined
     if (!todo) throw new TicketError('missing_worktree', 'The failed candidate’s worktree is unavailable.')
     const queued = todo.spec_retry?.id === id ? todo.spec_retry : undefined
-    const retry = queued ?? { id, failureId: failureId ?? '', commit: todo.candidate_commit ?? '', intent: reviewIntentHash(ticket) }
+    let retry = queued ?? { id, failureId: failureId ?? '', commit: todo.candidate_commit ?? '', intent: reviewIntentHash(ticket) }
     this.validateSpecRetry(ticket, todo, retry, instruction?.id)
     if (queued) return { id, status: 'queued' }
     if (!canQueueSpecRetry(todo)) {
       throw new TicketError('worker_unavailable', 'The Router is already processing this ticket.')
     }
+    let head: string | undefined
     try {
-      await this.preflight(todo, retry.commit)
-      await assertCandidate(todo.worktree_path!, retry.commit, todo.branch)
+      await this.preflight(todo, undefined)
+      head = await assertCleanWorktree(todo.worktree_path!, todo.branch)
     } catch (error) {
       // Queue the requested verification even if the Router must wait for Git to recover.
       if (!infrastructureFault(error)) throw error
     }
+    if (head && head !== retry.commit) retry = { ...retry, commit: head }
     // The retry is queued in one transaction that rechecks the ticket, the record and the candidate.
     return this.mutateBoard(async board => {
       const current = board.view(key)
       const latest = await this.state.readTodoIfPresent(todo.id)
       if (!latest) throw new TicketError('missing_worktree', 'The failed candidate’s worktree is unavailable.')
+      if (head && head !== latest.candidate_commit) {
+        latest.candidate_commit = head
+        clearVerification(latest)
+      }
       this.validateSpecRetry(current, latest, retry, instruction?.id)
       if (latest.spec_retry?.id === id) return { id, status: 'queued' }
       if (!canQueueSpecRetry(latest)) {
@@ -1096,8 +1176,15 @@ export class TicketRouter {
     const validate = (current: TicketView) => this.validateSpecRetry(current, this.state.readTodo(todo.id), retry)
     try {
       validate(ticket)
-      await this.preflight(todo, retry.commit)
-      await assertCandidate(todo.worktree_path!, retry.commit, todo.branch)
+      await this.preflight(todo, undefined)
+      const head = await assertCleanWorktree(todo.worktree_path!, todo.branch)
+      if (head !== retry.commit) {
+        todo.candidate_commit = head
+        clearVerification(todo)
+        retry = { ...retry, commit: head }
+        todo.spec_retry = retry
+        await this.state.writeTodoAsync(todo)
+      }
       await this.clearStagePause(todo)
       const rules = await this.commitMessageRules(ticket, todo.id)
       let artifacts: AcceptanceArtifactMeta[] | undefined
@@ -1189,7 +1276,7 @@ export class TicketRouter {
     await this.projects.withWorktreeLock(todo.project, this.stagePause.signal, async () => {
       activity.move('preflight', '正在预检工作树', todo.branch)
       const current = await TicketBoard.readLatest(this.workspace, board => board.view(todo.ticket_key))
-      if (!ownsAttempt(current, todo) || !['in_progress', 'in_review'].includes(current.status) || current.meta?.branch !== todo.branch ||
+      if (!ownsAttempt(current, todo) || current.status !== 'in_progress' || current.meta?.branch !== todo.branch ||
           !sameExecution(this.state.readTodo(todo.id), todo)) throw stageInterrupted()
       await preflightWorktree(this.projects, todo, candidate, beforeSync)
     })
@@ -1207,7 +1294,7 @@ export class TicketRouter {
       const reason = `环境阻塞，Router 持续重试 15 分钟仍未恢复（${fault.code}）。${fault.detail}`
       const blocked = await this.mutateBoard(board => {
         const ticket = board.view(todo.ticket_key)
-        if (!ownsAttempt(ticket, current) || !['in_progress', 'in_review'].includes(ticket.status)) return
+        if (!ownsAttempt(ticket, current) || ticket.status !== 'in_progress') return
         this.finishSession(board, current, current.worker.exit_code === 0 ? 'completed' : 'interrupted')
         return board.environmentBlocked(ticket.key, reason)
       }, this.events)
@@ -1256,7 +1343,7 @@ export class TicketRouter {
     }
     const previous = await TicketBoard.readLatest(this.workspace, board => board.view(key))
     if (error instanceof MissingTargetBranch && previous.meta?.todo_id === todo.id && previous.meta.attempts === todo.attempt && !previous.meta.pending_cleanup) {
-      if (['in_progress', 'in_review'].includes(previous.status)) {
+      if (previous.status === 'in_progress') {
         await this.mutateBoard(board => {
           const current = board.view(key)
           validate?.(current)
@@ -1275,7 +1362,7 @@ export class TicketRouter {
       return
     }
     validate?.(previous)
-    if (previous.meta?.pending_cleanup || previous.meta?.todo_id !== todo.id || !['in_progress', 'in_review'].includes(previous.status)) {
+    if (previous.meta?.pending_cleanup || previous.meta?.todo_id !== todo.id || previous.status !== 'in_progress') {
       await this.releaseSlot(todo.id)
       return
     }
@@ -1318,7 +1405,7 @@ export class TicketRouter {
     const ticket = await this.mutateBoard(board => {
       const current = board.view(key)
       validate?.(current)
-      if (!['in_progress', 'in_review'].includes(current.status) || current.meta?.todo_id !== todo.id || current.meta.pending_cleanup ||
+      if (current.status !== 'in_progress' || current.meta?.todo_id !== todo.id || current.meta.pending_cleanup ||
           current.meta.attempts !== todo.attempt || current.meta.worktree_id !== todo.worktree_id ||
           reviewIntentHash(current) !== reviewIntentHash(previous)) return current
       if (!validate) this.finishSession(board, todo, 'failed')
@@ -1365,7 +1452,7 @@ export class TicketRouter {
         await this.releaseSlot(todo.id)
         continue
       }
-      if ((ticket.status !== 'in_progress' && ticket.status !== 'in_review') || ticket.meta?.todo_id !== todo.id || ticket.meta.attempts !== todo.attempt) {
+      if (ticket.status !== 'in_progress' || ticket.meta?.todo_id !== todo.id || ticket.meta.attempts !== todo.attempt) {
         if (todo.status === 'in_progress') {
           if (!registered || registered.state === 'finished' || this.runtime?.has(registered.run_id)) await stopWorker(this.workspace, todo, this.runtime, 'system')
           await this.mutateBoard(board => this.finishSession(board, todo, 'interrupted'))
@@ -1401,7 +1488,7 @@ export class TicketRouter {
    */
   private async advanceAttempt(todo: RuntimeTodoRecord, ticket: TicketView, leased: boolean, options: TickOptions, result: TickResult, chained = false): Promise<void> {
     const { meta } = ticket
-    if (!meta || !ownsAttempt(ticket, todo) || !['in_progress', 'in_review'].includes(ticket.status)) return
+    if (!meta || !ownsAttempt(ticket, todo) || ticket.status !== 'in_progress') return
     if (ticket.sessions?.some(ref => ref.kind === 'worker' && ref.status === 'running')) return
     if (todo.infra_retry && this.now() < todo.infra_retry.retry_at) return
     const defer = async () => {
@@ -1414,7 +1501,7 @@ export class TicketRouter {
       if (!this.draining && !await defer()) await this.trackStage(withRouterPhase('review', () => this.retrySpecTests(todo, ticket, specRetry, options)))
       return
     }
-    if (ticket.status !== 'in_progress' || meta.delivery_retry) return
+    if (!isAdvancing(ticket) || meta.delivery_retry) return
     const request = meta.worker_request
     if (request && request.id !== todo.worker_round_id) {
       if (this.draining || await defer()) return
@@ -1457,8 +1544,7 @@ export class TicketRouter {
       stage = 'handoff'
       const targetBranch = ticket.delivery_target!.branch
       const rules = await this.commitMessageRules(ticket, todo.id)
-      const verification = meta.rework?.verification
-      const allowUnchanged = verification === 'media' || verification === 'spec_tests' && ticket.spec_tests.some(test => test.command?.trim())
+      const allowUnchanged = Boolean(todo.worker_round) && (hasUnpassedE2E(ticket) || ticket.spec_tests.some(test => test.command?.trim()))
       if (!todo.worktree_path) throw new TicketError('missing_worktree', 'Handoff requires the worker’s worktree.')
       await this.preflight(todo)
       const handoff = await inspectHandoff(todo.worktree_path, todo.base_sha, targetBranch, rules, allowUnchanged)
@@ -1496,7 +1582,7 @@ export class TicketRouter {
         validate(latest)
         board.resumeAutomation(ticket.key)
       } else {
-        if (latest.status !== 'in_progress' || latest.meta?.todo_id !== todo.id || latest.meta.attempts !== todo.attempt ||
+        if (!isAdvancing(latest) || latest.meta?.todo_id !== todo.id || latest.meta.attempts !== todo.attempt ||
           latest.meta.worktree_id !== todo.worktree_id || reviewIntentHash(latest) !== intent) throw stageInterrupted()
         this.finishSession(board, todo, 'completed')
       }
@@ -1567,6 +1653,7 @@ export class TicketRouter {
     if (!worktree) throw new TicketError('missing_worktree', 'Verification requires the worker’s worktree.')
     const executes = !!ticket.acceptance?.command?.trim()
     const lease = executes ? this.budget.tryAcquire('bash', { class: 'router', priority: ticket.priority, ticketKey: ticket.key, todoId: todo.id }) : undefined
+    if (executes) this.setWaiting(this.capacityWaits, ticket.key, !lease)
     if (executes && !lease) return undefined
     using _activity = this.state.enterStage(ticket.key, 'acceptance', '正在验收', ticket.acceptance?.command || '核对验收证据')
     const previous = structuredClone(todo)
@@ -1586,7 +1673,7 @@ export class TicketRouter {
       if (updated.spec_tests.some(test => !test.command?.trim() && test.status === 'failed')) {
         throw new TicketError('failed_spec_tests', 'One or more spec tests failed.')
       }
-      const freshMediaRequired = ticket.meta?.rework?.verification === 'media'
+      const freshMediaRequired = needsE2EMedia(ticket)
       const capture = await captureAcceptance({ ticket, todoId: todo.id, worktree, freshMediaRequired,
         attempt: todo.attempt, round,
         visualFallback: visual && !freshMediaRequired ? previousVisualEvidence(todo, round, candidate) : undefined, lease, run })
@@ -1602,6 +1689,7 @@ export class TicketRouter {
       return artifacts
     } catch (error) {
       if (lease && error instanceof TicketError && error.code === 'acceptance_busy') {
+        this.setWaiting(this.capacityWaits, ticket.key, true)
         await this.state.writeTodoAsync(previous)
         return undefined
       }
@@ -1613,7 +1701,7 @@ export class TicketRouter {
     options: Pick<RouterOptions, 'drainMode'>, result: TickResult): Promise<void> {
     const meta = ticket.meta
     if (todo.spec_retry || !meta?.delivery_retry && todo.infra_retry && this.now() < todo.infra_retry.retry_at) return
-    if (canPlanTicket(ticket.type) || !meta || !ownsAttempt(ticket, todo) || ticket.status === 'in_progress' && todo.status !== 'ready' && !meta.delivery_retry) return
+    if (canPlanTicket(ticket.type) || !meta || !ownsAttempt(ticket, todo) || isAdvancing(ticket) && todo.status !== 'ready' && !meta.delivery_retry) return
     // Preserve the finished receipt while ledger reconciliation waits out its grace period.
     if (todo.status === 'done' && !meta.pending_cleanup) return
     // An external Worker session that still runs owns the worktree.
@@ -1637,10 +1725,10 @@ export class TicketRouter {
     }
     if (!meta.delivery_retry && !todo.delivery_intent && !meta.pending_cleanup && todo.verified_fact_pack && todo.verified_commit === meta.candidate_commit &&
         todo.verified_intent === reviewIntentHash(ticket) && this.ticketBot?.isActive(ticket.key)) return
-    // A queued Worker round or a human decision still owns the ticket; an interrupted delivery resumes under either.
-    const parked = ticket.status === 'in_review' && !meta.review_required &&
-      ticket.history.findLast(entry => entry.action === 'transition')?.actor !== 'ticket-bot'
-    if (!meta.pending_cleanup && (!meta.candidate_commit || meta.escalation || isRequestedTicketReview(ticket) || parked && !todo.delivery_intent)) {
+    // A queued Worker round or a pending decision still owns the ticket. Without a current approval, handled above,
+    // not even an interrupted delivery resumes.
+    const held = isAwaitingDecision(ticket) && !meta.review_required
+    if (!meta.pending_cleanup && (!meta.candidate_commit || meta.escalation || held)) {
       await this.releaseSlot(todo.id)
       return
     }
@@ -1655,13 +1743,16 @@ export class TicketRouter {
         await this.markDelivered(todo, delivered, result)
       } else {
         if (todo.status !== 'ready') await this.save(todo, 'ready')
-        const current = ticket.status === 'in_progress' ? ticket : await this.mutateBoard(
+        const current = isAdvancing(ticket) ? ticket : await this.mutateBoard(
           board => board.resumeAutomation(ticket.key), this.events)
         await withRouterPhase('review', () => this.finishReview(todo, current, options, result, operation))
       }
     } catch (error) {
       if (error instanceof TicketError && ['instruction_pending', 'delivery_deferred', 'acceptance_busy'].includes(error.code)) {
-        if (error.code === 'acceptance_busy') this.holdExit(ticket.key, todo.project)
+        if (error.code === 'acceptance_busy') {
+          this.holdExit(ticket.key, todo.project)
+          this.setWaiting(this.capacityWaits, ticket.key, true)
+        }
         await this.releaseSlot(todo.id)
       }
       else await this.handleFailure(todo, error, operation.stage, options)
@@ -1675,7 +1766,7 @@ export class TicketRouter {
       return
     }
     const candidate = ticket.meta?.candidate_commit
-    if (!candidate) throw new TicketError('candidate_changed', 'Review requires a candidate commit.')
+    if (!candidate && !todo.worktree_path) throw new TicketError('candidate_changed', 'Review requires a candidate commit.')
     const hash = reviewIntentHash(ticket)
     const signal = this.stagePause.signal
     const validate = (current: TicketView) => {
@@ -1684,35 +1775,39 @@ export class TicketRouter {
     }
     if (todo.delivery_intent) {
       const delivered = await this.deliverCandidate(ticket, todo, todo.verified_evidence ?? ticket.meta?.acceptance_evidence ?? [],
-        { candidate, reviewHash: hash }, validate, operation, signal, true)
+        candidate ? { candidate, reviewHash: hash } : undefined, validate, operation, signal, true)
       await this.markDelivered(todo, delivered, result)
       return
     }
     if (!todo.worktree_path) throw new TicketError('missing_worktree', 'Review requires the worker’s worktree.')
-    const summary = ticket.meta?.review_summary
-    await this.preflight(todo, candidate)
+    const worktreePath = todo.worktree_path
+    await this.preflight(todo, undefined)
     const targetBranch = await this.targetBranch(ticket, todo)
-    await assertCandidate(todo.worktree_path, candidate, todo.branch)
+    const synced = await this.syncCandidateCommit(todo, ticket, targetBranch, { allowContentChange: !ticket.meta?.human_approval })
+    todo = synced.todo
+    ticket = synced.ticket
+    const resolvedCandidate = synced.head
+    const summary = ticket.meta?.review_summary
     const rules = await this.commitMessageRules(ticket, todo.id)
-    const hygiene = await commitHygiene(todo.worktree_path, candidate, targetBranch, rules)
+    const hygiene = await commitHygiene(worktreePath, resolvedCandidate, targetBranch, rules)
     assertCommitHygiene(hygiene)
-    const verifiedEvidence = todo.verified_commit === candidate && todo.verified_intent === hash ? todo.verified_evidence : undefined
+    const verifiedEvidence = todo.verified_commit === resolvedCandidate && todo.verified_intent === hash ? todo.verified_evidence : undefined
     const cached = verifiedEvidence
     if (!cached) operation.stage = 'acceptance'
-    const artifacts = cached ?? await this.trackStage(this.review(todo, ticket, candidate, targetBranch, rules))
+    const artifacts = cached ?? await this.trackStage(this.review(todo, ticket, resolvedCandidate, targetBranch, rules))
     if (!artifacts) {
       await this.releaseSlot(todo.id)
       return
     }
-    await assertCandidate(todo.worktree_path, candidate, todo.branch)
+    await assertCandidate(worktreePath, resolvedCandidate, todo.branch)
     if (!cached) {
       todo.verified_intent = hash
-      todo.verified_commit = candidate
+      todo.verified_commit = resolvedCandidate
       todo.verified_evidence = artifacts
       await this.save(todo, 'ready')
     }
-    const retry = ticket.meta?.delivery_retry === hash && !ticket.e2e?.some(item => item.status !== 'passed')
-    if (!retry && this.ticketBot && (!cached || ticket.meta?.review_required || summary?.candidate_commit !== candidate || summary.intent_hash !== hash)) {
+    const retry = ticket.meta?.delivery_retry === hash && !hasUnpassedE2E(ticket)
+    if (!retry && this.ticketBot && (!cached || ticket.meta?.review_required || summary?.candidate_commit !== resolvedCandidate || summary.intent_hash !== hash)) {
       operation.stage = 'bot_review'
       if (todo.infra_retry) {
         delete todo.infra_retry
@@ -1723,13 +1818,13 @@ export class TicketRouter {
         const current = board.view(ticket.key)
         return { current, assigned: board.assignedTo(current, this.envName()) }
       })
-      if (current.status === 'in_progress' && !current.meta?.pending_instruction && current.meta?.candidate_commit === candidate && reviewIntentHash(current) === hash) {
+      if (isAdvancing(current) && !current.meta?.pending_instruction && current.meta?.candidate_commit === resolvedCandidate && reviewIntentHash(current) === hash) {
         if (!todo.verified_fact_pack) {
-          todo.verified_fact_pack = await this.recordFactPack(todo, current, candidate, targetBranch, rules, current.spec_tests, { status: 'passed' }, artifacts, signal)
+          todo.verified_fact_pack = await this.recordFactPack(todo, current, resolvedCandidate, targetBranch, rules, current.spec_tests, { status: 'passed' }, artifacts, signal)
           await this.save(todo, 'ready')
         }
         if (todo.verified_fact_pack) {
-          const verified = { todoId: todo.id, attempt: todo.attempt, commit: candidate, intent: hash, factPack: todo.verified_fact_pack,
+          const verified = { todoId: todo.id, attempt: todo.attempt, commit: resolvedCandidate, intent: hash, factPack: todo.verified_fact_pack,
             verificationRound: todo.verification_round ?? 0 }
           await this.ticketBot.workerFinished(current, verified, options.drainMode === 'turn')
           // A wake that was lost or ended in a model error is sent again while the candidate stays stalled, on the tickets of this device only.
@@ -1739,7 +1834,7 @@ export class TicketRouter {
       if (options.drainMode === 'turn' && this.draining && !this.ticketBot.isActive(ticket.key)) await this.releaseSlot(todo.id)
       return
     }
-    const delivered = await this.deliverCandidate(ticket, todo, artifacts, { candidate, reviewHash: hash }, validate, operation, signal)
+    const delivered = await this.deliverCandidate(ticket, todo, artifacts, { candidate: resolvedCandidate, reviewHash: hash }, validate, operation, signal)
     await this.markDelivered(todo, delivered, result)
   }
 
@@ -1766,6 +1861,7 @@ export class TicketRouter {
     try { return await this.instructedDelivery(key, id, signal) }
     catch (error) {
       const deferred = deferredDelivery(error)
+      if (deferred?.code === 'acceptance_busy') this.setWaiting(this.capacityWaits, key, true)
       if (deferred) return deferred
       if (error instanceof MissingTargetBranch) return { status: 'blocked', failure: { code: error.code, detail: error.message } }
       throw error
@@ -1775,7 +1871,7 @@ export class TicketRouter {
   private async instructedDelivery(key: string, id: string, signal?: AbortSignal) {
     const validate = (ticket: TicketView) => {
       const approval = ticket.meta?.human_approval
-      if (!['in_review', 'in_progress'].includes(ticket.status) || ticket.meta?.last_failure || ticket.meta?.pending_instruction?.kind !== 'approve' ||
+      if (ticket.status !== 'in_progress' || ticket.meta?.last_failure || ticket.meta?.pending_instruction?.kind !== 'approve' ||
         approval?.instruction_id !== id || ticket.meta.pending_instruction.id !== id) throw new TicketError('approval_required', 'Delivery requires an active human approval instruction.')
       if (!ticket.meta.pending_cleanup && !approvalMatches(ticket, approval)) {
         throw new TicketError('approval_stale', 'The requirements or delivery target changed after approval.')
@@ -1791,6 +1887,7 @@ export class TicketRouter {
       try {
         const delivered = await this.trackStage(
           this.delivery.deliver(key, { actor: 'ticket-bot', evidence_summary: `${isProjectBot(ticket.project, instructionActor(ticket, id) ?? '') ? 'Project channel Bot' : 'Human'} approved delivery` }, { allowActiveDelivery: true, validate, signal }))
+        await this.verifyStoryAc?.(delivered)
         if (!delivered.meta?.merged_branch) await this.ticketBot?.instructionDelivered(delivered, id)
         if (delivered.sourceChannelId) await this.publishChannelEvents?.()
         return { status: delivered.status }
@@ -1799,11 +1896,10 @@ export class TicketRouter {
         throw error
       }
     }
-    const todo = this.state.readTodo(ticket.meta.todo_id)
+    let todo = this.state.readTodo(ticket.meta.todo_id)
     if (todo.infra_retry && this.now() < todo.infra_retry.retry_at) throw new TicketError('delivery_deferred', todo.infra_retry.detail)
-    const candidate = ticket.meta.candidate_commit
+    let activeTicket = ticket
     const hash = reviewIntentHash(ticket)
-    const verified = candidate && todo.verified_commit === candidate && todo.verified_intent === hash ? { candidate, reviewHash: hash } : undefined
     const retry = currentRouterRetry(todo, ticket)
     if (retry && !ticket.meta.pending_cleanup && Date.parse(retry.retry_at) > this.now()) {
       throw new TicketError('delivery_deferred', `Router delivery retry scheduled for ${retry.retry_at}.`)
@@ -1811,7 +1907,15 @@ export class TicketRouter {
     const operation = { stage: 'preflight' }
     const result = { picked_up: [] }
     try {
-      const delivered = await this.deliverCandidate(ticket, todo, todo.verified_evidence ?? ticket.meta.acceptance_evidence, verified, validate, operation, signal)
+      if (!activeTicket.meta!.pending_cleanup && !todo.delivery_intent && todo.worktree_path && activeTicket.delivery_target?.branch &&
+          (todo.candidate_commit || activeTicket.meta!.candidate_commit)) {
+        const synced = await this.syncCandidateCommit(todo, activeTicket, activeTicket.delivery_target.branch, { allowContentChange: false })
+        todo = synced.todo
+        activeTicket = synced.ticket
+      }
+      const candidate = activeTicket.meta!.candidate_commit
+      const verified = candidate && todo.verified_commit === candidate && todo.verified_intent === hash ? { candidate, reviewHash: hash } : undefined
+      const delivered = await this.deliverCandidate(activeTicket, todo, todo.verified_evidence ?? activeTicket.meta!.acceptance_evidence, verified, validate, operation, signal)
       await this.markDelivered(todo, delivered, result, id)
       return { status: delivered.status, branch: delivered.meta?.merged_branch, commit: delivered.meta?.commit }
     } catch (error) {
@@ -1854,7 +1958,7 @@ export class TicketRouter {
     await this.releaseSlot(todo.id)
     this.endExit(ticket.key)
     result.delivered?.push(ticket.key)
-    if (this.ticketBot?.storyTaskDone) await this.ticketBot.storyTaskDone(ticket)
+    await this.verifyStoryAc?.(ticket)
     if (instructionId && !ticket.meta?.merged_branch) await this.ticketBot?.instructionDelivered(ticket, instructionId)
     if (ticket.sourceChannelId) await this.publishChannelEvents?.()
   }
@@ -1876,7 +1980,7 @@ export class TicketRouter {
     const intent = reviewIntentHash(ticket)
     const verify = (current: TicketView) => {
       signal.throwIfAborted()
-      if (current.status !== 'in_progress' || current.project !== todo.project || current.meta?.todo_id !== todo.id ||
+      if (!isAdvancing(current) || current.project !== todo.project || current.meta?.todo_id !== todo.id ||
           current.meta.attempts !== todo.attempt || current.meta.worktree_id !== todo.worktree_id || current.meta.branch !== todo.branch ||
           reviewIntentHash(current) !== intent) throw stageInterrupted()
     }
@@ -1923,7 +2027,7 @@ export class TicketRouter {
         }
       }, rebase, async () => {
         const current = await TicketBoard.readLatest(this.workspace, board => board.view(ticket.key))
-        if (!ownsAttempt(current, todo) || this.runtime && !sameExecution(this.state.readTodo(todo.id), todo) || current.status !== 'in_progress' || current.meta?.worker_request?.id !== ticket.meta?.worker_request?.id ||
+        if (!ownsAttempt(current, todo) || this.runtime && !sameExecution(this.state.readTodo(todo.id), todo) || !isAdvancing(current) || current.meta?.worker_request?.id !== ticket.meta?.worker_request?.id ||
             reviewIntentHash(current) !== reviewIntentHash(ticket)) throw stageInterrupted()
         if (!reservation.active || !this.budget.canStartWorker(reservation)) {
           throw new TicketError('worker_admission_deferred', 'Worker capacity is temporarily unavailable.')
@@ -1932,7 +2036,10 @@ export class TicketRouter {
       if (this.runtime) this.slotResources.delete(todo.id)
     } catch (error) {
       reservation.release()
-      if (error instanceof TicketError && error.code === 'worker_admission_deferred') return false
+      if (error instanceof TicketError && error.code === 'worker_admission_deferred') {
+        this.setWaiting(this.capacityWaits, ticket.key, true)
+        return false
+      }
       if (!(error instanceof PiRuntimeError) || (error.code !== 'pi_run_interrupted' && error.code !== 'pi_runtime_closed')) throw error
       await this.checkpointWorker(this.state.readTodo(todo.id))
       return true
@@ -2000,7 +2107,7 @@ export class TicketRouter {
         await this.save(todo, 'queued')
       }
       const current = await TicketBoard.readLatest(this.workspace, board => board.view(ticket.key))
-      if (current.status !== 'in_progress' || current.meta?.todo_id !== todo.id || current.meta.attempts !== todo.attempt) return
+      if (!isAdvancing(current) || current.meta?.todo_id !== todo.id || current.meta.attempts !== todo.attempt) return
       if (this.draining) {
         await this.markSlot(todo, true)
         return
@@ -2163,24 +2270,24 @@ export class TicketRouter {
     }
   }
 
-  private async worktreeIntact(todo: RuntimeTodoRecord, targetBranch: string): Promise<boolean> {
+  private async worktreeIntact(todo: RuntimeTodoRecord, targetBranch: string): Promise<string | undefined> {
     const worktree = todo.worktree_path
-    const candidate = todo.candidate_commit
-    if (!worktree || !candidate || !existsSync(join(worktree, '.git')) || await gitOperationInProgressAsync(worktree)) return false
+    if (!worktree || !existsSync(join(worktree, '.git')) || await gitOperationInProgressAsync(worktree)) return undefined
     try {
       const target = await localBranchAsync(worktree, targetBranch)
-      if (!target) return false
+      if (!target) return undefined
       const [branch, head, status] = await Promise.all([
         runGit(worktree, ['branch', '--show-current'], { work: 'git' }),
         runGit(worktree, ['rev-parse', 'HEAD'], { work: 'git' }),
         runGit(worktree, ['--no-optional-locks', 'status', '--porcelain', '-unormal'], { work: 'git' }),
       ])
-      if (branch.code !== 0 || head.code !== 0 || status.code !== 0) return false
+      if (branch.code !== 0 || head.code !== 0 || status.code !== 0) return undefined
       const currentBranch = branch.stdout.trim()
-      if (!currentBranch.startsWith('wrenyard/') || currentBranch !== todo.branch) return false
-      return head.stdout.trim() === candidate && status.stdout === ''
+      const currentHead = head.stdout.trim()
+      if (!currentBranch.startsWith('wrenyard/') || currentBranch !== todo.branch || !currentHead) return undefined
+      return status.stdout === '' ? currentHead : undefined
     } catch {
-      return false
+      return undefined
     }
   }
 
@@ -2193,7 +2300,7 @@ export class TicketRouter {
     const ids = await this.state.localTodoIds()
     const candidates = await TicketBoard.readLatest(this.workspace, board => {
       const local = this.localWork(board, ids)
-      return board.list({ project: options.project, status: ['blocked', 'in_progress', 'in_review'] })
+      return board.list({ project: options.project, status: ['blocked', 'in_progress'] })
         .filter(item => !canPlanTicket(item.type) && item.project !== null && item.blocked_by.length > 0 &&
           !!item.meta?.todo_id && item.meta.last_failure?.code === 'integration_ci_failed' && local(item))
         .map(item => ({
@@ -2213,7 +2320,8 @@ export class TicketRouter {
         ticket, todo, lookupBlocker: key => blockers[key], hasProjectCi, worktreeIntact: true,
       })
       if (!quickPlan) continue
-      if (!await this.worktreeIntact(todo, targetBranch)) continue
+      const head = await this.worktreeIntact(todo, targetBranch)
+      if (!head) continue
       const reason = `前置阻塞单据（${ticket.blocked_by.join('、')}）已全部完成，自动重新变基并复验门禁。`
       const committed = await this.mutateBoard(board => {
         const current = board.view(ticket.key)
@@ -2229,8 +2337,12 @@ export class TicketRouter {
       if (!committed) continue
       const latestTodo = this.state.readTodo(todo.id)
       const retryId = `unblocked-${committed.failureId}-${createHash('sha256').update(committed.blockerSignature).digest('hex').slice(0, 12)}`
+      if (head !== latestTodo.candidate_commit) {
+        latestTodo.candidate_commit = head
+        clearVerification(latestTodo)
+      }
       latestTodo.unblocked_reverify = committed.blockerSignature
-      latestTodo.spec_retry = { id: retryId, failureId: committed.failureId, commit: committed.commit, intent: committed.intent }
+      latestTodo.spec_retry = { id: retryId, failureId: committed.failureId, commit: head, intent: committed.intent }
       latestTodo.blocked_reason = null
       await this.save(latestTodo, 'awaiting_bot')
     }
@@ -2244,7 +2356,12 @@ export class TicketRouter {
     if (this.reviewing.has(key)) return
     if (!options.backgroundDispatch) return action()
     this.reviewing.set(key, { todoId })
-    const chain = (this.reviewChains.get(project) ?? Promise.resolve()).then(action)
+    const previous = this.reviewChains.get(project)
+    if (previous) this.setWaiting(this.chainWaits, key, true)
+    const chain = (previous ?? Promise.resolve()).then(() => {
+      this.setWaiting(this.chainWaits, key, false)
+      return action()
+    })
       .catch(error => { if (!isStageInterrupted(error)) this.log('warn', `Could not advance ${key}`, error) })
       .finally(() => {
         this.reviewing.delete(key)
@@ -2269,6 +2386,7 @@ export class TicketRouter {
         try {
           const delivered = await this.delivery.deliver(item.key, {}, { signal: this.stagePause.signal })
           result.delivered?.push(delivered.key)
+          await this.verifyStoryAc?.(delivered)
           if (delivered.sourceChannelId) await this.publishChannelEvents?.()
         } catch (error) {
           if (!isStageInterrupted(error)) console.warn(`Could not finish worktree cleanup for ${item.key}`, error)
@@ -2294,6 +2412,7 @@ export class TicketRouter {
       this.failedRecoveries.delete(key)
       this.endExit(key)
       result.delivered?.push(delivered.key)
+      await this.verifyStoryAc?.(delivered)
       if (delivered.sourceChannelId) await this.publishChannelEvents?.()
     } catch (error) {
       if (isStageInterrupted(error)) return
@@ -2301,6 +2420,7 @@ export class TicketRouter {
         if (error.code === 'acceptance_busy') {
           this.failedRecoveries.delete(key)
           this.holdExit(key, ticket.project ?? '')
+          this.setWaiting(this.capacityWaits, key, true)
         }
         return
       }
@@ -2346,16 +2466,16 @@ export class TicketRouter {
         } else this.resumeStages()
         await this.publishChannelEvents?.()
         if (!this.draining) await withRouterPhase('reap', () => this.requeueUnblockedIntegration(options))
-        // Tickets in review, and tickets in progress whose verified candidate awaits the ticket Bot or its delivery.
+        // Tickets that await a decision, and tickets whose verified candidate awaits the ticket Bot or its delivery.
         const ids = new Set(todos.map(todo => todo.id))
         // An interrupted manual delivery belongs to this device. It has an intent but no execution record.
         const manual = new Set(await this.state.listManualDeliveries())
         const reviews = await TicketBoard.readLatest(this.workspace, board => {
           const local = this.localWork(board, ids)
-          return board.list({ project: options.project, status: ['in_progress', 'in_review'] }).filter(item => {
+          return board.list({ project: options.project, status: ['in_progress'] }).filter(item => {
             if (item.meta?.todo_id && ids.has(item.meta.todo_id)) manual.delete(item.key)
-            return manual.has(item.key) || local(item) && (item.status === 'in_review' || !canPlanTicket(item.type) && !!item.meta?.todo_id &&
-              (!!item.meta.candidate_commit || deliveries.has(item.meta.todo_id)))
+            return manual.has(item.key) || local(item) && !canPlanTicket(item.type) && (!item.meta?.todo_id ? !!item.meta?.pending_cleanup :
+              isAwaitingDecision(item) || !!item.meta.candidate_commit || deliveries.has(item.meta.todo_id))
           })
         })
         // Work that frees resources goes first. Reclaiming and new work follow it.

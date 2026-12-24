@@ -12,7 +12,7 @@ import { DEFAULT_PAUSE_GRACE_MS, TicketRouter } from '../../core/router/engine.m
 import { DEFAULT_BOT_TURN_TIMEOUT_MS, DEFAULT_PI_SESSION_TIMEOUT_MS } from '../../config/types.mts'
 import type { ResourceBudgetManager } from '../../core/resources/budget-manager.mts'
 import type { RouterOptions, TickResult } from '../../core/router/types.mts'
-import { canPlanTicket } from '@wrenyard/protocol/common'
+import { canPlanTicket, isAwaitingDecision, isRetiredTicketTarget, retiredTicketTargetMessage, verifiedTicketArtifacts } from '@wrenyard/protocol/common'
 import { ticketQueueActivity } from '@wrenyard/protocol/workspace'
 import type { BotAlertActivity } from '@wrenyard/protocol/daemon'
 import { ticketActivity } from '../../core/ticket/activity.mts'
@@ -25,16 +25,16 @@ import { prepareTicketUpload } from '../../core/ticket/attachments.mts'
 import { prepareSyncFiles } from '../../core/ticket/sync-plan.mts'
 import { readTicketFile, ticketFiles } from '../../core/ticket/files.mts'
 import { isHumanActor, isProjectBot } from '../../core/ticket/intent.mts'
-import { editStoryTask } from './story-tools.mts'
 import { assertSessionTarget, TicketError, type TicketHistoryEntry, type TicketInstruction, type TicketView } from '../../core/ticket/types.mts'
 import type { TicketMethod, TicketParams, TicketResults } from '../../protocol/methods/ticket.mts'
 import { commentEvent, type TicketEventBus } from '../../core/ticket/event-bus.mts'
 import { getWrenyardEventBus, publishTicketBoardChanged, publishWrenyardEvent, ticketReadRevision } from '../../events/event-bus.mts'
 import type { TicketChatService } from './ticket-chat-service.mts'
 import type { ChannelTicketBridge } from './channel-ticket-bridge.mts'
+import type { BotAgentKernel } from './bot-agents/kernel.mts'
 import type { PiRuntimeService } from '../execution/pi-runtime-service.mts'
 import type { TicketSessionService } from './ticket-session-service.mts'
-import { ticketLiveStage } from '../../core/router/live-stage.mts'
+import { ticketLiveStage, ticketRunState } from '../../core/router/live-stage.mts'
 import { ownsAttempt } from '../../core/router/progression.mts'
 import { hasActiveCi, readCiLog, ticketCiView } from '../../core/router/ci.mts'
 import { join } from 'node:path'
@@ -126,6 +126,8 @@ export class TicketRouterService {
   botAlerts?: () => readonly BotAlertActivity[]
   chat?: TicketChatService
   backgroundTasks?: { drain(): Promise<void>; resume(): void }
+  /** The project Bot turns, queued wakes and background tasks of a ticket or of its channel topic. */
+  channelActivity?: BotAgentKernel['ticketActivity']
   /** The external Pi sessions of this workspace's tickets, settled once per tick after the Router's own pass. */
   ticketSessions?: TicketSessionService
   private timer?: NodeJS.Timeout
@@ -144,6 +146,7 @@ export class TicketRouterService {
     log?: (level: 'info' | 'warn', message: string, meta?: unknown) => void) {
     this.engine = new TicketRouter(workspace, budget, runtime, channelBridge && (() => channelBridge.flush()), events, log,
       () => readConfig().router, () => resolveEnvName(readConfig()))
+    this.engine.verifyStoryAc = async ticket => channelBridge?.verifyStoryAc(ticket)
     this.workspaceSync = new WorkspaceSync(workspace, readConfig)
     this.activityRead = new ActivityReadStateStore({ stateRoot: resolveWrenyardStateRoot(), workspaceRoot: workspace })
     const readCache = new TicketReadCache()
@@ -191,26 +194,34 @@ export class TicketRouterService {
       return { ok: true as const, draining, active: slots.filter(slot => !slot.paused).length, paused: slots.filter(slot => slot.paused).length }
     }
     // Join local checkpoints at read time. Session identity and workspace paths stay on this device.
-    type RuntimeTicket = Pick<TicketView, 'status' | 'meta' | 'key' | 'sessions' | 'project' | 'type' | 'upstream_paused'>
+    type RuntimeTicket = Pick<TicketView, 'status' | 'meta' | 'key' | 'sessions' | 'project' | 'type' | 'upstream_paused' | 'decisionCard'>
     const readTodo = async (ticket: RuntimeTicket) => {
       const id = ticket.meta?.todo_id
-      if (!id || ticket.status !== 'in_progress' && ticket.status !== 'in_review') return
+      if (!id || ticket.status !== 'in_progress') return
       const todo = await state.readTodoIfPresent(id)
       return todo && ownsAttempt(ticket, todo) ? todo : undefined
     }
     type CurrentTodo = Awaited<ReturnType<typeof readTodo>>
-    const readLive = async (view: TicketView, todo: CurrentTodo) => {
+    /** Progress is reported only by the device that owns the ticket. */
+    const ownership = (b: TicketBoard, ticket: TicketView) => ({ owned: b.assignedTo(ticket, resolveEnvName(readConfig())),
+      syncThreads: b.syncThreads(ticket) })
+    const readLive = async (view: TicketView, todo: CurrentTodo, { owned, syncThreads }: ReturnType<typeof ownership>) => {
       const progress = todo ? todo.ci_progress : await state.readCiProgress(view.key)
       const [ci, slot] = await Promise.all([ticketCiView(workspace, view, progress), todo && state.readSlot(todo.id)])
-      const live_stage = ticketLiveStage(view, { todo, slot, ci, stage: state.currentStage(view.key),
-        typingSince: this.chat?.typingSince(view.key), now: Date.now() })
-      return { ci, ...(live_stage && { live_stage }) }
+      const topic = owned && view.status === 'in_progress' ? await channelBridge?.ticketTopic(view, syncThreads) : undefined
+      // Everything below is read at one moment, so a turn that ends meanwhile cannot fall between two reads.
+      const runtime = { todo, slot, ci, stage: state.currentStage(view.key), typingSince: this.chat?.typingSince(view.key), now: Date.now() }
+      const live_stage = ticketLiveStage(view, runtime)
+      const bot = this.channelActivity?.(view.key, topic)
+      const run_state = owned ? ticketRunState(view, runtime, { botActive: bot?.active, queued: this.engine.isQueued(view.key),
+        draining: this.engine.draining, ended: [state.stageEndedAt(view.key), this.chat?.settledAt(view.key), bot?.endedAt], topic }) : undefined
+      return { ci, ...(live_stage && { live_stage }), ...(run_state && { run_state }) }
     }
     const withRuntime = async <T extends RuntimeTicket>(ticket: T, todo: CurrentTodo, queueBoard?: TicketBoard) => {
-      const working = ticket.status === 'in_progress' || ticket.status === 'in_review'
+      const working = ticket.status === 'in_progress'
       const planner = ticket.sessions?.find(ref => ref.status === 'running' && ref.planner?.pause && Date.now() < Date.parse(ref.planner.pause.resume_after))
       const pause = working && (todo?.ticket_key === ticket.key && todo.attempt === ticket.meta?.attempts && todo.paused?.reason === 'upstream_paused'
-        ? todo.paused : this.chat?.upstreamPause(ticket.key) ?? planner?.planner?.pause)
+        ? todo.paused : (canPlanTicket(ticket.type) ? undefined : this.chat?.upstreamPause(ticket.key)) ?? planner?.planner?.pause)
       if (pause) {
         const { reason, pause_kind, pause_detail, paused_at, resume_after, count } = pause
         ticket = { ...ticket, upstream_paused: { reason, pause_kind, pause_detail, paused_at, resume_after, count } }
@@ -220,8 +231,8 @@ export class TicketRouterService {
           this.chat?.isTyping(ticket.key) || ticket.sessions?.some(ref => ref.status === 'running' || ref.status === 'queued') ||
           ticket.meta?.pending_cleanup || ticket.meta?.close_cleanup_requested)) {
         const view = queueBoard.view(ticket.key)
-        const { live_stage } = await readLive({ ...view, upstream_paused: ticket.upstream_paused }, todo)
-        if (live_stage) return { ...ticket, ...ticketQueueActivity(live_stage.kind) }
+        const { live_stage, run_state } = await readLive({ ...view, upstream_paused: ticket.upstream_paused, decisionCard: ticket.decisionCard }, todo, ownership(queueBoard, view))
+        return { ...ticket, ...(live_stage && ticketQueueActivity(live_stage.kind)), ...(run_state && { run_state }) }
       }
       return ticket
     }
@@ -290,21 +301,25 @@ export class TicketRouterService {
       'ticket.list': p => list(p),
       'ticket.summaries': p => readCache.run('summaries', cacheParams(p), () => summaries.run(p)),
       'ticket.get': p => readCache.run('get', cacheParams(p), async () => {
-        const ticket = await TicketBoard.read(workspace, b => b.view(p.key, p.scope === 'workspace' ? null : b.visibleProjects()))
+        const { ticket, owner } = await TicketBoard.read(workspace, b => {
+          const ticket = b.view(p.key, p.scope === 'workspace' ? null : b.visibleProjects())
+          return { ticket, owner: ownership(b, ticket) }
+        })
         const [todo, files, decided] = await Promise.all([readTodo(ticket), ticketFiles(workspace, ticket), channelBridge?.withDecision(ticket)])
         const view = await withRuntime(decided ?? ticket, todo)
-        return { ...view, files, ...await readLive(view, todo) }
+        return { ...view, files, ...await readLive(view, todo, owner) }
       }, p.key, result => !result.live_stage || !['spec_tests', 'project_ci'].includes(result.live_stage.kind)),
-      'ticket.evidence': p => TicketBoard.read(workspace, b => {
-        const { key, type, env, meta } = b.view(p.key, p.scope === 'workspace' ? null : b.visibleProjects())
-        return { key, type, env, meta: meta && { acceptance_evidence: meta.acceptance_evidence, todo_id: meta.todo_id, candidate_commit: meta.candidate_commit } }
-      }),
+      'ticket.evidence': async p => {
+        const ticket = await TicketBoard.read(workspace, b => b.view(p.key, p.scope === 'workspace' ? null : b.visibleProjects()))
+        const artifacts = await verifiedTicketArtifacts(ticket, async () => await readTodo(ticket) ?? { ticket_key: null })
+        const { key, type, env, meta } = ticket
+        return { key, type, env, meta: meta && { acceptance_evidence: artifacts, todo_id: meta.todo_id, candidate_commit: meta.candidate_commit } }
+      },
       'ticket.file.read': p => TicketBoard.read(workspace, b => readTicketFile(workspace, b.view(p.key), p.id)),
       'ticket.ci.log': p => TicketBoard.read(workspace, b => readCiLog(b.view(p.key), p.uri, p.cursor, workspace)),
       'ticket.attachment.upload': p => this.uploads.stage(p),
       'ticket.create': async (p, _signal, caller) => {
         const { reporter, actor = reporter, workspace: _workspace, uploads, ...args } = p
-        if (actor?.startsWith('story-bot:')) return board(b => editStoryTask(b, actor, 'story_task_create', { ...args, ...(uploads?.length && { uploads }) }))
         if (actor?.startsWith('bot:') && args.type === 'story') {
           if (args.story_fields === undefined) throw new TicketError('invalid_argument', 'Bot 建 Story 必须使用结构化字段 story_fields，包含用户价值描述与 Given / When / Then 验收标准。')
           if (caller?.channelHumanInput !== undefined) args.human_input = caller.channelHumanInput
@@ -317,7 +332,6 @@ export class TicketRouterService {
       },
       'ticket.update': async (p, _signal, caller) => {
         const { actor = 'local', workspace: _workspace, uploads, ...args } = p
-        if (actor.startsWith('story-bot:')) return board(b => editStoryTask(b, actor, 'story_task_update', { ...args, ...(uploads?.length && { uploads }) }))
         const { before, ticket } = await this.uploads.use(uploads, files => board(b => ({ before: b.view(args.key), ticket: b.update(args.key, args, actor, caller?.enrichment, files) })))
         // Work on the completed ticket has not started, so there is no active ticket conversation to notify yet.
         if (caller?.enrichment && (ticket.status === 'todo' || ticket.status === 'backlog')) return ticket
@@ -328,14 +342,14 @@ export class TicketRouterService {
         return before.human_input !== ticket.human_input ? enrich(ticket) : ticket
       },
       'ticket.transition': async ({ actor = 'local', workspace: _workspace, to, ...args }, signal, caller) => {
-        if (actor.startsWith('story-bot:')) return publish(b => editStoryTask(b, actor, 'story_task_update', { ...args, status: to }))
+        if (isRetiredTicketTarget(to)) throw new TicketError('invalid_transition', retiredTicketTargetMessage(to))
         if (to === 'done') {
           const ticket = await latest(b => b.view(args.key))
-          if (ticket.status === 'in_review' && ticket.meta?.todo_id && isHumanActor(actor, isRegisteredBot) &&
+          if (isAwaitingDecision(ticket) && isHumanActor(actor, isRegisteredBot) &&
             !(args.close && (args.resolution === 'wontfix' || args.resolution === 'duplicate'))) this.requireInstruction()
-          if ((!args.resolution || args.resolution === 'done') && !canPlanTicket(ticket.type) && (ticket.status === 'in_review' || ticket.status === 'in_progress')) {
+          if ((!args.resolution || args.resolution === 'done') && !canPlanTicket(ticket.type) && ticket.status === 'in_progress') {
             const delivered = await this.engine.delivery.deliver(args.key, { actor, evidence_summary: args.reason }, { allowManualCompletion: true, signal })
-            await this.chat?.storyTaskDone(delivered)
+            await channelBridge?.verifyStoryAc(delivered)
             if (delivered.sourceChannelId) await channelBridge?.flush()
             return delivered
           }
@@ -347,6 +361,7 @@ export class TicketRouterService {
           moved = true
           return b.move(args.key, to, actor, args.reason, args.resolution, args.close)
         })
+        if (to === 'done') await channelBridge?.verifyStoryAc(ticket)
         if (moved && to === 'in_progress') return this.dispatchPlannerAfterTransition(ticket, actor, args.reason, caller)
         if (ticket.meta?.close_cleanup_requested) {
           await this.engine.reclaimClosed(ticket)
@@ -392,7 +407,7 @@ export class TicketRouterService {
               (current.meta.escalation || current.meta.pending_instruction || current.meta.review_required)) this.requireInstruction()
           },
         })
-        await this.chat?.storyTaskDone(ticket)
+        await channelBridge?.verifyStoryAc(ticket)
         if (ticket.sourceChannelId) await channelBridge?.flush()
         return ticket
       },
@@ -466,6 +481,7 @@ export class TicketRouterService {
    */
   async drain(): Promise<void> {
     this.engine.draining = true
+    void publishTicketBoardChanged(this.workspace)
     await this.ticketSessions?.planners.pause()
     const { drainMode, pauseGraceMs } = this.readConfig().router ?? {}
     if (drainMode === 'turn') {
@@ -486,6 +502,7 @@ export class TicketRouterService {
     await this.freeze
     if (!this.stopPromise) {
       this.engine.draining = false
+      void publishTicketBoardChanged(this.workspace)
       this.engine.resumeStages()
       const pendingDelivery = await this.engine.reconcile({ deferDeliveries: true })
       if (this.engine.draining || this.stopPromise) return
@@ -516,6 +533,10 @@ export class TicketRouterService {
       const request = board.instruct(key, { ...input, ...(attachments.length && { attachments }) }, actor)
       const syncReason = request.ticket.type === 'story' && request.ticket.project && request.instruction?.kind === 'rework' &&
         (request.instruction.text !== '打回返工' || attachments.length) ? request.instruction.text : undefined
+      // A Story or Epic has no ticket Bot that could answer. The board change is discarded with this error.
+      if (canPlanTicket(request.ticket.type) && !syncReason) {
+        throw new TicketError('invalid_argument', `${key} 不是执行单，没有单据 Bot 处理该指令。请在项目频道讨论。`)
+      }
       if (syncReason && request.instruction) board.finishInstruction(key, request.instruction.id)
       return { ...request, syncReason }
     }, this.events, isRegisteredBot, this.readConfig()))

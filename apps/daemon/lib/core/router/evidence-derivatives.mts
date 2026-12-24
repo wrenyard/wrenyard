@@ -18,6 +18,7 @@ const maxImageEdge = 1568
 const maxOriginalBytes = 4 * 1024 * 1024
 const maxSourceBytes = 64 * 1024 * 1024
 const maxSourcePixels = 36_000_000
+const maxEndOffsetSeconds = 0.05
 const evidencePrefix = 'state://evidence/'
 export const derivedDirectory = 'derived'
 
@@ -158,29 +159,119 @@ async function generateScreenshot(source: string, artifact: AcceptanceArtifactMe
   return { derivatives: [await inspectImage(dir, 'image.jpg', 'image')] }
 }
 
-export interface UploadedVideoEvidence {
+export interface VideoFrameEvidence {
   image?: { type: 'image'; data: string; mimeType: string }
+  atSeconds?: number
+  durationMs?: number
+  clamped?: boolean
+}
+
+export interface UploadedVideoEvidence extends VideoFrameEvidence {
   width?: number
   height?: number
-  durationMs?: number
   codec?: string
 }
 
-/** Derive the same contact sheet for an uploaded video as for captured evidence. */
-export async function uploadedEvidenceVideo(buffer: Buffer, signal: AbortSignal): Promise<UploadedVideoEvidence> {
+function videoSourcePath(dir: string, buffer: Buffer) {
+  return join(dir, buffer.length >= 4 && buffer.readUInt32BE(0) === 0x1a45dfa3 ? 'source.webm' : 'source.mp4')
+}
+
+export function clampVideoTimestamp(requestedSeconds: number, durationMs?: number | null) {
+  const durationSeconds = typeof durationMs === 'number' && Number.isFinite(durationMs) && durationMs > 0
+    ? durationMs / 1000
+    : undefined
+  const maxSeconds = durationSeconds !== undefined ? Math.max(0, durationSeconds - maxEndOffsetSeconds) : undefined
+  const clamped = maxSeconds !== undefined && requestedSeconds > maxSeconds
+  const atSeconds = Number((clamped ? maxSeconds : requestedSeconds).toFixed(3))
+  return { atSeconds, durationSeconds, clamped }
+}
+
+async function runEvidenceFfmpeg(programs: EvidencePrograms, input: string[], output: string[], signal?: AbortSignal) {
+  await execBatchFile(programs.ffmpeg, ['-nostdin', '-hide_banner', '-v', 'error', '-y', '-filter_threads', '1',
+    '-protocol_whitelist', 'file', '-threads', '2', ...input, '-map', '0:v:0', '-threads', '2', '-q:v', '5', ...output],
+  { signal, timeout: 45_000, killSignal: 'SIGKILL' }, 'evidence')
+}
+
+async function extractFrameAtTimestamp(source: string, requestedSeconds: number, durationMs: number | undefined,
+  dir: string, programs: EvidencePrograms, signal?: AbortSignal): Promise<VideoFrameEvidence> {
+  const { atSeconds, durationSeconds, clamped } = clampVideoTimestamp(requestedSeconds, durationMs)
+  const file = 'frame-at.jpg'
+  const target = join(dir, file)
+  const meta: VideoFrameEvidence = {
+    atSeconds,
+    ...(durationSeconds !== undefined && { durationMs: Math.round(durationSeconds * 1000) }),
+    ...(clamped && { clamped: true }),
+  }
+  let derivative: Derivative
+  try {
+    await runEvidenceFfmpeg(programs, ['-ss', atSeconds.toFixed(3), '-i', source], ['-vf', scale(1024), '-frames:v', '1', target], signal)
+    derivative = await inspectImage(dir, file, 'uniform')
+  } catch {
+    signal?.throwIfAborted()
+    if (durationSeconds === undefined || atSeconds <= 0) throw new Error('Could not extract video frame.')
+    // Seeking near the end can land after the final frame PTS and fail encoder init; decode the tail to keep the last frame.
+    await rm(target, { force: true })
+    const tailStart = Math.max(0, durationSeconds - 2)
+    await runEvidenceFfmpeg(programs, ['-ss', tailStart.toFixed(3), '-i', source], ['-vf', scale(1024), '-update', '1', target], signal)
+    derivative = await inspectImage(dir, file, 'uniform')
+  }
+  const buffer = await readAsset(target, maxImageBytes)
+  if (sha256(buffer) !== derivative.sha256 || readImageHeader(buffer)?.format !== 'jpeg') return meta
+  return { ...meta, image: evidenceImageBlock(buffer, 'image/jpeg') }
+}
+
+/** Extract one normalized video frame at a requested timestamp from verified archived evidence. */
+export async function evidenceVideoFrame(key: string, evidence: EvidenceDescription, atSeconds: number,
+  signal?: AbortSignal, programs = evidencePrograms): Promise<VideoFrameEvidence> {
+  if (evidence.kind !== 'video') return {}
+  const available = await checkEvidencePrograms(programs)
+  if (!available.ffmpeg) return {}
+  const original = await readEvidenceAsset(key, evidence.id, Math.min(evidence.bytes, maxSourceBytes))
+  if (!original || original.length !== evidence.bytes || sha256(original) !== evidence.sha256) return {}
+  const dir = await mkdtemp(join(await realpath(tmpdir()), 'wrenyard-evidence-frame-'))
+  try {
+    const source = videoSourcePath(dir, original)
+    await writeFile(source, original, { mode: 0o600, signal })
+    let durationMs = typeof evidence.durationMs === 'number' && Number.isFinite(evidence.durationMs) && evidence.durationMs > 0
+      ? evidence.durationMs
+      : undefined
+    if (durationMs === undefined && available.ffprobe) {
+      try {
+        durationMs = (await probeVideo(source, programs, signal)).durationMs
+      } catch { signal?.throwIfAborted() }
+    }
+    return await extractFrameAtTimestamp(source, atSeconds, durationMs, dir, programs, signal)
+  } catch {
+    signal?.throwIfAborted()
+    return {}
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+}
+
+/** Derive the same contact sheet (or one frame by index or timestamp) for an uploaded video as for captured evidence. */
+export async function uploadedEvidenceVideo(buffer: Buffer, signal: AbortSignal, frame?: number, atSeconds?: number): Promise<UploadedVideoEvidence> {
   const available = await checkEvidencePrograms(evidencePrograms)
-  if (!available.ffmpeg || !available.ffprobe) return {}
+  if (!available.ffmpeg || (atSeconds === undefined && !available.ffprobe)) return {}
   const dir = await mkdtemp(join(await realpath(tmpdir()), 'wrenyard-upload-video-'))
   try {
-    const source = join(dir, buffer.readUInt32BE(0) === 0x1a45dfa3 ? 'source.webm' : 'source.mp4')
+    const source = videoSourcePath(dir, buffer)
     await writeFile(source, buffer, { mode: 0o600, signal })
-    const { duration, ...metadata } = await probeVideo(source, evidencePrograms, signal)
+    const probed: VideoProbe = available.ffprobe
+      ? await probeVideo(source, evidencePrograms, signal).catch(() => { signal.throwIfAborted(); return { duration: NaN } })
+      : { duration: NaN }
+    const { duration, ...metadata } = probed
+    if (atSeconds !== undefined) {
+      return { ...metadata, ...await extractFrameAtTimestamp(source, atSeconds, metadata.durationMs, dir, evidencePrograms, signal) }
+    }
     if (metadata.durationMs === undefined) return metadata
     const { derivatives } = await generateVideoImages(source, duration, dir, evidencePrograms, signal)
     const sheet = derivatives.find(image => image.kind === 'contact-sheet')
     if (!sheet) return {}
-    const image = await readAsset(join(dir, sheet.file), maxImageBytes)
-    if (sha256(image) !== sheet.sha256 || readImageHeader(image)?.format !== 'jpeg') return {}
+    const selected = frame === undefined ? sheet : derivatives.find(image => image.file === `frame-${frame}.jpg`)
+    if (!selected) return { ...metadata }
+    const image = await readAsset(join(dir, selected.file), maxImageBytes)
+    if (sha256(image) !== selected.sha256 || readImageHeader(image)?.format !== 'jpeg') return {}
     return { ...metadata, image: evidenceImageBlock(image, 'image/jpeg') }
   } catch { signal.throwIfAborted(); return {} }
   finally { await rm(dir, { recursive: true, force: true }) }
@@ -197,11 +288,7 @@ const scale = (edge: number) => `scale=w='min(${edge},iw)':h='min(${edge},ih)':f
 
 async function generateVideoImages(source: string, duration: number, dir: string,
   programs: EvidencePrograms, signal?: AbortSignal) {
-  const ffmpeg = async (input: string[], output: string[]) => {
-    await execBatchFile(programs.ffmpeg, ['-nostdin', '-hide_banner', '-v', 'error', '-y', '-filter_threads', '1',
-      '-protocol_whitelist', 'file', '-threads', '2', ...input, '-map', '0:v:0', '-threads', '2', '-q:v', '5', ...output],
-    { signal, timeout: 45_000, killSignal: 'SIGKILL' }, 'evidence')
-  }
+  const ffmpeg = (input: string[], output: string[]) => runEvidenceFfmpeg(programs, input, output, signal)
   if (!Number.isFinite(duration) || duration <= 0) throw new Error('Video duration unavailable.')
   const frames = join(dir, 'frame-%d.jpg')
   // Sampling starts at zero. Padding lets even sub-six-frame clips fill all six slots.

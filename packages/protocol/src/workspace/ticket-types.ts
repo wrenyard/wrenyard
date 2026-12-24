@@ -1,5 +1,5 @@
 import type { DecisionCardPayload, EvidenceCardPayload } from '../channel.ts'
-import type { TicketAttachment, TicketCreationStatus, TicketDeliveryTarget, TicketE2EInput, TicketE2EItem, TicketReviewFocus, TicketStatus, TicketType } from '../common/index.ts'
+import type { AwaitingDecision, RecordedTicketStatus, TicketAttachment, TicketCreationStatus, TicketDeliveryTarget, TicketE2EInput, TicketE2EItem, TicketReviewFocus, TicketStatus, TicketType } from '../common/index.ts'
 
 export const TICKET_PRIORITIES = ['urgent', 'highest', 'high', 'medium', 'low', 'lowest'] as const
 export const TICKET_RESOLUTIONS = ['done', 'wontfix', 'duplicate'] as const
@@ -99,11 +99,11 @@ export interface TicketHistoryEntry extends Partial<SyncTaskLists> {
   field?: string
   from?: unknown
   to?: unknown
-  from_status?: TicketStatus
+  from_status?: RecordedTicketStatus
   decision?: { id: string; optionId: string }
   comment_id?: string
   instruction?: TicketInstruction
-  to_status?: TicketStatus
+  to_status?: RecordedTicketStatus
   resolution?: TicketResolution | null
   reason?: string
 }
@@ -231,11 +231,14 @@ export interface TicketReviewSummary {
 }
 export type ReworkVerification = 'media' | 'spec_tests'
 export interface TicketDeliveryMeta {
+  /** The Router neither dispatches a Worker nor delivers while this is set. */
+  awaiting_decision?: AwaitingDecision
   pending_instruction?: TicketInstruction
   human_approval?: TicketApproval
   review_required?: true
   review_reply?: string
   awaiting_rework_details?: true
+  /** Legacy rework hint retained optional for reading older ticket records; live decisions derive from `e2e`. */
   rework?: { verification?: ReworkVerification }
   review_summary?: TicketReviewSummary & { candidate_commit: string; intent_hash: string }
   worker_rounds?: number
@@ -476,6 +479,9 @@ export interface Ticket {
   needsHumanDecision?: boolean
   /** Whether this ticket's project has a local channel Bot that can ask questions. */
   projectChannelAvailable?: boolean
+  /** The project channel and topic to open while its Bot is preparing a question. */
+  projectChannelId?: string
+  projectThreadRootId?: string
   /** The unresolved decision in the ticket's root project channel, when present. */
   decisionCard?: { channelId: string; threadRootId: string; messageId: string; text?: string; cardIndex: number; card: DecisionCardPayload; evidence?: EvidenceCardPayload[] }
   acceptance: TicketAcceptanceSpec | null
@@ -533,6 +539,7 @@ export interface TicketSummary extends Omit<Ticket, 'description' | 'reporter' |
   syncState?: StorySyncState
   comment_count: number
   upstream_paused?: import('./ticket-router.ts').UpstreamPause
+  run_state?: import('./ticket-phase.ts').TicketRunState
   /** False when this device should omit the ticket from its inbox. */
   inboxVisible?: false
   /** When a done ticket last entered done, from its history. Absent for every other status and on devices on older versions. */
@@ -542,6 +549,7 @@ export interface TicketView extends Ticket {
   readonly superseded_by?: string[]
   readonly live_stage?: TicketLiveStage
   upstream_paused?: TicketSummary['upstream_paused']
+  run_state?: TicketSummary['run_state']
   delivery_target: TicketDeliveryTarget | null
   /** Root through direct parent. Older daemons only provide parent. */
   ancestors?: readonly string[]
@@ -555,7 +563,8 @@ export interface TicketView extends Ticket {
 }
 
 export interface TicketFilter {
-  status?: TicketStatus[]
+  /** The retired `in_review` still selects tickets in progress. */
+  status?: RecordedTicketStatus[]
   type?: TicketType[]
   priority?: TicketPriority[]
   /** A project ID, or null for project-less tickets. Undefined matches every ticket. */
@@ -570,7 +579,7 @@ export interface TicketFilter {
 export const TICKET_ACTIVE_KINDS = ['agent', 'bot', 'ci', 'preparing', 'system_wait'] as const
 export const TICKET_SYSTEM_STAGES = ['preflight', 'rebase', 'merge', 'cleanup', 'waiting_lock', 'waiting_backoff'] as const
 export interface TicketQueueRow extends Pick<TicketSummary, 'key' | 'title' | 'project' | 'type' | 'status' | 'priority' | 'env' |
-  'updated_at' | 'completed_at' | 'labels' | 'syncState' | 'inboxVisible' | 'upstream_paused'> {
+  'updated_at' | 'completed_at' | 'labels' | 'syncState' | 'inboxVisible' | 'upstream_paused' | 'run_state'> {
   /** Direct parent used to associate execution tickets with an Epic or Story preview. */
   parent?: TicketSummary['parent']
   activeSessions: number
@@ -578,8 +587,12 @@ export interface TicketQueueRow extends Pick<TicketSummary, 'key' | 'title' | 'p
   activeStage?: typeof TICKET_SYSTEM_STAGES[number]
   automation?: true
   gateFailed?: true
+  /** The recorded failure is a conflict with the target branch. Set together with `gateFailed`. */
+  mergeConflict?: true
   reviewNeeded?: true
   decision?: { channelId: string; threadRootId: string; messageId: string; cardIndex: number; prompt?: string }
+  projectChannelId?: string
+  projectThreadRootId?: string
   attentionSince?: string
   blockedBy?: string[]
   blockedReason?: string

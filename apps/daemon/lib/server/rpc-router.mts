@@ -55,16 +55,11 @@ function bindAgentActor(method: string, input: unknown, context: unknown): unkno
   }
   const identities = [actorId, fields.actor, fields.reporter, fields.author, fields.authorId]
     .map(id => typeof id === 'string' ? id.trim() : id)
-  const actor = identities.find(id => typeof id === 'string' && id.startsWith('story-bot:'))
-  if (!actor) return input
-  const allowed = method === 'ticket.create' ? ['actor', 'reporter', 'type', 'title', 'description', 'parent', 'status']
-    : method === 'ticket.update' ? ['actor', 'key', 'title', 'description']
-    : method === 'ticket.transition' ? ['actor', 'key', 'to']
-    : undefined
-  if (!allowed || identities.some(id => id !== undefined && id !== actor) || Object.keys(fields).some(key => !allowed.includes(key) && key !== 'workspace')) {
-    throw new ProtocolError({ ...INVALID_PARAMS, message: 'Operation outside Story Bot scope.' }, { code: 'forbidden_actor' })
+  // The Story Bot is retired: no caller can act under its former identity.
+  if (identities.some(id => typeof id === 'string' && id.startsWith('story-bot:'))) {
+    throw new ProtocolError({ ...INVALID_PARAMS, message: 'The Story Bot is retired.' }, { code: 'forbidden_actor' })
   }
-  return { ...fields, actor }
+  return input
 }
 
 export class RpcRouter {

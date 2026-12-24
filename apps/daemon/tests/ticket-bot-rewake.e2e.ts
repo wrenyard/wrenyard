@@ -240,7 +240,7 @@ describe('Ticket Bot re-wake of a stalled verified candidate', () => {
       holds: async () => { expect(turns()).toBe(2) } },
     { condition: 'an escalation waits for a decision',
       block: ({ key, commit, intent }) => TicketBoard.run(workspace, false, board => board.recordReview(key, commit, intent, { ...verdict, decisionNeeded: true }, [])),
-      holds: async key => { expect(await call('ticket.get', { key })).toMatchObject({ status: 'in_review', meta: { escalation: { reason: 'review_requested' } } }) } },
+      holds: async key => { expect(await call('ticket.get', { key })).toMatchObject({ status: 'in_progress', meta: { escalation: { reason: 'review_requested' } } }) } },
     { condition: 'a review summary matches the candidate',
       // A verdict that needs nobody is delivered by the same poll.
       block: ({ key, commit, intent }) => TicketBoard.run(workspace, false, board => board.recordReview(key, commit, intent, { ...verdict, decisionNeeded: false }, [])),

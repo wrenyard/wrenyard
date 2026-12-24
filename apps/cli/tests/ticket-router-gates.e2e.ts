@@ -8,10 +8,12 @@ import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import * as paths from '@wrenyard/paths'
 import { describe, expect, it, vi } from 'vitest'
-import { createLoopSandbox, git, NOREPLY_RE, sampleMp4, sharedScenario, tinyPng, TODO_ID_RE,
+import { createLoopSandbox, git, NOREPLY_RE, sampleMp4, sharedScenario, TODO_ID_RE,
   type RuntimeTodo, type TicketJson, type WorkerMode } from './ticket-router-fixture.e2e.ts'
 import { listAllManagedWorktreePaths } from '../../daemon/lib/core/project/manager.mts'
 import { WORKTREE_METADATA_DIR } from '../../daemon/lib/core/storage/legacy-state.mts'
+import { reviewIntentHash } from '../../daemon/lib/core/ticket/intent-tree.mts'
+import { TicketBoard } from '../../daemon/lib/core/ticket/store.mts'
 import { defineSpecSuite, example, feature, rule } from './spec-test-suite.ts'
 
 describe('a running worker', () => {
@@ -234,7 +236,15 @@ describe('handoffs that fail a gate', () => {
   })
 })
 
-describe('verified candidates a person holds in review', () => {
+describe('verified candidates that await a decision', () => {
+  type Sandbox = Awaited<ReturnType<typeof createLoopSandbox>>
+  /** The ticket Bot submits a review that needs a decision. This sandbox runs no Bot turn. */
+  const hold = (s: Sandbox, key: string) => TicketBoard.run(s.ws, false, board => {
+    const ticket = board.view(key)
+    board.recordReview(key, ticket.meta!.candidate_commit!, reviewIntentHash(ticket),
+      { whatChanged: 'Prepared the change', whatVerified: 'Ran the gates', decisionNeeded: true, reason: 'Confirm the change' }, [])
+  })
+  const approve = (s: Sandbox, key: string) => TicketBoard.run(s.ws, false, board => board.instruct(key, { kind: 'approve' }, 'local'))
   const COMPLETIONS = ['deliver', 'transition', 'close'] as const
   // Each test below disposes of its own candidate, so the tests do not depend on each other.
   const scenario = sharedScenario({}, async s => {
@@ -249,10 +259,10 @@ describe('verified candidates a person holds in review', () => {
     }
     const waiting = new Set([retargeted, evidence, closed, ...Object.values(completed)].map(({ key }) => key))
     await s.tickUntil(async () => {
-      // Park each candidate as soon as it is verified, before a later tick delivers it.
+      // Hold each candidate as soon as it is verified, before a later tick delivers it.
       for (const key of waiting) {
         if (!await s.candidateReady(key)()) continue
-        await s.ticketJson('transition', key, 'in_review')
+        hold(s, key)
         waiting.delete(key)
       }
       return !waiting.size
@@ -271,7 +281,9 @@ describe('verified candidates a person holds in review', () => {
     expect(updated).not.toHaveProperty('deliver_to')
     expect(JSON.parse(readFileSync(s.ticketFile(key), 'utf8'))).not.toHaveProperty('deliver_to')
     expect((await s.ticket('show', key)).stdout).toContain('交付到 main（默认）')
-    const merged = await s.ticketJson('deliver', key)
+    expect((await s.ticket('deliver', key)).stderr).toContain('instruction_required')
+    approve(s, key)
+    const merged = await s.ticketJson('deliver', key, '--actor', 'router')
     expect(merged).toMatchObject({ status: 'done', meta: { merged_branch: 'main', pushed: false, worktree_id: null } })
     expect(git(s.checkout, 'rev-parse', 'HEAD')).toBe(merged.meta!.commit)
     expect(s.originMain()).toBe(seed)
@@ -300,17 +312,18 @@ describe('verified candidates a person holds in review', () => {
       mkdirSync(evidenceDir, { recursive: true })
       const empty = join(evidenceDir, 'empty.png')
       writeFileSync(empty, '')
-      const stub = join(evidenceDir, 'stub.png')
-      writeFileSync(stub, tinyPng())
+      const corrupt = join(evidenceDir, 'corrupt.png')
+      writeFileSync(corrupt, Buffer.from('not-a-valid-png'))
       const valid = join(evidenceDir, 'valid.mp4')
       writeFileSync(valid, sampleMp4())
-      for (const [label, extra] of [['empty', ['--evidence', empty]], ['1x1', ['--evidence', valid, '--evidence', stub]]] as const) {
-        const refused = await s.ticket('deliver', key, ...extra)
+      approve(s, key)
+      for (const [label, extra] of [['empty', ['--evidence', empty]], ['corrupt', ['--evidence', valid, '--evidence', corrupt]]] as const) {
+        const refused = await s.ticket('deliver', key, '--actor', 'router', ...extra)
         expect(refused.code, `${tag} (${label})`).toBe(1)
         expect(refused.stderr, `${tag} (${label})`).toContain('invalid_acceptance_evidence')
-        expect((await s.show(key)).status, `${tag} (${label})`).toBe('in_review')
+        expect((await s.show(key)).status, `${tag} (${label})`).toBe('in_progress')
       }
-      const delivered = await s.ticketJson('deliver', key)
+      const delivered = await s.ticketJson('deliver', key, '--actor', 'router')
       expect(delivered.status, tag).toBe('done')
       expect(delivered.meta, tag).toMatchObject({ todo_id: todoId, pushed: false, acceptance_evidence: [], merged_branch: 'main' })
       await s.tick()
@@ -323,12 +336,14 @@ describe('verified candidates a person holds in review', () => {
         const { key, spec_tests: [{ id }] } = completed[command]
         const args = [command, key, ...(command === 'transition' ? ['done'] : []), '--actor', 'router']
         const refusal = async () => (await s.ticket(...args)).stderr
+        expect(await refusal(), tag).toContain('instruction_required')
+        approve(s, key)
         await s.ticketJson('spec', key, 'fail', id)
         expect(await refusal(), tag).toContain('failed_spec_tests')
         await s.ticketJson('spec', key, 'uncheck', id)
         await s.ticketJson('link', key, '--blocked-by', blocker.key)
         expect(await refusal(), tag).toContain('unresolved_blockers')
-        expect((await s.show(key)).status, tag).toBe('in_review')
+        expect((await s.show(key)).status, tag).toBe('in_progress')
         await s.ticketJson('unlink', key, '--blocked-by', blocker.key)
         expect(await s.ticketJson(...args), tag).toMatchObject({ status: 'done', spec_tests: [{ id, status: 'passed', evidence: 'exit 0' }] })
       }
@@ -337,7 +352,7 @@ describe('verified candidates a person holds in review', () => {
     async verify_DLV_1d(_d, tag) {
       const { s, seed, closed: { key } } = scenario()
       const main = git(s.checkout, 'rev-parse', 'main')
-      // Closing without delivery is a human decision made from review.
+      // Closing without delivery is a human decision and needs no approval.
       const { meta } = await s.show(key)
       const closed = await s.ticketJson('close', key, '--resolution', 'wontfix')
       expect(closed, tag).toMatchObject({ status: 'done', resolution: 'wontfix', meta: { commit: null } })

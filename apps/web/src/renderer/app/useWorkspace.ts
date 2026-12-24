@@ -8,12 +8,12 @@ import { seedDetailHistory, type ConversationLocation } from '../lib/mobile-stac
 import { useShellLayout } from '../lib/layout';
 import { emit, listen, transport } from '../lib/web-transport';
 import { shell } from '@/renderer/lib/desktop';
-import { useNowMinute } from '@/renderer/hooks/use-now';
+import { useNowPast } from '@/renderer/hooks/use-now';
 import { navigate, useCurrentLocation } from '@/renderer/lib/navigation';
 import { modelSettingsQuery, projectCatalogQuery, settingsQuery, useDevices } from '@/renderer/lib/queries';
 import { useAgentsQuery } from '@/renderer/pages/agents/queries';
 import { workspaceChannelsKey } from '../lib/channel-read';
-import { groupWork, workDecisionKey } from '../pages/board/model';
+import { groupWork, idleDeadlines, workDecisionKey } from '../pages/board/model';
 import { ticketDetailQuery, useTicketSummaries } from '../lib/ticket-queries';
 
 export function openWorkspaceDeepLink(generation: number, compact = false, type?: TicketType) {
@@ -87,8 +87,8 @@ export function useWorkspace(enabled: boolean) {
   const decisions = channels.data?.decisions ?? [];
   const decisionDates = new Map(decisions.map(decision => [workDecisionKey(decision), decision.createdAt] as const));
   const counted = tickets.data;
-  // Recent completions age out of the queue on their own, so the groups follow the clock between list refreshes.
-  const now = useNowMinute();
+  // Recent completions age out and idle tickets need attention on their own, so the groups follow the clock between list refreshes.
+  const now = useNowPast(idleDeadlines(counted ?? []));
   const work = groupWork(counted ?? [], decisions, devices, decisionDates, now);
   const workReady = (!tickets.isPending || tickets.fetchStatus === 'paused') && (!channels.isPending || channels.fetchStatus === 'paused');
   function openTicket(key: string, type?: ActivityItem['ticketType']) {
@@ -101,7 +101,8 @@ export function useWorkspace(enabled: boolean) {
     else void cache.fetchQuery(ticketDetailQuery(shell.ticket, generation, key)).then(ticket => open(ticket.type), () => open());
   }
   return { work, workReady, devices, reviewCount: work.attention.length,
-    unfinishedWorkCount: work.attention.length + work.working.length + work.queued.length, enabled, generation, path, location, selectedId,
+    // The question of a queued ticket is not another ticket.
+    unfinishedWorkCount: work.attention.filter(item => !('question' in item)).length + work.working.length + work.queued.length, enabled, generation, path, location, selectedId,
     channels, tickets, router, bots, models, workspaceStatus, projects, select, openTicket };
 }
 

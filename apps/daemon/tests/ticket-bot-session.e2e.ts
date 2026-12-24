@@ -368,10 +368,10 @@ it('launches two read-only reviewers in parallel and brings both reports back to
 // Source: Unified Bot, Worker, Messaging and Review Architecture §3.2 (Owner Bot ruling of 2026-12-07): a reviewer session
 // sets no ticket status precondition. Before, the in_progress guard of working sessions refused it on a ticket outside
 // in_progress, and the refusal reached this channel as an empty concerns report.
-it('starts a reviewer on a backlog Story in the project checkout and brings its report back once', async () => {
+it('starts a reviewer on a todo ticket in the project checkout and brings its report back once', async () => {
   writeFileSync(join(root, 'reports-only'), '')
   writeFileSync(join(root, 'release-reviewers'), '')
-  const { key } = await call('ticket.create', { title: 'Review before start', type: 'story', project: 'sample' })
+  const { key } = await call('ticket.create', { title: 'Review before start', project: 'sample' })
   await chat(key, 'Review before start')
   const reports = () => turns().flatMap(row => row.batch?.triggers ?? []).filter((trigger: { kind: string }) => trigger.kind === 'reviewer.reported')
   await expect.poll(() => reports().length, poll).toBe(1)
@@ -380,11 +380,11 @@ it('starts a reviewer on a backlog Story in the project checkout and brings its 
     text: expect.stringMatching(/^\{"sessionId":"reviewer-[0-9a-f]{32}","role":"reviewer","status":"queued"\}$/) })
   const [report] = reports()
   expect(report).toMatchObject({ id: expect.stringMatching(/^reviewer-[0-9a-f]{32}$/), report: { focus: 'code', verdict: 'pass', findings: [], summary: 'code verified the preview' } })
-  // The Story has no worktree: the reviewer reads the project checkout, read-only.
+  // The ticket has no worktree: the reviewer reads the project checkout, read-only.
   expect(lines(join(root, 'reviewers'))).toEqual([expect.objectContaining({ focus: 'code', tools: 'read,grep,find,ls,instruction', cwd: realpathSync(checkout) })])
   expect(await call('ticket.session.list', { key })).toEqual([expect.objectContaining({ sessionId: report.id, kind: 'reviewer', focus: 'code', status: 'completed' })])
-  // The review neither moved the Story nor opened a working session in it, and a later reconcile reports nothing more.
-  expect(await call('ticket.get', { key })).toMatchObject({ status: 'backlog', meta: null })
+  // The review neither moved the ticket nor opened a working session in it, and a later reconcile reports nothing more.
+  expect(await call('ticket.get', { key })).toMatchObject({ status: 'todo', meta: null })
   await tickets.chat!.reconcile()
   await idle(key)
   expect(reports()).toHaveLength(1)
@@ -397,14 +397,13 @@ it('starts a reviewer on a ticket in review inside its held worktree', async () 
   const { key } = await call('ticket.create', { title: 'Review before start', project: 'sample' })
   await call('ticket.update', { key, worktree_id: tree.worktree_id })
   await call('ticket.transition', { key, to: 'in_progress' })
-  await call('ticket.transition', { key, to: 'in_review' })
   await chat(key, 'Review before start')
   const reports = () => turns().flatMap(row => row.batch?.triggers ?? []).filter((trigger: { kind: string }) => trigger.kind === 'reviewer.reported')
   await expect.poll(() => reports().length, poll).toBe(1)
   await idle(key)
   expect(lines(join(root, 'reviewers'))).toEqual([expect.objectContaining({ focus: 'code', tools: 'read,grep,find,ls,instruction', cwd: realpathSync(tree.path) })])
   expect(reports()[0].report).toMatchObject({ focus: 'code', verdict: 'pass', summary: 'code verified the preview' })
-  expect((await call('ticket.get', { key })).status).toBe('in_review')
+  expect((await call('ticket.get', { key })).status).toBe('in_progress')
 })
 
 // Source: Unified Bot, Worker, Messaging and Review Architecture §3.2: a start refused for a reason of argument or state

@@ -71,17 +71,19 @@ describe('Web workspace navigation', () => {
 
   // Source: Decision-first inbox spec §5.1 and the explicit human decision requirement.
   it('counts only unresolved decisions and explicit human review requests after the gates finish', () => {
-    const status = 'in_review';
-    const requested = { status, meta: { review_summary: { decisionNeeded: true } } };
+    const status = 'in_progress';
+    const held = { status, meta: { awaiting_decision: {} } };
+    const requested = { status, meta: { ...held.meta, review_summary: { decisionNeeded: true } } };
     const card = { status, needsHumanDecision: true, decisionCard: { card: {} } };
     expect(needsReview({ status })).toBe(false);
+    expect(needsReview(held)).toBe(false);
     expect(needsReview(requested)).toBe(true);
     expect(hasInboxDecision(card)).toBe(true);
     expect(hasInboxDecision({ ...card, decisionCard: { card: { resolvedOptionId: 'yes' } } })).toBe(false);
-    expect(hasInboxDecision({ status, needsHumanDecision: true })).toBe(true);
+    expect(hasInboxDecision({ ...held, needsHumanDecision: true })).toBe(true);
     for (const gate of [{ spec_summary: { pending: 1 } }, { meta: { ...requested.meta, pending_instruction: {} } }]) {
       expect(needsReview({ ...requested, ...gate })).toBe(false);
-      expect(hasInboxDecision({ status, needsHumanDecision: true, ...gate })).toBe(false);
+      expect(hasInboxDecision({ ...held, needsHumanDecision: true, ...gate })).toBe(false);
       // An unanswered question of the project Bot waits at every stage of an open ticket.
       expect(hasInboxDecision({ ...card, ...gate })).toBe(true);
     }
@@ -131,7 +133,6 @@ describe('Web workspace bridge', () => {
       const api = createWorkspaceBridge((method, params) => rpc.invoke(method, params ?? {}) as Promise<WorkspaceResult<typeof method>>);
       const { key } = await api.ticket.create({ title: 'Review the design', status: 'todo' });
       await api.ticket.transition({ key, to: 'in_progress' });
-      await api.ticket.transition({ key, to: 'in_review' });
       // A Story stays in the primary intent list; a parentless task does not.
       const other = await api.ticket.create({ title: 'Clarify the scope', type: 'story' });
       await api.ticket.transition({ key: other.key, to: 'in_progress' });

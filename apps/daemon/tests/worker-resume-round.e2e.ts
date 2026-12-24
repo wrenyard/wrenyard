@@ -227,7 +227,7 @@ it('never reviews a ticket whose candidate was replaced by a Worker round or a c
   stage(reviewKey, 'aaaa0002', 'awaiting_bot')
   await call('router.tick', {})
   const parked = await view(reviewKey)
-  expect(parked.status).toBe('in_review')
+  expect(parked).toMatchObject({ status: 'in_progress', meta: { awaiting_decision: { actor: 'ticket-bot', reason: 'The Owner must decide.' } } })
   expect(parked.meta?.last_failure).toBeUndefined()
   // Only the failure the Bot reported is on record: the tick adds no candidate_changed review failure.
   expect(parked.history.filter(entry => entry.field === 'last_failure').map(entry => entry.summary)).toEqual(['failed_spec_tests'])
@@ -306,7 +306,7 @@ it.each(['startup', 'provider'])('reports a %s failure of a Bot-requested round 
   await expect.poll(async () => {
     const ticket = await advance(key)
     return { ticket, reported: tools().some(tool => tool.args.to === '#sample' && tool.status === 200) }
-  }, poll).toMatchObject({ ticket: { status: 'in_review', meta: { worker_rounds: 1, last_failure: { code: 'worker_failed' } } }, reported: true })
+  }, poll).toMatchObject({ ticket: { status: 'in_progress', meta: { worker_rounds: 1, last_failure: { code: 'worker_failed' } } }, reported: true })
   const [first] = workers()
   // The role has one model: the failed round is not launched again on another one.
   expect(launches()).toEqual([{ cwd: first.cwd, model: 'fixture/model' }, { cwd: first.cwd, session: first.id, model: 'fixture/model' }])
@@ -386,7 +386,7 @@ it('rejects a round beyond the configured budget, reports to the root channel, a
   }, poll).toMatchObject({ status: 400 })
   expect(workers()).toHaveLength(2)
   // The tool refusal reaches the Worker before the Bot's review handoff is persisted.
-  await expect.poll(() => view(key), poll).toMatchObject({ status: 'in_review', meta: { worker_rounds: 1, last_failure: { code: 'failed_spec_tests' } } })
+  await expect.poll(() => view(key), poll).toMatchObject({ status: 'in_progress', meta: { worker_rounds: 1, last_failure: { code: 'failed_spec_tests' } } })
   const thread = async () => {
     const feed = await channels.listMessages({ channelId: channel.id })
     const rootMessage = feed.messages.find(message => message.cards?.some(card => card.kind === 'ticket' && card.ticketKey === key))
@@ -423,7 +423,7 @@ it.each(['workbench', 'channel'] as const)('admits a Worker round after a new hu
       const ticket = await advance(key)
       return { ticket, rejections: rejections().length, botActive: service.chat!.isActive(key) }
     }, poll).toMatchObject({
-      ticket: { status: 'in_review', meta: { worker_rounds: 1, last_failure: { code: 'failed_spec_tests' } } }, rejections: count, botActive: false,
+      ticket: { status: 'in_progress', meta: { worker_rounds: 1, last_failure: { code: 'failed_spec_tests' } } }, rejections: count, botActive: false,
     })
   }
   await exhaust(1)

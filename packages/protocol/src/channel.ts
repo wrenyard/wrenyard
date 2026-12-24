@@ -11,7 +11,7 @@
 import type { BotActivity, BotActivityStatus } from './common/bot-activity.ts'
 import type { MessageOrigin } from './common/message-origin.ts'
 import type { RpcMethod } from './common/methods.ts'
-import { canPlanTicket, type TicketType } from './common/ticket-status.ts'
+import { canPlanTicket, isAwaitingDecision, type TicketType } from './common/ticket-status.ts'
 import { TICKET_ATTACHMENT_TYPES, TICKET_IMAGE_TYPES } from './common/ticket-attachment.ts'
 
 // ─── Channel ────────────────────────────────────────────────────────
@@ -30,15 +30,15 @@ export function projectBotId(rootProject: string): string {
 
 type ReviewTicket = {
   type?: TicketType;
-  status: string; labels?: readonly string[]; spec_summary?: { pending: number }; inboxVisible?: false;
-  meta?: { worktree_id?: string | null; escalation?: { threadRootId: string; reason?: string }; pending_instruction?: unknown;
+  status: string; labels?: readonly string[]; spec_summary?: { pending: number }; inboxVisible?: false; needsHumanDecision?: boolean;
+  meta?: { awaiting_decision?: unknown; worktree_id?: string | null; escalation?: { threadRootId: string; reason?: string }; pending_instruction?: unknown;
     review_required?: boolean; review_summary?: { decisionNeeded: boolean; channelMessageId?: string } } | null
 }
 
 /** Review requests are recorded after verification. */
 export function isRequestedTicketReview(ticket: ReviewTicket): boolean {
   const { meta } = ticket
-  if (ticket.type === 'story' || ticket.status !== 'in_review' || meta?.review_required || meta?.pending_instruction) return false
+  if (ticket.type === 'story' || !isAwaitingDecision(ticket) || meta?.review_required || meta?.pending_instruction) return false
   if (ticket.spec_summary?.pending && !meta?.worktree_id) return false
   // A stored verdict can survive without its channel escalation metadata.
   if (meta?.review_summary) return meta.review_summary.decisionNeeded
@@ -49,13 +49,13 @@ export function isRequestedTicketReview(ticket: ReviewTicket): boolean {
 export function canRequestHumanDecision(ticket: ReviewTicket): boolean {
   if (ticket.meta?.pending_instruction || ticket.meta?.review_required) return false
   if (ticket.type && canPlanTicket(ticket.type)) return ticket.status === 'backlog' || ticket.status === 'in_progress'
-  if (ticket.status === 'in_review') return !ticket.spec_summary?.pending || isRequestedTicketReview(ticket)
+  if (isAwaitingDecision(ticket)) return !ticket.spec_summary?.pending || isRequestedTicketReview(ticket)
   return ['backlog', 'todo', 'blocked'].includes(ticket.status)
 }
 
 export function needsReview(ticket: ReviewTicket): boolean {
-  // A review handed to the project Owner enters the inbox when the Owner posts a pending card.
-  return ticket.inboxVisible !== false && !ticket.meta?.review_summary?.channelMessageId && isRequestedTicketReview(ticket)
+  // A settled project question has already been handed back to the Bot and leaves the inbox.
+  return ticket.needsHumanDecision !== false && ticket.inboxVisible !== false && !ticket.meta?.review_summary?.channelMessageId && isRequestedTicketReview(ticket)
 }
 
 export function hasInboxDecision(ticket: ReviewTicket & {

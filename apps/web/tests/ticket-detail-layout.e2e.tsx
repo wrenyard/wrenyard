@@ -20,6 +20,7 @@ import {
   registerProjectHandlers,
   registerTicketHandlers,
   reviewClipPath,
+  reviewIntentHash,
   verifyAcceptanceArtifact,
 } from '../../../tests/spec/_web-daemon';
 import { renderPanelContent } from '../src/renderer/app/side-panel/views';
@@ -118,7 +119,7 @@ async function openTicket(key: string, layout: 'regular' | 'compact' = 'regular'
 }
 
 async function bindWorktree(key: string) {
-  const tree = await rpc.invoke('project.worktree.create', { project: 'sample' }) as { worktree_id: string; branch: string };
+  const tree = await rpc.invoke('project.worktree.create', { project: 'sample' }) as { worktree_id: string; branch: string; path: string };
   await api.ticket.update({ key, worktree_id: tree.worktree_id });
   return tree;
 }
@@ -159,14 +160,19 @@ async function richTicket() {
       { id: 'ST-FAILED', feature: 'Other feature', rule: 'Other rule', example: 'Other example', kind: 'example', status: 'passed', command: 'printf "stdout chunk\\n"; printf "stderr chunk\\n" >&2; exit 1' },
     ] });
   const tree = await bindWorktree(created.key);
-  TicketBoard.run(workspace, false, board => board.claim(created.key, { todo_id: tree.worktree_id, worktree_id: tree.worktree_id, branch: tree.branch }));
-  await api.ticket.transition({ key: created.key, to: 'in_review' });
-  await expect(api.ticket.deliver({ key: created.key })).rejects.toMatchObject({ data: { code: 'failed_spec_tests' } });
+  const head = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: tree.path, encoding: 'utf8' }).trim();
+  TicketBoard.run(workspace, false, board => {
+    board.claim(created.key, { todo_id: tree.worktree_id, worktree_id: tree.worktree_id, branch: tree.branch });
+    const candidate = board.handoff(created.key, head);
+    board.recordReview(created.key, head, reviewIntentHash(candidate),
+      { whatChanged: 'Updated the detail layout.', whatVerified: 'Prepared the review.', decisionNeeded: true, reason: 'Confirm the change.' }, []);
+    board.instruct(created.key, { kind: 'approve' }, 'local');
+  });
+  await expect(api.ticket.deliver({ key: created.key, actor: 'router' })).rejects.toMatchObject({ data: { code: 'integration_ci_failed' } });
   await addEvidence(created.key, tree.worktree_id);
   await api.ticket.create({ title: 'Confirm the details', type: 'subtask', parent: created.key, project: 'sample' });
   TicketBoard.run(workspace, false, board => {
     board.markE2E(created.key, 'e1', 'passed', 'Both media files are readable.');
-    board.move(created.key, 'in_review', 'local');
   });
   return { story, created, tree };
 }
@@ -296,7 +302,6 @@ describe('Ticket detail properties and tabs', () => {
     await api.ticket.create({ title: 'Second child', parent: story.key, project: 'sample' });
     TicketBoard.run(workspace, false, board => {
       board.move(first.key, 'in_progress', 'local');
-      board.move(first.key, 'in_review', 'local');
       board.completeDelivery(first.key, { actor: 'local' }, { commit: null, candidate: null, pushed: false, released: true, evidence: [] });
     });
     const panel = await openTicket(story.key, 'regular', true, true);
@@ -345,9 +350,8 @@ describe('Ticket detail properties and tabs', () => {
       expect.stringMatching(/^讨论\d+$/), '会话2', '测试', '变更', '附件', '相关单据',
     ]);
     expect(panel.querySelector('[role="tab"][aria-selected="true"]')?.textContent).toMatch(/^讨论/);
-    await api.ticket.transition({ key, to: 'in_review' });
     await act(() => cache.invalidateQueries({ queryKey: ['workspace', generation, 'ticket', key], exact: true }));
-    await act(async () => vi.waitFor(() => expect(panel.querySelector('[data-property="status"]')?.textContent).toContain('待审核')));
+    await act(async () => vi.waitFor(() => expect(panel.querySelector('[data-property="status"]')?.textContent).toContain('进行中')));
     expect(panel.querySelector('[role="tab"][aria-selected="true"]')?.textContent).toMatch(/^讨论/);
     const discussion = panel.querySelector<HTMLElement>('[role="tabpanel"]')!;
     const form = panel.querySelector('form[data-composer]')!;

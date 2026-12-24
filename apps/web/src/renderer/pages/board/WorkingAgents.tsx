@@ -30,7 +30,7 @@ export function WorkingAgents({ agents, offline, compact = false }: {
   if (!agents.every(agent => typeof agent === 'string')) {
     return <span className="inline-flex shrink-0 items-center gap-1">
       {agents.slice(0, limit).map((agent, index) => <WorkStatusIcon key={index}
-        status={typeof agent === 'object' ? agent.status : agent === 'automation' ? 'working' : 'agent'} />)}
+        status={typeof agent === 'object' ? agent.status : agent === 'automation' ? 'working' : 'coding'} />)}
       {overflow}
     </span>;
   }

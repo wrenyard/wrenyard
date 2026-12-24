@@ -110,7 +110,8 @@ it('SOB_1d only sends an escalation to the owner of the root project', async () 
   await expect(rpc.invoke('ticket.update', { key: story.key, actor, needsHumanDecision: true })).rejects.toMatchObject(denied)
   const kernel = await startProjectOwner('reports')
   const channel = (await channels.getChannelByRootProject('reports'))!
-  board(b => b.move(story.key, 'in_progress', 'router'))
+  const task = make('task', story.key)
+  board(b => b.move(task.key, 'in_progress', 'router'))
   const launch = runtime.launch.bind(runtime)
   vi.spyOn(runtime, 'launch').mockImplementation(async (spec, options) => {
     if (spec.owner?.kind === 'ticket-bot') {
@@ -121,12 +122,12 @@ it('SOB_1d only sends an escalation to the owner of the root project', async () 
     }
     return launch(spec, options)
   })
-  await rpc.invoke('ticket.chat.send', { key: story.key, message: 'Report the scope question' })
+  await rpc.invoke('ticket.chat.send', { key: task.key, message: 'Report the scope question' })
   await expect.poll(() => kernel.busy).toBe(false)
   const { messages } = await channels.listMessages({ channelId: channel.id })
-  expect(messages).toMatchObject([{ cards: [{ ticketKey: story.key }] }])
+  expect(messages).toMatchObject([{ cards: [{ ticketKey: task.key }] }])
   expect((await channels.listThread({ channelId: channel.id, threadRootId: messages[0].id })).replies)
-    .toMatchObject([{ authorId: `ticket-bot:${story.key}`, text: 'Confirm the export format' },
+    .toMatchObject([{ authorId: `ticket-bot:${task.key}`, text: 'Confirm the export format' },
       { authorId: channel.ownerBotId }])
-  expect((await service.operations['ticket.get']({ key: story.key })).needsHumanDecision).toBeFalsy()
+  expect((await service.operations['ticket.get']({ key: task.key })).needsHumanDecision).toBeFalsy()
 })

@@ -99,14 +99,18 @@ console.log(JSON.stringify({ type: 'agent_end', messages: [] }));
   });
 });
 
-async function attentionCards(layout: 'regular' | 'compact' = 'regular') {
+/** A review without a question needs a person only once its project Bot has been idle for longer than the grace period. */
+const afterGrace = () => Date.now() + 61_000;
+
+async function attentionCards(layout: 'regular' | 'compact' = 'regular', now = Date.now()) {
   const { decisions } = await api.channel.list({ includeDecisions: true });
-  const { attention } = groupWork(await ticket.summaries({ attentionOnly: true }), decisions);
+  const { attention } = groupWork(await ticket.summaries({ attentionOnly: true }), decisions, undefined, undefined, now);
   const props = { api, generation, refresh: ticket.summaries };
   const cards = await Promise.all(attention.map(async item => {
     if ('decision' in item) return <ChannelReviewCard key={item.decision.messageId} decision={item.decision} {...props} available channelHref="/channel" />;
-    if (!isWorkDecision(item.ticket)) return null;
-    const detail = await ticket.get({ key: item.ticket.key });
+    const row = 'question' in item ? item.question : item.ticket;
+    const detail = await ticket.get({ key: row.key });
+    if (!isWorkDecision(row) && !('stalled' in item) && !(row.status === 'blocked' && detail.needsHumanDecision)) return null;
     return <TicketReviewCard key={detail.key} ticket={detail} {...props} inWorkbench />;
   }));
   return renderToStaticMarkup(<QueryClientProvider client={cache}><LayoutProvider value={layout}>{cards}</LayoutProvider></QueryClientProvider>);
@@ -117,7 +121,6 @@ async function reviewTicket(title: string, pending = false, project?: string, la
     { feature: 'Export', rule: 'format', example: 'CSV', kind: 'example', status: 'pending' },
   ] : [] });
   await ticket.transition({ key, to: 'in_progress' });
-  await ticket.transition({ key, to: 'in_review' });
   return key;
 }
 
@@ -185,14 +188,11 @@ defineSpecSuite({ name: 'Active workers on tickets', requireItemIds: true, featu
         expect(element.textContent).not.toMatch(/运行中|占用运行槽/);
       }
     }
-    checkRows('Agent 正在干活');
+    checkRows('正在编码');
     TicketBoard.run(dir, false, board => board.updateSession(active.key, { sessionId: 'router-worker', status: 'completed' }, 'router'));
     await renderList(await ticket.list());
-    checkRows('Agent 正在干活');
+    checkRows('正在编码');
     TicketBoard.run(dir, false, board => board.updateSession(active.key, { sessionId: 'worker', status: 'failed' }, 'router'));
-    await renderList(await ticket.list());
-    checkRows('工作中');
-    await ticket.transition({ key: active.key, to: 'in_review' });
     await renderList(await ticket.list());
     checkRows('工作中');
   },
@@ -248,7 +248,8 @@ describe('Work queue decisions', () => {
     await ticket.transition({ key, to: 'in_progress' });
     TicketBoard.run(dir, false, board => board.escalate(key, { reason: 'format', summary: 'Waiting for format selection' }));
     await service.channelBridge!.flush();
-    expect(await attentionCards()).toContain('Waiting for format selection');
+    expect(await attentionCards()).toContain('项目 Bot 正在处理');
+    expect(await attentionCards()).toContain('在频道中查看');
     const { message } = await api.channel.card.post({ channelId: channel.id,
       authorKind: 'bot', authorId: channel.ownerBotId, card: { kind: 'decision', decisionId: 'format', ticketKey: key,
         prompt: 'Select the export format', summary: 'CSV opens in spreadsheets, while JSON preserves nested fields.',
@@ -269,7 +270,8 @@ describe('Work queue decisions', () => {
     await ticket.transition({ key, to: 'in_progress' });
     TicketBoard.run(dir, false, board => board.escalate(key, { reason: 'format', summary: 'Confirm the revised format' }));
     await service.channelBridge!.flush();
-    expect(await attentionCards()).toContain('Confirm the revised format');
+    expect(await attentionCards()).toContain('项目 Bot 正在处理');
+    expect(await attentionCards()).not.toContain('Confirm the revised format');
     expect(await attentionCards()).not.toContain('Select the export format');
   }
 
@@ -282,7 +284,6 @@ describe('Work queue decisions', () => {
     TicketBoard.run(dir, false, board => {
       board.claim(key, { todo_id: '0123abcd', worktree_id: '0123abcd', branch: 'wrenyard/fixture' });
       board.handoff(key, candidate);
-      board.move(key, 'in_review', 'router');
     });
 
     function Queue() {
@@ -297,7 +298,6 @@ describe('Work queue decisions', () => {
       // Feed the actual daemon snapshots to the workspace queries without browser polling.
       const summaries = await ticket.summaries();
       cache.setQueryData(ticketSummaryKey(0), summaries);
-      expect((await ticket.summaries({ attentionOnly: true })).map(row => row.key)).toEqual(count ? [key] : []);
       cache.setQueryData(workspaceChannelsKey(0), await api.channel.list({ includeDecisions: true }));
       const view = document.createElement('div');
       view.innerHTML = renderToStaticMarkup(<QueryClientProvider client={cache}><Queue /></QueryClientProvider>);
@@ -317,7 +317,7 @@ describe('Work queue decisions', () => {
       }
     }
 
-    expect(await ticket.get({ key })).toMatchObject({ status: 'in_review', meta: { todo_id: '0123abcd' } });
+    expect(await ticket.get({ key })).toMatchObject({ status: 'in_progress', meta: { todo_id: '0123abcd' } });
     await reviewTicket('Review without a recorded request', false, 'demo');
     await checkAttention(0, '');
     const { message } = await api.channel.card.post({ channelId: channel.id, authorKind: 'bot', authorId: channel.ownerBotId,
@@ -344,7 +344,8 @@ describe('Work queue decisions', () => {
     await api.channel.card.action({ channelId: channel.id, messageId: ownerDecision.id, optionId: 'yes', action: 'resolve_decision' });
     await checkAttention(0, '');
     TicketBoard.run(dir, false, board => board.recordReview(key, candidate, reviewIntentHash(board.view(key)), verdict, []));
-    await checkAttention(1, 'Confirm the export layout');
+    await checkAttention(0, '');
+    expect(await attentionCards('regular', afterGrace())).toContain('项目 Bot 正在处理');
     TicketBoard.run(dir, false, board => board.instruct(key, { kind: 'approve' }, 'local'));
     await checkAttention(0, '');
   });
@@ -465,7 +466,8 @@ describe('Work queue decisions', () => {
       }, []);
     });
     expect((await ticket.list()).filter(needsReview).map(row => row.key)).toEqual([managed.key]);
-    expect(await attentionCards()).toContain('Verify the output');
+    expect(await attentionCards()).toBe('');
+    expect(await attentionCards('regular', afterGrace())).toContain('项目 Bot 正在处理');
     await service.channelBridge!.flush();
     const { message } = await api.channel.card.post({ channelId: channel.id, authorKind: 'bot', authorId: channel.ownerBotId,
       card: { kind: 'decision', decisionId: 'local', ticketKey: managed.key, prompt: 'Approve the local delivery?', options: [{ id: 'yes', label: 'Confirm' }, { id: 'no', label: 'Wait' }] } });
@@ -475,9 +477,9 @@ describe('Work queue decisions', () => {
     expect(pending).not.toMatch(/批准交付|打回返工/);
     await api.channel.card.action({ channelId: channel.id, messageId: message.id, optionId: 'yes', action: 'resolve_decision' });
     expect((await ticket.get({ key: managed.key })).decisionCard).toBeUndefined();
-    expect(await attentionCards()).toContain('Verify the output');
+    expect(await attentionCards()).toBe('');
     expect(await attentionCards()).not.toContain('稍后');
-    expect((await ticket.get({ key: managed.key })).status).toBe('in_review');
+    expect((await ticket.get({ key: managed.key })).status).toBe('in_progress');
   });
 
   it('shows the live options of the channel decision under the ticket title and resolves that decision', async () => {
@@ -550,9 +552,100 @@ describe('Work queue decisions', () => {
     delete stored.meta.escalation;
     await writeFile(path, JSON.stringify(stored));
     expect((await ticket.get({ key })).needsHumanDecision).toBe(true);
-    expect(await attentionCards()).toContain('Verify the restored export');
+    expect(await attentionCards('regular', afterGrace())).toContain('Verify the restored export');
     const { instruction } = TicketBoard.run(dir, false, board => board.instruct(key, { kind: 'approve' }, 'local'));
     expect(instruction).toMatchObject({ kind: 'approve', candidate_commit: candidate });
+  });
+
+  it('closes a settled channel question after its escalation metadata is removed', async () => {
+    await channels.reconcileProjectChannels(['demo']);
+    const channel = (await channels.getChannelByRootProject('demo'))!;
+    const { key } = await ticket.create({ title: 'Review without escalation state', project: 'demo', status: 'todo' });
+    const candidate = 'f'.repeat(40);
+    TicketBoard.run(dir, false, board => {
+      board.claim(key, { todo_id: '0123abcd', worktree_id: '0123abcd', branch: 'wrenyard/fixture' });
+      board.handoff(key, candidate);
+      board.recordReview(key, candidate, reviewIntentHash(board.view(key)), {
+        whatChanged: 'Updated the export', whatVerified: 'Gates passed', decisionNeeded: true, reason: 'Choose a format',
+      }, []);
+    });
+    const first = await api.channel.card.post({ channelId: channel.id, authorKind: 'bot', authorId: channel.ownerBotId,
+      card: { kind: 'decision', ticketKey: key, decisionId: 'format', prompt: 'Choose a format?', options: [{ id: 'csv', label: 'CSV' }] } });
+    const path = join(dir, 'tickets', `${key}.json`);
+    const stored = JSON.parse(await readFile(path, 'utf8'));
+    delete stored.meta.escalation;
+    await writeFile(path, JSON.stringify(stored));
+    await api.channel.card.action({ channelId: channel.id, messageId: first.message.id, action: 'resolve_decision', optionId: 'csv' });
+    expect((await ticket.get({ key })).needsHumanDecision).toBe(false);
+    expect(await attentionCards()).toBe('');
+    await api.channel.card.post({ channelId: channel.id, authorKind: 'bot', authorId: channel.ownerBotId,
+      card: { kind: 'decision', ticketKey: key, decisionId: 'format-follow-up', prompt: 'Choose a follow-up format?', options: [{ id: 'json', label: 'JSON' }] } });
+    expect(await attentionCards()).toContain('Choose a follow-up format?');
+  });
+
+  it.each(['answered', 'superseded'] as const)('keeps a question closed once %s when reviews are reconciled without escalation metadata', async outcome => {
+    await channels.reconcileProjectChannels(['demo']);
+    const channel = (await channels.getChannelByRootProject('demo'))!;
+    const { key } = await ticket.create({ title: 'Review a settled question', project: 'demo', status: 'todo' });
+    const candidate = 'd'.repeat(40);
+    TicketBoard.run(dir, false, board => {
+      board.claim(key, { todo_id: '0123abcd', worktree_id: '0123abcd', branch: 'fixture/review' });
+      board.handoff(key, candidate);
+      board.recordReview(key, candidate, reviewIntentHash(board.view(key)), {
+        whatChanged: 'Updated the export', whatVerified: 'Gates passed', decisionNeeded: true, reason: 'Choose a format',
+      }, []);
+    });
+    await service.channelBridge!.flush();
+    const ask = (decisionId: string, prompt: string) => api.channel.card.post({ channelId: channel.id, authorKind: 'bot', authorId: channel.ownerBotId,
+      card: { kind: 'decision', ticketKey: key, decisionId, prompt, options: [{ id: 'csv', label: 'CSV' }, { id: 'json', label: 'JSON' }] } });
+    const { message } = await ask('format', 'Choose a format?');
+    if (outcome === 'answered') await api.channel.card.action({ channelId: channel.id, messageId: message.id, action: 'resolve_decision', optionId: 'csv' });
+    else await api.channel.thread.reply({ channelId: channel.id, threadRootId: message.id, authorKind: 'user', authorId: 'user', text: 'Use CSV.' });
+    const path = join(dir, 'tickets', `${key}.json`);
+    const stored = JSON.parse(await readFile(path, 'utf8'));
+    delete stored.meta.escalation;
+    await writeFile(path, JSON.stringify(stored));
+    const feed = async () => (await api.channel.message.list({ channelId: channel.id })).messages.map(item => item.id);
+    const before = await feed();
+
+    await service.channelBridge!.reconcileReviews();
+    const detail = await ticket.get({ key });
+    expect(detail.needsHumanDecision).toBe(false);
+    expect(detail.meta?.escalation).toBeUndefined();
+    expect(await feed()).toEqual(before);
+    expect(await attentionCards()).toBe('');
+
+    await ask('format-follow-up', 'Choose a follow-up format?');
+    await service.channelBridge!.reconcileReviews();
+    expect(await attentionCards()).toContain('Choose a follow-up format?');
+  });
+
+  it('keeps a never-asked project review visible when escalation metadata is absent', async () => {
+    await channels.reconcileProjectChannels(['demo']);
+    const { key } = await ticket.create({ title: 'Review a never-asked delivery', project: 'demo', status: 'todo' });
+    const candidate = 'a'.repeat(40);
+    TicketBoard.run(dir, false, board => {
+      board.claim(key, { todo_id: '0123abcd', worktree_id: '0123abcd', branch: 'fixture/review' });
+      board.handoff(key, candidate);
+      board.recordReview(key, candidate, reviewIntentHash(board.view(key)), {
+        whatChanged: 'Updated the delivery', whatVerified: 'Gates passed', decisionNeeded: true, reason: 'Choose a format',
+      }, []);
+    });
+    const path = join(dir, 'tickets', `${key}.json`);
+    const stored = JSON.parse(await readFile(path, 'utf8'));
+    delete stored.meta.escalation;
+    await writeFile(path, JSON.stringify(stored));
+
+    async function expectWaiting() {
+      expect((await ticket.get({ key })).needsHumanDecision).toBe(true);
+      const html = await attentionCards('regular', afterGrace());
+      expect(html).toContain('项目 Bot 正在处理');
+      expect(html).toContain('在频道中查看');
+      expect(html).not.toMatch(/批准交付|打回返工/);
+    }
+    await expectWaiting();
+    await service.channelBridge!.reconcileReviews();
+    await expectWaiting();
   });
 
   // Decision-first inbox spec §5.1: a verified human review is independent of the delivery target and channel card.
@@ -576,7 +669,7 @@ describe('Work queue decisions', () => {
     });
     record();
     expect((await ticket.list()).filter(needsReview).map(row => row.key)).toEqual([managed.key]);
-    expect(await attentionCards()).toContain('Verify the output');
+    expect(await attentionCards('regular', afterGrace())).toContain('Verify the output');
   });
 
   it('applies ticket eligibility to owner decisions about an escalation in the main feed', async () => {
@@ -595,6 +688,34 @@ describe('Work queue decisions', () => {
     expect(await attentionCards()).toContain('Layout needs review');
   });
 
+  it('closes a settled question when review summary and escalation reasons differ', async () => {
+    await channels.reconcileProjectChannels(['demo']);
+    const channel = (await channels.getChannelByRootProject('demo'))!;
+    const { key } = await ticket.create({ title: 'Review a nonstandard escalation', project: 'demo', status: 'todo' });
+    const candidate = 'e'.repeat(40);
+    TicketBoard.run(dir, false, board => {
+      board.claim(key, { todo_id: '0123abcd', worktree_id: '0123abcd', branch: 'fixture/review' });
+      board.handoff(key, candidate);
+      board.recordReview(key, candidate, reviewIntentHash(board.view(key)), {
+        whatChanged: 'Updated the layout', whatVerified: 'Layout gates passed', decisionNeeded: true, reason: 'Choose the layout',
+      }, []);
+    });
+    const stored = JSON.parse(await readFile(join(dir, 'tickets', `${key}.json`), 'utf8'));
+    stored.meta.escalation.reason = 'layout';
+    await writeFile(join(dir, 'tickets', `${key}.json`), JSON.stringify(stored));
+    const first = await api.channel.card.post({ channelId: channel.id, authorKind: 'bot', authorId: channel.ownerBotId,
+      card: { kind: 'decision', ticketKey: key, decisionId: 'layout', prompt: 'Use the revised layout?', options: [{ id: 'yes', label: 'Use it' }, { id: 'no', label: 'Keep the old one' }] } });
+    expect(await attentionCards()).toContain('Use the revised layout?');
+    await api.channel.card.action({ channelId: channel.id, messageId: first.message.id, optionId: 'yes', action: 'resolve_decision' });
+    expect(await attentionCards()).toBe('');
+    expect((await ticket.get({ key })).needsHumanDecision).toBe(false);
+    const second = await api.channel.card.post({ channelId: channel.id, authorKind: 'bot', authorId: channel.ownerBotId,
+      card: { kind: 'decision', ticketKey: key, decisionId: 'layout-follow-up', prompt: 'Choose the follow-up layout?', options: [{ id: 'new', label: 'New layout' }] } });
+    expect(await attentionCards()).toContain('Choose the follow-up layout?');
+    await api.channel.card.action({ channelId: channel.id, messageId: second.message.id, optionId: 'new', action: 'resolve_decision' });
+    expect(await attentionCards()).toBe('');
+  });
+
   // Source: Channel ask_question and tiered Bot authority spec, section 3.3.
   it('keeps an unanswered question in the inbox at every stage until its ticket is closed', async () => {
     const { key } = await ticket.create({ title: 'Plan export', project: 'demo' });
@@ -603,7 +724,7 @@ describe('Work queue decisions', () => {
     await api.channel.card.post({ channelId: channel.id, authorKind: 'bot', authorId: channel.ownerBotId,
       card: { kind: 'decision', decisionId: 'start', ticketKey: key, prompt: 'Start export?', options: [{ id: 'yes', label: 'Start' }, { id: 'no', label: 'Later' }] } });
     expect(await attentionCards()).toContain('Start export?');
-    for (const to of ['in_progress', 'in_review', 'blocked'] as const) {
+    for (const to of ['in_progress', 'blocked'] as const) {
       await ticket.transition({ key, to, ...(to === 'blocked' && { reason: 'Waiting for the format' }) });
       expect(await attentionCards()).toContain('Start export?');
     }
@@ -644,7 +765,6 @@ describe('Work queue decisions', () => {
       return plan.story_tasks!;
     });
     await ticket.transition({ key: task.key, to: 'in_progress' });
-    await ticket.transition({ key: task.key, to: 'in_review' });
     expect(await ticket.get({ key })).toMatchObject({ status: 'in_progress', syncState: undefined });
     TicketBoard.run(dir, false, board => board.move(task.key, 'done', 'router'));
     expect(await ticket.get({ key })).toMatchObject({ status: 'in_progress', syncState: undefined });

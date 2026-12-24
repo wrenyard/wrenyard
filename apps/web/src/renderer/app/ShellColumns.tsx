@@ -6,7 +6,9 @@ import { primaryPage } from './nav';
 
 const DIRECTORY_MIN = 220;
 const DIRECTORY_MAX = 400;
-const DIRECTORY_WIDTH = 'wrenyard.directory-width';
+const CHANNEL_DIRECTORY_WIDTH = 'wrenyard.channel-directory-width';
+const WORK_QUEUE_WIDTH = 'wrenyard.work-queue-width';
+const LEGACY_DIRECTORY_WIDTH = 'wrenyard.directory-width';
 const DETAIL_PANEL_IDS = ['main', 'detail'];
 const DEFAULT_SPLIT = { main: 56, detail: 44 };
 const MIN_SPLIT_WIDTH = 860;
@@ -35,10 +37,18 @@ function shellColumns(page: ShellPage, open: boolean, fullscreen: boolean, narro
   return { left: directoryColumn(page, directoryOpen), main: true, detail: open };
 }
 
-function readDirectoryWidth() {
+type DirectoryWidthKind = 'channel' | 'work';
+
+function directoryWidthKey(kind: DirectoryWidthKind) {
+  return kind === 'work' ? WORK_QUEUE_WIDTH : CHANNEL_DIRECTORY_WIDTH;
+}
+
+function readDirectoryWidth(kind: DirectoryWidthKind) {
   try {
-    const saved = Number(localStorage.getItem(DIRECTORY_WIDTH) ?? localStorage.getItem('wrenyard.work-queue-width'));
-    if (saved >= DIRECTORY_MIN && saved <= DIRECTORY_MAX) return saved;
+    const saved = localStorage.getItem(directoryWidthKey(kind)) ??
+      (kind === 'channel' ? localStorage.getItem(LEGACY_DIRECTORY_WIDTH) : null);
+    const width = Number(saved);
+    if (width >= DIRECTORY_MIN && width <= DIRECTORY_MAX) return width;
   } catch { /* Use the default when storage is unavailable. */ }
   return 260;
 }
@@ -50,7 +60,6 @@ export function ShellColumns({ page, open, fullscreen, directoryOpen, directory,
   const group = useRef<HTMLDivElement>(null);
   const [space, setSpace] = useState<ShellSpace>('wide');
   const leftPanel = usePanelRef();
-  const [directoryWidth, setDirectoryWidth] = useState(readDirectoryWidth);
   const layout = useDefaultLayout({ id: 'wrenyard.detail-layout', panelIds: DETAIL_PANEL_IDS, onlySaveAfterUserInteractions: true });
   useLayoutEffect(() => {
     const element = group.current;
@@ -65,6 +74,12 @@ export function ShellColumns({ page, open, fullscreen, directoryOpen, directory,
   }, []);
 
   const work = page === 'work';
+  const widthKind: DirectoryWidthKind = work ? 'work' : 'channel';
+  const [directoryWidths, setDirectoryWidths] = useState(() => ({
+    channel: readDirectoryWidth('channel'),
+    work: readDirectoryWidth('work'),
+  }));
+  const directoryWidth = directoryWidths[widthKind];
   // The work page pairs a slim queue with the detail, so a portrait display still fits both.
   const narrow = space === 'narrow' || (space === 'portrait' && !work);
   const columns = shellColumns(page, open, fullscreen, narrow, directoryOpen);
@@ -76,7 +91,7 @@ export function ShellColumns({ page, open, fullscreen, directoryOpen, directory,
   // group writes an inline `overflow: hidden`, which only an inline style can override.
   return <>
     {!(work ? columns.left : columns.main) && parkedPage}
-    <ResizablePanelGroup elementRef={group} orientation="horizontal" style={{ overflow: 'clip' }}
+    <ResizablePanelGroup key={`directory-layout-${widthKind}`} id={`wrenyard.directory-layout:${widthKind}`} elementRef={group} orientation="horizontal" style={{ overflow: 'clip' }}
       className="min-h-0 min-w-0 flex-1 rounded-lg border border-border"
       defaultLayout={split ? layout.defaultLayout ?? DEFAULT_SPLIT : undefined}
       onLayoutChanged={(sizes, meta) => {
@@ -84,11 +99,11 @@ export function ShellColumns({ page, open, fullscreen, directoryOpen, directory,
         const pixels = leftPanel.current?.getSize().inPixels;
         if (meta.isUserInteraction && pixels && pixels >= DIRECTORY_MIN && pixels <= DIRECTORY_MAX) {
           const width = Math.round(pixels);
-          setDirectoryWidth(width);
-          try { localStorage.setItem(DIRECTORY_WIDTH, String(width)); } catch { /* Keep the current session width. */ }
+          setDirectoryWidths(widths => widths[widthKind] === width ? widths : { ...widths, [widthKind]: width });
+          try { localStorage.setItem(directoryWidthKey(widthKind), String(width)); } catch { /* Keep the current session width. */ }
         }
       }}>
-      {columns.left && <ResizablePanel id="directory" panelRef={leftPanel} defaultSize={directoryWidth} minSize={DIRECTORY_MIN} maxSize={DIRECTORY_MAX}
+      {columns.left && <ResizablePanel key={`directory-${widthKind}`} id="directory" panelRef={leftPanel} defaultSize={`${directoryWidth}px`} minSize={DIRECTORY_MIN} maxSize={DIRECTORY_MAX}
         groupResizeBehavior="preserve-pixel-size" data-shell-column={work ? 'queue' : 'channel-directory'}
         className="flex h-full min-w-0 flex-col bg-surface-shell" style={{ overflow: 'clip' }}>
         {directory}

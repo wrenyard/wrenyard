@@ -27,7 +27,6 @@ function story(status?: SpecTestStatus, parent?: string, labels: string[] = []) 
 }
 function review(key: string) {
   run(b => b.move(key, 'in_progress', 'worker'))
-  run(b => b.move(key, 'in_review', 'worker'))
 }
 function node(key: string) {
   return run(b => b.tree().roots.flatMap(root => [root, ...root.children]).find(node => node.key === key)!)

@@ -142,7 +142,7 @@ export function planUnblockedIntegrationReverify(input: {
   const { ticket, todo, lookupBlocker, hasProjectCi, worktreeIntact } = input
   const meta = ticket.meta
   if (!meta || !worktreeIntact || !todo.worktree_path) return undefined
-  if (!['blocked', 'in_progress', 'in_review'].includes(ticket.status)) return undefined
+  if (!['blocked', 'in_progress'].includes(ticket.status)) return undefined
   if (todo.status !== 'blocked' && todo.status !== 'awaiting_bot') return undefined
   if (todo.spec_retry || todo.delivery_intent) return undefined
   if (ticket.key !== todo.ticket_key || meta.todo_id !== todo.id || meta.attempts !== todo.attempt || meta.worktree_id !== todo.worktree_id) {

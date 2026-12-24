@@ -200,8 +200,8 @@ describe('Ticket thread', () => {
     // Midnight separates consecutive events. Four later events fold to the last two.
     const events = () => Array.from(thread.querySelectorAll<HTMLElement>('[data-event][data-message-id]'));
     const titles = () => events().map(node => node.title);
-    expect(events().map(node => node.dataset.event)).toEqual(['round', 'notice', 'archived', 'status', 'e2e', 'ci']);
-    expect(titles()).toEqual([expect.stringContaining('状态：待处理 → 进行中'), '已更新资料', '历史自动修复记录（已折叠）', '状态：进行中 → 待审核', 'E2E「Caption is visible」未通过', '合入前 CI 未通过：`pnpm test` 退出 1']);
+    expect(events().map(node => node.dataset.event)).toEqual(['round', 'notice', 'archived', 'e2e', 'ci']);
+    expect(titles()).toEqual([expect.stringContaining('状态：待处理 → 进行中'), '已更新资料', '历史自动修复记录（已折叠）', 'E2E「Caption is visible」未通过', '合入前 CI 未通过：`pnpm test` 退出 1']);
     expect(events().every(node => node.firstElementChild?.classList.contains('size-5') && node.querySelector('time') && !node.querySelector('pre'))).toBe(true);
     expect(events().filter(node => node.querySelector('button')).map(node => node.dataset.event)).toEqual(['round', 'archived', 'ci']);
     expect(thread.textContent).not.toMatch(/system/);
@@ -217,10 +217,10 @@ describe('Ticket thread', () => {
     // Four consecutive events fold to the last two and expand again.
     const more = Array.from(thread.querySelectorAll('button')).find(button => button.textContent === '展开 2 条系统事件')!;
     await click(more);
-    expect(titles()).toEqual([expect.stringContaining('状态：待处理 → 进行中'), '已更新资料', '历史自动修复记录（已折叠）', '状态：进行中 → 待审核', `提交 ${sha.slice(0, 7)} feat: add the caption`,
+    expect(titles()).toEqual([expect.stringContaining('状态：待处理 → 进行中'), '已更新资料', '历史自动修复记录（已折叠）', `提交 ${sha.slice(0, 7)} feat: add the caption`,
       'E2E「Caption is readable」未通过', 'E2E「Caption is visible」未通过', '合入前 CI 未通过：`pnpm test` 退出 1']);
     await click(Array.from(thread.querySelectorAll('button')).find(button => button.textContent === '收起系统事件')!);
-    expect(events()).toHaveLength(6);
+    expect(events()).toHaveLength(5);
     // Source: three-column workbench spec §7.2.
     const scroll = vi.spyOn(Element.prototype, 'scrollIntoView');
     const discussionTab = panel.querySelector('[role="tab"][id$="-discussion"]')!;

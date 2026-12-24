@@ -98,8 +98,9 @@ async function attentionCards(layout: 'regular' | 'compact' = 'regular') {
   const props = { api, generation, refresh: ticket.summaries };
   const cards = await Promise.all(attention.map(async item => {
     if ('decision' in item) return <ChannelReviewCard key={item.decision.messageId} decision={item.decision} {...props} available channelHref="/channel" />;
-    if (!isWorkDecision(item.ticket)) return null;
-    const detail = await ticket.get({ key: item.ticket.key });
+    const row = 'question' in item ? item.question : item.ticket;
+    if (!isWorkDecision(row)) return null;
+    const detail = await ticket.get({ key: row.key });
     return <TicketReviewCard key={detail.key} ticket={detail} {...props} inWorkbench />;
   }));
   return renderToStaticMarkup(<QueryClientProvider client={cache}><LayoutProvider value={layout}>{cards}</LayoutProvider></QueryClientProvider>);
@@ -110,7 +111,6 @@ async function reviewTicket(title: string, pending = false, project?: string, la
     { feature: 'Export', rule: 'format', example: 'CSV', kind: 'example', status: 'pending' },
   ] : [] });
   await ticket.transition({ key, to: 'in_progress' });
-  await ticket.transition({ key, to: 'in_review' });
   return key;
 }
 
@@ -151,7 +151,7 @@ describe('Work queue decisions', () => {
     });
     await wait(() => expect(attention()).toBeNull());
     expect(canvas.querySelector('h3')?.textContent).toBe('Inspect export');
-    expect((await ticket.get({ key })).status).toBe('in_review');
+    expect((await ticket.get({ key })).status).toBe('in_progress');
     expect((await api.channel.thread.list({ channelId: channel.id, threadRootId: message.id })).replies).toMatchObject([{ authorKind: 'user', text: '已决定：Accept' }]);
     expect(await attentionCards()).toBe('');
   });
@@ -182,9 +182,8 @@ describe('Work queue decisions', () => {
     }, []));
     await channels.reconcileProjectChannels(['demo']);
     await service.channelBridge!.flush();
-    const requested = await attentionCards();
-    expect(requested).toContain('Review playback');
-    expect(requested).toContain('Confirm the playback quality');
+    // The review asks for a ruling, but the ticket waits for the user only once the channel Bot has posted the question.
+    expect(await attentionCards()).not.toContain('Review playback');
     const channel = (await channels.getChannelByRootProject('demo'))!;
     const firstDecision = await api.channel.card.post({ channelId: channel.id,
       authorKind: 'bot', authorId: channel.ownerBotId, card: { kind: 'decision', ticketKey: key, decisionId: 'playback',

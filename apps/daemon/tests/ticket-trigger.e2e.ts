@@ -137,7 +137,7 @@ async function verify_TRG_2a(_data: unknown, _tag: string, expect: ExpectStatic)
 async function verify_TRG_2b(_data: unknown, _tag: string, expect: ExpectStatic) {
   const before = await messages()
   const { key } = await call('ticket.create', { title: 'Track status', status: 'todo', labels: ['track'] })
-  await expect(call('ticket.transition', { key, to: 'in_review' })).rejects.toThrow()
+  await expect(call('ticket.transition', { key, to: 'in_review' as any })).rejects.toThrow()
   expect(await messages()).toEqual(before)
   await call('ticket.transition', { key, to: 'in_progress' })
   await expect.poll(messages, wait).toContainEqual(expect.objectContaining({ authorKind: 'bot', authorId: 'planning-bot', text: expect.stringContaining(key) }))

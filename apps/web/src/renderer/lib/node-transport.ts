@@ -4,6 +4,7 @@ import type { ActivityReadState, DaemonStatusResult } from '@wrenyard/protocol/d
 import { matchesTicketSearch, needsTicketAttention, ticketQueueRow, type TicketFilter, type TicketQueueRow, type TicketSummaryFilter, type TicketSummaryResult, type TicketView, type WorkspaceVcsStatusResult } from '@wrenyard/protocol/workspace';
 import type { ChannelMessage } from '@wrenyard/protocol/channel';
 import { ListSnapshots, type ListNotice } from './list-snapshots';
+import { currentTicketData, statusesWithRetired } from './legacy-ticket-status';
 import { detailWithReceipt, matchesTicket, mergeMessages, optimisticTicket, patchTree, receiptWins, ticketOrder, ticketSummary, type TicketReceipt } from './workspace-writes';
 import type { WorkspaceResult } from '../../workspace-bridge';
 import { hostedApiBase, isLoopback, LOCAL_NODE_URL, pageLocation, pageOrigin, profileKey, readProfiles } from './connection-profiles';
@@ -591,7 +592,7 @@ export function createNodeTransport() {
     // A method-level error is still a valid reply from the RPC endpoint.
     recordRpcStatus(target, read, false);
     if (body.error) throw Object.assign(new Error(body.error.message), { code: body.error.data?.code ?? body.error.code, data: body.error.data });
-    return body.result;
+    return currentTicketData(method, body.result) as T;
   }
 
   // ─── Workspace identity and list reads ─────────────────────────────
@@ -1106,7 +1107,7 @@ export function createNodeTransport() {
       rememberTicket(row, owner, read);
       const node = executionTicket(row) && ownerByName(nodes, row.env!);
       if (node && (!node.online || snapshots.sources.get(nodeKey(node))?.failed)) {
-        row = { ...row, activeSessions: 0, activeKind: undefined, activeStage: undefined, automation: undefined, reviewNeeded: undefined, decision: undefined, inboxVisible: false };
+        row = { ...row, activeSessions: 0, activeKind: undefined, activeStage: undefined, automation: undefined, run_state: undefined, reviewNeeded: undefined, decision: undefined, inboxVisible: false };
       }
       const patch = pendingPatch(row.key);
       if (patch) row = { ...row, title: patch.title ?? row.title, priority: patch.priority ?? row.priority,
@@ -1142,7 +1143,7 @@ export function createNodeTransport() {
       const cached = cache.snapshots.sources.get(source.key)?.value?.result;
       const previous = cached?.ownerOnly === ownerOnly ? cached : undefined;
       const result = await rpc<TicketSummaryResult>(source.target, 'ticket.summaries', {
-        ...params, scope: params.scope ?? 'workspace', ownerOnly, revision: previous?.revision,
+        ...params, ...(filter.status && { status: statusesWithRetired(filter.status) }), scope: params.scope ?? 'workspace', ownerOnly, revision: previous?.revision,
       }, requestSignal);
       if (!result.rows && previous) return previous;
       const rows = new Map(result.removed ? previous?.rows : undefined);

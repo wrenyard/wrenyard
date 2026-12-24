@@ -41,9 +41,9 @@ it('starts backlog ancestors when the first task is claimed', () => {
   expect([secondEpic, secondStory].map(key => view(key).status)).toEqual(['in_progress', 'in_progress'])
 })
 
-it('reserves completion and cancellation of planning tickets for human actors and keeps Story flow one-way', () => {
+it('ST-1 reserves completion and cancellation of planning tickets for people and the root project Bot and keeps Story flow one-way', () => {
   const epic = create('epic')
-  const epicActors = ['system', 'router', 'ticket-bot', 'worker', 'session', 'bot:reports-bot', 'story-bot:other', 'worker:1234abcd', 'registered-bot']
+  const epicActors = ['system', 'router', 'ticket-bot', 'worker', 'session', 'bot:reports-bot-2', 'bot:payments-bot', 'planner:other', 'story-bot:other', 'worker:1234abcd', 'registered-bot']
   for (const actor of epicActors) {
     for (const to of ['done', 'cancelled'] as const) {
       expect(() => run(b => b.move(epic, to, actor, '缩小范围'))).toThrow(error('forbidden_actor', '仅允许人工'))
@@ -62,6 +62,48 @@ it('reserves completion and cancellation of planning tickets for human actors an
   run(b => b.move(story, 'done', 'local'))
   expect(() => run(b => b.reopen(story, 'in_progress', 'local'))).toThrow(error('invalid_transition', 'Story 流转为强制单向'))
   expect(() => run(b => b.move(story, 'backlog', 'local'))).toThrow(error('invalid_transition', 'Story 流转为强制单向'))
+})
+
+it('ST-1 lets the root project channel Bot close Stories and Epics and reopen Epics under its own identity', () => {
+  const owner = 'bot:reports-bot'
+  const epic = create('epic', { project: 'reports/monthly' })
+  const story = create('story', { parent: epic, project: 'reports/monthly' })
+  const dropped = create('story', { parent: epic })
+  const task = create('task', { parent: story })
+  run(b => b.move(story, 'in_progress', owner))
+  expect(() => run(b => b.move(story, 'done', owner))).toThrow(expect.objectContaining({ code: 'open_child_tasks' }))
+  expect(() => run(b => b.move(epic, 'done', owner))).toThrow(expect.objectContaining({ code: 'open_child_stories' }))
+  expect(() => run(b => b.move(dropped, 'cancelled', owner))).toThrow(error('invalid_argument', '填写取消原因'))
+  run(b => { b.move(task, 'in_progress', 'local'); b.move(task, 'done', 'local') })
+
+  const last = (key: string) => view(key).history.findLast(entry => entry.action === 'transition')
+  run(b => b.move(story, 'done', owner))
+  expect(last(story)).toMatchObject({ actor: owner, to_status: 'done' })
+  run(b => b.move(dropped, 'cancelled', owner, '移出本期范围'))
+  expect(last(dropped)).toMatchObject({ actor: owner, to_status: 'cancelled', reason: '移出本期范围' })
+  for (const key of [story, dropped]) {
+    expect(() => run(b => b.reopen(key, 'in_progress', owner))).toThrow(error('invalid_transition', 'Story 流转为强制单向'))
+  }
+  run(b => b.move(epic, 'done', owner))
+  expect(() => run(b => b.reopen(epic, 'in_progress', 'bot:payments-bot'))).toThrow(error('forbidden_actor', '仅允许人工'))
+  run(b => b.reopen(epic, 'in_progress', owner))
+  expect(last(epic)).toMatchObject({ actor: owner, from_status: 'done', to_status: 'in_progress' })
+  run(b => b.move(epic, 'cancelled', owner, '不再需要'))
+  expect(last(epic)).toMatchObject({ actor: owner, to_status: 'cancelled' })
+  // Closing authority does not extend to the content of an Epic.
+  const open = create('epic')
+  expect(() => run(b => b.update(open, { title: '改名' }, owner))).toThrow(expect.objectContaining({ code: 'epic_requires_human' }))
+})
+
+it('ST-1 keeps unbound planning tickets for people', () => {
+  for (const type of ['epic', 'story'] as const) {
+    const key = create(type, { project: null })
+    for (const actor of ['bot:reports-bot', 'bot:null-bot', 'ticket-bot']) {
+      expect(() => run(b => b.move(key, 'done', actor))).toThrow(error('forbidden_actor', '仅允许人工'))
+      expect(() => run(b => b.move(key, 'cancelled', actor, '缩小范围'))).toThrow(error('forbidden_actor', '仅允许人工'))
+    }
+    run(b => b.move(key, 'done', 'local'))
+  }
 })
 
 it('counts effective work consistently before archiving Stories and allows only finished or cancelled children at completion', () => {

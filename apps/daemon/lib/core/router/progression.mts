@@ -1,4 +1,4 @@
-import { canPlanTicket } from '@wrenyard/protocol/common'
+import { canPlanTicket, isAwaitingDecision } from '@wrenyard/protocol/common'
 import { isRequestedTicketReview } from '@wrenyard/protocol/channel'
 import type { TicketSummary } from '../ticket/types.mts'
 import type { RuntimeTodoRecord } from './types.mts'
@@ -7,6 +7,11 @@ type Issue = Pick<TicketSummary, 'key' | 'project' | 'meta' | 'status' | 'type' 
 export function ownsAttempt(ticket: Pick<Issue, 'key' | 'project' | 'meta'>, todo: RuntimeTodoRecord): boolean {
   return ticket.key === todo.ticket_key && ticket.meta?.todo_id === todo.id && ticket.meta.attempts === todo.attempt &&
     ticket.meta.worktree_id === todo.worktree_id && ticket.project === todo.project
+}
+
+/** Whether the Router may continue the ticket: started, and not held for a decision. */
+export function isAdvancing(ticket: Pick<Issue, 'status' | 'meta'>): boolean {
+  return ticket.status === 'in_progress' && !isAwaitingDecision(ticket)
 }
 
 export function sameExecution(a: RuntimeTodoRecord, b: RuntimeTodoRecord) {
@@ -45,14 +50,16 @@ export function nextStep(ticket: Issue & Pick<TicketSummary, 'spec_summary'>, to
   }
   if (status === 'backlog') return wait('backlog', 'user')
   if (meta?.todo_id && (!todo || !ownsAttempt(ticket, todo))) return wait('execution_binding', 'router')
-  if (todo?.delivery_intent) return run('delivery')
+  if (todo?.delivery_intent && !isAwaitingDecision(ticket)) return run('delivery')
   if (observed.bot) return { kind: 'running', owner: 'ticket-bot' }
   if (todo?.spec_retry) return run('reverify')
+  // The failure or candidate was already handed over. Nothing runs again until the decision clears the hold.
+  if (isAwaitingDecision(ticket) && !meta?.review_required) return wait('decision', 'project')
   if (meta?.last_failure) return run('failure')
   if (meta?.worker_request && meta.worker_request.id !== todo?.worker_round_id) return run('worker')
   if (todo?.transient_gate_retry?.pending && Date.parse(todo.transient_gate_retry.retry_at) > observed.now) return wait('gate_backoff', 'router')
   if (meta?.candidate_commit) return run('review')
-  if (status === 'in_review' || !todo) return wait('manual', 'user')
+  if (!todo) return wait('manual', 'user')
   if (todo.status === 'ready' || todo.status === 'awaiting_bot' || todo.status === 'blocked' || todo.status === 'done') return wait('recovery_required', 'router')
   return run(todo.status === 'queued' ? 'dispatch' : 'worker')
 }

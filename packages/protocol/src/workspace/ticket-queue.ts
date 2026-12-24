@@ -1,5 +1,8 @@
 import { hasInboxDecision, needsReview } from '../channel.ts'
+import { isAwaitingDecision } from '../common/index.ts'
 import type { TicketLiveStage, TicketQueueRow, TicketSummary } from './ticket-types.ts'
+
+const MERGE_CONFLICT_CODES: readonly string[] = ['integration_conflict', 'rebase_conflict']
 
 type QueueActivity = Pick<TicketQueueRow, 'activeKind' | 'activeStage'>
 
@@ -15,10 +18,11 @@ export function ticketQueueActivity(kind: TicketLiveStage['kind']): QueueActivit
 
 /** The fields the queue uses, shared by daemon reads and confirmed Web writes. */
 export function ticketQueueRow(ticket: TicketSummary & QueueActivity): TicketQueueRow {
-  const { key, title, project, type, status, priority, env, parent, updated_at, completed_at, labels, syncState, inboxVisible, meta, decisionCard } = ticket
+  const { key, title, project, type, status, priority, env, parent, updated_at, completed_at, labels, syncState, inboxVisible, meta, decisionCard,
+    projectChannelId, projectThreadRootId } = ticket
   const activeSessions = ticket.sessions?.filter(session => session.status === 'running' &&
     (session.kind === 'router-worker' || session.kind === 'worker' || session.kind === 'reviewer' || session.kind === 'planner')).length ?? 0
-  const automation = !activeSessions && status === 'in_progress' && (meta?.todo_id || meta?.pending_instruction?.kind === 'approve')
+  const automation = !activeSessions && status === 'in_progress' && !isAwaitingDecision(ticket) && (meta?.todo_id || meta?.pending_instruction?.kind === 'approve')
   const bot = ticket.sessions?.some(session => session.status === 'running' && session.kind === 'story-bot')
   const activeKind = ticket.activeKind ?? (bot ? 'bot' : activeSessions ? 'agent' : undefined)
   const reviewNeeded = inboxVisible !== false && (needsReview(ticket) || hasInboxDecision(ticket))
@@ -30,10 +34,14 @@ export function ticketQueueRow(ticket: TicketSummary & QueueActivity): TicketQue
     ...(activeKind && { activeKind }),
     ...(ticket.activeStage && { activeStage: ticket.activeStage }),
     ...(automation && { automation: true }),
-    ...(ticket.upstream_paused ? { upstream_paused: ticket.upstream_paused } : meta?.last_failure && { gateFailed: true }),
+    ...(ticket.run_state && { run_state: ticket.run_state }),
+    ...(ticket.upstream_paused ? { upstream_paused: ticket.upstream_paused } : meta?.last_failure && {
+      gateFailed: true, ...(MERGE_CONFLICT_CODES.includes(meta.last_failure.code) && { mergeConflict: true }) }),
     ...(reviewNeeded && { reviewNeeded: true }),
     ...(decisionCard && { decision: { channelId: decisionCard.channelId, threadRootId: decisionCard.threadRootId, messageId: decisionCard.messageId,
       cardIndex: decisionCard.cardIndex, prompt: decisionCard.card.prompt } }),
+    ...(projectChannelId && { projectChannelId }),
+    ...(projectThreadRootId && { projectThreadRootId }),
     ...(attentionSince && { attentionSince }),
     ...(completed_at && { completed_at }),
     ...(ticket.blocked_by.length > 0 && { blockedBy: ticket.blocked_by }),

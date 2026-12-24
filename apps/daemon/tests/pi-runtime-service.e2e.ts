@@ -387,8 +387,8 @@ describe('daemon shutdown', () => {
   })
 })
 
-// Source: Wrenyard V2 Worker 500K context compaction and unified session view, ST-1.
-describe('Worker compaction threshold', () => {
+// Managed context compaction threshold across every Pi session role.
+describe('Pi session compaction threshold', () => {
   /** The managed compaction extension a launch loaded, read while its pi is still alive. */
   async function extensionOf(runtime: PiRuntimeService, overrides: Partial<PiLaunchSpec> = {}): Promise<{ path: string; source: string }> {
     // A hanging pi keeps the run alive, so the extension file can be read before it is cleaned up.
@@ -409,19 +409,19 @@ describe('Worker compaction threshold', () => {
     expect(invocations()[0]!.slice(0, 2)).toEqual(WORKER_COMPACTION_ARGS)
   })
 
-  it('keeps the compaction extension out of launches that are not coding Workers', async () => {
+  it('loads the compaction extension for non-worker launches too', async () => {
     const models: WrenyardModelsConfig = { worker: { model: 'ok/worker', reasoningEffort: 'high' }, default: { model: 'ok/default', reasoningEffort: 'high' } }
     // An interactive session without a role.
     await (await service(models).launch(spec({ role: undefined }))).wait()
-    // A read-only reviewer keeps the Pi compaction settings of the user.
+    // A read-only reviewer.
     const budget = await fixedBudget()
     await (await service(models, budget).launch(spec({ role: 'reviewer', readOnly: true, owner: { kind: 'reviewer', ref: 'T-1' } }))).wait()
     expect(invocations()).toHaveLength(2)
-    for (const argv of invocations()) expect(argv.join(' ')).not.toMatch(/compaction\.mjs/)
+    for (const argv of invocations()) expect(argv.slice(0, 2)).toEqual(WORKER_COMPACTION_ARGS)
     expect(existsSync(join(dir, 'run', 'result.json.compaction.mjs'))).toBe(false)
   })
 
-  it('removes the compaction extension once the Worker run settles', async () => {
+  it('removes the compaction extension once the run settles', async () => {
     const runtime = service({ worker: { model: 'ok/worker', reasoningEffort: 'high' } })
     const { path } = await extensionOf(runtime)
     await waitFor(() => !existsSync(path))

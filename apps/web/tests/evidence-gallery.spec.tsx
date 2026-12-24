@@ -47,7 +47,6 @@ beforeEach(async () => {
   registerTicketHandlers(rpc, service, runtime, readConfig);
   const { key } = await api.ticket.create({ title: 'Review export', status: 'todo' });
   await api.ticket.transition({ key, to: 'in_progress' });
-  await api.ticket.transition({ key, to: 'in_review' });
   const folder = join(dir, 'evidence', key);
   await mkdir(folder, { recursive: true });
   file = join(folder, 'acceptance-1700000000000.png');

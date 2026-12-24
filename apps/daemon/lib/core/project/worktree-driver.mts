@@ -334,6 +334,42 @@ export async function assertCandidate(worktree: string, candidate: string, branc
   }
 }
 
+/** Asserts the managed worktree is clean and on its bound branch, returning its current HEAD commit. */
+export async function assertCleanWorktree(worktree: string, branch?: string): Promise<string> {
+  if (await dirty(worktree) || branch && await git(worktree, 'branch', '--show-current') !== branch) {
+    throw new TicketError('candidate_changed', 'Worktree is dirty or no longer on its bound branch.')
+  }
+  return worktreeHead(worktree)
+}
+
+/** Whether `newHead` has the same patch content as `oldHead` relative to `targetBranch` (conflict-free rebase). */
+export async function isPatchEquivalentRebase(
+  worktree: string,
+  oldHead: string,
+  newHead: string,
+  targetBranch: string,
+): Promise<boolean> {
+  if (oldHead === newHead) return true
+  if (!/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/i.test(oldHead) || !/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/i.test(newHead)) return false
+  const target = await localBranchAsync(worktree, targetBranch)
+  if (!target) return false
+  const [oldBase, newBase] = await Promise.all([
+    run(worktree, 'merge-base', oldHead, target.head),
+    run(worktree, 'merge-base', newHead, target.head),
+  ])
+  const oldTarget = oldBase.code === 0 ? oldBase.stdout.trim() : ''
+  const newTarget = newBase.code === 0 ? newBase.stdout.trim() : ''
+  if (!oldTarget || !newTarget) return false
+  const patchId = async (from: string, to: string) => {
+    const diff = await run(worktree, 'diff', '--binary', '--no-ext-diff', '--no-color', `${from}..${to}`)
+    if (diff.code !== 0 || !diff.stdout) return undefined
+    const id = await runGit(worktree, ['patch-id', '--stable'], { env: { ...process.env, LC_ALL: 'C' }, work: 'git', input: diff.stdout })
+    return id.code === 0 ? id.stdout.trim().split(/\s+/)[0] || undefined : undefined
+  }
+  const [oldPatch, newPatch] = await Promise.all([patchId(oldTarget, oldHead), patchId(newTarget, newHead)])
+  return Boolean(oldPatch && newPatch && oldPatch === newPatch)
+}
+
 export function worktreeHead(worktree: string): Promise<string> {
   return git(worktree, 'rev-parse', 'HEAD')
 }

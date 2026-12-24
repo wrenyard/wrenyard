@@ -66,7 +66,7 @@ function TicketQuickJumpSearch({ generation, channels, bots, dark, leftOpen, onP
   const recentRows = useTicketSummaries(shell.ticket, generation, { keys: [...recentKeys].sort() }, !known && !term && recentKeys.length > 0);
   const searchKey = parseCandidateTicketKey(term);
   const results = useTicketSummaries(shell.ticket, generation, settledQuery ? { quickSearch: settledQuery.slice(0, 200) }
-    : { status: ['in_progress', 'in_review', 'blocked', 'todo', 'backlog'] }, !known && term === settledQuery && !searchKey);
+    : { status: ['in_progress', 'blocked', 'todo', 'backlog'] }, !known && term === settledQuery && !searchKey);
   const available = useMemo(() => known ?? (!term ? [...new Map([...(results.data ?? []), ...(recentRows.data ?? [])]
     .map(row => [row.key, row])).values()] : term === settledQuery ? results.data ?? EMPTY_TICKETS : EMPTY_TICKETS),
   [known, term, settledQuery, results.data, recentRows.data]);

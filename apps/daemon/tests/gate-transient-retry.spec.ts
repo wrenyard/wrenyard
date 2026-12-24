@@ -321,13 +321,6 @@ describe('Unblocked integration re-verification policy (L1)', () => {
       hasProjectCi: true,
       needsUnblock: false,
     },
-    {
-      label: 'in_review ticket awaiting_bot with resolved blocker',
-      ticket: sampleTicket({ status: 'in_review', blocked_reason: null }),
-      todo: sampleTodo({ status: 'awaiting_bot' }),
-      hasProjectCi: true,
-      needsUnblock: false,
-    },
   ])('plans automatic re-verification for $label', ({ ticket, todo, hasProjectCi, needsUnblock }) => {
     const plan = planUnblockedIntegrationReverify({
       ticket,

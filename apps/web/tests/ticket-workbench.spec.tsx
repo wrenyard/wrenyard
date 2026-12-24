@@ -3,6 +3,7 @@ import { appendFile, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/pro
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
+import { Window } from 'happy-dom';
 import { canPlanTicket } from '@wrenyard/protocol/common';
 import * as React from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
@@ -20,6 +21,8 @@ import {
   workerEventsCopy,
 } from '../../../tests/spec/_web-daemon';
 import { LayoutProvider } from '../src/renderer/lib/layout';
+import { closeSidePanel, getSidePanelState } from '../src/renderer/lib/side-panel';
+import { TicketSubtitle } from '../src/renderer/pages/tickets/TicketSubtitle';
 import { createWorkspaceBridge, type WorkspaceResult } from '../src/workspace-bridge';
 import { ticketEvidenceCard } from '../src/ticket-evidence';
 import { renderPanelContent } from '../src/renderer/app/side-panel/views';
@@ -45,6 +48,7 @@ beforeEach(async () => {
 });
 afterEach(async () => {
   cache.clear();
+  vi.restoreAllMocks();
   vi.unstubAllEnvs();
   await rm(dir, { force: true, recursive: true });
 });
@@ -72,6 +76,48 @@ async function claimedTicket() {
 }
 
 describe('Ticket workbench', () => {
+  // Source: unified ticket status and work queue spec, section 5.
+  it('ST-3 shows the live capsule next to the status of an execution ticket and opens the topic of a stalled one', async () => {
+    const key = await claimedTicket();
+    TicketBoard.run(dir, false, board => {
+      board.updateSession(key, { sessionId, status: 'completed' }, 'router');
+      board.addSession(key, { sessionId: 'review', kind: 'reviewer', model: 'reviewer', status: 'running' }, 'router');
+    });
+    const property = (html: string, name: string) => html.match(new RegExp(`<span data-property="${name}".*?(?=<button|<time|<span data-property)`, 's'))?.[0] ?? '';
+    const reviewing = await workbench(key);
+    expect(property(reviewing, 'status')).toContain('进行中');
+    expect(property(reviewing, 'live')).toMatch(/lucide-circle-dot.*正在评审/s);
+
+    const story = await api.ticket.create({ title: 'Export scope', type: 'story' });
+    await api.ticket.transition({ key: story.key, to: 'in_progress' });
+    const planning = await workbench(story.key);
+    expect(planning).toContain(`aria-label="状态 ${story.key}：进行中"`);
+    expect(planning).toContain('lucide-chevron-down');
+    expect(planning).not.toContain('data-property="live"');
+
+    const win = new Window();
+    vi.stubGlobal('window', win);
+    for (const name of ['document', 'HTMLElement', 'Element', 'Node', 'Event', 'CustomEvent', 'getComputedStyle', 'MutationObserver'] as const) vi.stubGlobal(name, win[name]);
+    vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+    const { createRoot } = await import('react-dom/client');
+    const root = createRoot(win.document.body as unknown as HTMLElement);
+    try {
+      const topic = { channelId: 'channel', threadRootId: 'topic' };
+      const stalled = { ...await api.ticket.get({ key }), run_state: { idle_since: new Date(Date.now() - 90_000).toISOString(), topic } };
+      await React.act(async () => root.render(<QueryClientProvider client={cache}>
+        <TicketSubtitle ticket={stalled} api={api} generation={generation} /></QueryClientProvider>));
+      expect(win.document.querySelector('[data-property="status"]')?.textContent).toBe('进行中');
+      const capsule = win.document.querySelector('button [data-property="live"]')!;
+      expect(capsule.textContent).toBe('等待处理');
+      await React.act(async () => (capsule.closest('button') as unknown as HTMLButtonElement).click());
+      expect(getSidePanelState()).toMatchObject({ view: 'thread', channelPanel: { ...topic, generation } });
+    } finally {
+      await React.act(async () => root.unmount());
+      closeSidePanel();
+      vi.unstubAllGlobals();
+    }
+  });
+
   it.each(['regular', 'compact'] as const)('shows Story headings, lists and emphasis on opening the %s detail', async layout => {
     const description = '## 背景\n读者需要比较结果。\n\n## 验收标准\n### 导出报告\n- 导出的报告包含**总数**。';
     const { key } = await api.ticket.create({ title: '比较结果', type: 'story', description });
@@ -114,7 +160,6 @@ describe('Ticket workbench', () => {
 
     const task = await api.ticket.create({ title: 'Verify CSV export' });
     await api.ticket.transition({ key: task.key, to: 'in_progress' });
-    await api.ticket.transition({ key: task.key, to: 'in_review' });
     const review = await workbench(task.key);
     const options = review.match(/<div aria-label="Bot 选项"[^>]*>(.*?)<\/div>/s)?.[1];
     expect(options).toContain('批准交付');
@@ -122,10 +167,44 @@ describe('Ticket workbench', () => {
     expect(review).not.toMatch(/批准 → Todo|通过 → Done|流转状态/);
   });
 
+  // Source: project Bot owns Epic and Story spec, section 3.2.
+  it.each((['backlog', 'in_progress', 'done'] as const).flatMap(status => (['regular', 'compact'] as const).map(layout => [status, layout] as const)))(
+    'ST-2 shows a %s Story without a discussion in the %s layout and keeps the one of its task', async (status, layout) => {
+      const criterion = { given: '用户已有报告', when: '用户导出报告', then: '系统显示完整合计' };
+      const { key } = await api.ticket.create({ title: '导出报告', type: 'story', project: 'sample',
+        story_fields: { user_value: '用户可以核对合计', acceptance_criteria: [criterion], notes: '仅限 CSV' } });
+      const task = await api.ticket.create({ title: '实现导出', parent: key, project: 'sample', story_ac_ids: ['ac1'] });
+      const sha256 = 'ab'.repeat(32);
+      TicketBoard.run(dir, false, board => {
+        board.comment(key, '历史讨论内容', 'local');
+        board.comment(task.key, '执行单讨论内容', 'local');
+        board.move(key, 'in_progress', 'local');
+        board.addSession(key, { sessionId: 'planned', kind: 'worker', model: 'planner', status: 'completed' }, 'session');
+      });
+      const file = join(dir, 'tickets', `${key}.json`);
+      const record = JSON.parse(await readFile(file, 'utf8'));
+      Object.assign(record.story_fields.acceptance_criteria[0], { status: 'passed', checked_by: 'local', evidence: [
+        { ticket_key: task.key, kind: 'screenshot', uri: `state://evidence/${task.key}/todo/total.png`, sha256, bytes: 100, captured_at: record.created_at }] });
+      await writeFile(file, JSON.stringify({ ...record, status, ...(status === 'done' && { resolution: 'done' }) }));
+      const list = vi.spyOn(api.ticket.chat, 'list');
+
+      const html = await workbench(key, layout);
+      expect(list).not.toHaveBeenCalled();
+      expect(html).not.toMatch(/讨论|<textarea|data-composer|role="tab/);
+      for (const text of ['用户可以核对合计', ...Object.values(criterion), '仅限 CSV', `/api/evidence/${task.key}/${sha256}`, 'data-session-id="planned"', '实现导出']) expect(html).toContain(text);
+      for (const section of ['会话', '附件', '相关单据']) expect(html).toContain(`aria-label="${section}"`);
+
+      // A task under a Story runs on its own and keeps its discussion.
+      const execution = await workbench(task.key, layout);
+      expect(list).toHaveBeenCalledWith({ key: task.key });
+      expect(execution).toMatch(layout === 'regular' ? /<section aria-label="讨论"/ : /role="tab"[^>]*>讨论/);
+      expect(execution).toContain('执行单讨论内容');
+      expect(execution).toContain('<textarea');
+    });
+
   it('opens every delivered evidence attachment by digest', async () => {
     const { key } = await api.ticket.create({ title: 'Review charts', project: 'sample', status: 'todo' });
     await api.ticket.transition({ key, to: 'in_progress' });
-    await api.ticket.transition({ key, to: 'in_review' });
     const folder = join(dir, 'evidence', key);
     await mkdir(folder, { recursive: true });
     const evidence = ['before', 'after'].map(name => join(folder, `${name}.png`));
@@ -167,7 +246,7 @@ describe('Ticket workbench', () => {
     const projectOnly = await workbench(other.key);
     expect(projectOnly).not.toContain(sessionId);
     await expect(api.ticket.session.start({ key: other.key, message: 'Start export' })).rejects.toThrow(/worktree/i);
-    await api.ticket.transition({ key, to: 'in_review' });
+    TicketBoard.run(dir, false, board => board.handOffFailure(key, 'The report needs a decision.'));
     expect((await api.ticket.reopen({ key, actor: 'bot:fixture' })).meta?.worktree_id).toBe('export-tree');
   });
 

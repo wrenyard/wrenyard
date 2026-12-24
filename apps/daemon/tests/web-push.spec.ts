@@ -130,7 +130,7 @@ it('refreshes visible remote execution tickets without sending their approval re
       for (const frame of frames) if (frame.startsWith('data: ')) events.push(JSON.parse(frame.slice(6)))
     }
     expect(events).toEqual([
-      { kind: 'workspace.changed' }, { kind: 'workspace.changed' }, { kind: 'workspace.changed' },
+      { kind: 'workspace.changed' }, { kind: 'workspace.changed' },
       expect.objectContaining({ kind: 'ticket.status_changed', data: expect.objectContaining({ key: local.key }) }),
     ])
     expect(await pushStatus(endpoint)).toEqual({ registered: true })
@@ -145,6 +145,11 @@ it('classifies an unresolved decision as review and a normal bot message by its 
   expect(eventNotification({ ...event, data: { ...event.data, decision: false } })?.kind).toBe('channel.bot_message')
 })
 
+it('guides review notifications to the project channel topic', () => {
+  const event = { kind: 'ticket.escalated', id: 'review', source: 'test', refs: {}, severity: 'info' as const, occurredAt: '',
+    data: { key: 'TKT-1', title: 'Review export', reason: 'review_requested' } }
+  expect(eventNotification(event)).toMatchObject({ title: '需要你验收：Review export', body: '请到频道话题回复，告诉项目 Bot 如何处理。', url: '/needs-review?ticket=TKT-1' })
+})
 it('migrates v6 subscriptions before dispatch and persists grouped opt-ins across restarts', async () => {
   const customized = endpoint + '-partial'
   const optedOut = endpoint + '-empty'
@@ -157,7 +162,7 @@ it('migrates v6 subscriptions before dispatch and persists grouped opt-ins acros
   const review = { id: 'review', kind: 'review', title: 'Review', body: 'Export', tag: 'review:TKT-1', url: '/needs-review?ticket=TKT-1' } as const
   let store = await WebPushStore.open(root, log)
   try {
-    expect(devices().map((device: { filters: string[] }) => device.filters)).toEqual([defaultNotificationKinds, ['done', 'in_review', 'blocked', 'channel.bot_message'], []])
+    expect(devices().map((device: { filters: string[] }) => device.filters)).toEqual([defaultNotificationKinds, ['done', 'blocked', 'channel.bot_message'], []])
     expect(JSON.parse(readFileSync(join(root, 'web-push-subscriptions.json'), 'utf8')).version).toBe(8)
     await store.dispatch(review, online)
     expect(store.status(endpoint).lastDelivery).toMatchObject({ kind: 'review', outcome: 'online' })
@@ -245,19 +250,19 @@ it('drains in-flight subscription writes on store close and rejects writes after
   expect(existsSync(root)).toBe(false)
 })
 
-it('maps task flow to the ticket page and suppresses old Story review notifications', () => {
+it('maps task flow to the ticket page and ignores the retired review status', () => {
   const event = { kind: 'ticket.status_changed', id: 'change', source: 'test', refs: {}, severity: 'info' as const, occurredAt: '' }
   const notify = (type: string, status: string) => eventNotification({ ...event, data: { key: 'TKT-1', title: 'Review export', type, status } })
-  for (const [status, label] of Object.entries({ in_review: '待验收', blocked: '已阻塞', done: '已完成' })) {
+  for (const [status, label] of Object.entries({ blocked: '已阻塞', done: '已完成' })) {
     for (const type of ['task', 'bug', 'subtask']) {
       expect(notify(type, status)).toMatchObject({ kind: status, title: `TKT-1 · ${label}`, body: 'Review export', url: '/tasks?ticket=TKT-1' })
     }
-    if (status === 'in_review') expect(notify('story', status)).toBeUndefined()
-    else expect(notify('story', status)).toMatchObject({ kind: status, title: `TKT-1 · ${label}`, body: 'Review export', url: '/board?ticket=TKT-1' })
+    expect(notify('story', status)).toMatchObject({ kind: status, title: `TKT-1 · ${label}`, body: 'Review export', url: '/board?ticket=TKT-1' })
     expect(notify('epic', status)).toBeUndefined()
   }
   expect(notify('task', 'todo')).toBeUndefined()
   expect(notify('task', 'in_progress')).toBeUndefined()
+  expect(notify('task', 'in_review')).toBeUndefined()
 })
 
 // PUSH_1b issues a TLS certificate with openssl in a child process: see web-push.e2e.ts.

@@ -182,7 +182,7 @@ export function AppShell() {
     if (last) openSidePanel({ view: 'ticket', ticketKey: last, generation, automatic: true });
     else if (first && 'decision' in first) openSidePanel({ view: 'work-decision', decisionKey: workDecisionKey(first.decision), generation });
     else {
-      const ticket = first?.ticket ?? work.working[0];
+      const ticket = first && ('question' in first ? first.question : first.ticket) || work.working[0];
       if (ticket) openSidePanel({ view: 'ticket', ticketKey: ticket.key, generation, automatic: true });
     }
   }, [activePage, compact, generation, panel.stack, workspace]);

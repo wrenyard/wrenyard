@@ -108,7 +108,6 @@ describe('Ticket comment delivery', () => {
     const body = `${preview} End of feedback.`
     const { key } = await call('ticket.create', { project, title: 'Review the preview', description })
     await call('ticket.transition', { key, to: 'in_progress' })
-    await call('ticket.transition', { key, to: 'in_review' })
     response(async spec => {
       await tool(spec, 'ticket_reopen', { key, to: 'todo', reason: 'Move the caption above the footer.' })
       await tool(spec, 'ticket_comment', { key, body: 'I reopened the ticket for rework.' })
@@ -119,7 +118,7 @@ describe('Ticket comment delivery', () => {
     await idle()
     expect(await call('ticket.get', { key })).toMatchObject({ status: 'todo', description,
       comments: [{ author: 'local', body }, { author: `bot:${owner}`, body: 'I reopened the ticket for rework.' }],
-      history: expect.arrayContaining([expect.objectContaining({ from_status: 'in_review', to_status: 'todo', reason: 'Move the caption above the footer.' })]),
+      history: expect.arrayContaining([expect.objectContaining({ from_status: 'in_progress', to_status: 'todo', reason: 'Move the caption above the footer.' })]),
     })
     expect(comments).toMatchObject([{ commentId: 'c1', author: 'local', body }])
     const [notice] = await feed()
@@ -172,7 +171,7 @@ describe('Ticket comment delivery', () => {
     const authors = ['bot:sample', 'worker:abc', 'router', 'ticket-bot', 'session', owner]
     for (const author of authors) await call('ticket.comment', { key, body: 'Automated note', author })
     const storyBot = 'story-bot:TKT-1'
-    await expect(call('ticket.comment', { key, body: 'Automated note', author: storyBot })).rejects.toThrow('Operation outside Story Bot scope.')
+    await expect(call('ticket.comment', { key, body: 'Automated note', author: storyBot })).rejects.toThrow('The Story Bot is retired.')
     TicketBoard.run(root, false, board => board.comment(key, 'Automated note', storyBot), bus)
     await idle()
     expect((await call('ticket.get', { key })).comments.map(comment => comment.author)).toEqual([...authors, storyBot])
@@ -216,7 +215,6 @@ describe('Ticket comment delivery', () => {
     const { call, feed, response, wakes, warnings } = await setup(context)
     const { key } = await call('ticket.create', { project, title: 'Adjust the preview caption' })
     await call('ticket.transition', { key, to: 'in_progress' })
-    await call('ticket.transition', { key, to: 'in_review' })
     response(async spec => {
       expect(JSON.parse(spec.prompt.split('\n')[1]).triggers).toMatchObject([{ kind: 'human.message', instruction: { id: expect.any(String) } }])
       await tool(spec, 'ticket_rework', { brief: 'Which part should change?' })

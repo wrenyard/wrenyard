@@ -21,7 +21,7 @@ import { workspaceChannelsKey } from '../src/renderer/lib/channel-read';
 import { ticketSummaryKey } from '../src/renderer/lib/ticket-queries';
 import { LayoutProvider, type ShellLayout } from '../src/renderer/lib/layout';
 import { navigate } from '../src/renderer/lib/navigation';
-import { restoreDetail } from '../src/renderer/lib/side-panel';
+import { getSidePanelState, restoreDetail } from '../src/renderer/lib/side-panel';
 import { readRecentTicketKeys } from '../src/renderer/lib/ticket-quick-jump';
 
 let rpc: RpcRouter;
@@ -137,19 +137,20 @@ it.each(['regular', 'compact'] as const)('keeps the %s work queue free of banner
 // Source: work queue status spec, section 3.2.
 const pause = { reason: 'upstream_paused', pause_kind: 'upstream_quota', pause_detail: 'HTTP 429', paused_at: '', resume_after: '', count: 1 } as const;
 it.each<[string, Partial<TicketQueueRow>, boolean]>([
-  ['等待我决策', { status: 'blocked', reviewNeeded: true }, false],
-  ['等待我决策', { decision: { channelId: 'channel', messageId: 'choice', cardIndex: 0 } }, false],
-  ['已受阻', { status: 'blocked', activeKind: 'agent', activeSessions: 1 }, false],
-  ['上游暂停', { upstream_paused: pause, activeKind: 'ci' }, false],
-  ['CI / 门禁执行中', { status: 'in_review', activeKind: 'ci', activeSessions: 1 }, false],
-  ['Bot 正在回复', { activeKind: 'bot', activeSessions: 1, automation: true }, false],
-  ['Agent 正在干活', { activeKind: 'agent', gateFailed: true }, false],
-  ['工作中', { status: 'in_review' }, false],
+  ['等待决策', { status: 'blocked', decision: { channelId: 'channel', threadRootId: 'choice', messageId: 'choice', cardIndex: 0 } }, false],
+  ['受阻', { status: 'blocked', reviewNeeded: true }, false],
+  ['等待决策', { decision: { channelId: 'channel', messageId: 'choice', cardIndex: 0 } }, false],
+  ['受阻', { status: 'blocked', activeKind: 'agent', activeSessions: 1 }, false],
+  ['限流等待', { upstream_paused: pause, activeKind: 'ci' }, false],
+  ['验收中', { activeKind: 'ci', activeSessions: 1 }, false],
+  ['助手处理中', { activeKind: 'bot', activeSessions: 1, automation: true }, false],
+  ['正在编码', { activeKind: 'agent', gateFailed: true }, false],
+  ['工作中', {}, false],
   ['排队中', { status: 'todo' }, false],
   ['已完成', { status: 'done', activeKind: 'bot' }, false],
-  ['Agent 正在干活', { activeSessions: 1 }, false],
-  ['准备工作树 / 变基 / 合入中', { activeKind: 'preparing', automation: true }, false],
-  ['等待系统资源 / 目标分支空闲', { activeKind: 'system_wait', automation: true }, false],
+  ['正在编码', { activeSessions: 1 }, false],
+  ['正在交付', { activeKind: 'preparing', automation: true }, false],
+  ['正在交付', { activeKind: 'system_wait', automation: true }, false],
   ['工作中', { automation: true }, false],
   ['工作中', { activeKind: 'system_wait', activeStage: 'waiting_backoff' }, true],
   ['工作中', { activeKind: 'bot', upstream_paused: pause }, true],
@@ -172,7 +173,7 @@ it.each<[string, Partial<TicketQueueRow>, boolean]>([
     expect([...subtitle.children].map(item => item.textContent)).toEqual([tickets[0].key, tickets[0].env]);
   }
   if (offline) expect(row.textContent).toContain('alpha 离线 · 上次同步');
-  if (fields.gateFailed) expect(row.textContent).toContain('门禁未通过');
+  if (fields.gateFailed) expect(row.textContent).not.toContain('门禁未通过');
 });
 
 // Source: upstream quota pause and auto-resume spec.
@@ -195,10 +196,10 @@ it('shows an upstream pause in the work queue and ticket detail until the worker
       paused_at: now, resume_after: new Date(Date.now() + 60000).toISOString(), elapsed_ms: 0, forced: false, pi_session_id: 'private' } });
   await mount();
   const row = rows('工作中')[0];
-  expect(row.textContent).toContain('任务暂停 · 等待上游恢复');
+  expect(row.textContent).toContain('限流等待 · 1 分钟后重试');
   expect(row.textContent).not.toContain('门禁未通过');
   await click(row);
-  await wait(() => expect(canvas()?.textContent).toContain('任务暂停 · 等待上游恢复'));
+  await wait(() => expect(canvas()?.querySelector('[data-property="live"]')?.textContent).toBe('限流等待 · 1 分钟后重试'));
   expect(canvas()?.textContent).toContain('HTTP 429');
   expect(canvas()?.textContent).toContain('自动重试');
   expect(canvas()?.textContent).not.toContain('门禁未通过');
@@ -224,7 +225,6 @@ it('puts each execution ticket in one group and reserves attention for blocked w
     board.claim(reviewing.key, { todo_id: '1234abce', worktree_id: '1234abce', branch: 'wrenyard/review' });
     const candidate = 'a'.repeat(40);
     board.handoff(reviewing.key, candidate);
-    board.move(reviewing.key, 'in_review', 'router');
     board.recordReview(reviewing.key, candidate, reviewIntentHash(board.view(reviewing.key)), {
       whatChanged: 'Updated the report', whatVerified: 'Verified the report', decisionNeeded: false, reason: 'Ready',
     }, []);
@@ -243,7 +243,7 @@ it('puts each execution ticket in one group and reserves attention for blocked w
   expect(location.pathname).toBe('/work');
   expect(titles('需要关注')).toEqual(expect.arrayContaining(['Report options', 'Waiting for access']));
   expect(rows('需要关注')).toHaveLength(2);
-  expect(rows('需要关注').find(row => row.textContent?.includes('Report options'))?.firstElementChild?.getAttribute('aria-label')).toBe('等待我决策');
+  expect(rows('需要关注').find(row => row.textContent?.includes('Report options'))?.firstElementChild?.getAttribute('aria-label')).toBe('等待决策');
   expect(titles('工作中')).toEqual(['Repair gate failure', 'Automatic review']);
   expect(list('工作中')?.textContent).toContain('门禁未通过');
   expect(titles('排队中')).toEqual(['Higher priority', 'Lower priority']);
@@ -254,6 +254,115 @@ it('puts each execution ticket in one group and reserves attention for blocked w
   expect(host.querySelector('section[aria-label="已归档"]')).toBeNull();
   expect(new Set(['需要关注', '工作中', '排队中', recent].flatMap(titles)).size).toBe(7);
   expect(queue().textContent).not.toContain('Routine planning');
+});
+
+// Source: unified ticket status and work queue spec, section 4.
+it('ST-4 keeps every execution ticket in one group and shows the question of a queued ticket on its own', async () => {
+  const now = Date.now();
+  const ago = (seconds: number) => new Date(now - seconds * 1000).toISOString();
+  const decision = (id: string) => ({ channelId: 'channel', threadRootId: id, messageId: id, cardIndex: 0, prompt: `Question ${id}` });
+  const ticket = (key: string, fields: Partial<TicketQueueRow>): TicketQueueRow => ({ key, title: `Title ${key}`, type: 'task', project: 'demo',
+    status: 'in_progress', labels: [], priority: 'medium', activeSessions: 0, updated_at: ago(3600), ...fields });
+  const tickets = [
+    ticket('DEMO-1', { decision: decision('one'), reviewNeeded: true, run_state: { phase: 'bot_working' } }),
+    ticket('DEMO-2', { status: 'blocked', blockedReason: 'Target branch is missing' }),
+    ticket('DEMO-3', { gateFailed: true, run_state: { phase: 'bot_working' } }),
+    ticket('DEMO-4', { gateFailed: true, run_state: { idle_since: ago(61) } }),
+    ticket('DEMO-5', { run_state: { idle_since: ago(59) } }),
+    ticket('DEMO-6', { run_state: { idle_since: ago(61) } }),
+    ticket('DEMO-7', { run_state: { phase: 'paused_recoverable', idle_since: ago(-300) } }),
+    ticket('DEMO-8', { reviewNeeded: true, run_state: { phase: 'bot_working' } }),
+    ticket('DEMO-9', { status: 'todo' }),
+    ticket('DEMO-10', { status: 'todo', decision: decision('ten'), reviewNeeded: true }),
+    ticket('DEMO-11', { status: 'done', completed_at: ago(60) }),
+    ticket('DEMO-12', { status: 'done', completed_at: ago(25 * 3600) }),
+    ticket('DEMO-13', { status: 'cancelled' }),
+    ticket('DEMO-14', { status: 'backlog' }),
+    ticket('DEMO-15', { type: 'story', status: 'in_progress', run_state: undefined }),
+  ];
+  const work = groupWork(tickets, [], undefined, undefined, now);
+  const attention = work.attention.flatMap(item => 'ticket' in item ? [item.ticket.key] : []);
+  const groups = { attention, working: work.working.map(row => row.key), queued: work.queued.map(row => row.key), completed: work.completed.map(row => row.key) };
+  expect(groups.attention.sort()).toEqual(['DEMO-1', 'DEMO-2', 'DEMO-4', 'DEMO-6']);
+  expect(groups.working).toEqual(['DEMO-3', 'DEMO-5', 'DEMO-7', 'DEMO-8']);
+  expect(groups.queued).toEqual(['DEMO-9', 'DEMO-10']);
+  expect(groups.completed).toEqual(['DEMO-11']);
+  const all = Object.values(groups).flat();
+  expect(new Set(all).size).toBe(all.length);
+  expect(work.attention.flatMap(item => 'question' in item ? [item.question.key] : [])).toEqual(['DEMO-10']);
+
+  await act(() => root.render(<QueryClientProvider client={cache}><WorkQueue work={work} tickets={tickets} generation={generation} api={api} /></QueryClientProvider>));
+  const status = (group: string, text: string) => rows(group).find(row => row.textContent?.includes(text))?.firstElementChild?.getAttribute('aria-label');
+  expect(status('需要关注', 'Question ten')).toBe('等待决策');
+  expect(status('排队中', 'DEMO-10')).toBe('排队中');
+  expect(status('需要关注', 'DEMO-4')).toBe('门禁未通过');
+  expect(status('需要关注', 'DEMO-6')).toBe('等待处理');
+  expect(status('工作中', 'DEMO-8')).toBe('助手处理中');
+  await click(rows('需要关注').find(row => row.textContent?.includes('Question ten'))!);
+  expect(getSidePanelState()).toMatchObject({ view: 'ticket', ticketKey: 'DEMO-10' });
+});
+
+it('ST-5 moves an idle ticket to attention on the clock alone and opens its channel topic', async () => {
+  const base = Date.parse('2026-06-01T12:00:30Z');
+  vi.useFakeTimers({ toFake: ['Date', 'setInterval', 'clearInterval'], now: base });
+  await channels.reconcileProjectChannels(['reports']);
+  const channel = (await channels.getChannelByRootProject('reports'))!;
+  const { key } = await api.ticket.create({ title: 'Export totals', project: 'reports' });
+  await api.ticket.transition({ key, to: 'in_progress' });
+  const local = await api.ticket.create({ title: 'Local cleanup' });
+  await api.ticket.transition({ key: local.key, to: 'in_progress' });
+  const threadRootId = await channels.ticketMessageThread(channel.id, await api.ticket.get({ key }));
+  await channels.replyInThread({ channelId: channel.id, threadRootId, authorKind: 'bot', authorId: channel.ownerBotId, text: 'Totals look right to me.' });
+  await mount();
+  expect(titles('工作中')).toEqual(['Export totals', 'Local cleanup']);
+  const read = vi.spyOn(rpc, 'invoke');
+  vi.setSystemTime(base + 59_000);
+  await act(async () => { vi.advanceTimersByTime(1000); });
+  expect(titles('工作中')).toEqual(['Export totals', 'Local cleanup']);
+  await act(async () => { vi.advanceTimersByTime(1000); });
+  expect(list('工作中')).toBeNull();
+  expect(titles('需要关注').sort()).toEqual(['Export totals', 'Local cleanup']);
+  expect(read.mock.calls.filter(([method]) => method === 'ticket.summaries')).toEqual([]);
+  const row = (title: string) => rows('需要关注').find(item => item.textContent?.includes(title))!;
+  const icon = row('Export totals').firstElementChild!;
+  expect(icon.getAttribute('aria-label')).toBe('等待处理');
+  expect(icon.querySelector('.lucide-circle-pause.text-warning')).toBeTruthy();
+  expect(host.querySelector('button[aria-label="工作"]')?.getAttribute('aria-description')).toBe('2 项未完成，含 2 项需关注');
+
+  await click(row('Export totals'));
+  await wait(() => expect(canvas()?.textContent).toContain('Totals look right to me.'));
+  expect(getSidePanelState()).toMatchObject({ view: 'thread', channelPanel: { channelId: channel.id, threadRootId } });
+  expect(row('Export totals').getAttribute('aria-current')).toBe('true');
+  await click(row('Local cleanup'));
+  await wait(() => expect(title()).toBe('Local cleanup'));
+});
+
+// Source: unified ticket status and work queue spec, section 5.
+it('ST-2 counts down to the retry of a cooldown and shows only the pause without a retry time', async () => {
+  const base = Date.parse('2026-06-01T12:00:00Z');
+  vi.useFakeTimers({ toFake: ['Date', 'setInterval', 'clearInterval'], now: base });
+  const at = (minutes: number) => new Date(base + minutes * 60_000).toISOString();
+  const ticket = (key: string, fields: Partial<TicketQueueRow>): TicketQueueRow => ({ key, title: `Title ${key}`, type: 'task', project: 'demo',
+    status: 'in_progress', labels: [], priority: 'medium', activeSessions: 0, updated_at: at(0), ...fields });
+  const tickets = [
+    ticket('DEMO-1', { upstream_paused: { ...pause, paused_at: at(0), resume_after: at(3) }, run_state: { phase: 'paused_recoverable', idle_since: at(3) } }),
+    ticket('DEMO-2', { run_state: { phase: 'paused_recoverable', idle_since: at(3) } }),
+    ticket('DEMO-3', { run_state: { phase: 'paused_recoverable' } }),
+  ];
+  await act(() => root.render(<QueryClientProvider client={cache}><WorkQueue work={groupWork(tickets, [], undefined, undefined, base)}
+    tickets={tickets} generation={generation} api={api} /></QueryClientProvider>));
+  const labels = () => rows('工作中').map(row => {
+    const label = row.firstElementChild!.getAttribute('aria-label')!;
+    expect(row.firstElementChild!.querySelector('.lucide-pause.text-muted-foreground')).toBeTruthy();
+    expect(row.lastElementChild!.textContent).toContain(label);
+    return label;
+  });
+  expect(labels()).toEqual(['限流等待 · 3 分钟后重试', '限流等待 · 3 分钟后重试', '限流等待']);
+  expect(rows('工作中')[0].querySelector('[title*="HTTP 429"]')?.textContent).toBe('限流等待 · 3 分钟后重试');
+  await act(async () => { vi.advanceTimersByTime(150_000); });
+  expect(labels()).toEqual(['限流等待 · 1 分钟后重试', '限流等待 · 1 分钟后重试', '限流等待']);
+  await act(async () => { vi.advanceTimersByTime(30_000); });
+  expect(labels()).toEqual(['限流等待', '限流等待', '限流等待']);
 });
 
 // Channel ask_question and tiered Bot authority contract.
@@ -289,7 +398,7 @@ it('ST-4 reads a Story with an unanswered stored proposal and keeps it out of at
 });
 
 it('shows unfinished prerequisites in the clock tooltip until they are completed or cancelled', async () => {
-  const ticket: TicketQueueRow = { key: 'DEMO-4', title: 'Export totals', type: 'task', project: 'demo', status: 'backlog',
+  const ticket: TicketQueueRow = { key: 'DEMO-4', title: 'Export totals', type: 'task', project: 'demo', status: 'todo',
     env: 'alpha', labels: [], priority: 'high', activeSessions: 0, updated_at: new Date().toISOString(), blockedBy: ['DEMO-1', 'DEMO-2', 'DEMO-3'] };
   const renderQueue = async (resolved: boolean) => {
     const tickets: TicketQueueRow[] = [ticket,
@@ -571,7 +680,7 @@ it('resolves a standalone channel decision from the canvas without switching to 
   await wait(() => expect(title()).toBe('Choose the format'));
   const decision = rows('需要关注')[0];
   expectTicketLayout(decision, 'regular');
-  expect(decision.firstElementChild?.getAttribute('aria-label')).toBe('等待我决策');
+  expect(decision.firstElementChild?.getAttribute('aria-label')).toBe('等待决策');
   const detail = canvas()!;
   const channelLink = detail.querySelector('a')!;
   expect(channelLink.textContent).toBe('在频道中查看');

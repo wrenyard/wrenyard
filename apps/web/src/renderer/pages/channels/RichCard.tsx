@@ -1,5 +1,5 @@
 import { DECISION_REPLY_MAX_LENGTH } from '@wrenyard/protocol/channel';
-import { TICKET_STATUS_LABELS, ticketElapsedLabel } from '@wrenyard/protocol/common';
+import { currentTicketStatus, TICKET_STATUS_LABELS, ticketElapsedLabel } from '@wrenyard/protocol/common';
 import type { ChannelCardActionParams, DecisionCardPayload, DiffTbdCardPayload, EvidenceCardPayload, LiveRunCardPayload, RichCardPayload, TicketCardPayload } from '@wrenyard/protocol/channel';
 import { useState, type ReactNode } from 'react';
 import { useShellLayout } from '../../lib/layout';
@@ -60,7 +60,7 @@ function CardBody({ card, title, detail, summary, status }: { card: RichCardPayl
 }
 
 function TicketCard({ card, status }: { card: TicketCardPayload; status?: string }) {
-  const current = status ?? card.status;
+  const current = currentTicketStatus(status ?? card.status);
   return <CardBody card={card} title={card.title} summary={card.summary} status={{ label: statusLabel(current), tone: statusTone(current) }}
     detail={card.escalation?.summary || <>{card.project ?? '无项目'} · 测试 <span className="font-mono tabular-nums">{card.specSummary.passed}/{card.specSummary.total}</span></>} />;
 }

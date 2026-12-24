@@ -1,18 +1,21 @@
 import { canPlanTicket, ticketStatusDestinations } from '@wrenyard/protocol/common';
+import { ticketQueueActivity, ticketQueueRow } from '@wrenyard/protocol/workspace';
 import { cn } from 'cn';
 import { ChevronDown, GitBranch, GitMerge, Monitor, X } from 'lucide-react';
 import { useState, type ComponentProps } from 'react';
 import type { WorkspaceBridge, WorkspaceResult } from '../../../workspace-bridge';
 import { StatusDot } from '../../components/status-label';
+import { WorkStatusIcon, WorkStatusText } from '../../components/WorkStatusIcon';
 import { useNow } from '../../hooks/use-now';
 import { formatRelativeUpdated } from '../../lib/format';
 import { DEVICE_OFFLINE_NOTICE } from '../../lib/offline-owner';
-import { pushSidePanel } from '../../lib/side-panel';
+import { openChannelPanel, pushSidePanel } from '../../lib/side-panel';
+import { useTicketSummaries } from '../../lib/ticket-queries';
 import { useOfflineOwner } from '../../lib/queries';
 import { useIntentMutation } from './IntentControls';
 import { copyToClipboard } from '../channels/shell-actions';
 import { PRIORITY_LABELS, PriorityIcon } from '../board/PriorityIcon';
-import { boundWorktree, columnLabels, pauseDetail, pauseLabel } from '../board/model';
+import { boundWorktree, columnLabels, isStalled, pauseDetail, pauseLabel, workStatus } from '../board/model';
 import { statusTone } from '../board/status';
 import { IntentProgressBar } from './IntentProgressBar';
 import { PlanningStatus } from './PlanningStatus';
@@ -60,6 +63,23 @@ function RelationBadge({ property, label, target, ariaLabel, onClick }: {
   </button>;
 }
 
+/** The work status of an execution ticket next to its stored status. Hidden while it would only repeat that status. */
+function LiveStatus({ ticket, api, generation, now }: { ticket: Ticket; api: WorkspaceBridge; generation: number; now: number }) {
+  const keys = ticket.status === 'todo' ? ticket.blocked_by : [];
+  const prerequisites = useTicketSummaries(api.ticket, generation, { keys }, keys.length > 0);
+  const row = ticketQueueRow({ ...ticket, ...(ticket.live_stage && ticketQueueActivity(ticket.live_stage.kind)), comment_count: 0 });
+  const status = workStatus(row, now, false, new Map(prerequisites.data?.map(item => [item.key, item])));
+  if (status === 'working' || status === row.status) return null;
+  const capsule = <SubtitleBadge data-property="live" className="pl-1 font-medium text-foreground">
+    <WorkStatusIcon status={status} /><WorkStatusText status={status} />
+  </SubtitleBadge>;
+  // A stalled ticket continues in the channel topic of its project Bot.
+  const topic = isStalled(status) ? row.run_state?.topic : undefined;
+  if (!topic) return capsule;
+  return <button type="button" className="inline-flex min-w-0 max-w-full items-center rounded-md" title="打开频道话题"
+    onClick={() => openChannelPanel({ view: 'thread', ...topic, generation }, true)}>{capsule}</button>;
+}
+
 function TicketLabelsRow({ ticket, api, generation, offline }: { ticket: Ticket; api: WorkspaceBridge; generation: number; offline: boolean }) {
   const [editing, setEditing] = useState(false);
   const [draft, setDraft] = useState('');
@@ -95,20 +115,24 @@ export function TicketSubtitle({ ticket, api, generation }: { ticket: Ticket; ap
   const planning = canPlanTicket(ticket.type);
   const offline = useOfflineOwner(ticket);
   const now = useNow();
-  const tone = ticket.upstream_paused ? 'muted' : statusTone(ticket.status);
+  const live = !planning && !offline && ticket.status !== 'backlog';
+  // The live capsule of an execution ticket shows the pause next to the stored status.
+  const paused = !live && ticket.upstream_paused;
+  const tone = paused ? 'muted' : statusTone(ticket.status);
   const canTransition = planning && !ticket.upstream_paused && ticketStatusDestinations(ticket.type, ticket.status).length > 0;
   const status = <SubtitleBadge data-property="status" className={cn('font-medium',
     tone === 'active' || tone === 'success' ? 'border-success/20 bg-success/10 text-success'
       : tone === 'warning' ? 'border-warning/20 bg-warning/10 text-warning'
       : tone === 'danger' ? 'border-destructive/20 bg-destructive/10 text-destructive'
       : 'bg-surface-container text-muted-foreground')}>
-    <StatusDot tone={tone} />{ticket.upstream_paused ? pauseLabel : columnLabels[ticket.status]}
+    <StatusDot tone={tone} />{paused ? pauseLabel : columnLabels[ticket.status]}
     {canTransition && <ChevronDown size={13} aria-hidden="true" />}
   </SubtitleBadge>;
   const reason = ticket.status === 'cancelled' ? ticket.cancelled_reason : ticket.status === 'blocked' ? ticket.blocked_reason : undefined;
   return <div aria-label="单据摘要" className="mt-2 min-w-0 text-xs text-muted-foreground">
     <div className="flex min-w-0 flex-wrap items-center gap-1.5">
       {canTransition ? <PlanningStatus api={api.ticket} generation={generation} node={ticket}>{status}</PlanningStatus> : status}
+      {live && <LiveStatus ticket={ticket} api={api} generation={generation} now={now} />}
       {ticket.upstream_paused && <span data-property="pause" className="font-mono tabular-nums">{pauseDetail(ticket.upstream_paused)}</span>}
       {!planning && <DeliveryBadge ticket={ticket} />}
       {ticket.type === 'story' && ticket.supersedes && <RelationBadge property="supersedes" label="取代 " target={ticket.supersedes}

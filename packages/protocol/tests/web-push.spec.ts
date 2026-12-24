@@ -1,12 +1,12 @@
 import { expect, it } from 'vitest'
-import { defaultNotificationKinds, notificationFiltersVersion, upgradeNotificationFilters } from '../src/web-push.ts'
+import { defaultNotificationKinds, isSavedNotificationKinds, notificationFiltersVersion, notificationKinds, upgradeNotificationFilters } from '../src/web-push.ts'
 
 const decisions = ['review', 'ticket.escalated'] as const
 const critical = ['workspace_sync.failed', 'system.resource_brake', 'rsi_update.failed'] as const
 const defaults = [...decisions, ...critical] as const
-const tickets = ['done', 'in_review', 'blocked'] as const
+const tickets = ['done', 'blocked'] as const
 const channel = 'channel.bot_message'
-const v1 = ['ticket.escalated', 'rsi_update.failed', ...tickets] as const
+const v1 = ['ticket.escalated', 'rsi_update.failed', ...tickets, 'in_review'] as const
 const v7 = [...decisions, 'rsi_update.failed'] as const
 const v6 = [...v7, 'done'] as const
 
@@ -42,7 +42,11 @@ it.each([
   [6, [], []],
   [7, [...v7, channel], [...defaults, channel]],
   [7, [...tickets, channel], [...tickets, channel]],
+  [7, ['in_review'], tickets],
   [7, [], []],
+  // ST-5: a device that saved the retired kind keeps its ticket activity group.
+  [8, ['done', 'in_review', 'blocked'], tickets],
+  [8, ['in_review'], tickets],
   [8, [], []],
   [8, decisions, decisions],
   [8, critical, critical],
@@ -51,4 +55,10 @@ it.each([
   const upgraded = upgradeNotificationFilters(filters, version)
   expect(upgraded).toEqual(expected)
   expect(upgradeNotificationFilters(upgraded, notificationFiltersVersion)).toEqual(expected)
+})
+
+it('reads a saved in_review kind but no longer offers it', () => {
+  expect(isSavedNotificationKinds(['done', 'in_review', 'blocked'])).toBe(true)
+  expect(isSavedNotificationKinds(['unknown'])).toBe(false)
+  expect(notificationKinds).not.toContain('in_review')
 })

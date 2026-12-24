@@ -127,6 +127,18 @@ export class ResourceBudgetManager {
   get activePi(): number { return this.leases['pi-worker'].size + this.leases.reviewer.size }
   get maxPi(): number { return this.ceiling }
 
+  activeWorkerTodoIds(): ReadonlySet<string> {
+    return new Set([...this.leases['pi-worker'].values()]
+      .filter(({ lease }) => lease.owner.class === 'worker' && lease.owner.todoId)
+      .map(({ lease }) => lease.owner.todoId!))
+  }
+
+  activeWorkerTicketKeys(): ReadonlySet<string> {
+    return new Set([...this.leases['pi-worker'].values()]
+      .filter(({ lease }) => lease.owner.class === 'worker' && lease.owner.ticketKey)
+      .map(({ lease }) => lease.owner.ticketKey!))
+  }
+
   /** Router work cannot block the tick on a lease. Retry deferred work on the next free sample. */
   takeWakeup(): boolean {
     if (!this.routerWaiting) return false
@@ -364,8 +376,19 @@ export class ResourceBudgetManager {
 
   private weight(pool: PoolName): Weight { return pool === 'bash' ? emptyWeight() : PI_WEIGHT }
 
+  private diskBrakeAllows(owner: LeaseOwner): boolean {
+    if (this.controller.zone !== 'brake' || this.controller.reason !== 'disk' || this.eventLoop.deferred) return false
+    if (owner.class === 'worker' && owner.flow === 'intake') return false
+    if ((owner.class === 'worker' || owner.class === 'router') && !owner.ticketKey && !owner.todoId && owner.flow !== 'exit') return false
+    return true
+  }
+
+  private admissionOpenFor(owner: LeaseOwner): boolean {
+    return this.admission().open || this.diskBrakeAllows(owner)
+  }
+
   canStartWorker(lease?: Lease): boolean {
-    return lease?.active ? this.admission().open && this.activePi <= this.controller.limit : this.availableWorkerSlots() > 0
+    return lease?.active ? this.admissionOpenFor(lease.owner) && (this.diskBrakeAllows(lease.owner) || this.activePi <= this.controller.limit) : this.availableWorkerSlots() > 0
   }
 
   private canGrant(pool: PoolName, owner: LeaseOwner, bashClass: BashRequestClass = 'regular'): boolean {
@@ -373,8 +396,9 @@ export class ResourceBudgetManager {
     const router = owner.class === 'router'
     if (shell && owner.flow === 'exit') return this.canExit()
     // One child can always drain its parent, even after a multiplicative decrease.
-    if (shell && !this.leases.bash.size) return !router || this.admission().open
+    if (shell && !this.leases.bash.size) return !router || this.admissionOpenFor(owner)
     const { open, limit, zone, reason } = this.admission()
+    const admissionOpen = open || this.diskBrakeAllows(owner)
     // CPU pressure blocks new workers, while an open admission window and CPU recovery
     // retain command places for running sessions. Keep one bounded quick lane so a long
     // command cannot occupy every place needed by read-only queries.
@@ -392,17 +416,17 @@ export class ResourceBudgetManager {
     // Sessions use one scheduling unit and commands two. Idle sessions
     // leave room for their commands without estimating shell resource peaks.
     const cost = units(pool)
-    if (!open || this.activePi + 2 * this.leases.bash.size + cost > 2 * limit) return false
+    if (!admissionOpen || this.activePi + 2 * this.leases.bash.size + cost > 2 * limit) return false
     if (!shell) return this.activePi + (owner.flow === 'intake' ? this.exitReserve() : 0) < limit && !this.congested()
     return !router || ![...this.leases.bash.values()].some(entry => entry.lease.owner.class === 'router')
   }
 
   /** One delivery command runs beside the session budget. CPU load and event-loop delay come from the work it must outlive,
-   * so neither closes this lane. Under any other pressure it needs the single command place that a session also keeps. */
+   * so neither closes this lane. Disk pressure leaves this lane open so existing tickets can finish and release their worktrees. */
   private canExit(): boolean {
     const { zone, reason } = this.controller
     if (this.closed || [...this.leases.bash.values()].some(entry => entry.lease.owner.flow === 'exit')) return false
-    return zone !== 'brake' || reason === 'cpu' || !this.leases.bash.size
+    return zone !== 'brake' || reason === 'cpu' || reason === 'disk' || !this.leases.bash.size
   }
 
   tryAcquire(pool: PoolName, owner: LeaseOwner, bashClass: BashRequestClass = 'regular'): Lease | undefined {
@@ -458,7 +482,7 @@ export class ResourceBudgetManager {
       get active() { return leases.has(id) },
       startCi: () => {
         if (!lease.active) return false
-        ciStarted ||= owner.flow === 'exit' || this.admission().open
+        ciStarted ||= owner.flow === 'exit' || this.admission().open || this.diskBrakeAllows(owner)
         return ciStarted
       },
       attach: pgid => {

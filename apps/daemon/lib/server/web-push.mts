@@ -56,7 +56,7 @@ export function eventNotification(event: WrenyardEvent, envName = '啾啾工坊'
   let category: NotificationKind
   let ticketPage = 'board'
   if (kind === 'ticket.status_changed') {
-    if (!isTaskFlowKind(status) || (status === 'in_review' && data.type === 'story')) return
+    if (!isTaskFlowKind(status)) return
     if (data.type !== undefined && data.type !== 'story') {
       if (data.type !== 'task' && data.type !== 'subtask' && data.type !== 'bug') return
       ticketPage = 'tasks'
@@ -70,7 +70,7 @@ export function eventNotification(event: WrenyardEvent, envName = '啾啾工坊'
   if (!ticket && kind !== 'rsi_update.failed') return
   if (ticket && kind === 'ticket.escalated' && data.reason === 'review_requested') {
     return { id, kind: category, title: `需要你验收：${String(data.title ?? ticket).slice(0, 150)}`,
-      body: '查看截图后批准或返工', tag: `review:${ticket}`, url: `/needs-review?ticket=${ticket}` }
+      body: '请到频道话题回复，告诉项目 Bot 如何处理。', tag: `review:${ticket}`, url: `/needs-review?ticket=${ticket}` }
   }
   const channel = typeof data.channelId === 'string' ? data.channelId : undefined
   return { id, kind: category, title: `${ticket ?? '啾啾工坊'} · ${labels[category]}`,

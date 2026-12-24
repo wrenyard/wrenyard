@@ -42,7 +42,6 @@ async function prepareReview(deliver_to?: string, change = true) {
   const tree = await box.rpc<{ worktree_id: string; path: string; branch: string }>('project.worktree.create', { project: 'ledger', branch: 'wrenyard/ledger-review' })
   await box.rpc('ticket.update', { key, worktree_id: tree.worktree_id })
   const head = change ? commit(tree.path, 'entry.txt') : git(tree.path, 'rev-parse', 'HEAD')
-  await transition(key, 'in_review')
   return { key, tree, head }
 }
 
@@ -152,7 +151,7 @@ describe('Default branch delivery', () => {
     expect(restored).not.toHaveProperty('deliver_to')
     // The update wakes the ticket Bot. Its turn shows as a live stage until it ends.
     await expect.poll(async () => (await ticket(key)).live_stage, { timeout: 10_000 }).toBeUndefined()
-    expect(await ticket(key)).toEqual({ ...restored, projectChannelAvailable: true, files: [], ci: { items: [], passed: 0, total: 0 } })
+    expect(await ticket(key)).toEqual({ ...restored, projectChannelAvailable: true, projectChannelId: expect.stringMatching(/^ch_/), files: [], ci: { items: [], passed: 0, total: 0 } })
     const restoredRecord = JSON.parse(read()) as TicketView
     expect(restoredRecord).toHaveProperty('type', executionType)
     expect(restoredRecord).not.toHaveProperty('deliver_to')
@@ -296,7 +295,6 @@ describe('Default branch delivery', () => {
     await box.start()
     const { key } = await box.rpc<TicketView>('ticket.create', { title: 'Research ledger formats' })
     await transition(key, 'in_progress')
-    await transition(key, 'in_review')
     expect(await box.rpc('ticket.deliver', { key })).toMatchObject({ status: 'done', delivery_target: null, meta: { commit: null, worktree_id: null } })
   })
 })

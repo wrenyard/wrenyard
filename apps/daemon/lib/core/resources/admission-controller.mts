@@ -87,7 +87,7 @@ export function advanceAdmission(state: AdmissionState, machine: Watermarks, now
   const freeMemMB = freeMemoryMB(machine)
   const reason = pressure(machine, freeMemMB)
   if (reason) {
-    const decrease = state.limit > 1 && (state.lastDecreaseAt === undefined || now - state.lastDecreaseAt >= BRAKE_COOLDOWN_MS)
+    const decrease = reason !== 'disk' && state.limit > 1 && (state.lastDecreaseAt === undefined || now - state.lastDecreaseAt >= BRAKE_COOLDOWN_MS)
     return {
       limit: decrease ? Math.max(1, Math.floor(state.limit / 2)) : state.limit,
       zone: 'brake', reason,
