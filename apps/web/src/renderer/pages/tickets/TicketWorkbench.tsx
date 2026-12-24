@@ -3,7 +3,7 @@ import type { ChannelCardActionParams } from '@wrenyard/protocol/channel';
 import { Activity, Fragment, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
 import { copyToClipboard } from '../channels/shell-actions';
 import { Pencil, User } from 'lucide-react';
-import { canPlanTicket } from '@wrenyard/protocol/common';
+import { acceptsVerdict, canPlanTicket, isAwaitingDecision } from '@wrenyard/protocol/common';
 import { cn } from 'cn';
 import { uploadTicketFiles } from './TicketFilePicker';
 import type { WorkspaceBridge, WorkspaceResult } from '../../../workspace-bridge';
@@ -21,7 +21,7 @@ import { TicketSubtitle } from './TicketSubtitle';
 import { ciRunning, TicketDetailTabs, TicketDescriptionSection, TicketInspector, useTicketThumbnailPrefetch, type SessionReveal } from './TicketDetailTabs';
 import { TicketThread, type CiReveal, type ThreadMessage } from './TicketThread';
 import { TicketThreadComposer } from './TicketThreadComposer';
-import { recordedComments, recordedThread } from './recorded-thread';
+import { recordedThread } from './recorded-thread';
 import { useDevices, useOfflineOwner, usePendingTicketPatch } from '../../lib/queries';
 import { isNodeOffline, offlineOwner, requestFailure } from '../../lib/offline-owner';
 import { workspaceChannelsKey } from '../../lib/channel-read';
@@ -176,7 +176,7 @@ function WorkbenchContent({ api, ticket, generation, target, children }: Omit<Pr
   }, []);
   // A Story or Epic with sessions follows its planner session like an execution ticket: tool calls, elapsed time and status.
   const live = !storyKey && !offline && (!planning || !!ticket.sessions?.length);
-  // Only an execution ticket talks with the ticket Bot. A Story or Epic shows the comments on its record, where the planner files its sync summary.
+  // Only an execution ticket has a discussion. The project channel Bot owns Stories and Epics.
   const chatLive = live && !planning;
   const activeSession = (refs: WorkspaceResult<'ticket.session.list'> | undefined) => refs?.some(ref => ref.status === 'running' || ref.status === 'queued') ?? false;
   const list = useQuery({ queryKey: listKey, queryFn: () => api.ticket.session.list({ key }), enabled: live,
@@ -191,11 +191,11 @@ function WorkbenchContent({ api, ticket, generation, target, children }: Omit<Pr
   const [olderHasMore, setOlderHasMore] = useState<boolean>();
   const [olderPending, setOlderPending] = useState(false);
   const [olderError, setOlderError] = useState(false);
-  const messages = planning ? recordedComments(ticket)
+  const messages = planning ? []
     : chat.data ? (olderMessages.length ? mergeThreadMessages(olderMessages, chat.data.messages) : chat.data.messages)
     : (offline || isNodeOffline(chat.error) ? recordedThread(ticket) : []);
   const discussionTotalCount = chat.data?.totalCount ?? messages.length;
-  const discussionHasMore = !planning && (olderHasMore ?? chat.data?.hasMore ?? false) && messages.length < discussionTotalCount;
+  const discussionHasMore = (olderHasMore ?? chat.data?.hasMore ?? false) && messages.length < discussionTotalCount;
   async function loadOlder() {
     const before = messages[0]?.id;
     if (!before || olderPending || !discussionHasMore) return;
@@ -214,9 +214,9 @@ function WorkbenchContent({ api, ticket, generation, target, children }: Omit<Pr
   const sessions = storyKey ? [] : list.data ?? ticket.sessions ?? [];
   const activity = offline ? undefined : chat.data?.activeRuns[0];
   const stage = offline ? undefined : ticket.live_stage;
-  // A planner can be working before the first recorded comment.
-  const showDiscussion = !storyKey && (!planning || messages.length > 0 || (stage && stage.kind !== 'ticket_bot'));
-  const manualReview = !storyKey && !planning && ticket.status === 'in_review' && !meta?.todo_id && !ticket.spec_summary.pending && !ticket.spec_summary.failed;
+  const showDiscussion = !storyKey && !planning;
+  // Without a project channel, a person settles the work the Router does not manage.
+  const manualReview = !storyKey && ticket.projectChannelAvailable !== true && acceptsVerdict(ticket) && !meta?.todo_id && !ticket.spec_summary.pending && !ticket.spec_summary.failed;
   const showDecision = !meta?.pending_instruction && !meta?.review_required && (needsReview(ticket) || hasInboxDecision(ticket) || manualReview);
   const refresh = () => Promise.all([
     cache.invalidateQueries({ queryKey: ticketQueryKey, exact: true }), cache.invalidateQueries({ queryKey: ['workspace', generation, 'tickets'] }),
@@ -224,7 +224,7 @@ function WorkbenchContent({ api, ticket, generation, target, children }: Omit<Pr
     cache.invalidateQueries({ queryKey: listKey, exact: true }), cache.invalidateQueries({ queryKey: [...ticketQueryKey, 'file'] }),
   ]);
   const canRetry = !planning && meta?.todo_id && meta.worktree_id && !meta.pending_cleanup &&
-    (ticket.status === 'in_review' || (meta.last_failure && ['blocked', 'in_progress'].includes(ticket.status))) &&
+    (isAwaitingDecision(ticket) || (meta.last_failure && ['blocked', 'in_progress'].includes(ticket.status))) &&
     (meta.candidate_commit || meta.last_failure) && (!meta.pending_instruction || (meta.last_failure && meta.pending_instruction.kind === 'approve'));
   const retryDelivery = useMutation({ mutationFn: () => api.ticket.retryDelivery({ key }), retry: false, onSettled: refresh });
   const act = async (params: ChannelCardActionParams) => { await api.channel.card.action(params); await refresh(); };
@@ -240,19 +240,18 @@ function WorkbenchContent({ api, ticket, generation, target, children }: Omit<Pr
     pushSidePanel({ view: 'transcript', ticketKey: key, sessionId: sessionReveal.sessionId, generation });
   }, [sessionReveal, sessions, list.isFetching, generation, key, wide, current, offline]);
   useEffect(() => { if (!highlighted) return; const timeout = setTimeout(() => setHighlighted(undefined), 1800); return () => clearTimeout(timeout); }, [highlighted]);
-  const hasComposer = showDiscussion && !planning;
   const syncKeys = [...new Set(messages.flatMap(message => [...message.created_tasks ?? [], ...message.covered_tasks ?? []]))];
   const syncTasks = useTicketSummaries(api.ticket, generation, { keys: syncKeys }, syncKeys.length > 0);
   const discussion = showDiscussion && <TicketThread ticket={ticket} messages={messages} syncTasks={syncTasks.data} attachments={ticket.attachments} generation={generation}
     activity={activity} pending={chatLive && chat.isPending} error={chatLive && chat.isError ? requestFailure(chat.error, '读取讨论串失败：') : undefined} offline={offline}
-    hasMore={!planning && discussionHasMore} totalCount={discussionTotalCount} olderPending={olderPending} olderError={olderError} onLoadOlder={loadOlder}
+    hasMore={discussionHasMore} totalCount={discussionTotalCount} olderPending={olderPending} olderError={olderError} onLoadOlder={loadOlder}
     onRevealCi={target => { if (!wide) setCurrent('verification'); setReveal({ ...target }); }}
     onRevealSession={sessionId => {
       if (!sessions.some(session => session.sessionId === sessionId)) void list.refetch();
       if (!wide) setCurrent('sessions');
       setSessionReveal(previous => ({ sessionId, nonce: (previous?.nonce ?? 0) + 1 }));
     }} onCardAction={act} />;
-  const composer = hasComposer &&
+  const composer = showDiscussion &&
     <TicketThreadComposer activity={activity} botStage={stage?.kind === 'ticket_bot'} disabled={!!offline}
       initialDraft={view.draft} onDraft={draft => { view.draft = draft; }} send={async (message, files) => {
       const uploads = await uploadTicketFiles(api.ticket, files);
@@ -269,7 +268,7 @@ function WorkbenchContent({ api, ticket, generation, target, children }: Omit<Pr
   // Single page scroll: keep the composer sticky inside the left column so it never blocks the right inspector or creates a second scrollbar.
   const content =
     <div className={cn(columns, 'min-h-full pt-6')}>
-      <div className={cn('flex min-w-0 flex-col', !wide && showDiscussionPanel && 'flex-1')}>
+      <div className={cn('flex min-w-0 flex-col', tabs && showDiscussionPanel && 'flex-1')}>
         <header className="flex flex-wrap items-start gap-2">
           <TicketTitle api={api} generation={generation} ticket={ticket} />
           {canRetry && <Button type="button" size="sm" variant="outline" disabled={!!offline || retryDelivery.isPending}
@@ -288,7 +287,7 @@ function WorkbenchContent({ api, ticket, generation, target, children }: Omit<Pr
         {showDecision && <div className="mt-4"><TicketReviewCard ticket={ticket} api={api} generation={generation} refresh={refresh} inWorkbench /></div>}
         <TicketDescriptionSection ticket={ticket} api={api} generation={generation} offline={offline} />
         {tabs && <TicketDetailTabs ticket={ticket} offline={!!offline} current={current} setCurrent={setCurrent} discussionCount={messages.length} sessionCount={sessions.length} />}
-        {(!planning || showDiscussion) && <Activity mode={showDiscussionPanel ? 'visible' : 'hidden'}>
+        {!planning && <Activity mode={showDiscussionPanel ? 'visible' : 'hidden'}>
           <section aria-label={wide ? '讨论' : undefined} role={tabs ? 'tabpanel' : undefined} id={`ticket-${key}-discussion-panel`}
             aria-labelledby={tabs ? `ticket-${key}-discussion` : undefined} className={cn('flex min-w-0 flex-1 flex-col', wide ? 'mt-8' : 'pt-4')}>
             {wide && <h4 className="mb-3 text-[13px] font-medium">讨论 <span className="font-mono text-xs text-muted-foreground">{messages.length}</span></h4>}

@@ -1004,6 +1004,27 @@ export class ProjectManager {
     }
   }
 
+  /** Remove temporary directories left by workers that have exited while their worktree and ticket remain active. */
+  async sweepInactiveWorkerTemps(activeTodoIds: ReadonlySet<string>, activeTicketKeys: ReadonlySet<string> = new Set()): Promise<void> {
+    const ids = (await listWorkerTemps(this.stateRoot)).filter(id => WORKTREE_ID_RE.test(id))
+    if (!ids.length) return
+    const roots = await this.managedWorktreeRootsAsync()
+    const activeWorktrees = await TicketBoard.readLatest(this.workspaceRoot, board => new Set(board.list().flatMap(ticket => {
+      const meta = ticket.meta
+      const active = (typeof meta?.todo_id === 'string' && activeTodoIds.has(meta.todo_id)) || activeTicketKeys.has(ticket.key)
+      return active && meta?.worktree_id ? [meta.worktree_id] : []
+    })))
+    const unfinished = await TicketBoard.readLatest(this.workspaceRoot, board => new Set(board.list({ status: ['todo', 'in_progress', 'in_review', 'blocked'] }).flatMap(ticket => {
+      const id = ticket.meta?.worktree_id
+      return id ? [id] : []
+    })))
+    for (const id of ids) {
+      if (activeWorktrees.has(id) || !unfinished.has(id)) continue
+      const records = [this.worktreeMetadataPath(id), ...this.managedPathsAtId(id, roots)]
+      if ((await Promise.all(records.map(worktreeEntryAsync))).some(Boolean)) await removeWorkerTemp(id, this.stateRoot)
+    }
+  }
+
   /** Git registrations, including missing on-disk directories. */
   async registeredWorktrees(checkout: string, signal?: AbortSignal): Promise<{ path: string; branch?: string }[]> {
     return (await this.gitAsync(checkout, ['worktree', 'list', '--porcelain', '-z'], { signal })).split('\0\0').filter(Boolean).map(record => {

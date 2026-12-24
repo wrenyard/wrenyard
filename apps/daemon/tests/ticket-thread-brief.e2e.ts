@@ -75,12 +75,11 @@ describe('Thread instructions in ticket prompts', () => {
   async function dispatchRework() {
     const { key } = await at(0, () => call('ticket.create', { title: 'Correct the character preview', type: 'bug',
       project: 'preview', description: oldDescription, spec_paths: ['docs/preview.md'] }))
-    const move = (to: 'in_progress' | 'in_review') => call('ticket.transition', { key, to })
+    const move = (to: 'in_progress') => call('ticket.transition', { key, to })
     const addComment = (body: string) => TicketBoard.run(workspace, false, board => board.comment(key, body, 'local'))
     await at(1, () => move('in_progress'))
     await at(1, () => addComment('Verify the initial layout.'))
     await at(2, () => addComment('Keep the full character visible.'))
-    await at(3, () => move('in_review'))
     await at(4, () => addComment(reworkComment))
     await at(5, () => call('ticket.reopen', { key, to: 'todo', reason: reopenReason }))
     expect(await call('router.tick', { project: 'preview' })).toMatchObject({ picked_up: [key] })
@@ -103,7 +102,7 @@ describe('Thread instructions in ticket prompts', () => {
     const brief = prompt.slice(start, end)
     expect(brief).toContain(commentLine)
     expect(brief).toContain(reopenLine)
-    expect(brief).toContain(`- Comment c2 by local at ${time(2)}: Keep the full character visible.`)
+    expect(brief).toContain(`- NEW Comment c2 by local at ${time(2)}: Keep the full character visible.`)
     expect(prompt).not.toContain('## Verification before committing')
     await expect.poll(() => argv().some(args => args.at(-1) === prompt), poll).toBe(true)
     const system = systemPrompt(argv().find(args => args.at(-1) === prompt)!, '--append-system-prompt')

@@ -55,15 +55,12 @@ beforeEach(async () => {
   })
   mutate(10, board => board.move(keys.completed, 'in_progress', 'local'))
   mutate(11, board => {
-    board.move(keys.completed, 'in_review', 'local')
     board.move(keys.rework, 'in_progress', 'local')
   })
   mutate(12, board => {
     board.move(keys.completed, 'done', 'local')
-    board.move(keys.rework, 'in_review', 'local')
   })
   mutate(13, board => board.move(keys.review, 'in_progress', 'local'))
-  mutate(14, board => board.move(keys.rework, 'in_progress', 'local'))
   mutate(15, board => board.move(keys.closed, 'done', 'local', 'Duplicate', 'duplicate', true))
   const channel = (await channels.getChannelByRootProject('design'))!
   const message = await channels.postCard({ channelId: channel.id, authorId: channel.ownerBotId, authorKind: 'bot',

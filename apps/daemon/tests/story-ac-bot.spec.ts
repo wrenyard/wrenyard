@@ -1,225 +1,276 @@
-import { mkdir, mkdtemp, rm } from 'node:fs/promises'
-import { tmpdir } from 'node:os'
+import { existsSync } from 'node:fs'
+import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises'
+import { hostname, tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
-import { resolveWrenyardStateRoot, workspaceHash } from '@wrenyard/paths'
+import { workspaceHash } from '@wrenyard/paths'
+import type { ChannelRecord } from '@wrenyard/protocol/channel'
 import { normalizeWrenyardServiceConfig } from '../lib/config/normalize.mts'
 import { TicketBoard } from '../lib/core/ticket/store.mts'
-import type { TicketView } from '../lib/core/ticket/types.mts'
+import type { CreateInput, TicketView } from '../lib/core/ticket/types.mts'
 import { PiRuntimeService, type PiLaunchSpec } from '../lib/daemon/execution/pi-runtime-service.mts'
-import type { TicketChatService } from '../lib/daemon/services/ticket-chat-service.mts'
-import { TicketChannel } from '../lib/daemon/services/ticket-channel.mts'
+import { createBotAgentKernel, type BotAgentKernel } from '../lib/daemon/services/bot-agents/kernel.mts'
+import { ChannelStore } from '../lib/daemon/services/channel-store.mts'
+import { ChannelTicketBridge } from '../lib/daemon/services/channel-ticket-bridge.mts'
 import { TicketRouterService } from '../lib/daemon/services/ticket-router-service.mts'
-import { fixedBudget } from './resource-fixtures.ts'
+import { registerChannelHandlers } from '../lib/server/handlers/channel.mts'
+import { registerProjectHandlers } from '../lib/server/handlers/project.mts'
 import { registerTicketHandlers } from '../lib/server/handlers/ticket.mts'
 import { RpcRouter } from '../lib/server/rpc-router.mts'
-import type { MethodParams, MethodResult, WrenyardMethod } from '../lib/protocol/registry.mts'
+import { fixedBudget } from './resource-fixtures.ts'
 
-const call = <M extends WrenyardMethod>(rpc: RpcRouter, method: M, params: MethodParams<M>) =>
-  rpc.invoke(method, params) as Promise<MethodResult<M>>
+// Source: project Bot owns Epic and Story spec, section 3.5. Script only the nondeterministic Pi turn.
+const project = 'reports'
+const owner = 'bot:reports-bot'
+const criterion = (then: string) => ({ given: '用户已有导出任务', when: '用户查看结果', then })
+let root: string, rpc: RpcRouter, kernel: BotAgentKernel, channels: ChannelStore, channel: ChannelRecord
+let bridge: ChannelTicketBridge, tickets: TicketRouterService, runtime: PiRuntimeService
+let createKernel: () => BotAgentKernel
+let launches: PiLaunchSpec[], failures: string[]
+let respond: (spec: PiLaunchSpec) => string | Promise<string>
 
-const acceptance = {
-  user_value: '用户可以确认导出结果',
-  acceptance_criteria: [{ given: '用户已有导出任务', when: '用户查看结果', then: '系统显示完整结果' }],
-}
-
-interface Harness {
-  root: string
-  workspace: string
-  rpc: RpcRouter
-  runtime: PiRuntimeService
-  tickets: TicketRouterService
-  chat: TicketChatService
-}
-
-async function createHarness(options: {
-  respond?: (spec: PiLaunchSpec, callTool: (name: string, args: object) => Promise<Response>) => Promise<void>
-  mockDispatch?: boolean
-} = {}): Promise<Harness> {
-  const root = await mkdtemp(join(tmpdir(), 'story-ac-bot-'))
-  const workspace = join(root, 'workspace')
-  const state = join(root, 'state')
-  await mkdir(workspace)
-  vi.stubEnv('WRENYARD_STATE_HOME', state)
-  const readConfig = () => normalizeWrenyardServiceConfig({ workspace: { root: workspace }, models: { default: { model: 'fixture/bot' } } }, { configDir: root })
-  const runtime = new PiRuntimeService({ readConfig })
-  let callId = 0
-  vi.spyOn(runtime, 'launch').mockImplementation(async (spec, launchOptions) => {
-    const callTool = (name: string, args: object) => fetch(spec.env!.WRENYARD_BOT_TOOL_URL!, {
-      method: 'POST',
-      headers: { authorization: spec.env!.WRENYARD_BOT_TOOL_TOKEN! },
-      body: JSON.stringify({ id: `call-${++callId}`, name, arguments: JSON.stringify(args) }),
-    })
-    await options.respond?.(spec, callTool)
-    launchOptions?.onEvent?.({ type: 'record', runId: spec.runId, attempt: 0,
-      record: { type: 'message_end', message: { role: 'assistant', content: [{ type: 'text', text: '核验完成' }] } } })
-    return { runId: spec.runId, pid: 0, model: 'fixture/bot', subscribe: () => () => {}, kill: async () => {},
-      wait: async () => ({ exitCode: 0, model: 'fixture/bot', reasoningEffort: 'default', outputStarted: true, timedOut: false, cancelled: false }) }
+beforeEach(async () => {
+  root = await mkdtemp(join(tmpdir(), 'story-ac-bot-'))
+  const stateRoot = join(root, 'state')
+  vi.stubEnv('WRENYARD_STATE_HOME', stateRoot)
+  await mkdir(join(root, 'projects', project), { recursive: true })
+  await writeFile(join(root, 'projects', project, `${project}.wyproj`), JSON.stringify({ name: project, description: project, hosts: { [hostname()]: root } }))
+  const config = normalizeWrenyardServiceConfig({ workspace: { root }, models: { default: { model: 'bot-model' } } }, { configDir: root })
+  runtime = new PiRuntimeService({ readConfig: () => config })
+  launches = []
+  failures = []
+  respond = () => '已核对。'
+  vi.spyOn(runtime, 'launch').mockImplementation(async (spec, options) => {
+    launches.push(spec)
+    const text = await respond(spec)
+    options?.onEvent?.({ type: 'record', runId: spec.runId, attempt: 0, record: { type: 'message_end', message: { role: 'assistant', content: [{ type: 'text', text }] } } })
+    const model = 'bot-model'
+    return { runId: spec.runId, pid: 0, model, subscribe: () => () => {}, kill: async () => {},
+      wait: async () => ({ exitCode: 0, model, reasoningEffort: 'default', outputStarted: true, timedOut: false, cancelled: false }) }
   })
-  const tickets = new TicketRouterService(workspace, readConfig, await fixedBudget(), runtime)
-  const rpc = new RpcRouter()
-  registerTicketHandlers(rpc, tickets, runtime, readConfig)
-  const chat = tickets.chat!
-  if (options.mockDispatch) {
-    const internals = chat as unknown as { dispatch: (...args: unknown[]) => void }
-    vi.spyOn(internals, 'dispatch').mockImplementation(() => {})
-  }
-  return { root, workspace, rpc, runtime, tickets, chat }
-}
+  rpc = new RpcRouter()
+  channels = new ChannelStore({ workspaceRoot: root, stateRoot })
+  createKernel = () => createBotAgentKernel({ workspaceRoot: root, workspaceBotsDir: join(root, 'bots'), deviceBotsDir: join(root, 'device'),
+    stateDir: join(stateRoot, 'bots'), channels, rpc, piRuntime: runtime, log: (level, message) => { if (level === 'error') failures.push(message) } })
+  kernel = createKernel()
+  bridge = new ChannelTicketBridge(root, channels, error => { throw error })
+  bridge.wakeStoryAcVerification = (...args) => kernel.wakeStoryAcVerification(...args)
+  tickets = new TicketRouterService(root, () => config, await fixedBudget(), runtime, bridge)
+  registerTicketHandlers(rpc, tickets, runtime, () => config)
+  registerProjectHandlers(rpc, { workspaceRoot: root })
+  registerChannelHandlers(rpc, channels, bridge)
+  await channels.reconcileProjectChannels([project])
+  channel = (await channels.getChannelByRootProject(project))!
+  await kernel.ensureProjectBot(project)
+  await kernel.start()
+})
 
-async function closeHarness(harness: Harness) {
-  await harness.chat.stop()
-  await harness.tickets.stop()
-  await harness.runtime.shutdown()
+afterEach(async () => {
+  await tickets.stop()
+  await kernel.stop()
+  await runtime.shutdown()
   vi.unstubAllEnvs()
   vi.restoreAllMocks()
-  await rm(harness.root, { recursive: true, force: true })
-}
-
-async function createStory(rpc: RpcRouter, status: 'backlog' | 'in_progress' | 'done' = 'in_progress') {
-  const story = await call(rpc, 'ticket.create', { type: 'story', title: '自动核验导出结果', story_fields: acceptance }) as TicketView
-  if (status === 'in_progress') return call(rpc, 'ticket.transition', { key: story.key, to: 'in_progress' })
-  if (status === 'done') return call(rpc, 'ticket.transition', { key: story.key, to: 'done' })
-  return story
-}
-
-async function createTask(rpc: RpcRouter, parent?: string, storyAcIds?: string[]) {
-  return call(rpc, 'ticket.create', { type: 'task', title: '完成导出实现', ...(parent && { parent }), ...(storyAcIds && { story_ac_ids: storyAcIds }) }) as Promise<TicketView>
-}
-
-async function completeTask(rpc: RpcRouter, task: TicketView) {
-  await call(rpc, 'ticket.transition', { key: task.key, to: 'in_progress' })
-  return call(rpc, 'ticket.transition', { key: task.key, to: 'done' }) as Promise<TicketView>
-}
-
-function storyChannel(workspace: string, key: string) {
-  return new TicketChannel(join(resolveWrenyardStateRoot(), 'ticket-chats', workspaceHash(workspace), key), key)
-}
-
-it('ST-1 enqueues one idempotent Story verification trigger after linked task completion', async () => {
-  const harness = await createHarness({ mockDispatch: true })
-  try {
-    const story = await createStory(harness.rpc)
-    const linked = await createTask(harness.rpc, story.key, ['ac1'])
-    const storyTaskDone = vi.spyOn(harness.chat, 'storyTaskDone')
-    const done = await completeTask(harness.rpc, linked)
-    expect(storyTaskDone).toHaveBeenCalled()
-    const channel = storyChannel(harness.workspace, story.key)
-    let pending = await channel.pending()
-    expect(pending).toHaveLength(1)
-    expect(pending[0]).toMatchObject({ kind: 'story.task_done', taskKey: linked.key, text: expect.stringContaining(linked.key) })
-
-    await harness.chat.storyTaskDone(done)
-    pending = await channel.pending()
-    expect(pending).toHaveLength(1)
-
-    const unlinked = await createTask(harness.rpc, story.key)
-    await completeTask(harness.rpc, unlinked)
-    expect(await channel.pending()).toHaveLength(1)
-
-    const finishedStory = await createStory(harness.rpc, 'done')
-    const finishedChild = await createTask(harness.rpc, finishedStory.key, ['ac1'])
-    await completeTask(harness.rpc, finishedChild)
-    expect(await storyChannel(harness.workspace, finishedStory.key).pending()).toEqual([])
-  } finally {
-    await closeHarness(harness)
-  }
+  await rm(root, { recursive: true, force: true })
 })
 
-it('ST-2 lets the Story Bot mark an AC and keeps execution ticket tools separate', async () => {
-  let storyKey = ''
-  let storyToolResult = ''
-  let executionTools: readonly string[] | undefined
-  const harness = await createHarness({
-    respond: async (spec, callTool) => {
-      const key = spec.env?.WRENYARD_TICKET_KEY
-      if (key === storyKey) storyToolResult = await (await callTool('ticket_story_ac_mark', { id: 'ac1', status: 'passed', note: '交付摘要与证据证明结果完整' })).text()
-      else executionTools = spec.bot?.tools
-    },
+const board = <T,>(action: (store: TicketBoard) => T) => TicketBoard.run(root, false, action)
+const view = (key: string) => TicketBoard.readLatest(root, store => store.view(key))
+const criteria = async (key: string) => (await view(key)).story_fields!.acceptance_criteria
+
+function createStory(input: Partial<CreateInput> = {}, status: 'in_progress' | 'done' = 'in_progress') {
+  return board(store => {
+    const { key } = store.create({ type: 'story', project, title: '自动核验导出结果', ...input,
+      story_fields: { user_value: '用户可以确认导出结果', acceptance_criteria: [criterion('系统显示完整结果'), criterion('系统显示导出时间')] } })
+    return store.move(key, status, 'local')
   })
-  try {
-    const story = await createStory(harness.rpc)
-    storyKey = story.key
-    const before = story.story_fields!.acceptance_criteria[0]!
-    const linked = await createTask(harness.rpc, story.key, ['ac1'])
-    await completeTask(harness.rpc, linked)
-    await expect.poll(async () => (await call(harness.rpc, 'ticket.get', { key: story.key }) as TicketView).story_fields?.acceptance_criteria[0]?.status).toBe('passed')
+}
 
-    const after = await call(harness.rpc, 'ticket.get', { key: story.key }) as TicketView
-    const criterion = after.story_fields!.acceptance_criteria[0]!
-    expect(criterion).toMatchObject({ status: 'passed', checked_by: `story-bot:${story.key}`, note: '交付摘要与证据证明结果完整' })
-    expect(criterion).toMatchObject({ given: before.given, when: before.when, then: before.then })
-    expect(after.description).toContain('- [x] **AC1**')
-    expect(storyToolResult).not.toContain('story_ac_unmet')
+function createTask(parent: string, story_ac_ids?: string[], input: Partial<CreateInput> = {}) {
+  return board(store => store.create({ type: 'task', project, title: '完成导出实现', parent, ...(story_ac_ids && { story_ac_ids }), ...input }))
+}
 
-    const execution = await createTask(harness.rpc)
-    await call(harness.rpc, 'ticket.chat.send', { key: execution.key, message: '读取当前单据' })
-    expect(executionTools).toBeDefined()
-    expect(executionTools).not.toContain('ticket_story_ac_mark')
-  } finally {
-    await closeHarness(harness)
+async function complete(key: string) {
+  await rpc.invoke('ticket.transition', { key, to: 'in_progress' })
+  return await rpc.invoke('ticket.transition', { key, to: 'done' }) as TicketView
+}
+
+async function idle() {
+  await expect.poll(() => kernel.busy).toBe(false)
+  expect(failures).toEqual([])
+}
+
+async function callTool(spec: PiLaunchSpec, name: string, args: object) {
+  const response = await fetch(spec.env!.WRENYARD_BOT_TOOL_URL!, { method: 'POST', headers: { authorization: spec.env!.WRENYARD_BOT_TOOL_TOKEN! },
+    body: JSON.stringify({ id: crypto.randomUUID(), name, arguments: JSON.stringify(args) }) })
+  const body = await response.text()
+  if (!response.ok) throw new Error(body)
+  return JSON.parse(body)
+}
+
+it('ST-3 wakes the root project Bot to mark the linked criterion with preloaded ticket tools', async () => {
+  const story = createStory()
+  const task = createTask(story.key, ['ac1'])
+  respond = async spec => {
+    // No load_tools call: the read and write groups are already active.
+    expect(await callTool(spec, 'ticket_show', { key: task.key })).toMatchObject({ key: task.key, status: 'done', story_ac_ids: ['ac1'] })
+    expect(await callTool(spec, 'ticket_evidence', { key: task.key })).toMatchObject({ key: task.key })
+    await callTool(spec, 'ticket_story_ac_mark', { key: story.key, id: 'ac1', status: 'passed', note: '交付摘要与证据证明结果完整' })
+    return 'ac1 已通过。'
   }
+  await complete(task.key)
+  await idle()
+
+  expect(launches).toHaveLength(1)
+  expect(launches[0].owner?.kind).toBe('bot-wake')
+  expect(launches[0].prompt).toContain(`[story.ac_verify] Execution ticket ${task.key} is done.`)
+  expect(launches[0].prompt).toContain(`on Story ${story.key}: ac1.`)
+  const [first, second] = await criteria(story.key)
+  expect(first).toMatchObject({ ...criterion('系统显示完整结果'), status: 'passed', checked_by: owner, note: '交付摘要与证据证明结果完整' })
+  expect(second.status ?? 'pending').toBe('pending')
+  expect((await view(story.key)).status).toBe('in_progress')
+  // The Story has no conversation of its own.
+  expect(existsSync(join(root, 'state', 'ticket-chats', workspaceHash(root), story.key))).toBe(false)
 })
 
-it('ST-2 returns story_ac_unmet when a linked task is still open', async () => {
-  let storyKey = ''
-  let toolResult = ''
-  const harness = await createHarness({
-    respond: async (spec, callTool) => {
-      if (spec.env?.WRENYARD_TICKET_KEY === storyKey) toolResult = await (await callTool('ticket_story_ac_mark', { id: 'ac1', status: 'passed', note: '尝试核验' })).text()
-    },
+it('ST-3 wakes once per completion, also after a restart, and again after rework is completed', async () => {
+  const story = createStory()
+  const task = createTask(story.key, ['ac1'])
+  const done = await complete(task.key)
+  await idle()
+  expect(launches).toHaveLength(1)
+
+  expect(await bridge.verifyStoryAc(done)).toBe(true)
+  await kernel.stop()
+  kernel = createKernel()
+  await kernel.ensureProjectBot(project)
+  await kernel.start()
+  expect(await bridge.verifyStoryAc(done)).toBe(true)
+  await idle()
+  expect(launches).toHaveLength(1)
+
+  await rpc.invoke('ticket.reopen', { key: task.key, reason: '补充导出时间' })
+  await complete(task.key)
+  await idle()
+  // Reopening the execution ticket also wakes its own ticket Bot, which is unrelated to the check.
+  expect(launches.filter(spec => spec.prompt.includes('[story.ac_verify]'))).toHaveLength(2)
+  expect(launches.filter(spec => spec.owner?.kind === 'ticket-bot' && spec.env?.WRENYARD_TICKET_KEY !== task.key)).toEqual([])
+})
+
+it('ST-3 does not wake for unlinked, abandoned, unbound or already closed work', async () => {
+  const story = createStory()
+  await complete(createTask(story.key).key)
+  const abandoned = createTask(story.key, ['ac1'])
+  await rpc.invoke('ticket.close', { key: abandoned.key, resolution: 'duplicate', reason: '重复工作' })
+  const unbound = createStory({ project: null })
+  await complete(createTask(unbound.key, ['ac1'], { project: null }).key)
+  const closed = createStory({}, 'done')
+  await complete(createTask(closed.key, ['ac1']).key)
+  await idle()
+  expect(launches).toEqual([])
+  expect(existsSync(join(root, 'state', 'ticket-chats', workspaceHash(root), unbound.key))).toBe(false)
+})
+
+it('ST-3 answers in the planning thread, then the source thread, then the main channel', async () => {
+  const post = (text: string) => channels.postMessage({ channelId: channel.id, authorKind: 'system', authorId: 'system', text })
+  const planning = await post('开始拆单'), source = await post('讨论导出')
+  const from = { sourceChannelId: channel.id, sourceThreadId: source.id }
+  const planned = createStory(from), discussed = createStory(from), plain = createStory(), foreign = createStory(from)
+  board(store => {
+    store.bindSyncThread([planned.key], channel.id, planning.id)
+    // Recorded on another device: this channel has no such message.
+    store.bindSyncThread([foreign.key], channel.id, 'missing-thread')
   })
-  try {
-    const story = await createStory(harness.rpc)
-    storyKey = story.key
-    const open = await createTask(harness.rpc, story.key, ['ac1'])
-    await call(harness.rpc, 'ticket.transition', { key: open.key, to: 'in_progress' })
-    const completed = await createTask(harness.rpc, story.key, ['ac1'])
-    await completeTask(harness.rpc, completed)
-    await expect.poll(() => toolResult).toContain('story_ac_unmet')
-  } finally {
-    await closeHarness(harness)
+  for (const story of [planned, discussed, plain, foreign]) {
+    respond = () => `已核对 ${story.key}`
+    await complete(createTask(story.key, ['ac1']).key)
+    await idle()
   }
+  const replies = async (threadRootId: string) => (await channels.listThread({ channelId: channel.id, threadRootId })).replies
+    .filter(message => message.authorKind === 'bot').map(message => message.text)
+  expect(await replies(planning.id)).toEqual([`已核对 ${planned.key}`])
+  expect(await replies(source.id)).toEqual([`已核对 ${discussed.key}`, `已核对 ${foreign.key}`])
+  expect((await channels.listMessages({ channelId: channel.id })).messages.filter(message => message.authorKind === 'bot').map(message => message.text))
+    .toEqual([`已核对 ${plain.key}`])
 })
 
-it('ST-3 constrains Story verification prompts and exposes child acceptance ids', async () => {
-  let storyKey = ''
-  let system = ''
-  let inspect = ''
-  const harness = await createHarness({
-    respond: async (spec, callTool) => {
-      if (spec.env?.WRENYARD_TICKET_KEY !== storyKey) return
-      system = spec.bot?.system ?? ''
-      inspect = await (await callTool('ticket_inspect', {})).text()
-    },
-  })
-  try {
-    const story = await createStory(harness.rpc)
-    storyKey = story.key
-    const linked = await createTask(harness.rpc, story.key, ['ac1'])
-    await completeTask(harness.rpc, linked)
-    await expect.poll(() => system).toContain('Mark an acceptance criterion passed only when every non-cancelled task linked to it is done')
-    expect(system).toContain('delivery summary plus evidence prove its expected Then result')
-    expect(system).toContain('Never change Given, When or Then')
-    expect(system).toContain('never close the Story')
-    expect(inspect).toContain('"story_tasks"')
-    expect(inspect).toContain(`"key":"${linked.key}"`)
-    expect(inspect).toContain('"story_ac_ids":["ac1"]')
-  } finally {
-    await closeHarness(harness)
+it('ST-4 keeps the automatic check on the ticket panel and leaves the Story open', async () => {
+  const story = createStory()
+  await complete(createTask(story.key, ['ac1', 'ac2']).key)
+  await idle()
+  const { prompt } = launches[0]
+  expect(prompt).toContain(`${story.key}: ac1, ac2.`)
+  expect(prompt).toContain('Judge from the ticket panel only')
+  for (const tool of ['ticket_show', 'ticket_changes', 'ticket_diff', 'ticket_evidence', 'evidence_view', 'ticket_chat_read', 'ticket_story_ac_mark']) {
+    expect(prompt).toContain(tool)
   }
+  expect(prompt).toContain('only when every non-cancelled execution ticket linked to that criterion is done')
+  expect(prompt).toContain('Never start agent (the background read-only Reviewer) to read the codebase or rerun tests')
+  expect(prompt).toContain('Never close, cancel or edit the Story in this turn')
 })
 
-it('ST-1 covers a completion event for an already done Story without enqueueing', async () => {
-  const harness = await createHarness({ mockDispatch: true })
-  try {
-    const story = await createStory(harness.rpc, 'done')
-    const child = await createTask(harness.rpc, story.key, ['ac1'])
-    const done = await completeTask(harness.rpc, child)
-    const channel = storyChannel(harness.workspace, story.key)
-    await harness.chat.storyTaskDone(done)
-    expect(await channel.pending()).toEqual([])
-  } finally {
-    await closeHarness(harness)
+const chats = () => join(root, 'state', 'ticket-chats', workspaceHash(root))
+
+/** The discussion a Story Bot left behind: a journal, an interrupted turn, a queued trigger and a review that is still due. */
+async function writeOldDiscussion(key: string) {
+  const dir = join(chats(), key), review = `reviewer-${'a'.repeat(32)}`
+  const createdAt = '2026-12-01T00:00:00.000Z', message = { id: 'old', role: 'user', text: '旧消息', createdAt }
+  const paused = { reason: 'upstream_paused', paused_at: createdAt, resume_after: '2999-01-01T00:00:00.000Z' }
+  await mkdir(join(dir, 'reviews'), { recursive: true })
+  await writeFile(join(chats(), `${key}.jsonl`), `${JSON.stringify(message)}\n`)
+  await writeFile(join(dir, 'triggers.jsonl'), `${JSON.stringify({ trigger: { id: 'old', kind: 'human.message', message }, resetWorkerBudget: true })}\n`)
+  await writeFile(join(dir, 'bot.json'), JSON.stringify({ key, generation: 1, sessionDir: 'pi', sectionHashes: {}, rounds: { worker: 0, reviewer: 0 },
+    turn: { id: 'old-turn', triggers: ['old'], factPack: 0, paused } }))
+  await writeFile(join(dir, 'reviews', `${review}.json`), JSON.stringify({ turn: 'old-turn', focus: 'code', question: '检查', factPack: 0, cwd: root }))
+}
+
+async function chatFiles() {
+  const entries = await readdir(chats(), { recursive: true, withFileTypes: true }).catch(() => [])
+  const files = entries.filter(entry => entry.isFile()).map(entry => join(entry.parentPath, entry.name)).sort()
+  return Object.fromEntries(await Promise.all(files.map(async file => [file, await readFile(file, 'utf8')])))
+}
+
+// Source: project Bot owns Epic and Story spec, section 3.2.
+it.each(['story', 'epic'] as const)('ST-1 has no discussion for a %s and leaves its earlier files unread and unchanged', async type => {
+  const plan = (title: string) => type === 'story' ? createStory({ title }) : board(store => store.create({ type, project, title }))
+  const { key } = plan('已有对话'), fresh = plan('没有对话')
+  await writeOldDiscussion(key)
+  const before = await chatFiles()
+  expect(Object.keys(before)).toHaveLength(4)
+  const chat = tickets.chat!
+  const refused = { data: { code: 'invalid_argument' }, message: expect.stringContaining('非执行单不支持单据讨论串') }
+
+  for (const target of [key, fresh.key]) {
+    await expect(rpc.invoke('ticket.chat.list', { key: target })).rejects.toMatchObject(refused)
+    await expect(rpc.invoke('ticket.chat.send', { key: target, message: '进展如何？' })).rejects.toMatchObject(refused)
+    await expect(rpc.invoke('ticket.instruct', { key: target, kind: 'follow_up', text: '进展如何？' })).rejects.toMatchObject({ data: { code: 'invalid_argument' } })
+    expect((await view(target)).meta?.pending_instruction).toBeUndefined()
+    const address = { kind: 'ticket' as const, key: target }
+    await chat.receiveMessage(await view(target), { id: 'message', address, text: '补充合计' }, '#reports')
+    await chat.receiveHumanMessage(target, 'reply', '补充合计')
+    await chat.ticketChanged(target, 'changed', 'ticket.updated', { description: '补充合计' })
+    // An instruction recorded before the discussion was retired.
+    board(store => store.instruct(target, { kind: 'follow_up', text: '旧指令' }, 'local'))
   }
+  await chat.reconcile()
+  expect(chat.hasActiveStages).toBe(false)
+  expect(await rpc.invoke('ticket.get', { key })).not.toHaveProperty('upstream_paused')
+
+  respond = async spec => {
+    await expect(callTool(spec, 'message', { to: `#${key}`, text: '补充合计' })).rejects.toThrow('has no ticket channel')
+    return '已在频道答复。'
+  }
+  await rpc.invoke('channel.message.post', { channelId: channel.id, authorKind: 'user', authorId: 'user', text: '转达给规划单' })
+  await idle()
+  expect(launches.map(spec => spec.owner?.kind)).toEqual(['bot-wake'])
+  expect(await chatFiles()).toEqual(before)
+  expect((await readdir(chats())).sort()).toEqual([key, `${key}.jsonl`])
+})
+
+it('ST-1 still wakes the ticket Bot of an execution ticket', async () => {
+  const task = createTask(createStory().key)
+  respond = () => '正在处理。'
+  await expect(rpc.invoke('ticket.chat.send', { key: task.key, message: '进展如何？' })).resolves.toMatchObject({ text: '正在处理。' })
+  expect(launches.map(spec => spec.owner)).toEqual([{ kind: 'ticket-bot', ref: task.key }])
+  expect(await rpc.invoke('ticket.chat.list', { key: task.key })).toMatchObject({ messages: expect.arrayContaining([expect.objectContaining({ text: '进展如何？' })]) })
 })

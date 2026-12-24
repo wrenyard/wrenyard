@@ -6,14 +6,15 @@ import { ticketStatusDestinations } from '@wrenyard/protocol/common';
 import { rootProjectOf } from '@wrenyard/protocol/channel';
 import type { WorkspaceBridge, WorkspaceResult } from '../../../workspace-bridge';
 import { TicketTypeIcon } from '../../components/TicketTypeIcon';
-import { WorkStatusIcon } from '../../components/WorkStatusIcon';
+import { WorkStatusIcon, WorkStatusText } from '../../components/WorkStatusIcon';
+import { useNowPast } from '../../hooks/use-now';
 import { useShellLayout } from '../../lib/layout';
 import { openSidePanel, useSidePanelState } from '../../lib/side-panel';
 import { PlanningStatus, PlanningStatusBadge } from '../tickets/PlanningStatus';
 import { IntentProgressBar } from '../tickets/IntentProgressBar';
 import { CreateTicketShortcut } from './CreateTicketButton';
 import type { useIntentTreeCollapse } from './intent-tree-collapse';
-import { columnLabels, intentWorkItems, isArchived, pauseDetail, pauseLabel, workStatus, type ProjectJump, type TicketLiveness, type WorkTicket } from './model';
+import { columnLabels, idleDeadlines, intentWorkItems, isArchived, pauseDetail, pauseLabel, workStatus, type ProjectJump, type TicketLiveness, type WorkTicket } from './model';
 
 const rowClass = 'relative flex min-w-0 rounded-lg transition-colors hover:bg-surface-container/60 data-[selected=true]:bg-secondary-container/80';
 const toggleClass = 'inline-flex shrink-0 items-center justify-center rounded-sm text-muted-foreground hover:bg-surface-container hover:text-foreground';
@@ -69,15 +70,21 @@ function IntentWorkPreview({ nodeKey, bugs, ticketsByKey, livenessByKey, generat
   nodeKey: string; bugs: WorkspaceResult<'ticket.tree'>['bugs']; ticketsByKey: ReadonlyMap<string, WorkTicket>; livenessByKey: ReadonlyMap<string, Notices>; generation: number;
 }) {
   const items = intentWorkItems(nodeKey, [...ticketsByKey.values()], bugs);
+  const now = useNowPast(idleDeadlines(items));
   return <div className="space-y-0.5">
-    {items.slice(0, previewLimit).map(ticket => <button key={ticket.key} type="button"
-      className="flex w-full items-center gap-2 rounded-md px-1 py-1 text-left hover:bg-surface-container focus-visible:bg-surface-container"
-      onClick={() => openSidePanel({ view: 'ticket', ticketKey: ticket.key, generation })}>
-      <WorkStatusIcon status={workStatus(ticket, !!livenessByKey.get(ticket.key)?.offline, ticketsByKey)} />
-      <span className="shrink-0 font-mono text-muted-foreground">{ticket.key}</span>
-      <span className="min-w-0 flex-1 truncate" title={ticket.title}>{ticket.title}</span>
-      <span className="shrink-0 text-muted-foreground">{columnLabels[ticket.status]}</span>
-    </button>)}
+    {items.slice(0, previewLimit).map(ticket => {
+      const offline = !!livenessByKey.get(ticket.key)?.offline;
+      const status = workStatus(ticket, now, offline, ticketsByKey);
+      return <button key={ticket.key} type="button"
+        className="flex w-full items-center gap-2 rounded-md px-1 py-1 text-left hover:bg-surface-container focus-visible:bg-surface-container"
+        onClick={() => openSidePanel({ view: 'ticket', ticketKey: ticket.key, generation })}>
+        <WorkStatusIcon status={status} />
+        <span className="shrink-0 font-mono text-muted-foreground">{ticket.key}</span>
+        <span className="min-w-0 flex-1 truncate" title={ticket.title}>{ticket.title}</span>
+        {offline ? <span className="shrink-0 text-muted-foreground">{columnLabels[ticket.status]}</span>
+          : <WorkStatusText status={status} className="shrink-0 text-muted-foreground" />}
+      </button>;
+    })}
     {items.length > previewLimit && <p className="text-muted-foreground">另有 {items.length - previewLimit} 项</p>}
   </div>;
 }

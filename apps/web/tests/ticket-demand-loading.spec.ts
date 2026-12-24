@@ -93,7 +93,6 @@ it('opens details on selection and reconciles only changed summaries across the 
         if (index === 44) board.move(key, 'cancelled', 'local', 'Cancelled by request');
         else {
           board.move(key, 'in_progress', 'local');
-          board.move(key, 'in_review', 'local');
           board.move(key, 'done', 'local');
         }
         return key;

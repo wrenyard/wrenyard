@@ -134,7 +134,6 @@ describe('channel ticket links', () => {
     await writeFile(shots[1]!, await renderTerminalPng(['latest']));
     for (const key of [withEvidence, withoutEvidence]) {
       await workspaceApi.ticket.transition({ key, to: 'in_progress' });
-      await workspaceApi.ticket.transition({ key, to: 'in_review' });
     }
     await workspaceApi.ticket.deliver({ key: withEvidence, evidence: shots });
     ticketCards = TicketBoard.run(dir, true, board => board.list()).map((row: TicketSummary) => ({ kind: 'ticket', ticketKey: row.key,

@@ -5,7 +5,7 @@ import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'nod
 import { resolveWrenyardRouterDir, resolveWrenyardStateRoot, resolveWrenyardTodosDir, workspaceHash } from '@wrenyard/paths'
 import { LEGACY_BOT_SLOTS } from '@wrenyard/protocol'
 import { BOT_ID_PATTERN } from '@wrenyard/protocol/agent'
-import { canPlanTicket, TICKET_TYPES, type TicketType } from '@wrenyard/protocol/common'
+import { canPlanTicket, currentTicketStatus, TICKET_TYPES, type TicketType } from '@wrenyard/protocol/common'
 import { STORAGE_CLEANUP_CATEGORIES } from '@wrenyard/protocol/storage'
 import { KEY_PATTERN } from '../ticket/persistence.mts'
 import { ticketAttachmentRetentionDays } from '../ticket/attachments.mts'
@@ -812,8 +812,8 @@ async function attachmentPolicy(workspace: string | undefined, namespace: string
     ? ticket.type as TicketType
     : undefined
   if (!ticket || !type || id.length !== 1) return { block: 'ticket record is unreadable or invalid; protected' }
-  if (!canPlanTicket(type) && (ticket.status === 'in_progress' || ticket.status === 'in_review')) {
-    return { block: 'ticket is executing or in review; protected' }
+  if (!canPlanTicket(type) && typeof ticket.status === 'string' && currentTicketStatus(ticket.status) === 'in_progress') {
+    return { block: 'ticket is in progress; protected' }
   }
   return { retentionDays: ticketAttachmentRetentionDays(type) }
 }

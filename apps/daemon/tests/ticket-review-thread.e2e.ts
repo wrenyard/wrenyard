@@ -165,7 +165,7 @@ beforeEach(async ({ onTestFinished }) => {
   registerTicketHandlers(rpc, service, runtime, config, kernel.deliverMessage)
 })
 
-async function review(title: string, status: 'in_review' | 'done') {
+async function review(title: string, status: 'in_progress' | 'done') {
   const { key } = await call('ticket.create', { title, description, project: 'sample', spec_tests: [gate] })
   await expect.poll(async () => {
     await call('router.tick', { project: 'sample' })
@@ -191,7 +191,7 @@ async function failedCaptionGate() {
   })
   const get = () => call('ticket.get', { key })
   const tick = () => call('router.tick', { project: 'sample' })
-  await expect.poll(async () => { await tick(); return get() }, retryPoll).toMatchObject({ status: 'in_review', spec_summary: { failed: 1 },
+  await expect.poll(async () => { await tick(); return get() }, retryPoll).toMatchObject({ status: 'in_progress', spec_summary: { failed: 1 },
     meta: { candidate_commit: null, last_failure: { code: 'failed_spec_tests' }, worker_rounds: limit } })
   await expect.poll(() => service.chat!.isActive(key), retryPoll).toBe(false)
   const ticket = await get()
@@ -223,7 +223,8 @@ describe('Project rulings to rerun a failed spec gate', () => {
     await writeFile(input, `${output}\n`)
     expect(JSON.parse(await retryRuling(key))).toMatchObject({ status: 'queued', verificationOnly: 'spec_tests' })
     await expect.poll(async () => { await tick(); return get() }, retryPoll).toMatchObject({
-      status: status === 'passed' ? 'done' : 'in_review', spec_summary: { [status]: 1 },
+      status: status === 'passed' ? 'done' : 'in_progress', spec_summary: { [status]: 1 },
+      ...(status === 'failed' && { meta: { awaiting_decision: { actor: 'ticket-bot' } } }),
     })
     const updated = await get()
     const result = updated.meta!.ci_runs!.find(run => run.seq === original.seq + 1)!
@@ -250,16 +251,12 @@ describe('Project rulings to rerun a failed spec gate', () => {
   it.each([
     { change: 'superseded failure', timing: 'before admission', reason: 'The requested spec-test failure is no longer current.' },
     { change: 'superseded failure', timing: 'after admission', reason: 'The requested spec-test failure is no longer current.' },
-    { change: 'changed HEAD', timing: 'before admission', reason: 'Worktree no longer matches the reviewed candidate.' },
-    { change: 'changed HEAD', timing: 'after admission', reason: 'Worktree no longer matches the reviewed candidate.' },
     { change: 'removed worktree', timing: 'before admission', reason: 'The failed candidate’s worktree is unavailable.' },
   ])('refuses a retry for $change $timing', async ({ change, timing, reason }) => {
     const { key, ticket, todo, get, tick } = await failedCaptionGate()
     const invalidate = () => {
       if (change === 'superseded failure') {
         TicketBoard.run(service.workspace, false, board => board.recordGateFailure(key, { code: 'failed_spec_tests', detail: 'A newer gate failure.' }))
-      } else if (change === 'changed HEAD') {
-        git(todo.worktree_path!, 'commit', '--allow-empty', '-qm', 'chore: move fixture candidate')
       } else {
         git(checkout, 'worktree', 'remove', todo.worktree_path!)
         rmSync(join(state, 'worktrees', WORKTREE_METADATA_DIR, `${todo.worktree_id}.json`), { force: true })
@@ -278,12 +275,39 @@ describe('Project rulings to rerun a failed spec gate', () => {
     expect(refused.meta?.last_failure?.detail).toBe(change === 'superseded failure' ? 'A newer gate failure.' : ticket.meta?.last_failure?.detail)
     expect(await readFile(join(state, 'caption-heads'), 'utf8')).toBe(`${todo.candidate_commit}\n`)
   }, 15_000)
+
+  it.each(['before admission', 'after admission'] as const)('reruns the failed spec gate on a clean moved HEAD %s', async timing => {
+    const { key, ticket, todo, get, tick, runtime } = await failedCaptionGate()
+    const original = ticket.meta!.ci_runs!.at(-1)!
+    const moveHead = () => {
+      git(todo.worktree_path!, 'commit', '--allow-empty', '-qm', 'chore: move fixture candidate')
+      return git(todo.worktree_path!, 'rev-parse', 'HEAD').toString().trim()
+    }
+    let nextHead: string
+    if (timing === 'before admission') {
+      nextHead = moveHead()
+      expect(JSON.parse(await retryRuling(key))).toMatchObject({ status: 'queued', verificationOnly: 'spec_tests' })
+    } else {
+      expect(JSON.parse(await retryRuling(key))).toMatchObject({ status: 'queued', verificationOnly: 'spec_tests' })
+      nextHead = moveHead()
+    }
+    expect(nextHead).not.toBe(todo.candidate_commit)
+    await expect.poll(async () => { await tick(); return get() }, retryPoll).toMatchObject({
+      status: 'in_progress', spec_summary: { failed: 1 }, meta: { awaiting_decision: { actor: 'ticket-bot' } },
+    })
+    const updated = await get()
+    expect(updated.meta!.ci_runs!.find(run => run.seq === original.seq + 1)).toMatchObject({
+      phase: 'integration', commit: nextHead, items: [{ source: 'ticket', status: 'failed' }],
+    })
+    expect((await runtime()).candidate_commit).toBe(nextHead)
+    expect(await readFile(join(state, 'caption-heads'), 'utf8')).toBe(`${todo.candidate_commit}\n${nextHead}\n`)
+  }, 15_000)
 })
 
 // Decision-first ticket and inbox spec §6.2 and §6.3.
 describe('Ticket review Thread', () => {
   it('TRT_1a posts one complete report with verified media and preserves it through rework', async () => {
-    const { key, meta } = await review('Review with media', 'in_review')
+    const { key, meta } = await review('Review with media', 'in_progress')
     // System events and run cards surround the speech; the report itself is what people and Bots said.
     const thread = async () => (await call('ticket.chat.list', { key })).messages.filter(message => message.authorKind !== 'system')
     const evidence = meta!.acceptance_evidence
@@ -311,14 +335,14 @@ describe('Ticket review Thread', () => {
     const events: WrenyardEvent[] = []
     const unsubscribe = getWrenyardEventBus().subscribe({ handle: async event => { events.push(event) } })
     try {
-      const { key } = await review('Review with media', 'in_review')
+      const { key } = await review('Review with media', 'in_progress')
       const statuses = () => events.filter(event => event.kind === 'ticket.status_changed' && event.data?.key === key)
-      await expect.poll(() => statuses().some(event => event.data?.status === 'in_review')).toBe(true)
-      const status = statuses().find(event => event.data?.status === 'in_review')!
+      await expect.poll(() => statuses().some(event => event.data?.status === 'in_progress')).toBe(true)
+      const status = statuses().find(event => event.data?.status === 'in_progress')!
       expect(status.data ?? {}).not.toHaveProperty('awaitingVerdict')
-      expect(eventNotification(status)).toMatchObject({ kind: 'in_review', title: `${key} · 待验收`, url: `/tasks?ticket=${key}` })
+      expect(eventNotification(status)).toBeUndefined()
       // The automated handoff itself stays in progress and emits no review notification.
-      expect(statuses().map(event => event.data?.status)).toEqual(['in_progress', 'in_review'])
+      expect(statuses().map(event => event.data?.status)).toEqual(['in_progress'])
     } finally { unsubscribe() }
   }, 15_000)
 
@@ -371,11 +395,11 @@ describe('Ticket review Thread', () => {
     const poll = { timeout: 12_000, interval: 40 }
     await expect.poll(advance, poll).toMatchObject({ status: 'in_progress', meta: { last_failure: { code: file ? 'failed_spec_tests' : 'acceptance_failed' } } })
     if (!file) {
-      await expect.poll(advance, poll).toMatchObject({ status: 'in_review', spec_summary: { pending: 1 }, blocked_reason: null,
+      await expect.poll(advance, poll).toMatchObject({ status: 'in_progress', spec_summary: { pending: 1 }, blocked_reason: null,
         meta: { worker_rounds: repairs, last_failure: { code: 'acceptance_failed', detail: expect.stringContaining('截图缺失') }, acceptance_evidence: [] } })
       return
     }
-    await expect.poll(advance, poll).toMatchObject({ status: 'in_review', spec_summary: { pending: 1 },
+    await expect.poll(advance, poll).toMatchObject({ status: 'in_progress', spec_summary: { pending: 1 },
       meta: { worker_rounds: repairs, review_summary: { decisionNeeded: true, channelMessageId: expect.stringMatching(/^msg-/) } } })
     const { meta } = await call('ticket.get', { key })
     const uri = `state://evidence/${key}/${meta!.todo_id}/${file}`
@@ -386,7 +410,7 @@ describe('Ticket review Thread', () => {
       cards: [expect.objectContaining({ kind: 'evidence', summary: '验收证据', artifacts: [expect.objectContaining({ uri, mediaType: 'image' })] })] }))
   }, 25_000)
 
-  it.each(['in_progress', 'in_review', 'blocked'] as const)('TRT_1b rejects a large Bot append in %s and accepts the human edit', async status => {
+  it.each(['in_progress', 'blocked'] as const)('TRT_1b rejects a large Bot append in %s and accepts the human edit', async status => {
     const original = '需'.repeat(100)
     const { key } = await call('ticket.create', { title: 'Keep the requirements concise', description: original })
     await call('ticket.transition', { key, to: 'in_progress' })

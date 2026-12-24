@@ -1,40 +1,59 @@
-import { Ban, Circle, CircleCheck, CircleDashed, CirclePause, Clock, FlaskConical, GitBranch, Hourglass, MessageCircleMore, Sparkles, TriangleAlert } from 'lucide-react';
+import { Ban, Circle, CircleCheck, CircleDashed, CircleDot, CirclePause, Clock, MessageCircleQuestion, Pause, TriangleAlert } from 'lucide-react';
 import { TICKET_STATUS_LABELS } from '@wrenyard/protocol/common';
+import { useMinutesUntil } from '../hooks/use-now';
 import type { workStatus } from '../pages/board/model';
 import { Tooltip, TooltipContent, TooltipTrigger } from './ui/tooltip';
 
-const pulse = 'animate-pulse motion-reduce:animate-none [[data-motion=reduce]_&]:animate-none';
-const runningStyle = `text-success ${pulse}`;
-const waitLabel = '等待系统资源 / 目标分支空闲';
-const stageLabels = {
-  preflight: '正在准备工作树', rebase: '正在变基', merge: '正在合入', cleanup: '正在清理工作树',
-  waiting_lock: waitLabel, waiting_backoff: '退避重试中',
-};
+const reduced = 'motion-reduce:animate-none [[data-motion=reduce]_&]:animate-none';
+const workerRing = { icon: CircleDashed, style: `text-foreground animate-spin ${reduced}` };
+const botDot = { icon: CircleDot, style: `text-success animate-pulse ${reduced}` };
 const statuses = {
-  decision: { icon: TriangleAlert, label: '等待我决策', style: 'text-warning' },
-  blocked: { icon: Ban, label: '已受阻', style: 'text-destructive' },
-  paused: { icon: CirclePause, label: '上游暂停', style: 'text-muted-foreground' },
-  ci: { icon: FlaskConical, label: 'CI / 门禁执行中', style: runningStyle },
-  preparing: { icon: GitBranch, label: '准备工作树 / 变基 / 合入中', style: runningStyle },
-  system_wait: { icon: Hourglass, label: waitLabel, style: `text-muted-foreground ${pulse}` },
-  bot: { icon: MessageCircleMore, label: 'Bot 正在回复', style: runningStyle },
-  agent: { icon: Sparkles, label: 'Agent 正在干活', style: runningStyle },
+  decision: { icon: MessageCircleQuestion, label: '等待决策', style: 'text-warning' },
+  blocked: { icon: TriangleAlert, label: TICKET_STATUS_LABELS.blocked, style: 'text-destructive' },
+  failed: { icon: TriangleAlert, label: '门禁未通过', style: 'text-destructive' },
+  conflict: { icon: TriangleAlert, label: '合入冲突', style: 'text-destructive' },
+  stalled: { icon: CirclePause, label: '等待处理', style: 'text-warning' },
+  coding: { ...workerRing, label: '正在编码' },
+  verifying: { ...workerRing, label: '验收中' },
+  delivering: { ...workerRing, label: '正在交付' },
+  reviewing: { ...botDot, label: '正在评审' },
+  bot_working: { ...botDot, label: '助手处理中' },
+  paused: { icon: Pause, label: '限流等待', style: 'text-muted-foreground' },
   working: { icon: CircleDashed, label: '工作中', style: 'text-foreground' },
-  waiting: { icon: Clock, style: 'text-muted-foreground' },
-  queued: { icon: Circle, label: '排队中', style: 'text-muted-foreground' },
-  done: { icon: CircleCheck, label: '已完成', style: 'text-success' },
+  waiting: { icon: Clock, label: '等待', style: 'text-muted-foreground' },
+  queued: { icon: Circle, label: '排队中', style: 'text-faint-foreground' },
+  done: { icon: CircleCheck, label: TICKET_STATUS_LABELS.done, style: 'text-success' },
   backlog: { icon: CircleDashed, label: TICKET_STATUS_LABELS.backlog, style: 'text-muted-foreground' },
   cancelled: { icon: Ban, label: TICKET_STATUS_LABELS.cancelled, style: 'text-muted-foreground' },
 };
 
-export function WorkStatusIcon({ status }: { status: ReturnType<typeof workStatus> | 'backlog' | undefined }) {
-  if (!status) return <span aria-hidden="true" className="size-5 shrink-0" />;
-  const { icon: Icon, label, style } = typeof status === 'string' ? statuses[status] :
-    { ...statuses[status.kind], label: status.kind === 'waiting' ? `等待 ${status.blockers.join('、')}` : stageLabels[status.stage] };
+type WorkStatus = ReturnType<typeof workStatus> | 'backlog';
+
+function useStatusLabel(status: WorkStatus) {
+  const minutes = useMinutesUntil(typeof status === 'object' && status.kind === 'paused' ? status.resumeAt : undefined);
+  if (typeof status === 'string') return statuses[status].label;
+  const { label } = statuses[status.kind];
+  if (status.kind === 'waiting') return `${label} ${status.blockers.join('、')}`;
+  return minutes > 0 ? `${label} · ${minutes} 分钟后重试` : label;
+}
+
+function StatusIcon({ status }: { status: WorkStatus }) {
+  const label = useStatusLabel(status);
+  const { icon: Icon, style } = statuses[typeof status === 'string' ? status : status.kind];
   return <Tooltip>
     <TooltipTrigger render={<span role="img" aria-label={label} className="grid size-5 shrink-0 place-items-center" />}>
       <Icon size={17} aria-hidden="true" className={style} />
     </TooltipTrigger>
     <TooltipContent>{label}</TooltipContent>
   </Tooltip>;
+}
+
+export function WorkStatusIcon({ status }: { status: WorkStatus | undefined }) {
+  return status ? <StatusIcon status={status} /> : <span aria-hidden="true" className="size-5 shrink-0" />;
+}
+
+/** The short text next to a `WorkStatusIcon`. */
+export function WorkStatusText({ status, title, className }: { status: WorkStatus; title?: string; className?: string }) {
+  const label = useStatusLabel(status);
+  return <span className={className} title={title ?? label}>{label}</span>;
 }

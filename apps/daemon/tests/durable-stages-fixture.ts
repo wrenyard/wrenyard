@@ -162,9 +162,9 @@ export function useStages(launch: LaunchDaemon) {
     expect((await view(key))).toMatchObject({ status: 'done', meta: { commit: head(), merged_branch: 'main', attempts: 1 } })
     expect((await view(key)).meta?.worker_rounds ?? 0).toBe(0)
     expect((await view(key)).history.filter(entry => entry.to_status === 'done')).toHaveLength(1)
-    // Gates, the ticket Bot review and delivery run under in_progress; only a human decision parks the ticket in in_review.
+    // Gates, the ticket Bot review, a human decision and delivery all run under in_progress.
     const statuses = (await view(key)).history.flatMap(entry => entry.to_status ? [entry.to_status] : [])
-    expect(statuses).toEqual((await view(key)).history.some(entry => entry.instruction?.kind === 'approve') ? ['in_progress', 'in_review', 'in_progress', 'done'] : ['in_progress', 'done'])
+    expect(statuses).toEqual(['in_progress', 'done'])
     expect(git(device().checkout, 'rev-list', '--count', `${before}..HEAD`)).toBe('1')
     expect(existsSync(worktree)).toBe(false)
     // The ticket reaches done before the delivery intent is cleared and the Router releases its slot.

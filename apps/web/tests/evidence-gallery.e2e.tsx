@@ -49,7 +49,6 @@ beforeEach(async () => {
   registerTicketHandlers(rpc, service, runtime, readConfig);
   const { key } = await api.ticket.create({ title: 'Review export', status: 'todo' });
   await api.ticket.transition({ key, to: 'in_progress' });
-  await api.ticket.transition({ key, to: 'in_review' });
   const folder = join(dir, 'evidence', key);
   await mkdir(folder, { recursive: true });
   file = join(folder, 'acceptance-1700000000000.png');
@@ -79,7 +78,6 @@ describe('Evidence workbench', () => {
     const worktree = await call<{ worktree_id: string }>('project.worktree.create', { project: 'export' });
     await api.ticket.update({ key, worktree_id: worktree.worktree_id });
     await api.ticket.transition({ key, to: 'in_progress' });
-    await api.ticket.transition({ key, to: 'in_review' });
     await expect(api.ticket.deliver({ key })).rejects.toMatchObject({ data: { code: 'failed_spec_tests' } });
     const detail = await api.ticket.get({ key });
     const { ci } = detail;

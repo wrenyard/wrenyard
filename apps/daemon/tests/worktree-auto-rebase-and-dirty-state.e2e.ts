@@ -353,7 +353,7 @@ it('aborts an interrupted rebase before resuming the same Worker session', async
 
   // The scripted ticket Bot first reports the failure to the project channel, which parks the ticket for review;
   // the round is requested afterwards, as a Bot turn does.
-  await expect.poll(async () => (await advance(key)).status, poll).toBe('in_review')
+  await expect.poll(async () => (await advance(key)).status, poll).toBe('in_progress')
   const failureId = failed.history.findLast(entry => entry.field === 'last_failure')!.id
   await service.engine.requestWorkerRound(key, 'resume-rebase', 'Continue.', 3, undefined, failureId)
   await expect.poll(async () => { await advance(key); return workers().length }, poll).toBe(2)

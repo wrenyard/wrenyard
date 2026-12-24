@@ -5,14 +5,14 @@ import type { ChannelRecord } from '@wrenyard/protocol/channel';
 import type { WorkspaceBridge } from '../../../workspace-bridge';
 import { PageContent, PageHeader, PageTitle } from '../../components/page';
 import { Button } from '../../components/ui/button';
-import { WorkStatusIcon } from '../../components/WorkStatusIcon';
-import { useNow } from '../../hooks/use-now';
+import { WorkStatusIcon, WorkStatusText } from '../../components/WorkStatusIcon';
+import { useNow, useNowPast } from '../../hooks/use-now';
 import { shell } from '../../lib/desktop';
 import { useShellLayout } from '../../lib/layout';
 import { NO_DEVICES, offlineOwner, offlineOwnerLabel, type Devices, type OfflineOwner } from '../../lib/offline-owner';
-import { openSidePanel } from '../../lib/side-panel';
+import { openChannelPanel, openSidePanel } from '../../lib/side-panel';
 import { CreateTicketButton } from './CreateTicketButton';
-import { pauseDetail, pauseLabel, repairBadge, workDecisionKey, workStatus, type WorkTicket, type groupWork, type WorkItem } from './model';
+import { idleDeadlines, pauseDetail, repairBadge, workDecisionKey, workStatus, type WorkTicket, type groupWork, type WorkItem } from './model';
 
 const PAGE_SIZE = 20;
 
@@ -39,6 +39,7 @@ export function WorkQueue({ work, tickets, channels = [], devices = NO_DEVICES, 
     ...decisions.flatMap(decision => projectsByChannel.get(decision.channelId) ?? []),
   ])].sort();
   const byKey = new Map(tickets.map(ticket => [ticket.key, ticket]));
+  const now = useNowPast(idleDeadlines(tickets));
   const create = <CreateTicketButton api={api} generation={generation} defaultType="task" projects={projects} />;
   return <div data-page="work" className={cn('flex h-full min-h-0 flex-col', !compact && 'bg-surface-shell')}>
     {compact ? <>
@@ -57,22 +58,23 @@ export function WorkQueue({ work, tickets, channels = [], devices = NO_DEVICES, 
           <p className="px-4 py-8 text-center text-sm text-muted-foreground">现在没有需要处理的任务</p>}
         <div className={compact ? 'pb-20' : 'px-2'}>
           <WorkGroup title="需要关注" rows={work.attention} renderRow={renderAttention} />
-          <WorkGroup title="工作中" rows={work.working} renderRow={renderTicket} />
-          <WorkGroup title="排队中" rows={work.queued} renderRow={renderTicket} />
-          <WorkGroup title="最近完成" rows={work.completed} renderRow={renderTicket} paged={false} />
+          <WorkGroup title="工作中" rows={work.working} renderRow={ticket => renderTicket(ticket)} />
+          <WorkGroup title="排队中" rows={work.queued} renderRow={ticket => renderTicket(ticket, 'queued')} />
+          <WorkGroup title="最近完成" rows={work.completed} renderRow={ticket => renderTicket(ticket)} paged={false} />
         </div>
       </>}
     </PageContent>
   </div>;
 
   function renderAttention(item: WorkItem) {
-    if ('ticket' in item) return renderTicket(item.ticket);
+    if ('ticket' in item) return renderTicket(item.ticket, item.stalled && 'stalled');
+    if ('question' in item) return renderQuestion(item.question);
     const { decision } = item;
     const decisionKey = workDecisionKey(decision);
     return <li key={decisionKey}>
       <button type="button" className={rowStyle} aria-current={selected === `work-decision:${generation}:${decisionKey}` || undefined}
         onClick={() => openSidePanel({ view: 'work-decision', decisionKey, generation })}>
-        <WorkStatusIcon status={workStatus(decision)} />
+        <WorkStatusIcon status={workStatus(decision, now)} />
         <span className={textStyle}>
           <span className={titleStyle} title={decision.card.prompt}>{decision.card.prompt}</span>
           <span className={cn(subtitleStyle, 'truncate')}>#{decision.channelName}</span>
@@ -81,20 +83,42 @@ export function WorkQueue({ work, tickets, channels = [], devices = NO_DEVICES, 
     </li>;
   }
 
-  function renderTicket(ticket: WorkTicket) {
+  /** The open question of a queued ticket. The ticket holds the answer options. */
+  function renderQuestion(ticket: WorkTicket) {
+    const prompt = ('activeSessions' in ticket ? ticket.decision?.prompt : ticket.decisionCard?.card.prompt) || ticket.title;
+    return <li key={`question:${ticket.key}`}>
+      <button type="button" className={rowStyle} onClick={() => openSidePanel({ view: 'ticket', ticketKey: ticket.key, generation })}>
+        <WorkStatusIcon status="decision" />
+        <span className={textStyle}>
+          <span className={titleStyle} title={prompt}>{prompt}</span>
+          <span className={cn(subtitleStyle, 'flex items-center gap-2')}>
+            <span className={keyStyle}>{ticket.key}</span>
+            <span className="truncate" title={ticket.title}>{ticket.title}</span>
+          </span>
+        </span>
+      </button>
+    </li>;
+  }
+
+  function renderTicket(ticket: WorkTicket, place?: 'stalled' | 'queued') {
     const done = ticket.status === 'done';
     const env = ticket.env?.trim();
     const offline = offlineOwner(ticket, devices);
-    const explanation = !done && describeTicket(ticket, Boolean(offline));
+    const status = workStatus(ticket, now, Boolean(offline), byKey, place === 'queued');
+    const explanation = !done && describeTicket(ticket, status, Boolean(offline));
+    // A stalled ticket continues in the channel topic of its project Bot.
+    const topic = place === 'stalled' ? ticket.run_state?.topic : undefined;
+    const target = topic ? `thread:${generation}:${topic.channelId}:${topic.threadRootId}` : `ticket:${generation}:${ticket.key}`;
     return <li key={ticket.key}>
-      <button type="button" className={rowStyle} aria-current={selected === `ticket:${generation}:${ticket.key}` || undefined}
-        onClick={() => openSidePanel({ view: 'ticket', ticketKey: ticket.key, generation })}>
-        <WorkStatusIcon status={workStatus(ticket, Boolean(offline), byKey)} />
+      <button type="button" className={rowStyle} aria-current={selected === target || undefined}
+        onClick={() => topic ? openChannelPanel({ view: 'thread', ...topic, generation })
+          : openSidePanel({ view: 'ticket', ticketKey: ticket.key, generation })}>
+        <WorkStatusIcon status={status} />
         <span className={textStyle}>
           <span className={titleStyle} title={ticket.title}>{ticket.title}</span>
           <span className={cn(subtitleStyle, 'flex items-center gap-2')}>
             <span className={keyStyle}>{ticket.key}</span>
-            {offline ? <OfflineText owner={offline} /> : env && <span className="max-w-1/2 truncate" title={env}>{env}</span>}
+            {offline ? <OfflineText owner={offline} /> : env && <span className="max-w-1/2 shrink-[999] truncate" title={env}>{env}</span>}
             {typeof explanation === 'string' ? <span className="truncate" title={explanation}>{explanation}</span> : explanation}
           </span>
         </span>
@@ -102,12 +126,13 @@ export function WorkQueue({ work, tickets, channels = [], devices = NO_DEVICES, 
     </li>;
   }
 
-  function describeTicket(ticket: WorkTicket, offline: boolean) {
+  function describeTicket(ticket: WorkTicket, status: ReturnType<typeof workStatus>, offline: boolean) {
     const summary = 'activeSessions' in ticket;
     const blocked = ticket.status === 'blocked' && (summary ? ticket.blockedReason : ticket.blocked_reason || ticket.meta?.escalation?.summary);
     if (blocked) return blocked;
-    if (!offline && ticket.upstream_paused) return <span className="truncate" title={pauseDetail(ticket.upstream_paused)}>{pauseLabel}</span>;
-    return repairBadge(ticket);
+    // The heading of the queue group already names these, and an offline device shows its last sync instead.
+    if (offline || ticket.status === 'todo' || status === 'working') return repairBadge(ticket);
+    return <WorkStatusText status={status} className="truncate" title={ticket.upstream_paused && pauseDetail(ticket.upstream_paused)} />;
   }
 }
 

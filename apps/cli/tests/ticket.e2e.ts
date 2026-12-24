@@ -130,7 +130,7 @@ const TICKET_SPEC = [
       [
         example(
           'walks_happy_path_and_reopen_transitions_with_history',
-          'A task moves from todo through in_progress and in_review to done, and reopens to in_progress with history',
+          'A task moves from todo through in_progress to done, and reopens to in_progress with history',
         ),
         example(
           'rejects_illegal_stage_skipping_transitions',
@@ -144,7 +144,7 @@ const TICKET_SPEC = [
     ),
     rule(
       'close_and_completion_gates',
-      'Closing as done requires in_progress or in_review with no unresolved blockers or failed spec tests, while wontfix/duplicate can close from any non-done state',
+      'Closing as done requires in_progress with no unresolved blockers or failed spec tests, while wontfix/duplicate can close from any non-done state',
       [
         example(
           'blocks_done_when_blocker_open_or_spec_test_failed',
@@ -182,11 +182,11 @@ const TICKET_SPEC = [
     ),
     rule(
       'reopen_for_rework',
-      'Reopen returns an in_review, done or blocked ticket to todo or in_progress. Story and Epic can also reopen to backlog. Reopen keeps the worktree and clears resolution and blocked_reason.',
+      'Reopen returns a done or blocked ticket to todo or in_progress, and one in progress without the Router to todo. Story and Epic can also reopen to backlog. Reopen keeps the worktree and clears resolution and blocked_reason.',
       [
         example(
           'reopens_review_done_and_blocked_tickets_preserving_worktree',
-          'Reopening keeps the worktree for in_review and blocked, uses a new worktree after done, clears resolution and blocked reason, and rejects other sources and targets',
+          'Reopening keeps the worktree for in_progress and blocked, uses a new worktree after done, clears resolution and blocked reason, and rejects other sources and targets',
         ),
       ],
     ),
@@ -673,7 +673,6 @@ defineSpecSuite('wrenyard ticket CLI specification', TICKET_SPEC, {
       'backlog',
       'todo',
       'in_progress',
-      'in_review',
       'blocked',
       'done',
       'cancelled',
@@ -835,7 +834,6 @@ defineSpecSuite('wrenyard ticket CLI specification', TICKET_SPEC, {
     expect(t.status, tag).toBe('todo')
 
     await h.ticketJson('move', t.key, 'in_progress', '--actor', 'pi:astra')
-    await h.ticketJson('transition', t.key, 'in_review', '--actor', 'pi:astra')
     const done = await h.ticketJson('close', t.key, '--actor', 'carbon', '--reason', 'All spec tests verified')
 
     expect(done.status, tag).toBe('done')
@@ -850,8 +848,7 @@ defineSpecSuite('wrenyard ticket CLI specification', TICKET_SPEC, {
       .map((e: { from_status: string; to_status: string }) => `${e.from_status}->${e.to_status}`)
     expect(transitions, tag).toEqual([
       'todo->in_progress',
-      'in_progress->in_review',
-      'in_review->done',
+      'in_progress->done',
       'done->in_progress',
     ])
   },
@@ -1012,16 +1009,15 @@ defineSpecSuite('wrenyard ticket CLI specification', TICKET_SPEC, {
     await h.ticketJson('update', t.key, '--worktree', 'wt-rewrk')
     await h.ticketJson('transition', t.key, 'in_progress')
 
-    const early = await h.ticket('reopen', t.key)
+    const early = await h.ticket('reopen', t.key, '--to', 'in_progress')
     expect(early.code, `${tag} (in_progress source)`).toBe(1)
     expect(early.stderr, tag).toContain('invalid_transition')
 
-    await h.ticketJson('transition', t.key, 'in_review')
-    const fromReview = await h.ticketJson('reopen', t.key, '--to', 'in_progress', '--reason', 'Reviewer asked for changes', '--actor', 'carbon')
-    expect(fromReview.status, tag).toBe('in_progress')
-    expect(fromReview.meta.worktree_id, tag).toBe('wt-rewrk')
+    const reworked = await h.ticketJson('reopen', t.key, '--to', 'todo', '--reason', 'Reviewer asked for changes', '--actor', 'carbon')
+    expect(reworked.status, tag).toBe('todo')
+    expect(reworked.meta.worktree_id, tag).toBe('wt-rewrk')
 
-    await h.ticketJson('transition', t.key, 'in_review')
+    await h.ticketJson('transition', t.key, 'in_progress')
     const done = await h.ticketJson('close', t.key)
     expect(done.resolution, tag).toBe('done')
     const toBacklog = await h.ticket('reopen', t.key, '--to', 'backlog')
@@ -1043,7 +1039,7 @@ defineSpecSuite('wrenyard ticket CLI specification', TICKET_SPEC, {
 
     const reopened = fromBlocked.history.filter((e: { summary: string }) => e.summary.endsWith('(reopened)'))
     expect(reopened.map((e: { from_status: string; to_status: string }) => `${e.from_status}->${e.to_status}`), tag)
-      .toEqual(['in_review->in_progress', 'done->todo', 'blocked->todo'])
+      .toEqual(['in_progress->todo', 'done->todo', 'blocked->todo'])
     expect(reopened[0], tag).toMatchObject({ actor: 'carbon', reason: 'Reviewer asked for changes' })
 
     expect((await h.ticket('reopen', t.key)).code, `${tag} (todo source)`).toBe(1)

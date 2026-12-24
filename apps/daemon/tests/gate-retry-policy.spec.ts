@@ -110,10 +110,8 @@ describe('Gate retry eligibility policy (L1)', () => {
 
   it.each([
     { label: 'integration_ci_failed in in_progress with project CI only', status: 'in_progress' as const, code: 'integration_ci_failed', specTests: [], hasProjectCi: true },
-    { label: 'integration_ci_failed in in_review with project CI only', status: 'in_review' as const, code: 'integration_ci_failed', specTests: [], hasProjectCi: true },
     { label: 'integration_ci_failed in in_progress with spec test only', status: 'in_progress' as const, code: 'integration_ci_failed', specTests: [executableSpecTest], hasProjectCi: false },
     { label: 'failed_spec_tests in in_progress with spec test', status: 'in_progress' as const, code: 'failed_spec_tests', specTests: [executableSpecTest], hasProjectCi: false },
-    { label: 'failed_spec_tests in in_review with spec test', status: 'in_review' as const, code: 'failed_spec_tests', specTests: [executableSpecTest], hasProjectCi: false },
   ])('accepts valid retry state: $label', ({ status, code, specTests, hasProjectCi }) => {
     const ticket = sampleTicket({ status, spec_tests: specTests }, { last_failure: { code, detail: 'Failed.' } })
     const retry = { id: 'retry-1', failureId: FAILURE_ID, commit: COMMIT, intent: reviewIntentHash(ticket) }

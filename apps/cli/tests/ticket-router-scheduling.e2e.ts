@@ -94,7 +94,7 @@ defineSpecSuite('ticket router admission', [
     await s.tickUntil(async () => (await s.show('WY-2')).status !== 'todo')
     const dependent = await s.show('WY-2')
     expect(dependent.meta?.todo_id, tag).toMatch(TODO_ID_RE)
-    expect(['in_progress', 'in_review', 'done'], tag).toContain(dependent.status)
+    expect(['in_progress', 'done'], tag).toContain(dependent.status)
   },
 
   async verify_SCHED_3a(_d, tag) {

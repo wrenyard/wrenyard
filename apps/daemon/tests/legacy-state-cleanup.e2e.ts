@@ -222,7 +222,6 @@ it('removes allowlisted startup state, migrates the old ledger, reclaims its pag
   const key = TicketBoard.run(workspace, false, board => {
     const ticket = board.create({ title: 'Existing activity', type: 'task', status: 'todo' })
     board.move(ticket.key, 'in_progress', 'local')
-    board.move(ticket.key, 'in_review', 'local')
     board.move(ticket.key, 'done', 'local')
     return ticket.key
   })

@@ -1,4 +1,4 @@
-import { canPlanTicket, deliveryTargetLabel } from '@wrenyard/protocol/common'
+import { canPlanTicket, deliveryTargetLabel, shownTransition } from '@wrenyard/protocol/common'
 import { TICKET_STATUSES, type SpecTestItem, type TicketSessionRef, type TicketSummary, type TicketView } from './types.mts'
 
 const specCount = (ticket: TicketSummary | TicketView) => `${ticket.spec_summary.passed}/${ticket.spec_summary.total}`
@@ -46,10 +46,15 @@ export function formatSessions(sessions: TicketSessionRef[]): string {
 }
 
 export function formatDetail(t: TicketView): string {
-  const history = t.history.map(entry => {
+  const history = t.history.flatMap(entry => {
+    // A recorded move between in_progress and the retired review status is no change today.
+    const retired = entry.from_status === 'in_review' || entry.to_status === 'in_review'
+    const transition = shownTransition(entry)
+    if (retired && !transition) return []
+    const summary = retired && transition ? `${transition.from} -> ${transition.to}` : entry.summary
     const change = entry.from !== undefined || entry.to !== undefined ? ` (${JSON.stringify(entry.from)} -> ${JSON.stringify(entry.to)})` : ''
     const details = [entry.resolution, entry.reason].filter(Boolean).join(', ')
-    return `${entry.timestamp}  ${entry.id}  ${entry.actor.replace(/^bot:/, '')}  ${entry.summary}${change}${details ? ` (${details})` : ''}`
+    return `${entry.timestamp}  ${entry.id}  ${entry.actor.replace(/^bot:/, '')}  ${summary}${change}${details ? ` (${details})` : ''}`
   })
   return [
     `${t.key}  ${t.title}`, `Type: ${t.type}    Status: ${t.status}    Priority: ${t.priority}    Project: ${t.project ?? 'None'}`,

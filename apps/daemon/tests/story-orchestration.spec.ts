@@ -219,7 +219,7 @@ it('syncs each Story on its own plan and requires people to close Stories after 
   expect((await get(child.key)).syncState).toBe('syncing')
   const [task] = planned.story_tasks!
   await expect(rpc.invoke('ticket.transition', { key: parent.key, to: 'in_review' })).rejects.toMatchObject({
-    data: { code: 'invalid_transition' }, message: expect.stringContaining('Story 流转为强制单向'),
+    data: { code: 'invalid_transition' }, message: expect.stringContaining('状态 in_review 已移除'),
   })
   await expect(rpc.invoke('ticket.transition', { key: parent.key, to: 'done' })).rejects.toMatchObject({ data: { code: 'open_child_stories' } })
   await expect(plan(child.key)).resolves.toMatchObject({ status: 'in_progress', syncState: undefined })
@@ -232,7 +232,7 @@ it('syncs each Story on its own plan and requires people to close Stories after 
   await expect(rpc.invoke('ticket.transition', { key: parent.key, to: 'done' })).rejects.toMatchObject({ data: { code: 'open_child_stories' } })
   board(b => { b.move(leaf.key, 'done', 'local'); b.move(child.key, 'done', 'local'); b.move(sibling.key, 'done', 'local') })
   await expect(rpc.invoke('ticket.transition', { key: parent.key, to: 'done' })).rejects.toMatchObject({ data: { code: 'open_child_tasks' } })
-  for (const to of ['in_progress', 'in_review', 'done']) await rpc.invoke('ticket.transition', { key: task.key, to })
+  for (const to of ['in_progress', 'done']) await rpc.invoke('ticket.transition', { key: task.key, to })
   await expect(get(parent.key)).resolves.toMatchObject({ status: 'in_progress', syncState: undefined, progress: { completed: 1, total: 1 },
     history: planned.history })
   await expect(rpc.invoke('ticket.transition', { key: parent.key, to: 'done' })).resolves.toMatchObject({ status: 'done' })
@@ -263,7 +263,6 @@ it('rejects a duplicate plan atomically and records the covering task in the rev
   const completed = board(b => b.create({ type: 'task', title: newTask.title, project: 'reports', parent: leaf.key }))
   board(b => {
     b.move(completed.key, 'in_progress', 'local')
-    b.move(completed.key, 'in_review', 'local')
     b.move(completed.key, 'done', 'local')
   })
   const caller = board(b => openPlanner(b, parent.key))

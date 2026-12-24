@@ -21,14 +21,14 @@ import { manualPromptQuery, sessionTitle } from './session-title';
 import type { CiReveal } from './TicketThread';
 import { InspectorRows, InspectorSection } from './InspectorSection';
 import { TicketChangesSection } from './TicketChangesSection';
-import { useNow } from '../../hooks/use-now';
+import { useNow, useNowPast } from '../../hooks/use-now';
 import { uploadTicketFiles, useTicketFiles, TicketFilePicker } from './TicketFilePicker';
 import { useIntentMutation } from './IntentControls';
 import { TicketTypeIcon } from '../../components/TicketTypeIcon';
 import { WorkStatusIcon } from '../../components/WorkStatusIcon';
 import { useTicketSummaries } from '../../lib/ticket-queries';
 import { CreateTicketShortcut } from '../board/CreateTicketButton';
-import { ticketTypeLabels, workPrerequisites, workStatus, type WorkTicket } from '../board/model';
+import { idleDeadlines, ticketTypeLabels, workPrerequisites, workStatus, type WorkTicket } from '../board/model';
 import type { TicketViewState, DetailTab } from './workbench-state';
 
 type Ticket = WorkspaceResult<'ticket.get'>;
@@ -373,7 +373,7 @@ function AttachmentsSection({ tabbed, ticket, api, generation, files, canAdd, of
   </InspectorSection>;
 }
 
-const taskRank = { in_progress: 1, in_review: 1, blocked: 1, done: 2, todo: 3, backlog: 3, cancelled: 4 };
+const taskRank = { in_progress: 1, blocked: 1, done: 2, todo: 3, backlog: 3, cancelled: 4 };
 
 function RelatedTickets({ tabbed, ticket, api, generation }: { tabbed: boolean; ticket: Ticket; api: WorkspaceBridge; generation: number }) {
   const storyTasks = ticket.story_tasks?.filter(task => !canPlanTicket(task.type)) ?? [];
@@ -387,6 +387,7 @@ function RelatedTickets({ tabbed, ticket, api, generation }: { tabbed: boolean; 
   const keys = [...new Set([...children.keys(), ...dependencies.map(row => row.key)])];
   const live = useTicketSummaries(api.ticket, generation, { keys }, keys.length > 0);
   const devices = useDevices();
+  const now = useNowPast(idleDeadlines(live.data ?? []));
   const byKey = new Map(live.data?.map(row => [row.key, row]));
   const prerequisites = new Map<string, Pick<WorkTicket, 'status'>>(byKey);
   prerequisites.set(ticket.key, ticket);
@@ -418,9 +419,9 @@ function RelatedTickets({ tabbed, ticket, api, generation }: { tabbed: boolean; 
         const item = row ?? children.get(key);
         const title = item?.title ?? key;
         const type = item?.type;
-        const status = row && workStatus(row, Boolean(offlineOwner(row, devices)), prerequisites);
+        const status = row && workStatus(row, now, Boolean(offlineOwner(row, devices)), prerequisites);
         const execution = type && !canPlanTicket(type);
-        const review = execution && (row?.reviewNeeded || item?.status === 'in_review');
+        const review = execution && row?.reviewNeeded;
         const evidence = !relation && execution && (review || item?.status === 'done');
         return <li key={`${relation}-${key}`} className="flex min-w-0 items-center">
           <button type="button" className="flex min-w-0 flex-1 items-center gap-2 px-2 py-2 text-left"

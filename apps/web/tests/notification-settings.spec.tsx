@@ -49,7 +49,7 @@ it('saves each notification switch as a whole group and syncs the selection to t
     expect(saved.at(-1)).toMatchObject({ filtersVersion: 8, filters });
     expect(JSON.parse(localStorage.getItem('wrenyard.web.notificationFilters')!)).toEqual(filters);
   };
-  const tickets = ['done', 'in_review', 'blocked'];
+  const tickets = ['done', 'blocked'];
   const critical = ['workspace_sync.failed', 'system.resource_brake', 'rsi_update.failed'];
   expect(document.body.textContent).toContain('最近投递 · 工作区同步失败');
   lastKind = 'system.resource_brake';

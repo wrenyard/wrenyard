@@ -64,6 +64,7 @@ import { watchProjectDefinitions } from './services/watch-project-definitions.mt
 import { discoverProjectsAsync, invalidateProjectCache } from '../core/project/loader.mts'
 import { hostVisibleProjects } from '../core/project/visibility.mts'
 import { rootProjectOf } from '@wrenyard/protocol/channel'
+import { MIN_ADMISSION_DISK_GB } from '@wrenyard/protocol/workspace'
 import { ChannelStore } from './services/channel-store.mts'
 import { resolveWrenyardStateRoot } from '@wrenyard/paths'
 import { resolveWrenyardConfigRoot } from '@wrenyard/paths'
@@ -160,6 +161,34 @@ interface WrenyardDaemonResources {
 }
 
 interface LowDiskState { status: 'ok' | 'low' | 'unavailable'; availableBytes: number | null; minimumBytes: number; error: string | null }
+
+export interface DaemonAdmissionOptions {
+  isShuttingDown: () => boolean
+  isSwitching?: () => boolean
+  blockedDuringShutdown: ReadonlySet<string>
+  blockedDuringSwitch: ReadonlySet<string>
+  /** Observed for status and diagnostics only. Disk pressure is enforced by resource admission for new intake. */
+  lowDiskState?: () => LowDiskState
+}
+
+export function enforceDaemonAdmission(method: string, params: unknown, options: DaemonAdmissionOptions): void {
+  const longSessionPoll = method === 'session.events'
+    && typeof params === 'object' && params !== null
+    && 'waitMs' in params && typeof params.waitMs === 'number' && params.waitMs > 0
+  if (options.isShuttingDown() && (options.blockedDuringShutdown.has(method) || longSessionPoll)) {
+    throw new ProtocolError(
+      { code: INVALID_PARAMS.code, message: 'Daemon is restarting and does not accept new work; retry after it is back (usually a few seconds).' },
+      { code: 'daemon_shutting_down', method },
+    )
+  }
+  if (options.isSwitching?.() === true && (options.blockedDuringSwitch.has(method) || longSessionPoll)) {
+    throw new ProtocolError(
+      { code: INVALID_PARAMS.code, message: 'Daemon is switching workspace and does not accept this request; retry once the switch finishes.' },
+      { code: 'workspace_switch_in_progress', method },
+    )
+  }
+}
+
 
 /** Workspace-key hash used to scope per-workspace daemon state directories. */
 function sha256hex(value: string): string {
@@ -895,6 +924,7 @@ async function createWrenyardDaemonResources(
     channelBridge.wakeEscalation = botAgents.wakeEscalation
     channelBridge.wakeOwner = botAgents.wakeOwner
     channelBridge.wakeEnrichment = botAgents.wakeEnrichment
+    channelBridge.wakeStoryAcVerification = botAgents.wakeStoryAcVerification
     channelBridge.botRunnable = id => botAgents.runnable(id)
     const stopWatchingProjects = watchProjectDefinitions(workspaceRoot, reconcileProjectChannels,
       error => writeDaemonLog('warn', 'project channel refresh failed', error))
@@ -905,6 +935,7 @@ async function createWrenyardDaemonResources(
     const ticketRouter = new TicketRouterService(workspaceRoot, runtime.readConfig, runtime.budget, runtime.piRuntime, channelBridge, ticketEvents, botAgents.hasBot, writeDaemonLog)
     ticketRouter.botAlerts = botAgents.alerts
     ticketRouter.backgroundTasks = botAgents.backgroundTasks
+    ticketRouter.channelActivity = botAgents.ticketActivity
     try {
       const release = await ticketRouter.engine.state.tryRouterLock()
       if (!release) throw new Error('The Router lock is held.')
@@ -988,8 +1019,15 @@ async function createWrenyardDaemonResources(
   await workspaceScoped.ticketSessions.reconcileAll()
   await runtime.piRuntime.startManagedBash()
   const admissionAlerts = new AdmissionAlerts()
+  let diskBrakeCleanupArmed = false
   const notifyAdmission = ({ diskFreeGB }: MachineResources) => {
-    if (!webServer) return
+    if (diskFreeGB === null || diskFreeGB >= MIN_ADMISSION_DISK_GB) diskBrakeCleanupArmed = false
+    else if (!diskBrakeCleanupArmed) {
+      diskBrakeCleanupArmed = true
+      void workspaceScoped.ticketRouter.engine.projects.sweepInactiveWorkerTemps(
+        runtime.budget.activeWorkerTodoIds(), runtime.budget.activeWorkerTicketKeys())
+        .catch(error => writeDaemonLog('warn', 'worker temporary directory disk-brake cleanup failed', error))
+    }
     const now = Date.now()
     const alert = admissionAlerts.observe(runtime.budget.admission(), diskFreeGB, now)
     if (!alert) return
@@ -1093,30 +1131,13 @@ async function createWrenyardDaemonResources(
     'channel.create', 'channel.update', 'channel.message.post', 'channel.thread.reply', 'channel.card.post',
     'connector.save', 'connector.setEnabled', 'connector.delete',
   ]
-  rpcRouter.setAdmissionGate((method, params) => {
-    const longSessionPoll = method === 'session.events'
-      && typeof params === 'object' && params !== null
-      && 'waitMs' in params && typeof params.waitMs === 'number' && params.waitMs > 0
-    if (options.isShuttingDown() && (blockedDuringShutdown.has(method) || longSessionPoll)) {
-      throw new ProtocolError(
-        { code: INVALID_PARAMS.code, message: 'Daemon is restarting and does not accept new work; retry after it is back (usually a few seconds).' },
-        { code: 'daemon_shutting_down', method },
-      )
-    }
-    if (options.isSwitching?.() === true && (blockedDuringSwitch.has(method) || longSessionPoll)) {
-      throw new ProtocolError(
-        { code: INVALID_PARAMS.code, message: 'Daemon is switching workspace and does not accept this request; retry once the switch finishes.' },
-        { code: 'workspace_switch_in_progress', method },
-      )
-    }
-    if (['routine.run', 'agent.wake', 'session.send'].includes(method)) {
-      const disk = options.lowDiskState?.()
-      if (disk && disk.status !== 'ok') throw new ProtocolError(
-        { code: INVALID_PARAMS.code, message: `low_disk_space: ${disk.status === 'low' ? `available ${disk.availableBytes} bytes is below the ${disk.minimumBytes} byte minimum` : `state-volume sample failed: ${disk.error ?? 'unknown error'}`}; free space on the Wrenyard state volume and retry` },
-        { code: 'low_disk_space', method },
-      )
-    }
-  }, trackedWorkMethods)
+  rpcRouter.setAdmissionGate((method, params) => enforceDaemonAdmission(method, params, {
+    isShuttingDown: options.isShuttingDown,
+    isSwitching: options.isSwitching,
+    blockedDuringShutdown,
+    blockedDuringSwitch,
+    lowDiskState: options.lowDiskState,
+  }), trackedWorkMethods)
 
   const startWorkspaceBots = async (bindings: WorkspaceScopedResources) => {
     const ready = bindings.botAgents.start()
@@ -1151,7 +1172,7 @@ async function createWrenyardDaemonResources(
   // armed and the stopped scheduler stays stopped.
   if (!options.isShuttingDown()) await workspaceScoped.scheduler.start()
   const startRouter = (bindings: WorkspaceScopedResources) => bindings.ticketRouter.start(
-    () => !options.isShuttingDown() && !options.isSwitching?.() && options.lowDiskState?.().status !== 'low',
+    () => !options.isShuttingDown() && !options.isSwitching?.(),
     error => writeDaemonLog('warn', 'ticket router tick failed', error),
   )
   if (!options.isShuttingDown()) startRouter(workspaceScoped)

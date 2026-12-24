@@ -3,6 +3,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { describe, expect, it, vi } from 'vitest'
 import { advanceAdmission, initialAdmission } from '../lib/core/resources/admission-controller.mts'
+import { enforceDaemonAdmission } from '../lib/daemon/daemon.mts'
 import { ResourceBudgetManager } from '../lib/core/resources/budget-manager.mts'
 import type { MachineResources } from '../lib/core/resources/sampler.mts'
 import { registerCoreHandlers } from '../lib/server/handlers/core.mts'
@@ -11,6 +12,16 @@ import { fixedMachine } from './resource-fixtures.ts'
 
 const green = fixedMachine({ diskFreeGB: 20, loadPerCore: 100 })
 const full = { backlog: true, running: 10 }
+it.each(['agent.wake', 'routine.run', 'session.send'] as const)('keeps %s open when the state volume reports low or unavailable disk', method => {
+  for (const status of ['low', 'unavailable'] as const) {
+    expect(() => enforceDaemonAdmission(method, {}, {
+      isShuttingDown: () => false,
+      blockedDuringShutdown: new Set(),
+      blockedDuringSwitch: new Set(),
+      lowDiskState: () => ({ status, availableBytes: 0, minimumBytes: 1, error: status === 'unavailable' ? 'sample failed' : null }),
+    })).not.toThrow()
+  }
+})
 
 it('reports the current brake and clears its reason at the disk threshold in daemon.status', async () => {
   const machine = fixedMachine({ diskFreeGB: 19.3 })
@@ -65,14 +76,15 @@ describe('AIMD admission', () => {
   ] as const)('DRC_3c brakes immediately for %s, halves at most once per minute and stops at one', (reason, trigger) => {
     const pressure = { ...green, ...trigger }
     let state = advanceAdmission(initialAdmission(0, 10, 9), pressure, 0, 10)
-    expect(state).toMatchObject({ limit: 4, zone: 'brake', reason })
+    const expectedLimit = reason === 'disk' ? 9 : 4
+    expect(state).toMatchObject({ limit: expectedLimit, zone: 'brake', reason })
     state = advanceAdmission(state, pressure, 59_999, 10)
-    expect(state.limit).toBe(4)
+    expect(state.limit).toBe(expectedLimit)
     state = advanceAdmission(state, pressure, 60_000, 10)
-    expect(state.limit).toBe(2)
+    expect(state.limit).toBe(reason === 'disk' ? 9 : 2)
     state = advanceAdmission(state, pressure, 120_000, 10)
-    expect(state.limit).toBe(1)
-    expect(advanceAdmission(state, pressure, 180_000, 10).limit).toBe(1)
+    expect(state.limit).toBe(reason === 'disk' ? 9 : 1)
+    expect(advanceAdmission(state, pressure, 180_000, 10).limit).toBe(reason === 'disk' ? 9 : 1)
   })
 
   it('DRC_3d requires all pressure to clear, reopening in hold before starting a new green window', () => {

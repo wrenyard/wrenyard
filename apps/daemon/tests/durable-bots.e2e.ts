@@ -71,7 +71,8 @@ async function run() {
   // Wrenyard stopped after Pi saved its answer and before Pi reported it or any result file was written.
   if (mode === 'saved') { saveMessage('assistant', text('Saved before the stop'), { stopReason: 'stop' }); return wait() }
   if (mode === 'create' || (mode === 'replay' && prompt.includes('Current message:') && prompt.includes('File one ticket'))) {
-    const { default: register } = await import(pathToFileURL(arg('--extension')).href)
+    const toolsExtension = args.find((value, index) => index > 0 && args[index - 1] === '--extension' && value.endsWith('tools.mjs'))
+    const { default: register } = await import(pathToFileURL(toolsExtension).href)
     const tools = new Map()
     const allowed = arg('--tools').split(',')
     let active = allowed
@@ -320,7 +321,8 @@ describe.skipIf(process.platform === 'win32')('Durable channel bot wakes', () =>
     expect(calls()).toHaveLength(4)
     expect(await botReplies(id)).toEqual(['The request was processed.', 'The request was processed.', 'Saved before the stop'])
     // Both interrupted attempts and the turn recovered from the native session left no result file.
-    expect(runFiles()).toEqual(['result.json', 'result.json', 'tools.mjs', 'tools.mjs', 'tools.mjs'])
+    // The two hard-killed attempts also left their pre-spawn compaction extension behind.
+    expect(runFiles()).toEqual(['result.json', 'result.json', 'result.json.compaction.mjs', 'result.json.compaction.mjs', 'tools.mjs', 'tools.mjs', 'tools.mjs'])
   }, 30_000)
 
   it('recovers an interrupted routine wake while a manual ticket session stays interrupted', async () => {

@@ -280,12 +280,13 @@ describe('Ticket detail canvas', () => {
       env: 'local', priority: 'high', labels: [], updated_at: at, activeSessions: 0 };
     const rows: TicketQueueRow[] = [base,
       { ...base, key: 'DEM-2', title: 'Draw the canvas', type: 'task', status: 'in_progress', activeKind: 'agent' },
-      { ...base, key: 'DEM-3', title: 'Verify', type: 'bug', status: 'in_review', activeKind: 'ci' },
+      { ...base, key: 'DEM-3', title: 'Verify', type: 'bug', status: 'in_progress', activeKind: 'ci' },
       { ...base, key: 'DEM-4', title: 'Save', type: 'subtask', status: 'done', activeKind: 'bot' },
       { ...base, key: 'DEM-5', title: 'Print', type: 'task', status: 'cancelled' },
       { ...base, key: 'DEM-6', title: 'Share', type: 'task', status: 'blocked' },
       { ...base, key: 'DEM-7', title: 'Export', type: 'task', status: 'todo' },
-      { ...base, key: 'DEM-8', title: 'Approve', type: 'task', status: 'in_progress', reviewNeeded: true },
+      { ...base, key: 'DEM-8', title: 'Approve', type: 'task', status: 'in_progress', reviewNeeded: true,
+        decision: { channelId: 'channel', threadRootId: 'choice', messageId: 'choice', cardIndex: 0 } },
       { ...base, key: 'DEM-9', title: 'More formats', type: 'story', status: 'done' },
       { ...base, key: 'DEM-10', title: 'Prepare', type: 'task', status: 'done' },
     ];
@@ -308,7 +309,7 @@ describe('Ticket detail canvas', () => {
     pending.resolve(rows);
     await act(async () => vi.waitFor(() => expect(buttons()[0].textContent).toContain('待验收')));
     expect(buttons().map(button => button.firstElementChild?.getAttribute('aria-label'))).toEqual([
-      '等待我决策', 'Agent 正在干活', 'CI / 门禁执行中', '已受阻', '已完成', '排队中', '已取消', '已完成', '未启动', '已完成',
+      '等待决策', '正在编码', '验收中', '受阻', '已完成', '排队中', '已取消', '已完成', '未启动', '已完成',
     ]);
     const ordered = [approve, draw, verify, share, save, exportTask, print, formats, epic, prepare];
     const labels = { epic: '史诗', story: 'Story', task: '任务', bug: '缺陷', subtask: '子任务' };
@@ -328,7 +329,7 @@ describe('Ticket detail canvas', () => {
     });
     expect(related.querySelector('[aria-label="父单与依赖"]')?.textContent).toMatch(/父单.*被阻塞/);
     expect([...related.querySelectorAll('li > button[aria-label]')].map(button => button.getAttribute('aria-label'))).toEqual([
-      '查看 DEM-8 的验收证据', '查看 DEM-3 的验收证据', '查看 DEM-4 的验收证据',
+      '查看 DEM-8 的验收证据', '查看 DEM-4 的验收证据',
     ]);
   });
 
@@ -529,17 +530,17 @@ describe('Ticket detail canvas', () => {
     expect(host.querySelector('textarea')?.value).toBe('Unsent draft');
   });
 
-  it('has no composer or tabs on Stories and shows a recorded comment as its discussion', async () => {
-    detail = ticket({ type: 'story', status: 'backlog', sessions: [], comments: [], meta: null, story_key: null });
-    const bare = await render(390);
-    expect(bare.article.querySelector('[role="tablist"], [aria-label="Thread"], [data-section="会话"], textarea')).toBeNull();
-    expect(Array.from(bare.article.querySelectorAll('[data-section]'), row => row.getAttribute('aria-label'))).toEqual(['附件', '相关单据']);
-    detail = ticket({ type: 'story', status: 'backlog', sessions: [], meta: null, story_key: null });
-    const { article } = await render(390);
-    expect(article.querySelector('[role="tablist"], textarea')).toBeNull();
-    expect(article.querySelector('[aria-label="Thread"]')?.textContent).toContain('Please continue.');
-    expect(Array.from(article.querySelectorAll('[data-section]'), row => row.getAttribute('aria-label'))).toEqual(['附件', '相关单据']);
-  });
+  it.each((['backlog', 'in_progress', 'done'] as const).flatMap(status => [390, 1200].map(size => [status, size] as const)))(
+    'has no discussion, composer or tabs on a %s Story with comments at %ipx', async (status, size) => {
+      detail = ticket({ type: 'story', status, meta: null, story_key: null });
+      const api = bridge();
+      const list = vi.spyOn(api.ticket.chat, 'list');
+      const { article } = await render(size, api);
+      expect(article.querySelector('[role="tablist"], [aria-label="讨论"], [aria-label="Thread"], [data-composer], textarea')).toBeNull();
+      expect(article.textContent).not.toMatch(/讨论|Please continue\./);
+      expect(Array.from(article.querySelectorAll('[data-section]'), row => row.getAttribute('aria-label'))).toEqual(['附件', '会话', '相关单据']);
+      expect(list).not.toHaveBeenCalled();
+    });
 
   it('reads the first prompt for a manual session title from the beginning, without fetching worker logs', async ({ onTestFinished }) => {
     vi.useFakeTimers();
@@ -581,7 +582,7 @@ describe('Ticket detail canvas', () => {
     expect(row.textContent).not.toContain('Worker');
     expect(row.textContent).toMatch(/1 分 \d+ 秒$/);
     expect(row.querySelector('[data-session-running]')).toBeTruthy();
-    expect(article.querySelector('ol > [data-event="live"]')?.textContent).toContain('规划员正在拆解任务');
+    expect(article.querySelector('[aria-label="讨论"], [data-event="live"]')).toBeNull();
     expect(article.querySelector('[data-composer]')).toBeNull();
     await click(row.querySelector('button')!);
     expect(getSidePanelState()).toMatchObject({ view: 'transcript', sessionId: 'planner-1' });

@@ -1,10 +1,10 @@
-import { TICKET_STATUS_LABELS } from '@wrenyard/protocol/common'
+import { currentTicketStatus, TICKET_STATUS_LABELS } from '@wrenyard/protocol/common'
 import type { TicketCardPayload } from '@wrenyard/protocol/channel'
 import type { TicketView } from '../../../core/ticket/types.mts'
 import { ticketCard } from '../../../core/ticket/channel-events.mts'
 
 const STATUS_ICONS: Readonly<Record<string, string>> = {
-  backlog: '📋', todo: '🕐', in_progress: '🔄', in_review: '🔍', blocked: '⛔', done: '✅', cancelled: '↩️',
+  backlog: '📋', todo: '🕐', in_progress: '🔄', blocked: '⛔', done: '✅', cancelled: '↩️',
 }
 
 function clip(text: string, max: number): string {
@@ -30,8 +30,9 @@ function escapeHtml(text: string): string {
 
 /** Format plain lines for WeCom and Telegram's fallback, or escape each line before adding Telegram markup. */
 export function ticketCardText(card: TicketCardPayload, html = false): string {
-  const icon = STATUS_ICONS[card.status] ?? '📄'
-  const status = TICKET_STATUS_LABELS[card.status as keyof typeof TICKET_STATUS_LABELS] ?? card.status
+  const current = currentTicketStatus(card.status)
+  const icon = STATUS_ICONS[current] ?? '📄'
+  const status = TICKET_STATUS_LABELS[current as keyof typeof TICKET_STATUS_LABELS] ?? current
   const heading = `${card.ticketKey} ${card.title}`.replace(/\s+/gu, ' ')
   const detail = `${card.project ?? '无项目'} · ${status} · 测试 ${card.specSummary.passed}/${card.specSummary.total}`
   const lines = [detail, card.summary ?? ''].filter(Boolean)

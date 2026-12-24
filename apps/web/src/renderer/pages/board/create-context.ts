@@ -53,7 +53,7 @@ export function ticketCreationContext(defaults: CreateDefaults, tickets: readonl
   const candidate = key && byKey.get(key);
   const parent = type === 'epic' || (candidate && !canSelectParent(type, candidate)) ? undefined : key;
   const project = defaults.defaultProject ?? opened?.project ?? (parent && byKey.get(parent)?.project);
-  const active = tickets.filter(row => row.status === 'in_progress' || row.status === 'in_review' || row.status === 'blocked')
+  const active = tickets.filter(row => row.status === 'in_progress' || row.status === 'blocked')
     .sort((a, b) => b.updated_at.localeCompare(a.updated_at));
   const activeProjects = active.flatMap(row => row.project || []);
   const others = new Set([...defaults.projects, ...registered]);

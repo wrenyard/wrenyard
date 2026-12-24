@@ -2,12 +2,13 @@ import type { ToolSpec } from '@wrenyard/ai/transport'
 import type { BotPermission } from '@wrenyard/protocol/agent'
 
 const TOOL_GROUPS = {
-  ticket_read: { description: 'List and inspect tickets, intent and recorded acceptance evidence.', tools: [
-    'ticket_list', 'ticket_show', 'ticket_tree', 'evidence_inspect',
+  ticket_read: { description: 'List and inspect tickets, intent, recorded acceptance evidence, changes and execution discussion.', tools: [
+    'ticket_list', 'ticket_show', 'ticket_tree', 'evidence_inspect', 'ticket_changes', 'ticket_diff', 'ticket_evidence', 'ticket_chat_read', 'evidence_view',
   ] },
-  ticket_write: { description: 'Create and update tickets, comment, transition Stories to start planning, approve delivery or request rework, and deliver work.', tools: [
+  ticket_write: { description: 'Create and update tickets, comment, transition Stories to start planning, mark Story acceptance criteria, close Stories and Epics, approve delivery or request rework, and deliver work.', tools: [
     'ticket_create', 'ticket_update', 'ticket_comment', 'ticket_instruct', 'ticket_transition', 'ticket_reopen',
     'ticket_close', 'ticket_link', 'ticket_unlink', 'ticket_spec', 'ticket_deliver', 'ticket_retry_delivery', 'ticket_reverify',
+    'ticket_story_ac_mark',
   ] },
   docs_read: { description: 'Inspect projects and read workspace documents.', tools: [
     'project_list', 'project_describe', 'project_worktree_list', 'workspace_doc_list', 'workspace_doc_read',

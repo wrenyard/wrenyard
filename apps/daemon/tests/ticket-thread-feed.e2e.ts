@@ -150,9 +150,9 @@ describe('ticket thread feed', () => {
     })
     const feed = await thread(key)
     // A passing CI run is the CI tab's badge and a rebase its latest target: neither reaches the thread.
-    expect(feed.map(shape)).toEqual(['event:round', 'user', 'event:status', 'card:evidence', 'event:commit', 'event:e2e',
+    expect(feed.map(shape)).toEqual(['event:round', 'user', 'card:evidence', 'event:commit', 'event:e2e',
       'event:ci', 'event:merged', 'event:status'])
-    const [round, human, status, report, commit, e2e, integration, merged, done] = feed
+    const [round, human, report, commit, e2e, integration, merged, done] = feed
     expect(round.event).toMatchObject({ kind: 'round', round: 1, absorbed: ['状态：待处理 → 进行中'],
       session: { sessionId: `router-${todo}-1`, title: 'Worker', status: 'running', elapsedMs: expect.any(Number) } })
     expect(human).toMatchObject({ authorId: 'user', authorKind: 'user', authorName: '你', text: '请顺便补上测试。' })
@@ -168,10 +168,10 @@ describe('ticket thread feed', () => {
     expect(integration.text).toBe('合入前 CI 未通过：`pnpm test` 退出 1')
     expect(merged).toMatchObject({ event: { kind: 'merged', target: `main@${sha.slice(0, 7)}`, pushed: 'origin/main' } })
     expect(merged.text).toBe(`已合入 main@${sha.slice(0, 7)}，已推送 origin/main`)
-    expect(done).toMatchObject({ event: { kind: 'status', from: 'in_review', to: 'done' } })
+    expect(done).toMatchObject({ event: { kind: 'status', from: 'in_progress', to: 'done' } })
     // The worktree reclaimed right after the merge is implied by it: the thread keeps no line of its own.
     expect(feed.some(message => message.event?.kind === 'worktree')).toBe(false)
-    for (const message of [status, commit, e2e, integration, merged, done]) expect(message.attachments).toBeUndefined()
+    for (const message of [commit, e2e, integration, merged, done]) expect(message.attachments).toBeUndefined()
   })
 
   // Source: thread activity and system timeline redesign spec, sections 5 and 9.C.
@@ -350,30 +350,14 @@ describe('ticket thread feed', () => {
     ])
   })
 
-  it('turns proposal decisions and retained branches into system events', async () => {
-    const story = await call('ticket.create', { title: 'Plan the export', type: 'story', project: 'sample' })
-    // Older versions stored proposals and their history on the Story.
-    const path = join(workspace, 'tickets', `${story.key}.json`)
-    const stored = JSON.parse(await readFile(path, 'utf8'))
-    const at = stored.updated_at
-    stored.proposals = [{ id: 'prop-1', author: 'sample-bot', created_at: at, summary: '把导出范围缩小为字幕', impact: ['只导出字幕'], reason: '范围过大需要收敛',
-      original: { title: story.title }, changes: { title: 'Plan the caption export' }, base_intent_hash: '', base_type: 'story', base_parent: null,
-      status: 'accepted', resolution: 'accept', decision_id: `${story.key}-prop-1`, channel_id: 'channel' }]
-    const { id: _id, ...entry } = stored.history.at(-1)
-    for (const summary of ['Submitted prop-1', 'prop-1: accept']) stored.history.push({ ...entry, id: `h-${summary}`, at, action: 'updated', field: 'proposals', summary })
-    await writeFile(path, JSON.stringify(stored))
+  it('turns a retained branch into a system event', async () => {
     const task = await call('ticket.create', { title: 'Export without merge', project: 'sample' })
     await claim(task.key)
     TicketBoard.run(workspace, false, board => board.recordRetainedBranch(task.key, `wrenyard/${todo}`))
-    const [storyFeed, taskFeed] = await Promise.all([thread(story.key), thread(task.key)])
-    expect(storyFeed.filter(message => message.event?.kind === 'proposal').map(message => ({ event: message.event, text: message.text }))).toEqual([
-      { event: { kind: 'proposal', decision: 'submitted', summary: '把导出范围缩小为字幕' }, text: '提案已提交：把导出范围缩小为字幕' },
-      { event: { kind: 'proposal', decision: 'accept', summary: '把导出范围缩小为字幕' }, text: '提案已同意：把导出范围缩小为字幕' },
-    ])
+    const taskFeed = await thread(task.key)
     expect(taskFeed.map(message => message.event?.kind)).toEqual(['status', 'worktree'])
     expect(taskFeed[1]).toMatchObject({ authorKind: 'system', text: '工作树已回收，未合入的分支 `wrenyard/1a2b3c4d` 保留',
       event: { kind: 'worktree', action: 'removed', branch: 'wrenyard/1a2b3c4d', kept: true } })
-    expect(storyFeed.map(message => message.event?.kind).filter(kind => kind === 'status')).toHaveLength(0)
   })
 })
 

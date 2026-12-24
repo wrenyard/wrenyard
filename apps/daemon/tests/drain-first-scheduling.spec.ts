@@ -89,8 +89,7 @@ async function manualDelivery(project: string, id: string) {
   const ticket = await TicketBoard.mutateAsync(workspace, board => {
     const { key } = board.create({ project, type: 'task', status: 'todo', title: `Deliver ${id} by hand` })
     board.update(key, { worktree_id: id }, 'local')
-    board.move(key, 'in_progress', 'local')
-    return board.move(key, 'in_review', 'local')
+    return board.move(key, 'in_progress', 'local')
   }, undefined, undefined, { envName: hostname() })
   await router.state.writeManualDelivery(ticket.key, { key: `deliver:${ticket.key}:${candidate}`, candidate, target_branch: 'main', target_before: base, base,
     rebased: candidate, step: 'rebased', review_hash: reviewIntentHash(ticket), push: false, worktree_id: id, branch, input: { commit: candidate } })

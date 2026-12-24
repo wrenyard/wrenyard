@@ -141,28 +141,28 @@ describe('worktree cleanup policy', () => {
   })
 })
 
-// Source: Wrenyard V2 Worker 500K context compaction and unified session view, ST-1.
-describe('Worker compaction threshold', () => {
+// Managed context compaction threshold for all Pi sessions.
+describe('Pi session compaction threshold', () => {
   /** Load the extension the way Pi does, as an ES module, and collect its event handlers. */
-  async function handlersOf(source: string, settings: object): Promise<Map<string, (event: unknown, ctx: { model: { contextWindow: number } | undefined }) => void>> {
+  async function handlersOf(source: string, settings: object): Promise<Map<string, (event: unknown, ctx: { model: { provider?: string; id?: string; contextWindow: number } | undefined }) => void>> {
     const path = join(dir, 'loaded-compaction.mjs')
     writeFileSync(path, source)
-    const handlers = new Map<string, (event: unknown, ctx: { model: { contextWindow: number } | undefined }) => void>()
-    await import(path).then(module => module.default({ on: (name: string, handler: (event: unknown, ctx: { model: { contextWindow: number } | undefined }) => void) => handlers.set(name, handler), getSettings: () => settings }))
+    const handlers = new Map<string, (event: unknown, ctx: { model: { provider?: string; id?: string; contextWindow: number } | undefined }) => void>()
+    await import(`${path}?${Math.random()}`).then(module => module.default({ on: (name: string, handler: (event: unknown, ctx: { model: { provider?: string; id?: string; contextWindow: number } | undefined }) => void) => handlers.set(name, handler), getSettings: () => settings }))
     return handlers
   }
 
-  it('caps a Worker context window so Pi compacts at 500000 tokens', async () => {
+  it('caps a session context window so Pi compacts at the configured threshold (default 200000 tokens)', async () => {
     // Pi compacts once contextTokens > contextWindow - reserveTokens. The extension therefore caps
     // the window at the threshold plus the reserve, and leaves a window that already fits alone.
     const defaults = await handlersOf(workerCompactionExtension(), {})
     expect([...defaults.keys()]).toEqual(['session_start', 'before_agent_start'])
     const large = { contextWindow: 1_000_000 }
     defaults.get('session_start')!({}, { model: large })
-    expect(large.contextWindow).toBe(500_000 + 16_384)
+    expect(large.contextWindow).toBe(200_000 + 16_384)
     // Applying again on the capped window keeps the same trigger.
     defaults.get('before_agent_start')!({}, { model: large })
-    expect(large.contextWindow).toBe(500_000 + 16_384)
+    expect(large.contextWindow).toBe(200_000 + 16_384)
     const small = { contextWindow: 200_000 }
     for (const handler of defaults.values()) handler({}, { model: small })
     expect(small.contextWindow).toBe(200_000)
@@ -170,7 +170,12 @@ describe('Worker compaction threshold', () => {
     const custom = { contextWindow: 1_000_000 }
     const configured = await handlersOf(workerCompactionExtension(), { compaction: { reserveTokens: 50_000 } })
     configured.get('session_start')!({}, { model: custom })
-    expect(custom.contextWindow).toBe(550_000)
+    expect(custom.contextWindow).toBe(250_000)
+    // A per-model reserve override takes precedence over the ordinary setting.
+    const overridden = { provider: 'magpie', id: 'model-a', contextWindow: 1_000_000 }
+    const withOverride = await handlersOf(workerCompactionExtension(150_000), { compaction: { reserveTokens: 50_000, modelOverrides: { 'magpie/model-a': { reserveTokens: 10_000 } } } })
+    withOverride.get('session_start')!({}, { model: overridden })
+    expect(overridden.contextWindow).toBe(160_000)
     // No active model leaves nothing to cap.
     for (const handler of defaults.values()) expect(() => handler({}, { model: undefined })).not.toThrow()
   })

@@ -6,6 +6,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { normalizeWrenyardServiceConfig } from '../lib/config/normalize.mts'
 import { redactWorktreeRoots } from '../lib/core/project/commit-hygiene.mts'
 import { inspectHandoff } from '../lib/core/project/worktree-driver.mts'
+import { reviewIntentHash } from '../lib/core/ticket/intent-tree.mts'
 import { TicketBoard } from '../lib/core/ticket/store.mts'
 import { PiRuntimeService } from '../lib/daemon/execution/pi-runtime-service.mts'
 import { fixedBudget } from './resource-fixtures.ts'
@@ -190,14 +191,17 @@ describe('Commit message hygiene', () => {
   it('HYG_1f rejects a fixed legacy candidate before integration and keeps the default branch in place', async () => {
     const { key, oldHead } = await dispatch()
     const base = head(checkout)
-    TicketBoard.run(workspace, false, board => {
+    const instruction = TicketBoard.run(workspace, false, board => {
       const ticket = board.view(key)
       board.recordSpecResults(key, ticket.spec_tests.map(test => ({ id: test.id, status: 'passed' })))
-      board.handoff(key, oldHead)
-      board.move(key, 'in_review', 'ticket-bot')
+      const candidate = board.handoff(key, oldHead)
+      board.recordReview(key, oldHead, reviewIntentHash(candidate), { whatChanged: 'Updated the output', whatVerified: 'Ran the check', decisionNeeded: true, reason: 'Confirm the output' }, [])
+      return board.instruct(key, { kind: 'approve' }, 'local').instruction
     })
-    await expect(call('ticket.deliver', { key })).rejects.toMatchObject({ data: { code: 'commit_hygiene' } })
+    await expect(call('ticket.deliver', { key, actor: 'router' })).rejects.toMatchObject({ data: { code: 'commit_hygiene' } })
     expect(head(checkout)).toBe(base)
+    // The approval did not deliver, so the ticket returns to automation.
+    TicketBoard.run(workspace, false, board => board.finishInstruction(key, instruction!.id, true))
     expect(await advance(key)).toMatchObject({ status: 'in_progress', meta: { candidate_commit: null, last_failure: { code: 'commit_hygiene' } } })
     expect(head(checkout)).toBe(base)
     await expect.poll(() => argv().some(args => args.at(-1)?.includes('gate.failed')), poll).toBe(true)

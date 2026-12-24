@@ -60,7 +60,7 @@ function detail(row: BoardTicket): WorkspaceResult<'ticket.get'> {
 }
 
 const csv = ticket('TKT-308', 'Export CSV', { status: 'in_progress' });
-const preview = ticket('TKT-309', 'Export Preview', { status: 'in_review' });
+const preview = ticket('TKT-309', 'Export Preview', { status: 'in_progress' });
 const archived = ticket('ARC-42', 'Historical report', { type: 'epic', status: 'done', project: 'archive' });
 
 // Source: global ticket quick jump specification §2.
@@ -94,8 +94,8 @@ describe('Quick jump search ranking', () => {
     const blocked = ticket('TKT-6', 'Old export', { project: null, type: 'subtask', status: 'blocked' });
     const rows = [csv, preview, story, blocked, ticket('TKT-7', 'status:blocked'), ticket('TKT-8', 'Idle', { type: 'task' })];
     const rank = (query: string) => rankQuickJumpTickets(rows, query, []).matches?.map(row => row.key);
-    expect(rank('reports 进行中')).toEqual([csv.key]);
-    expect(rank('待审核 preview')).toEqual([preview.key]);
+    expect(rank('reports 进行中')).toEqual([csv.key, preview.key]);
+    expect(rank('进行中 preview')).toEqual([preview.key]);
     expect(rank('project:reports 类型:故事')).toEqual([story.key]);
     expect(rank('状态:已同步')).toEqual([]);
     expect(rank('状态:未同步')).toEqual([]);

@@ -583,7 +583,7 @@ describe('Telegram decision buttons', () => {
     expect(await harness.pushes()).toEqual([])
     // A press whose reference is unknown is told it is gone, and the card does not move.
     await fake.press(String(alice.id), 'd:unknownref:0', '1001:701')
-    expect(fake.answers).toEqual([{ callbackId: 'fake-1', text: '该决策已失效', alert: true }])
+    expect(fake.answers).toEqual([{ callbackId: 'fake-1', text: '已由后续消息取代', alert: true }])
     expect(fake.edits).toEqual([])
     expect(await harness.cardOf(decision)).not.toHaveProperty('resolvedOptionId')
     // A switched-off connection receives nothing to answer; a press that still arrives changes no decision.

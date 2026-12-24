@@ -1,4 +1,4 @@
-import { ticketEventText } from '@wrenyard/protocol/common';
+import { shownTransition, ticketEventText } from '@wrenyard/protocol/common';
 import type { TicketComment, TicketHistoryEntry, TicketThreadMessage } from '@wrenyard/protocol/workspace';
 
 function commentAuthor(author: string): { authorId: string; authorName: string } {
@@ -23,14 +23,10 @@ function commentMessage(comment: TicketComment): TicketThreadMessage {
 }
 
 function historyMessage(entry: TicketHistoryEntry): TicketThreadMessage[] {
-  if (entry.action !== 'transition' || !entry.from_status || !entry.to_status) return [];
-  const event = { kind: 'status', from: entry.from_status, to: entry.to_status } as const;
+  const change = entry.action === 'transition' ? shownTransition(entry) : undefined;
+  if (!change) return [];
+  const event = { kind: 'status', ...change } as const;
   return [{ id: `history:${entry.id}`, authorId: 'system', authorKind: 'system', text: ticketEventText(event), event, createdAt: entry.timestamp }];
-}
-
-/** The comments on a ticket record as the thread shows them, in time order. */
-export function recordedComments(ticket: { comments: TicketComment[] }): TicketThreadMessage[] {
-  return ticket.comments.map(commentMessage).sort((a, b) => Date.parse(a.createdAt) - Date.parse(b.createdAt));
 }
 
 /**
@@ -39,6 +35,6 @@ export function recordedComments(ticket: { comments: TicketComment[] }): TicketT
  * and stays out until the device is back.
  */
 export function recordedThread(ticket: { comments: TicketComment[]; history: TicketHistoryEntry[] }): TicketThreadMessage[] {
-  return [...recordedComments(ticket), ...ticket.history.flatMap(historyMessage)]
+  return [...ticket.comments.map(commentMessage), ...ticket.history.flatMap(historyMessage)]
     .sort((a, b) => Date.parse(a.createdAt) - Date.parse(b.createdAt));
 }

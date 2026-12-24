@@ -38,6 +38,8 @@ interface TaskOrigin {
   channel?: { channelId: string; threadRootId?: string }
   group?: boolean
   hops?: number
+  /** What the task works for; its result wake belongs to the same tickets and topic. */
+  subjects?: string[]
   /** The external conversation the task started from, so its conclusion wakes the Bot there again. */
   external?: ExternalWakeMeta
 }
@@ -91,6 +93,7 @@ export function readAgentTask(value: unknown): AgentTask | undefined {
       (task.deadlineAt === undefined || (typeof task.deadlineAt === 'number' && Number.isFinite(task.deadlineAt))) &&
       (!task.channel || (typeof task.channel.channelId === 'string' &&
         (task.channel.threadRootId === undefined || typeof task.channel.threadRootId === 'string'))) &&
+      (task.subjects === undefined || Array.isArray(task.subjects)) &&
       (task.external === undefined || readExternalMeta(task.external) !== undefined) &&
       (task.conclusion === undefined || typeof task.conclusion === 'string')) return task
 }
@@ -108,7 +111,7 @@ export function readRemoteAgentTask(value: unknown): RemoteAgentTask | undefined
       (task.conclusion === undefined || typeof task.conclusion === 'string')) return task
 }
 
-function taskPending(task: Pick<AgentTask, 'status'>): boolean {
+export function taskPending(task: Pick<AgentTask, 'status'>): boolean {
   return task.status === 'queued' || task.status === 'running'
 }
 
@@ -502,9 +505,9 @@ export function createAgentTasks(options: {
           if (!cwd) throw new Error(`Project ${project} has no local checkout.`)
           if (stopped) throw new Error('The background task service is stopping.')
           if (Object.hasOwn(records, id)) return { taskId: id, nodeId: records[id].nodeId }
-          const { botId, channel, group, hops, external } = origin
+          const { botId, channel, group, hops, subjects, external } = origin
           const record: AgentTask = {
-            id, wakeId, nodeId, task, cwd, project, botId, group, hops, routineId: origin.routineId, status: 'queued',
+            id, wakeId, nodeId, task, cwd, project, botId, group, hops, subjects, routineId: origin.routineId, status: 'queued',
             ...(external && { external }),
             channel: channel && { channelId: channel.channelId, threadRootId: channel.threadRootId },
           }
@@ -542,7 +545,7 @@ export function createAgentTasks(options: {
         if (stopped) throw new Error('The background task service is stopping.')
         if (Object.hasOwn(records, id)) return { taskId: id, nodeId: records[id].nodeId }
         const remoteTimeoutMs = response.timeoutMs ?? options.timeoutMs()
-        const { botId, channel, group, hops, external } = origin
+        const { botId, channel, group, hops, subjects, external } = origin
         const record: AgentTask = {
           id,
           wakeId,
@@ -555,6 +558,7 @@ export function createAgentTasks(options: {
           botId,
           group,
           hops,
+          subjects,
           ...(external && { external }),
           status: 'running',
           channel: channel && { channelId: channel.channelId, threadRootId: channel.threadRootId },

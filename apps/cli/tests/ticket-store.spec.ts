@@ -50,6 +50,35 @@ describe('Ticket board schema V2', () => {
     expect(code(() => read(board => board.list()))).toBe('invalid_file')
   })
 
+  // ST-1: unified ticket status spec, section 3.4.
+  it('reads a stored in_review ticket as in progress without writing the file', () => {
+    const dir = join(root, 'tickets')
+    mkdirSync(dir)
+    const entry = { id: 'h1', timestamp: '2026-01-02T00:00:00.000Z', actor: 'ticket-bot', action: 'transition', from_status: 'in_progress',
+      to_status: 'in_review', reason: 'Checks failed.', summary: 'in_progress -> in_review' }
+    const legacy = { type: 'task', title: 'Legacy', description: '', status: 'in_review', priority: 'medium', labels: [], assignee: null, project: 'demo',
+      reporter: 'local', parent: null, blocks: [], blocked_by: [], blocked_reason: null, resolution: null, spec_paths: [], spec_tests: [], comments: [],
+      created_at: '2026-01-01T00:00:00.000Z', updated_at: '2026-01-03T00:00:00.000Z' }
+    const bound = { todo_id: 'a1b2c3d4', worktree_id: 'a1b2c3d4', branch: 'wrenyard/a1b2c3d4' }
+    const files = [
+      { ...legacy, key: 'OLD-1', history: [entry], meta: bound },
+      { ...legacy, key: 'OLD-2', history: [], meta: { ...bound, todo_id: 'b2c3d4e5', worktree_id: 'b2c3d4e5' } },
+      { ...legacy, key: 'OLD-3', history: [entry], meta: null },
+    ].map(ticket => ({ path: join(dir, `${ticket.key}.json`), text: JSON.stringify(ticket) }))
+    for (const { path, text } of files) writeFileSync(path, text)
+
+    const [router, undated, manual] = ['OLD-1', 'OLD-2', 'OLD-3'].map(key => read(board => board.view(key)))
+    expect(router).toMatchObject({ status: 'in_progress', history: [entry],
+      meta: { awaiting_decision: { at: entry.timestamp, actor: 'ticket-bot', reason: 'Checks failed.' } } })
+    expect(undated).toMatchObject({ status: 'in_progress', meta: { awaiting_decision: { at: legacy.updated_at } } })
+    expect(manual.status).toBe('in_progress')
+    expect(manual.meta?.awaiting_decision).toBeUndefined()
+    expect(read(board => board.list({ status: ['in_review'] }).map(ticket => ticket.key))).toEqual(['OLD-1', 'OLD-2', 'OLD-3'])
+    // A command that changes another ticket leaves these files alone too.
+    write(board => board.create({ title: 'Another', project: 'demo' }))
+    for (const { path, text } of files) expect(readFileSync(path, 'utf8')).toBe(text)
+  })
+
   it('rejects a router claim on a worktree another ticket holds and leaves the ticket in todo', () => {
     write(board => board.create({ title: 'Holder', project: 'demo', status: 'todo' }))
     write(board => board.create({ title: 'Contender', project: 'demo', status: 'todo' }))
@@ -74,7 +103,7 @@ describe('Ticket board schema V2', () => {
     claim('DEMO-1', 'a1b2c3d4')
     write(board => {
       board.handoff('DEMO-1', 'abcdef1')
-      board.move('DEMO-1', 'in_review', 'local', 'Request human review')
+      board.handOffFailure('DEMO-1', 'Request human review')
     })
     const reopened = write(board => board.reopen('DEMO-1', 'todo', 'carbon', 'Acceptance failed'))
     expect(reopened).toMatchObject({ status: 'todo', resolution: null, blocked_reason: null })
@@ -94,7 +123,7 @@ describe('Ticket board schema V2', () => {
     expect(read(board => board.view('DEMO-1').meta?.last_failure)).toBeUndefined()
     // The escalation still applies after the Worker round request cleared the failure.
     write(board => board.handOffFailure('DEMO-1', 'The Worker round budget is exhausted.'))
-    expect(read(board => board.view('DEMO-1'))).toMatchObject({ status: 'in_review' })
+    expect(read(board => board.view('DEMO-1'))).toMatchObject({ status: 'in_progress', meta: { awaiting_decision: { actor: 'ticket-bot' } } })
 
     write(board => board.create({ title: 'Escalation first', project: 'demo', status: 'todo' }))
     claim('DEMO-2', 'b2c3d4e5')
@@ -102,7 +131,7 @@ describe('Ticket board schema V2', () => {
       board.recordGateFailure('DEMO-2', { code: 'failed_spec_tests', detail: 'The gate failed.' })
       board.handOffFailure('DEMO-2', 'The Owner must decide.')
     })
-    expect(read(board => board.view('DEMO-2'))).toMatchObject({ status: 'in_review' })
+    expect(read(board => board.view('DEMO-2'))).toMatchObject({ status: 'in_progress', meta: { awaiting_decision: { actor: 'ticket-bot' } } })
     // The reverse order resumes automation instead of leaving the ticket parked.
     write(board => board.requestWorkerRound('DEMO-2', { id: 'round-2', text: 'Fix the gate.' }, 3))
     expect(read(board => board.view('DEMO-2'))).toMatchObject({ status: 'in_progress', meta: { worker_request: { id: 'round-2' } } })

@@ -5,7 +5,7 @@ const groups: { title: string; description: string; kinds: readonly Notification
   { title: '需要我决策', description: '出现决策卡、单据升级或需要我验收时提醒', kinds: notificationKindGroups.decisions },
   { title: '系统严重故障', description: '工作区同步失败、磁盘空间不足、任务调度长时间暂停或自动更新失败时提醒', kinds: notificationKindGroups.system_critical },
   { title: '系统性能瓶颈', description: '交换空间用量增长过快、内存或 CPU 负载过高、资源采样异常时提醒', kinds: notificationKindGroups.system_performance },
-  { title: '单据动态', description: '单据完成、进入待验收或阻塞时提醒', kinds: notificationKindGroups.tickets },
+  { title: '单据动态', description: '单据完成或阻塞时提醒', kinds: notificationKindGroups.tickets },
   { title: 'Bot 与频道动态', description: '频道中 Bot 回复或汇报进展时提醒', kinds: notificationKindGroups.channel },
 ];
 

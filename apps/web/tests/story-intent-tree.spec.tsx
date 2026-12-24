@@ -120,7 +120,6 @@ async function action(scope: ParentNode, ticket: Ticket, label: string, command:
 function finishWork(ticket: Ticket) {
   TicketBoard.run(dir, false, board => {
     board.move(ticket.key, 'in_progress', 'local');
-    board.move(ticket.key, 'in_review', 'local');
     board.completeDelivery(ticket.key, { actor: 'local' }, { commit: null, candidate: null, pushed: false, released: true, evidence: [] });
   });
 }

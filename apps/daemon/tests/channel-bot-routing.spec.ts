@@ -24,6 +24,7 @@ import { ChannelTicketBridge } from '../lib/daemon/services/channel-ticket-bridg
 import { ChannelStore } from '../lib/daemon/services/channel-store.mts'
 import { fixedBudget } from './resource-fixtures.ts'
 import { TicketRouterService } from '../lib/daemon/services/ticket-router-service.mts'
+import { TicketSessionService } from '../lib/daemon/services/ticket-session-service.mts'
 import { WorkspaceDocService } from '../lib/daemon/services/workspace-doc-service.mts'
 import { registerAgentHandlers } from '../lib/server/handlers/agent.mts'
 import { registerChannelHandlers } from '../lib/server/handlers/channel.mts'
@@ -34,7 +35,7 @@ import { RpcRouter } from '../lib/server/rpc-router.mts'
 
 // Source: V2 channel and owner bot spec. Script only the nondeterministic Pi turn.
 let root: string, rpc: RpcRouter, kernel: BotAgentKernel, channel: ChannelRecord, store: ChannelStore
-let tickets: TicketRouterService, bridge: ChannelTicketBridge
+let tickets: TicketRouterService, bridge: ChannelTicketBridge, sessions: TicketSessionService
 let createKernel: () => BotAgentKernel
 let respond: (spec: PiLaunchSpec) => string | Promise<string>
 /** The event listener of the latest Pi launch, so a test can stream records into the real turn. */
@@ -76,7 +77,8 @@ beforeEach(async () => {
   bridge.wakeOwner = (...args) => kernel.wakeOwner(...args)
   bridge.botRunnable = id => kernel.runnable(id)
   tickets = new TicketRouterService(root, () => config, await fixedBudget(), runtime, bridge, events)
-  registerTicketHandlers(rpc, tickets, runtime, () => config, (...args) => kernel.deliverMessage(...args))
+  sessions = new TicketSessionService(root, tickets.engine.projects, runtime, () => config)
+  registerTicketHandlers(rpc, tickets, runtime, () => config, (...args) => kernel.deliverMessage(...args), sessions)
   registerWorkspaceDocHandlers(rpc, workspaceDocs)
   registerProjectHandlers(rpc, { workspaceRoot })
   registerChannelHandlers(rpc, store, bridge, kernel.channelActivity)
@@ -668,7 +670,7 @@ it('restores a legacy review on startup and wakes the root owner when it becomes
     await vi.advanceTimersByTimeAsync(60_000)
     await expect.poll(() => store.listThread({ channelId: destination.id, threadRootId })).toMatchObject({ replies: [{ authorId: destination.ownerBotId, text: 'Review received.' }] })
     expect(launches).toHaveLength(1)
-    expect(await tickets.operations['ticket.get']({ key: review.key })).toMatchObject({ status: 'in_review', meta: { escalation: { threadRootId } } })
+    expect(await tickets.operations['ticket.get']({ key: review.key })).toMatchObject({ status: 'in_progress', meta: { awaiting_decision: {}, escalation: { threadRootId } } })
     expect(errors).toEqual([])
   } finally {
     await tickets.stop()
@@ -742,7 +744,7 @@ describe('频道 Bot 单据权限', () => {
       await callTool(spec, 'load_tools', { groups: ['ticket_write'] })
       await expect(callTool(spec, 'ticket_instruct', { key: review.key, kind: 'approve', optionId: 'x' })).rejects.toThrow('unknown argument')
       const approved = await callTool(spec, 'ticket_instruct', { key: review.key, kind: 'approve', text: '按验收范围交付。' })
-      expect(approved).toMatchObject({ status: 'in_review', meta: { pending_instruction: { kind: 'approve' }, human_approval: {} } })
+      expect(approved).toMatchObject({ status: 'in_progress', meta: { pending_instruction: { kind: 'approve' }, human_approval: {} } })
       return '已批准交付。'
     }
     await bridge.flush()
@@ -752,6 +754,24 @@ describe('频道 Bot 单据权限', () => {
     expect(JSON.parse(ticketTurns[0].split('\n')[1]).triggers).toMatchObject([{ message: { author: '#formats', text: '按验收范围交付。' }, instruction: { kind: 'approve' } }])
     expect(ticketTurns[0]).toContain('Call ticket_deliver')
     expect(await spoken(review.key)).toContainEqual(expect.objectContaining({ authorKind: 'bot', authorId: '#formats', text: '按验收范围交付。' }))
+  })
+
+  // Unified ticket status spec, section 3.3: a verdict that needs a decision holds the ticket without a status change.
+  it('单据 Bot 提交待裁决结论后保持进行中，未经批准不能交付', async () => {
+    const { key } = recordExecutionReview()
+    const held = await read(key)
+    expect(held).toMatchObject({ status: 'in_progress', meta: { awaiting_decision: { actor: 'ticket-bot' }, review_summary: { decisionNeeded: true } } })
+    expect(held.history.filter(entry => entry.action === 'transition').map(entry => entry.to_status)).toEqual(['in_progress'])
+    await expect(rpc.invoke('ticket.deliver', { key })).rejects.toMatchObject({ data: { code: 'instruction_required' } })
+    await expect(rpc.invoke('ticket.transition', { key, to: 'done' })).rejects.toMatchObject({ data: { code: 'instruction_required' } })
+    expect(await read(key)).toEqual(held)
+    respond = async spec => {
+      await callTool(spec, 'ticket_rework', { brief: '补上空文件导出的提示。' })
+      return ''
+    }
+    await instruct(key, { kind: 'rework', text: '补上空文件导出的提示。' })
+    await expect.poll(() => read(key), { timeout: 5000 }).toMatchObject({ status: 'todo' })
+    expect((await read(key)).meta?.awaiting_decision).toBeUndefined()
   })
 
   it('ST-2 频道 Bot 可以在返工次数用尽后追加一轮', async () => {
@@ -792,7 +812,7 @@ describe('频道 Bot 单据权限', () => {
   it.each([
     ['候选未验证', (key: string) => TicketBoard.run(root, false, board => {
       board.claim(key, { todo_id: '12345678', worktree_id: '12345678', branch: 'export' })
-      board.move(key, 'in_review', 'router')
+      board.handOffFailure(key, 'The candidate needs a decision.')
     })],
     ['需求已变', (key: string) => TicketBoard.run(root, false, board => {
       board.claim(key, { todo_id: '12345678', worktree_id: '12345678', branch: 'export' })
@@ -815,6 +835,126 @@ describe('频道 Bot 单据权限', () => {
       await expect(instruct(key, { kind: 'rework', ...(text && { text }) })).rejects.toMatchObject({ data: { code: 'invalid_argument' } })
     }
     expect(await read(key)).toEqual(before)
+  })
+})
+
+// Source: project Bot owns Epic and Story spec, sections 3.4 and 3.5.
+describe('项目频道 Bot 管理 Story 与 Epic', () => {
+  const owner = 'bot:reports-bot'
+  const story_fields = { user_value: '用户可以核对报表', acceptance_criteria: [{ given: '已有报表', when: '用户导出', then: '系统显示合计' }] }
+  const create = (input: object) => rpc.invoke('ticket.create', { project: 'reports', title: '导出报表', ...input }) as Promise<TicketView>
+  const get = (key: string) => tickets.operations['ticket.get']({ key })
+
+  beforeEach(async () => {
+    await registerProject('reports')
+    await registerProject('payments')
+    await store.reconcileProjectChannels(['reports', 'payments'])
+    await kernel.ensureProjectBot('reports')
+    channel = (await store.getChannelByRootProject('reports'))!
+    // Planner rounds stay queued: only their dispatch is observed.
+    await sessions.planners.pause()
+  })
+
+  it('ST-2 启动 Story 时自动触发规划员，且不提供规划员会话工具', async () => {
+    const { key } = await create({ type: 'story', story_fields })
+    respond = async spec => {
+      expect(spec.bot?.tools.filter(name => name === 'pi_session' || name.includes('sync'))).toEqual([])
+      await callTool(spec, 'load_tools', { groups: ['ticket_write'] })
+      await callTool(spec, 'ticket_transition', { key, to: 'in_progress' })
+      return '已启动。'
+    }
+    await post('启动这个 Story')
+    const story = await get(key)
+    expect(story.status).toBe('in_progress')
+    expect(story.sessions).toMatchObject([{ kind: 'planner', status: 'queued', origin: { by: 'bot', id: 'reports-bot' } }])
+  })
+
+  it('ST-2 勾选进行中 Story 的验收标准并关闭单据，未满足条件或越权时拒绝', async () => {
+    const epic = await create({ type: 'epic' })
+    const story = await create({ type: 'story', parent: epic.key, story_fields })
+    const foreign = await create({ type: 'story', project: 'payments', story_fields })
+    const task = await create({ type: 'task', parent: story.key, story_ac_ids: ['ac1'] })
+    const mark = { key: story.key, id: 'ac1', status: 'passed', note: '导出证据显示合计' }
+    TicketBoard.run(root, false, board => board.move(foreign.key, 'in_progress', 'local'))
+    const reply = async (action: (spec: PiLaunchSpec) => Promise<void>) => {
+      respond = async spec => {
+        if (spec.owner?.kind === 'ticket-bot') return ''
+        await callTool(spec, 'load_tools', { groups: ['ticket_write'] })
+        await action(spec)
+        return '已处理。'
+      }
+      await post('处理这个 Story')
+    }
+    await reply(async spec => {
+      await expect(callTool(spec, 'ticket_story_ac_mark', mark)).rejects.toThrow('进行中的 Story')
+      TicketBoard.run(root, false, board => board.move(story.key, 'in_progress', 'local'))
+      await expect(callTool(spec, 'ticket_story_ac_mark', mark)).rejects.toThrow(`未完成的关联任务：${task.key}`)
+      await expect(callTool(spec, 'ticket_story_ac_mark', { ...mark, note: ' ' })).rejects.toThrow('备注')
+      await expect(callTool(spec, 'ticket_story_ac_mark', { ...mark, actor: 'local' })).rejects.toThrow('unknown argument')
+      await expect(callTool(spec, 'ticket_story_ac_mark', { ...mark, key: foreign.key })).rejects.toThrow('does not exist')
+      await expect(callTool(spec, 'ticket_close', { key: story.key })).rejects.toThrow(task.key)
+    })
+    for (const actor of ['bot:payments-bot', 'bot:peer', 'ticket-bot']) {
+      await expect(rpc.invoke('ticket.storyAc.mark', mark, { actor })).rejects.toMatchObject({ data: { code: 'forbidden_actor' } })
+    }
+    expect(() => TicketBoard.run(root, false, board => board.markStoryAc(story.key, 'ac1', 'passed', '核对', `story-bot:${story.key}`)))
+      .toThrow(expect.objectContaining({ code: 'forbidden_actor' }))
+    TicketBoard.run(root, false, board => { board.move(task.key, 'in_progress', 'local'); board.move(task.key, 'done', 'local') })
+    await reply(async spec => {
+      await callTool(spec, 'ticket_story_ac_mark', mark)
+      await callTool(spec, 'ticket_close', { key: story.key })
+      await callTool(spec, 'ticket_transition', { key: epic.key, to: 'done' })
+      await callTool(spec, 'ticket_reopen', { key: epic.key })
+    })
+    const closed = await get(story.key)
+    expect(closed.story_fields!.acceptance_criteria[0]).toMatchObject({ status: 'passed', checked_by: owner, note: mark.note })
+    expect(closed).toMatchObject({ status: 'done', resolution: 'done' })
+    expect(closed.history.at(-1)).toMatchObject({ actor: owner, to_status: 'done' })
+    expect((await get(epic.key)).history.slice(-2)).toMatchObject([{ actor: owner, to_status: 'done' }, { actor: owner, to_status: 'in_progress' }])
+  })
+
+  it('ST-2 只能向本项目执行单的讨论串发消息', async () => {
+    const epic = await create({ type: 'epic' })
+    const story = await create({ type: 'story', story_fields })
+    const task = await create({ type: 'task' })
+    const foreign = await create({ type: 'task', project: 'payments' })
+    respond = async spec => {
+      if (spec.owner?.kind === 'ticket-bot') return ''
+      const refusal = await callTool(spec, 'message', { to: `#${story.key}`, text: '补充合计' }).catch(error => String(error))
+      expect(refusal).toContain(`${story.key} is a Story and has no ticket channel. Act on it with the ticket tools or discuss it in the project channel.`)
+      // The targets on offer name execution tickets only.
+      expect(refusal).toContain(`from #reports: "#${task.key}" (ticket channels of this project)`)
+      await expect(callTool(spec, 'message', { to: `#${epic.key}`, text: '补充合计' })).rejects.toThrow('is an Epic and has no ticket channel')
+      await expect(callTool(spec, 'message', { to: `#${foreign.key}`, text: '补充合计' })).rejects.toThrow('Invalid address')
+      await callTool(spec, 'message', { to: `#${task.key}`, text: '补充合计' })
+      return '已转达。'
+    }
+    await post('转达给执行单')
+    const { messages: thread } = await rpc.invoke('ticket.chat.list', { key: task.key }) as TicketChatListResult
+    expect(thread.filter(message => message.authorId === '#reports')).toMatchObject([{ text: '补充合计' }])
+  })
+
+  it('ST-4 固定提示词禁止为核对 AC 或关单默认派发 agent', async () => {
+    const systems = new Map<string, string>()
+    respond = spec => { systems.set(channel.ownerBotId, spec.bot!.system!); return '收到。' }
+    await kernel.updatePermission({ id: 'reports-bot', permission: 'agent', enabled: true })
+    await post('这个 Story 可以关闭吗？')
+    const system = systems.get('reports-bot')!
+    expect(system).toContain('You own every Epic and Story of this project.')
+    for (const tool of ['ticket_show', 'ticket_changes', 'ticket_diff', 'ticket_evidence', 'evidence_view', 'ticket_chat_read', 'ticket_story_ac_mark']) {
+      expect(system).toContain(tool)
+    }
+    expect(system).toContain('judge only from the ticket panel')
+    expect(system).toContain('Never start agent (the background read-only Reviewer) to read the codebase or rerun tests in order to check acceptance criteria or to close a Story or Epic.')
+    expect(system).toContain('The only exceptions are ticket panel evidence that is clearly missing or contradictory so that no judgment is possible, or a user who explicitly asks you to check the code repository.')
+    expect(system).toContain('close or move it directly without asking first')
+    expect(system).not.toContain('change Story requirements or close a ticket')
+    // The generated identity states the same rule.
+    expect(system).toContain('禁止默认派发 agent 查代码或重跑测试')
+
+    channel = await store.createChannel({ name: 'general', ownerBotId: 'owner', memberBotIds: [] })
+    await post('这个 Story 可以关闭吗？')
+    expect(systems.get('owner')).not.toContain('You own every Epic and Story')
   })
 })
 

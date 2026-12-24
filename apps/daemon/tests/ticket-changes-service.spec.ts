@@ -61,7 +61,6 @@ async function bound() {
 async function delivered(start: string | null = base) {
   await create()
   await rpc.invoke('ticket.transition', { key, to: 'in_progress' })
-  await rpc.invoke('ticket.transition', { key, to: 'in_review' })
   await TicketBoard.mutateAsync(workspace, board => board.completeDelivery(key, {}, {
     commit: head, candidate: head, base: start, mergedBranch: 'main', pushed: false, released: true, evidence: [],
   }))

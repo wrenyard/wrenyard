@@ -537,8 +537,9 @@ describe('external connector contract', () => {
     await mock.emitMessage({ messageId: 'own-1', chatType: 'dm', chatId: 'dm-alice', senderId: 'ext-alice', text: '帮我建单、写文档、记一条记忆，并去查一下导出配置' })
     await harness.idle()
 
-    // External turns add reply attachments, ticket cards and the conversation's image viewer.
-    expect(observed.tools).toEqual([...dmTools, 'reply_files', 'reply_tickets', 'evidence_view'])
+    // External turns add reply attachments and ticket cards; the evidence viewer is already part of the DM tools.
+    expect(observed.tools).toEqual([...dmTools, 'reply_files', 'reply_tickets'])
+    expect(dmTools).toContain('evidence_view')
     expect(dmTools).not.toContain('reply_tickets')
     expect(observed.tools).toEqual(expect.arrayContaining(['message', 'instruction', 'load_tools', 'reply_files', 'ticket_create', 'ticket_update', 'workspace_doc_create',
       'memory', 'routine', 'agent', 'channel_post_card', 'workspace_vcs_commit']))
@@ -550,9 +551,10 @@ describe('external connector contract', () => {
     const parts = (system: string) => system.split('\n\n')
     const directory = (system: string) => parts(system).find(part => part.startsWith('Available tool groups'))!
     const historyGroup = '- history: View uploaded images from the current channel conversation.'
-    expect(directory(observed.system)).toBe(`${directory(dmSystem)}\n${historyGroup}`)
-    const expected = parts(dmSystem).map(part => part.startsWith('Available tool groups') ? directory(observed.system) : part)
-    expected.splice(expected.length - 2, 0, 'Use evidence_view with an attachment id from the channel context to inspect an uploaded image when relevant.')
+    expect(directory(dmSystem)).toContain(historyGroup)
+    expect(directory(observed.system)).toBe(directory(dmSystem))
+    const expected = parts(dmSystem)
+    expected.splice(expected.length - 2, 0, 'Use evidence_view with a verified ticket or channel attachment id when relevant. Channel attachments remain limited to this conversation and topic.')
     expected.push('This conversation comes from "Alice" on mock, and your reply is sent back there.')
     expect(observed.system).toBe(expected.join('\n\n'))
     for (const section of [

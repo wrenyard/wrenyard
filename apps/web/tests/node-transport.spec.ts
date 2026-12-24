@@ -1076,3 +1076,34 @@ it('lists the devices of the cache as offline with their last version and time u
   const { readProfiles } = await import('../src/renderer/lib/connection-profiles');
   expect(readProfiles()).toEqual({ remotes: [] });
 });
+
+// ST-6: unified ticket status spec, section 3.4. A device on an older version still answers with the retired review status.
+it('maps the retired review status of an older device to in progress in every ticket read', async () => {
+  const net = network();
+  twoDevices(net, { local: publishing('A'), b: offline() });
+  const row = { key: 'T1', type: 'task', env: 'A', status: 'in_review' };
+  const moves = [
+    { id: 'm1', text: '状态：进行中 → 待审核', event: { kind: 'status', from: 'in_progress', to: 'in_review' } },
+    { id: 'm2', text: '状态：待审核 → 已完成', event: { kind: 'status', from: 'in_review', to: 'done' } },
+  ];
+  const summaries = vi.fn((_params: Record<string, unknown>) => ({ revision: 'r1', rows: [row], removed: [] }));
+  net.rpc(local, {
+    'project.catalog': () => [], 'ticket.list': () => [row], 'ticket.summaries': summaries,
+    'ticket.get': () => ({ ...row, meta: { todo_id: '0123abcd' }, children: [row], story_tasks: [row] }),
+    'ticket.tree': () => ({ roots: [{ ...row, type: 'story', children: [row].map(child => ({ ...child, children: [] })) }], bugs: [{ ...row, affects: [] }] }),
+    'ticket.chat.list': () => ({ messages: moves }),
+  });
+  const transport = await setup({ net });
+  expect(await transport.invoke('ticket.list', { status: ['in_progress'] })).toMatchObject([{ key: 'T1', status: 'in_progress' }]);
+  const working = await transport.invoke('ticket.summaries', { status: ['in_progress'] });
+  expect(working).toMatchObject([{ key: 'T1', status: 'in_progress' }]);
+  // An older device lists these tickets only when the filter names their recorded status.
+  expect(summaries).toHaveBeenLastCalledWith(expect.objectContaining({ status: ['in_progress', 'in_review'] }));
+  const detail = await transport.invoke('ticket.get', { key: 'T1' });
+  expect(detail).toMatchObject({ status: 'in_progress', meta: { awaiting_decision: {} } });
+  const answers = [detail, working, await transport.invoke('ticket.tree', {}),
+    await transport.invoke('ticket.chat.list', { key: 'T1' })];
+  expect(answers.at(-1)).toMatchObject({ messages: [{ id: 'm2', text: '状态：进行中 → 已完成' }] });
+  expect(JSON.stringify(answers)).toContain('in_progress');
+  expect(JSON.stringify(answers)).not.toMatch(/in_review|待审核/);
+});

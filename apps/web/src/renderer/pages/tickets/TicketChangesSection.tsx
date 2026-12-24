@@ -30,7 +30,7 @@ export function hasStarted(ticket: Pick<Ticket, 'meta'>): boolean {
 
 /** The changes of a ticket. Nothing is asked while its owning device is offline, or before the ticket starts. */
 export function useTicketChanges(api: WorkspaceBridge, generation: number, ticket: Ticket | undefined, enabled: boolean) {
-  const live = ticket?.status === 'in_progress' || ticket?.status === 'in_review';
+  const live = ticket?.status === 'in_progress';
   const readable = !!ticket && hasStarted(ticket);
   return useQuery({ ...ticketChangesQuery(api.ticket, generation, ticket?.key ?? '', readable && live), enabled: enabled && readable });
 }

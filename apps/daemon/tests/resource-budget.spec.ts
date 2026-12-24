@@ -294,6 +294,24 @@ describe('resource sampling and budget leases', () => {
     } finally { await budget.close() }
   })
 
+  it('DRC-DISK-BRAKE blocks new Worker intake while allowing existing Workers, Reviewers, Bots and delivery', async () => {
+    let diskFreeGB = 45
+    const budget = new ResourceBudgetManager({ sample: async () => ({ ...sample(), machine: { ...sample().machine, diskFreeGB } }) }, undefined, { initialLimit: 8 })
+    try {
+      await budget.sample()
+      const existing = budget.tryAcquire('pi-worker', { ...worker, todoId: 'existing-task' })!
+      diskFreeGB = 19.999
+      await budget.sample()
+      expect(budget.admission()).toMatchObject({ open: false, zone: 'brake', reason: 'disk' })
+      expect(budget.tryAcquire('pi-worker', { ...worker, flow: 'intake', todoId: 'new-task' })).toBeUndefined()
+      expect(budget.canStartWorker(existing)).toBe(true)
+      expect(budget.tryAcquire('reviewer', { class: 'reviewer' })?.active).toBe(true)
+      expect(budget.tryAcquire('reviewer', { class: 'bot' })?.active).toBe(true)
+      const acceptance = budget.tryAcquire('bash', { ...router, ticketKey: 'TICKET-1', todoId: 'existing-task' })!
+      expect(acceptance.startCi()).toBe(true)
+    } finally { await budget.close() }
+  })
+
   it('DRC-NON-CPU-BRAKE keeps strict bash protection', async () => {
     let memory = 50
     const budget = new ResourceBudgetManager({ sample: async () => sample(memory, 50) }, undefined, { initialLimit: 4 })

@@ -1,5 +1,7 @@
 import { hasInboxDecision } from '@wrenyard/protocol/channel'
+import { isAwaitingDecision } from '@wrenyard/protocol/common'
 import type { ActivityItem, BotAlertActivity, TicketActivityParams, TicketActivityResult } from '@wrenyard/protocol/daemon'
+import { entersReview } from './state-machine.mts'
 import { TicketError, type Ticket, type TicketSummary } from './types.mts'
 
 export function ticketActivity(tickets: readonly { ticket: Ticket; review: TicketSummary }[],
@@ -10,10 +12,11 @@ export function ticketActivity(tickets: readonly { ticket: Ticket; review: Ticke
   for (const { ticket, review } of tickets) {
     if (ticket.type === 'epic') continue
     const fields = { ticketKey: ticket.key, ticketType: ticket.type, title: ticket.title }
+    const awaiting = isAwaitingDecision(ticket)
     let entered: (typeof ticket.history)[number] | undefined
     for (const entry of ticket.history) {
+      if (awaiting ? entersReview(entry) : entry.action === 'transition' && entry.to_status === ticket.status) entered = entry
       if (entry.action !== 'transition') continue
-      if (entry.to_status === ticket.status) entered = entry
       if (entry.to_status !== 'done' || !(Date.parse(entry.timestamp) >= cutoff)) continue
       const closed = entry.resolution === 'wontfix' || entry.resolution === 'duplicate'
       items.push({ ...fields, id: `${ticket.key}:${entry.id}`, at: entry.timestamp, kind: 'done', detail: closed ? '已关闭' : '已完成' })

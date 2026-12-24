@@ -13,13 +13,14 @@ import { toolPermission } from './tool-loading.mts'
 import { MESSAGE_TOOL, messageTrigger, parseAttachmentPaths, type MessageScope, type MessageTrigger } from './message-trigger.mts'
 import { TICKET_AUTHORING_TEMPLATE } from '@wrenyard/protocol/workspace'
 import { DECISION_MAX_OPTIONS, DECISION_MIN_OPTIONS, DECISION_OPTION_LABEL_MAX_LENGTH, DECISION_PROMPT_MAX_LENGTH, DECISION_STALE, DECISION_SUMMARY_MAX_LENGTH, rootProjectOf, type ChannelRecord, type DecisionOption, type TicketCardPayload } from '@wrenyard/protocol/channel'
-import { MAX_TICKET_ATTACHMENTS_PER_UPLOAD } from '@wrenyard/protocol/common'
+import { MAX_TICKET_ATTACHMENTS_PER_UPLOAD, TICKET_STATUSES } from '@wrenyard/protocol/common'
 import { methodRegistry, type WrenyardMethod } from '../../../protocol/registry.mts'
 import { richCardPayloadSchema } from '../../../protocol/methods/channel.mts'
 import { TicketBoard } from '../../../core/ticket/store.mts'
 import { discoverProjects } from '../../../core/project/loader.mts'
 import type { TicketView } from '../../../core/ticket/types.mts'
 import type { EnrichmentRequest } from '../../../core/ticket/enrichment.mts'
+import { evidenceViewTool } from '../../../core/router/evidence-view.mts'
 import type { BotPermission } from '@wrenyard/protocol/agent'
 import type { RpcRouter } from '../../../server/rpc-router.mts'
 import type { ProjectListResult } from '../../../protocol/methods/project.mts'
@@ -177,7 +178,7 @@ const ROUTINE_TOOL: ToolSpec = {
   },
 }
 
-const TOOL_SPECS: readonly ToolSpec[] = [MESSAGE_TOOL, AGENT_TOOL, MEMORY_TOOL, ROUTINE_TOOL, NOTIFY_USER_TOOL]
+const TOOL_SPECS: readonly ToolSpec[] = [MESSAGE_TOOL, AGENT_TOOL, MEMORY_TOOL, ROUTINE_TOOL, NOTIFY_USER_TOOL, evidenceViewTool]
 
 /** Offered only in an external conversation: the files go out with the Bot's final reply there. */
 export const REPLY_FILES_TOOL = {
@@ -238,8 +239,9 @@ const RPC_TOOLS = {
   ticket_tree: 'ticket.tree',
   ticket_create: 'ticket.create', ticket_update: 'ticket.update', ticket_list: 'ticket.list',
   ticket_retry_delivery: 'ticket.retryDelivery', ticket_reverify: 'ticket.retryDelivery',
-  ticket_instruct: 'ticket.instruct',
-  ticket_show: 'ticket.get', ticket_deliver: 'ticket.deliver', ticket_transition: 'ticket.transition', ticket_reopen: 'ticket.reopen',
+  ticket_instruct: 'ticket.instruct', ticket_story_ac_mark: 'ticket.storyAc.mark',
+  ticket_show: 'ticket.get', ticket_changes: 'ticket.changes', ticket_diff: 'ticket.diff', ticket_evidence: 'ticket.evidence', ticket_chat_read: 'ticket.chat.list',
+  ticket_deliver: 'ticket.deliver', ticket_transition: 'ticket.transition', ticket_reopen: 'ticket.reopen',
   ticket_comment: 'ticket.comment', ticket_close: 'ticket.close', ticket_link: 'ticket.link', ticket_unlink: 'ticket.unlink', ticket_spec: 'ticket.spec',
   project_list: 'project.list', project_describe: 'project.describe', project_worktree_list: 'project.worktree.list',
   workspace_doc_list: 'workspace.doc.list', workspace_doc_read: 'workspace.doc.read', workspace_doc_create: 'workspace.doc.create', workspace_doc_update: 'workspace.doc.update',
@@ -269,6 +271,7 @@ export function rpcToolSpec(name: string, method: WrenyardMethod): ToolSpec {
     : name === 'ticket_update' ? 'Update a ticket. Follow the ticket_create template for title and description. Only a human can edit Epic intent. The project channel Bot may change the title, story_fields and spec test definitions of a backlog Story in its own root project. Before changing a Story, ask the user about each change as 「原：…」→「改：…」 with the reason and wait for agreement. Send story_fields for a Story, never description. A Story in in_progress, done or cancelled cannot be modified: create a new Story and ask the user to set supersedes to the old one. Never rewrite a person’s own words (human_input); writing description completes a pending enrichment round.'
     : method === 'ticket.retryDelivery' ? 'Retry delivery of the existing candidate after correcting spec commands or resolving a transient failure. Rechecks outstanding gates without starting a Worker or spending a Worker round.'
     : name === 'ticket_instruct' ? 'Rule on an execution ticket of your root project as its project channel Bot. Use kind approve to deliver a verified candidate that waits for a decision. All delivery gates still apply, and a refused approval leaves the ticket unchanged. Use kind rework with the concrete changes in text to send it back and reset the Worker round budget, even after the budget is exhausted.'
+    : name === 'ticket_story_ac_mark' ? 'Mark one acceptance criterion of an in_progress Story in your root project as its project channel Bot. Use passed only when every non-cancelled execution ticket linked to the criterion is done and the delivery summary and evidence prove its expected Then result. Always give a concise verification note.'
     : name === 'ticket_comment' ? 'Leave a conclusion that needs to stay on the ticket or answer a user comment there. Give the result and any next action in one to three lines.'
     : name === 'channel_post_card' ? 'Post one ticket, evidence, live-run or diff-tbd card to a channel. This tool cannot ask the user a question.'
     : name === 'evidence_inspect' ? 'Inspect recorded ticket acceptance artifacts and spec test evidence.'
@@ -276,15 +279,22 @@ export function rpcToolSpec(name: string, method: WrenyardMethod): ToolSpec {
     : schema.description ?? name.replaceAll('_', ' ')
   const properties = Object.fromEntries(Object.entries(params.properties ?? {}).filter(([key]) => !bound.has(key)))
   if (method === 'ticket.instruct') properties.kind = { type: 'string', enum: ['approve', 'rework'] }
+  // Retired statuses stay accepted from older callers but are not offered to a Bot.
+  if (method === 'ticket.transition') properties.to = { type: 'string', enum: TICKET_STATUSES }
+  if (method === 'ticket.list') properties.status = { type: 'array', items: { type: 'string', enum: TICKET_STATUSES } }
   if (name === 'channel_post_card') properties.card = POSTABLE_CARD
   return { name, description,
     parameters: { ...params, properties,
-      required: (params.required ?? []).filter(key => !bound.has(key)) },
+      required: [...(params.required ?? []).filter(key => !bound.has(key)), ...(name === 'ticket_story_ac_mark' ? ['note'] : [])] },
   }
 }
 
 function ticketMutation(method: WrenyardMethod): boolean {
-  return method.startsWith('ticket.') && !['ticket.get', 'ticket.list', 'ticket.tree'].includes(method)
+  return method.startsWith('ticket.') && !['ticket.get', 'ticket.list', 'ticket.tree', 'ticket.changes', 'ticket.diff', 'ticket.evidence', 'ticket.chat.list'].includes(method)
+}
+
+function ticketScopeRequired(method: WrenyardMethod): boolean {
+  return method.startsWith('ticket.') && !['ticket.create', 'ticket.list', 'ticket.tree'].includes(method)
 }
 
 /** The same permissions gate declaration and execution. */
@@ -401,7 +411,7 @@ export function createAgentToolRunner(deps: { rpc: Pick<RpcRouter, 'invoke'> }):
             if (typeof id !== 'string' || !projectAllowed(access, id)) throw unknownProject(method, id)
           }
         }
-        if (mutation || method === 'ticket.list' && allowedProjects) {
+        if (ticketScopeRequired(method) || mutation || method === 'ticket.list' && allowedProjects) {
           // Dependency edits update both tickets, including links supplied on creation.
           const references = [args.key, args.parent, args.blocks, args.blocked_by].flat()
           for (const key of new Set(references)) {

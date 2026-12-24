@@ -105,7 +105,10 @@ describe('planner failures after Story transition', () => {
       return launch!
     }, { timeout: 4000 })
     expect(argv).toEqual(expect.arrayContaining(['--no-extensions', '--no-mcp', '--no-skills', '--no-context-files']))
-    expect(argv.filter(arg => arg === '--extension')).toHaveLength(1)
+    const extensions = argv.flatMap((arg, index) => arg === '--extension' ? [argv[index + 1]] : [])
+    expect(extensions).toHaveLength(2)
+    expect(extensions.some(path => path.endsWith('.compaction.mjs'))).toBe(true)
+    expect(extensions.some(path => path.endsWith('tools.mjs'))).toBe(true)
     const names = argv[argv.indexOf('--tools') + 1].split(',')
     expect(names).toEqual(expect.arrayContaining(['ticket_show', 'message', 'memory', 'evidence_view']))
     expect(names.filter(name => ['read', 'ls', 'find', 'grep', 'bash', 'write', 'edit', 'session'].includes(name))).toEqual([])

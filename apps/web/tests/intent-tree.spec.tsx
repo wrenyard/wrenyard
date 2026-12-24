@@ -26,7 +26,10 @@ import {
 import { createWorkspaceBridge, type WorkspaceBridge, type WorkspaceResult } from '../src/workspace-bridge';
 import { renderPanelContent } from '../src/renderer/app/side-panel/views';
 import { ColumnPageProvider, registerColumnHeaderSlot } from '../src/renderer/lib/column-header';
+import type { TicketRunState } from '@wrenyard/protocol/workspace';
 import { BoardPage } from '../src/renderer/pages/board/BoardPage';
+import { groupWork } from '../src/renderer/pages/board/model';
+import { WorkQueue } from '../src/renderer/pages/board/WorkQueue';
 import { CreateTicketHost } from '../src/renderer/pages/board/CreateTicketButton';
 import { readCreateRecents } from '../src/renderer/pages/board/create-context';
 import { setAllNodes } from '../src/renderer/pages/board/intent-tree-collapse';
@@ -519,10 +522,10 @@ describe('Intent tree', () => {
       trigger.dispatchEvent(new MouseEvent('mouseenter'));
     });
     await React.act(async () => { await vi.advanceTimersByTimeAsync(200); });
-    expect(tree().querySelector('.lucide-hourglass, [data-working-agents]')).toBeNull();
-    expect(card().querySelector('.lucide-hourglass')).toBeTruthy();
+    expect(tree().querySelector('.lucide-circle-dashed, [data-working-agents]')).toBeNull();
+    expect(card().querySelector('.lucide-circle-dashed')).toBeTruthy();
     expect([...card().querySelectorAll('button')].map(button => button.textContent)).toEqual([
-      `${header.key}${header.title}进行中`, `${verify.key}${verify.title}待处理`,
+      `${header.key}${header.title}正在交付`, `${verify.key}${verify.title}排队中`,
     ]);
     await React.act(() => { trigger.dispatchEvent(new MouseEvent('mouseleave', { relatedTarget: document.body })); });
     await React.act(async () => { await vi.advanceTimersByTimeAsync(500); });
@@ -537,18 +540,61 @@ describe('Intent tree', () => {
     expect(getSidePanelState()).toMatchObject({ view: 'ticket', ticketKey: header.key, generation });
   });
 
-  it('puts blocked, review and running work before queued tasks and limits the preview to eight', async () => {
+  // Source: unified ticket status and work queue spec, section 5.
+  it('ST-4 shows the icon and text of the work queue in the progress preview', async () => {
+    const story = await api.ticket.create({ title: 'Export as CSV', type: 'story', project: 'demo' });
+    const create = (title: string, blocked_by: string[] = []) => api.ticket.create({ title, type: 'task', parent: story.key, project: 'demo', blocked_by });
+    const [coding, paused, stalled] = [await create('Write rows'), await create('Read totals'), await create('Check header')];
+    const waiting = await create('Publish export', [coding.key]);
+    TicketBoard.run(dir, false, board => { for (const { key } of [coding, paused, stalled]) board.move(key, 'in_progress', 'local'); });
+    const now = Date.now();
+    const at = (seconds: number) => new Date(now + seconds * 1000).toISOString();
+    const states: Record<string, TicketRunState> = { [coding.key]: { phase: 'coding' }, [stalled.key]: { idle_since: at(-90) },
+      [paused.key]: { phase: 'paused_recoverable', idle_since: at(170) } };
+    const tickets = (await api.ticket.summaries({})).map(ticket => ({ ...ticket, run_state: states[ticket.key] }));
+    cache.setDefaultOptions({ queries: { staleTime: Infinity } });
+    cache.setQueryData(['workspace', generation, 'tickets'], tickets);
+    await mount();
+    await wait(() => expect(row(story.title)).toBeTruthy());
+    vi.useFakeTimers({ now });
+    await React.act(() => progress(story.title).parentElement!.focus());
+    await React.act(async () => { await vi.advanceTimersByTimeAsync(200); });
+    const read = (scope: ParentNode, key: string) => {
+      const item = [...scope.querySelectorAll('button')].find(element => element.textContent?.includes(key))!;
+      const icon = item.querySelector('[role="img"]')!;
+      return { text: item.textContent, label: icon.getAttribute('aria-label'), icon: icon.querySelector('svg')!.getAttribute('class') };
+    };
+    const expected = [[coding, '正在编码', 'lucide-circle-dashed'], [paused, '限流等待 · 3 分钟后重试', 'lucide-pause'],
+      [stalled, '等待处理', 'lucide-circle-pause'], [waiting, `等待 ${coding.key}`, 'lucide-clock']] as const;
+    const card = document.querySelector('[data-slot="hover-card-content"][data-open]')!;
+    const preview = expected.map(([ticket]) => read(card, ticket.key));
+    expect(card.textContent).not.toContain('进行中');
+    preview.forEach((item, index) => {
+      const [ticket, label, icon] = expected[index];
+      expect(item).toMatchObject({ text: `${ticket.key}${ticket.title}${label}`, label });
+      expect(item.icon!.split(' ')).toContain(icon);
+    });
+    // The work queue gives every ticket the same icon and text.
+    await React.act(() => root.render(<QueryClientProvider client={cache}>
+      <WorkQueue work={groupWork(tickets)} tickets={tickets} generation={generation} api={api} /></QueryClientProvider>));
+    expected.forEach(([ticket], index) => {
+      const { label, icon } = read(document, ticket.key);
+      expect({ label, icon }).toEqual({ label: preview[index].label, icon: preview[index].icon });
+    });
+    vi.useRealTimers();
+  });
+
+  it('puts blocked and running work before queued tasks and limits the preview to eight', async () => {
     const story = await api.ticket.create({ title: 'Many tasks', type: 'story' });
     const tasks = await Promise.all([
       ...Array.from({ length: 7 }, (_, index) => api.ticket.create({ title: `Queued ${index}`, type: 'task', parent: story.key })),
       api.ticket.create({ title: 'Running', type: 'task', parent: story.key }),
-      api.ticket.create({ title: 'Review', type: 'task', parent: story.key }),
+      api.ticket.create({ title: 'Also running', type: 'task', parent: story.key }),
       api.ticket.create({ title: 'Blocked', type: 'bug', parent: story.key }),
     ]);
     TicketBoard.run(dir, false, board => {
       board.move(tasks[7]!.key, 'in_progress', 'local');
       board.move(tasks[8]!.key, 'in_progress', 'local');
-      board.move(tasks[8]!.key, 'in_review', 'local');
       board.move(tasks[9]!.key, 'blocked', 'local');
     });
     await mount();
@@ -559,7 +605,7 @@ describe('Intent tree', () => {
     const card = document.querySelector('[data-slot="hover-card-content"][data-open]')!;
     const rows = [...card.querySelectorAll('button')];
     expect(rows).toHaveLength(8);
-    expect(rows.slice(0, 4).map(row => row.lastElementChild?.textContent)).toEqual(['受阻', '待审核', '进行中', '待处理']);
+    expect(rows.slice(0, 4).map(row => row.lastElementChild?.textContent)).toEqual(['受阻', '工作中', '工作中', '排队中']);
     expect(card.textContent).toContain('另有 2 项');
     vi.useRealTimers();
   });
@@ -751,25 +797,8 @@ describe('Intent tree', () => {
     await mount();
     await wait(() => expect(row(csv.title)).toBeTruthy());
     await click(keyLink(csv.key));
-    await wait(() => expect(panel().textContent).toContain('等待规划员拆解'));
+    await wait(() => expect(panel().querySelector('[data-session-id]')?.textContent).toContain('规划拆单'));
     expect(panel().textContent).not.toContain('同步中');
     expect(panel().querySelector('button[aria-label^="同步 "]')).toBeNull();
   });
-
-  it('keeps old and new planner retry prompts readable in the discussion', async () => {
-    const { csv, header } = await seed();
-    const heading = `拆单完成 · Story ${csv.key}「${csv.title}」`;
-    const details = `Story ${csv.key}\n新建执行单（按依赖顺序）：无\n已由未完成单据覆盖：${header.key}`;
-    const author = `planner:${csv.key}`;
-    TicketBoard.run(dir, false, board => {
-      board.syncComment(csv.key, `${heading}\nSpec：无变更\n${details}`, author, { created_tasks: [], covered_tasks: [] });
-      board.syncComment(csv.key, `拆单超时\n拆单超时，未计划 ${csv.key}，可退回未启动后重新开始进行以重试\nSpec：无变更\n${details}`,
-        author, { created_tasks: [], covered_tasks: [header.key] });
-    });
-    await mount();
-    await wait(() => expect(row(csv.title)).toBeTruthy());
-    await click(keyLink(csv.key));
-    await wait(() => expect(panel().textContent).toContain('可退回未启动后重新开始进行以重试'));
-  });
-
 });

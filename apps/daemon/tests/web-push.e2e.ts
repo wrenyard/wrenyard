@@ -105,17 +105,16 @@ async function verify_PUSH_1b() {
     TicketBoard.run(root, false, board => board.claim(ticket.key, { todo_id: '12345678', worktree_id: 'export', branch: 'export' }))
     TicketBoard.run(root, false, board => board.handoff(ticket.key, 'abcd1234'))
     // December 4 notification decision: neither starting work nor a handoff awaiting a verdict sends a push.
-    // A managed ticket enters review only for the human decision now: its status change notifies too, next to the
-    // Owner escalation. Devices only receive in_review when they opted into status notifications.
+    // A managed ticket stays in progress for the human decision, so only the Owner escalation notifies.
     TicketBoard.run(root, false, board => board.recordReview(ticket.key, 'abcd1234', reviewIntentHash(board.view(ticket.key)), {
       decisionNeeded: true, whatChanged: 'Export updated', whatVerified: 'Gates completed', reason: 'Confirm the export format',
     }, []))
     await vi.waitFor(() => expect(devices().map((d: { endpoint: string }) => d.endpoint)).toEqual([endpoint, endpoint.replace('device', '503')]))
-    await vi.waitFor(() => expect(requests.filter(item => item.path.endsWith('device'))).toHaveLength(2))
-    expect(requests.filter(item => item.path.endsWith('device')).map(item => decrypt(item.bytes).kind)).toEqual(['in_review', 'ticket.escalated'])
+    await vi.waitFor(() => expect(requests.filter(item => item.path.endsWith('device'))).toHaveLength(1))
+    expect(requests.filter(item => item.path.endsWith('device')).map(item => decrypt(item.bytes).kind)).toEqual(['ticket.escalated'])
     expect((await subscribe('POST', { keys, endpoint, filters: notificationKindGroups.tickets, filtersVersion: 7 })).status).toBe(204)
-    TicketBoard.run(root, false, board => board.move(ticket.key, 'done', 'router'))
-    await vi.waitFor(() => expect(requests.filter(item => item.path.endsWith('device'))).toHaveLength(3))
+    TicketBoard.run(root, false, board => board.completeDelivery(ticket.key, { actor: 'router' }, { candidate: 'abcd1234', commit: 'abcd1234', pushed: false, released: false, evidence: [] }))
+    await vi.waitFor(() => expect(requests.filter(item => item.path.endsWith('device'))).toHaveLength(2))
     expect((await subscribe('POST', { keys, endpoint, filters: notificationKinds })).status).toBe(204)
     // Human To-Do spec: a project channel reply reaches the device independently of decisions.
     const channels = new ChannelStore({ stateRoot: root, workspaceRoot: root, botName: () => 'Export assistant' })
@@ -123,15 +122,15 @@ async function verify_PUSH_1b() {
     const channel = (await channels.getChannelByRootProject('exporter'))!
     const parent = await channels.postMessage({ channelId: channel.id, authorKind: 'user', authorId: 'local', text: 'Status?' })
     const reply = await channels.replyInThread({ channelId: channel.id, threadRootId: parent.id, authorKind: 'bot', authorId: channel.ownerBotId, text: '好'.repeat(125) })
-    await vi.waitFor(() => expect(requests.filter(item => item.path.endsWith('device'))).toHaveLength(4))
+    await vi.waitFor(() => expect(requests.filter(item => item.path.endsWith('device'))).toHaveLength(3))
     const escalation = await channels.postCard({ channelId: channel.id, authorKind: 'system', authorId: 'ticket-board', text: 'failed_spec_tests',
       card: { kind: 'ticket', ticketKey: ticket.key, project: 'exporter', title: 'Export', status: 'blocked', specSummary: { passed: 0, total: 1 },
         escalation: { reason: 'failed_spec_tests', summary: 'Export validation failed' } } }, undefined, 'export-check')
-    await vi.waitFor(() => expect(requests.filter(item => item.path.endsWith('device'))).toHaveLength(5))
+    await vi.waitFor(() => expect(requests.filter(item => item.path.endsWith('device'))).toHaveLength(4))
     expect(await channels.listStandaloneDecisions([channel])).toEqual([])
     const decision = await channels.postCard({ channelId: channel.id, authorKind: 'bot', authorId: channel.ownerBotId,
       card: { kind: 'decision', decisionId: 'approval', prompt: 'Approve export?', options: [{ id: 'approve', label: 'Approve' }] } })
-    await vi.waitFor(() => expect(requests.filter(item => item.path.endsWith('device'))).toHaveLength(6))
+    await vi.waitFor(() => expect(requests.filter(item => item.path.endsWith('device'))).toHaveLength(5))
     expect((await subscribe('POST', { endpoint, keys })).status).toBe(204)
     for (const [kind, data] of [['ticket.status_changed', { status: 'blocked', key: ticket.key }], ['ticket.escalated', { key: ticket.key }],
       ['rsi_update.failed', { channelId: 'updates' }], ['ticket.status_changed', { status: 'done', key: ticket.key }]] as const) {
@@ -148,7 +147,7 @@ async function verify_PUSH_1b() {
       reader.releaseLock()
     } finally { await stream.body!.cancel() }
     const delivered = requests.filter(item => item.path.endsWith('device'))
-    expect(delivered.map(item => decrypt(item.bytes).kind)).toEqual(['in_review', 'ticket.escalated', 'done', 'channel.bot_message', 'channel.bot_message', 'review', 'ticket.escalated', 'rsi_update.failed'])
+    expect(delivered.map(item => decrypt(item.bytes).kind)).toEqual(['ticket.escalated', 'done', 'channel.bot_message', 'channel.bot_message', 'review', 'ticket.escalated', 'rsi_update.failed'])
     const raw = Buffer.from(await key(), 'base64url')
     const vapid = await importJWK({ kty: 'EC', crv: 'P-256', x: raw.subarray(1, 33).toString('base64url'), y: raw.subarray(33).toString('base64url') }, 'ES256')
     for (const item of delivered) {
@@ -163,9 +162,9 @@ async function verify_PUSH_1b() {
         url: `/channel?id=${channel.id}&thread=${decision.id}&message=${decision.id}` })
       else if (message.kind === 'channel.bot_message') expect(message).toMatchObject({ id: reply.id, title: `#${channel.name}`,
         body: '好'.repeat(120), url: `/channel?id=${channel.id}&thread=${parent.id}&message=${reply.id}` })
-      else if (message.tag === `review:${ticket.key}`) expect(message).toMatchObject({ title: '需要你验收：Delivery', body: '查看截图后批准或返工',
+      else if (message.tag === `review:${ticket.key}`) expect(message).toMatchObject({ title: '需要你验收：Delivery', body: '请到频道话题回复，告诉项目 Bot 如何处理。',
         url: `/needs-review?ticket=${ticket.key}` })
-      else if (message.kind === 'in_review') expect(message).toMatchObject({ title: `${ticket.key} · 待验收`, body: 'Delivery',
+      else if (message.kind === 'in_progress') expect(message).toMatchObject({ title: `${ticket.key} · 待验收`, body: 'Delivery',
         tag: `ticket:${ticket.key}`, url: `/tasks?ticket=${ticket.key}` })
       else if (message.kind === 'done') expect(message).toMatchObject({
         title: `${ticket.key} · 已完成`, body: 'Delivery', tag: `ticket:${ticket.key}`, url: `/tasks?ticket=${ticket.key}` })

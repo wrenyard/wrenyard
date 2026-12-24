@@ -1,3 +1,4 @@
+import { hasUnpassedE2E } from '../ticket/e2e.mts'
 import { workerContext, workerDeliveryPolicy, workerMediaDir } from './worker-context.mts'
 import { projectEnv } from '../project/env.mts'
 import { ensureWorkerTemp, workerTempEnv } from '../project/worker-temp.mts'
@@ -169,7 +170,7 @@ export async function startWorker(workspace: string, ticket: Ticket, todo: Runti
   const followUp = resume?.message
   const systemPrompt = [
     workerProtocol, context.systemPrompt,
-    ticket.meta?.rework?.verification && 'An unchanged implementation can keep its existing commit.',
+    Boolean(todo.worker_round) && (hasUnpassedE2E(ticket) || ticket.spec_tests.some(test => test.command?.trim())) && 'An unchanged implementation can keep its existing commit.',
     !resume?.sessionId && await worktreeLiveState(worktree, ticket, todo, rebase),
     resume && !resume.sessionId && !followUp && DEGRADED_NOTE,
   ].filter(Boolean).join('\n\n')

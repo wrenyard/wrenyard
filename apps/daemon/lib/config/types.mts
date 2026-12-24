@@ -7,6 +7,9 @@ export const DEFAULT_PI_SESSION_TIMEOUT_MS = 2 * 60 * 60 * 1000
 /** Default timeout of one Bot turn: the ticket channel Bot and a channel Bot. */
 export const DEFAULT_BOT_TURN_TIMEOUT_MS = 30 * 60_000
 
+/** Default auto-compaction context threshold for every Pi session (Worker, Reviewer, Planner, Bot, interactive). */
+export const DEFAULT_COMPACTION_THRESHOLD_TOKENS = 200_000
+
 export const DEFAULT_WORKSPACE_SYNC_INTERVAL_MS = 5 * 60_000
 export const MIN_WORKSPACE_SYNC_INTERVAL_MS = 60_000
 
@@ -95,8 +98,8 @@ export interface WrenyardServiceConfig {
   workspaceSync?: WorkspaceSyncConfig
   models?: WrenyardModelsConfig
   bots?: { turnTimeoutMs: number }
-  /** `workerTimeoutMs` limits every external Pi session; `botTimeoutMs` limits one ticket channel Bot turn. */
-  router?: ({ intervalMs?: number; workerTimeoutMs?: number; botTimeoutMs?: number; maxWorkerRounds?: number; reviewerMaxToolCalls?: number; pauseGraceMs?: number; drainMode?: 'turn' | 'instant' } & WorktreeRootConfig)
+  /** `workerTimeoutMs` limits every external Pi session; `botTimeoutMs` limits one ticket channel Bot turn; `compactionThresholdTokens` sets the auto-compaction threshold for every Pi session (default 200,000). */
+  router?: ({ intervalMs?: number; workerTimeoutMs?: number; botTimeoutMs?: number; maxWorkerRounds?: number; reviewerMaxToolCalls?: number; compactionThresholdTokens?: number; pauseGraceMs?: number; drainMode?: 'turn' | 'instant' } & WorktreeRootConfig)
   workspaceRoot: string
   /** The config directory was used because no workspace was selected. */
   workspaceFallback?: boolean

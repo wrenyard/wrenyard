@@ -252,13 +252,13 @@ describe('Router ledger reconcile of a ticket and its execution record', () => {
           board.recordReview(key, base, reviewIntentHash(candidate), {
             whatChanged: 'Changed the release', whatVerified: 'Checked the change', decisionNeeded: true, reason: 'Confirm delivery',
           }, [])
-        } else if (key !== progress) board.move(key, 'in_review', 'ticket-bot')
+        } else if (key !== progress) board.handOffFailure(key, 'The candidate needs a decision.')
       })
     }
 
     await tick()
-    expect(view(review).status).toBe('in_review')
-    expect(view(missing).status).toBe('in_review')
+    expect(view(review).status).toBe('in_progress')
+    expect(view(missing).status).toBe('in_progress')
     expect(service.engine.state.listTodos().every(todo => todo.status === 'done')).toBe(true)
     vi.setSystemTime(Date.now() + 120_000)
     await tick()

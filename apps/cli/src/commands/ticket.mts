@@ -1,7 +1,7 @@
 import { closeSync, constants, fstatSync, openSync, readFileSync, readSync } from 'node:fs'
 import { basename } from 'node:path'
 import { parseArgs, type ParseArgsOptionsConfig } from 'node:util'
-import { MAX_TICKET_ATTACHMENT_BYTES, MAX_TICKET_ATTACHMENTS_PER_UPLOAD } from '@wrenyard/protocol/common'
+import { currentTicketStatus, isRetiredTicketTarget, MAX_TICKET_ATTACHMENT_BYTES, MAX_TICKET_ATTACHMENTS_PER_UPLOAD, retiredTicketTargetMessage } from '@wrenyard/protocol/common'
 import { RUNTIME_TODO_STATUSES } from '../router/types.mts'
 import { TICKET_AUTHORING_TEMPLATE } from '@wrenyard/protocol/workspace'
 import { boardColumns, formatBoard, formatDetail, formatList, formatMutation, formatSessions, formatSpecs } from '../ticket/format.mts'
@@ -61,9 +61,9 @@ function commandHelp(command: Command): string {
   if (command === 'list' || command === 'board') return `${help}\n  --no-include-archived  Hide completed and cancelled Epics and Stories.`
   if (command === 'transition' || command === 'reopen') return `${help}\n  Story 只能按未启动 → 进行中 → 已完成或已取消单向流转，不能退回或重新打开；需要变更需求请新建 Story 并使用 supersedes 取代旧 Story。\n  Moving a project-bound Story to in_progress starts a planner session that breaks it into Tasks; repeating it while a planner is queued or running starts no second session.`
   if (command !== 'create' && command !== 'update') return help
-  const lifecycle = command === 'create' ? '\n\nTask, Bug and Subtask start in todo. Story and Epic start in backlog (未启动); only a person moves them to done or cancelled.' : '\n\n进行中或已关闭的 Story 只读锁定，仅未启动状态可编辑。需要调整需求请新建 Story 并使用 --supersedes 取代旧 Story。'
+  const lifecycle = command === 'create' ? '\n\nTask, Bug and Subtask start in todo. Story and Epic start in backlog (未启动); only a person or the root project channel Bot moves them to done or cancelled.' : '\n\n进行中或已关闭的 Story 只读锁定，仅未启动状态可编辑。需要调整需求请新建 Story 并使用 --supersedes 取代旧 Story。'
   const target = 'Use --deliver-to <branch> to integrate into an existing local branch. Set a non-default branch on the execution device with the project checkout. The branch is locked once work starts or a worktree is bound.'
-  const e2e = 'Use --e2e "<title>[::<description>]" to declare E2E acceptance items. Repeat the flag for multiple items; update replaces the whole list. Declarations lock after the ticket enters review.'
+  const e2e = 'Use --e2e "<title>[::<description>]" to declare E2E acceptance items. Repeat the flag for multiple items; update replaces the whole list. Declarations lock once the candidate is under review.'
   const supersedes = 'Use --supersedes <KEY|none> to replace a Story. Saving this relation cancels the unfinished old Story and its todo execution tickets.'
   const reset = command === 'update' ? ' Use --deliver-to default to reset the target.' : ''
   const device = 'Execution tickets require a device. Use --env <name> to assign one. New execution tickets default to the local device.'
@@ -272,7 +272,7 @@ async function dispatch(command: Command, args: string[]): Promise<void> {
       const { values: v } = parse(args, filters, 0, command)
       const log = console.log
       const tickets = await ticketRequest(v, 'ticket.list', {
-        status: csv(v.status)?.map(s => choice(TICKET_STATUSES, s, 'status')), type: csv(v.type)?.map(t => choice(TICKET_TYPES, t, 'type')),
+        status: csv(v.status)?.map(s => choice(TICKET_STATUSES, currentTicketStatus(s.trim().toLowerCase()), 'status')), type: csv(v.type)?.map(t => choice(TICKET_TYPES, t, 'type')),
         priority: csv(v.priority)?.map(priority), project: projectFilter(v.project), labels: csv(v.label), parent: parentKey(v.parent), search: v.search,
         assignee: v.assignee === 'unassigned' ? null : v.assignee, includeArchived: v['include-archived'],
       })
@@ -325,7 +325,9 @@ async function dispatch(command: Command, args: string[]): Promise<void> {
     }
     case 'transition': case 'close': {
       const { values: v, positionals: [key, dest] } = parse(args, movement, command === 'close' ? 1 : 2, command)
-      const status = choice(TICKET_STATUSES, dest === 'awaiting_acceptance' ? 'in_review' : dest ?? 'done', 'status')
+      const target = dest?.trim().toLowerCase() ?? 'done'
+      if (isRetiredTicketTarget(target)) throw new TicketError('invalid_transition', retiredTicketTargetMessage(target))
+      const status = choice(TICKET_STATUSES, target, 'status')
       const resolution = v.resolution === undefined ? undefined : choice(TICKET_RESOLUTIONS, v.resolution, 'resolution')
       return mutate(v, command === 'close' ? 'Closed' : 'Moved', 'ticket.transition', { key, to: status, actor: v.actor, reason: v.reason, resolution, close: command === 'close' })
     }

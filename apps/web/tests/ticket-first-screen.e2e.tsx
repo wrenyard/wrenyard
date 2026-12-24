@@ -2,7 +2,7 @@
 // @vitest-environment-options {"url":"app://localhost/index.html"}
 // L3 half of ticket-first-screen.spec.tsx: these tests start real child processes (sh, ps). The in-process cases stay in
 // ticket-first-screen.spec.tsx. docs/development.md describes the test tiers.
-import { mkdtemp, realpath, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, realpath, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
@@ -18,6 +18,9 @@ import {
     registerTicketHandlers
 } from '../../../tests/spec/_web-daemon';
 import { renderPanelContent } from '../src/renderer/app/side-panel/views';
+import { TicketBoard } from '../../daemon/lib/core/ticket/store.mts';
+import { reviewIntentHash } from '../../daemon/lib/core/ticket/intent-tree.mts';
+import { renderTerminalPng } from '../../../tests/spec/_web-daemon';
 import { LayoutProvider } from '../src/renderer/lib/layout';
 import { TicketReviewCard } from '../src/renderer/pages/tickets/TicketReviewCard';
 import { createWorkspaceBridge, type WorkspaceMethod, type WorkspaceResult } from '../src/workspace-bridge';
@@ -85,7 +88,6 @@ describe('Ticket first screen', () => {
   it.each([null, 'preview'])('TFS_1d sends the Thread message for project %s without showing direct lifecycle controls', async project => {
     const { key } = await api.ticket.create({ title: 'Inspect the preview', project });
     await api.ticket.transition({ key, to: 'in_progress' });
-    await api.ticket.transition({ key, to: 'in_review' });
     const panel = await openTicket(key);
     expect(panel.querySelector('select')).toBeNull();
     expect(panel.querySelector('[data-property="delivery"]')?.textContent).toBe(project ? '交付到：main' : '交付到：无');
@@ -113,6 +115,29 @@ describe('Ticket first screen', () => {
       ]);
     }
     expect(invoke.mock.calls.map(([method]) => method)).not.toContain('ticket.chat.send');
-    expect((await api.ticket.get({ key })).status).toBe('in_review');
+    expect((await api.ticket.get({ key })).status).toBe('in_progress');
+  }, 10_000);
+
+  it('e1 shows 进行中 while a reviewed candidate awaits a channel decision', async () => {
+    const { key } = await api.ticket.create({ title: 'Confirm the preview', project: 'preview' });
+    TicketBoard.run(workspace, false, board => {
+      board.claim(key, { todo_id: '1234abcd', worktree_id: '1234abcd', branch: 'wrenyard/1234abcd' });
+      const candidate = board.handoff(key, 'a'.repeat(40));
+      board.recordReview(key, 'a'.repeat(40), reviewIntentHash(candidate), {
+        whatChanged: '调整预览布局。', whatVerified: '已完成自动检查。', reason: '等待频道确认。', decisionNeeded: true,
+      }, []);
+    });
+    const panel = await openTicket(key);
+    expect((await api.ticket.get({ key })).status).toBe('in_progress');
+    expect(panel.textContent).toContain('进行中');
+    expect(panel.textContent).not.toContain('待审核');
+    const evidenceDir = process.env.WRENYARD_EVIDENCE_DIR;
+    if (evidenceDir) {
+      await mkdir(evidenceDir, { recursive: true });
+      const status = panel.querySelector('[data-property="status"]')?.textContent ?? '进行中';
+      await writeFile(join(evidenceDir, 'ticket-awaiting-decision.png'), await renderTerminalPng([
+        'Ticket detail · awaiting channel decision', `Status: ${status}`, '审核结论已提交，等待频道裁决', '页面未显示待审核',
+      ]));
+    }
   }, 10_000);
 });

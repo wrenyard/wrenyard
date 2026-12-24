@@ -174,7 +174,7 @@ async function awaitingReview() {
     const current = await get(key)
     if (current.status === 'blocked') throw new Error(current.blocked_reason ?? current.meta?.escalation?.summary)
     return current
-  }, poll).toMatchObject({ status: 'in_review', needsHumanDecision: true, spec_summary: { pending: 1, passed: 0 }, meta: {
+  }, poll).toMatchObject({ status: 'in_progress', needsHumanDecision: true, spec_summary: { pending: 1, passed: 0 }, meta: {
     // Self-contained minimal decision card spec §3.6 persists the card copy from the ticket Bot's handoff.
     review_summary: { decisionNeeded: true, channelMessageId: expect.stringMatching(/^msg-/),
       headline: 'Approve the resized canvas preview', question: 'Does the caption clear the footer now?' },
@@ -201,7 +201,7 @@ describe('Ticket follow-up', () => {
     await followUp(key, question)
     expect(await speech(key)).toMatchObject([reviewReport, { authorKind: 'user', text: question }])
     rmSync(join(root, 'hold-reply'))
-    await expect.poll(() => get(key), poll).toMatchObject({ status: 'in_review', needsHumanDecision: true, meta: { review_reply: answer } })
+    await expect.poll(() => get(key), poll).toMatchObject({ status: 'in_progress', needsHumanDecision: true, meta: { review_reply: answer } })
     expect(await speech(key)).toMatchObject([reviewReport, { authorKind: 'user', text: question }, { authorKind: 'bot', text: answer }])
     expect(reviewNotices()).toHaveLength(0)
   })
@@ -216,7 +216,7 @@ describe('Ticket follow-up', () => {
     await expect.poll(async () => {
       await tick()
       return get(key)
-    }, poll).toMatchObject({ status: 'in_review', meta: { attempts: 2, review_summary: { decisionNeeded: true } } })
+    }, poll).toMatchObject({ status: 'in_progress', meta: { attempts: 2, review_summary: { decisionNeeded: true } } })
     const next = await call('ticket.runtime.get', { id: original.id })
     expect(next).toMatchObject({ worktree_path: original.worktree_path, branch: original.branch, base_sha: original.candidate_commit })
     const prompt = readFileSync(join(dirname(next.worker.result_file), 'worker-prompt.md'), 'utf8')
@@ -231,7 +231,7 @@ describe('Ticket follow-up', () => {
     const actor = 'bot:sample-bot'
     await expect(call('ticket.reopen', { key, actor })).rejects.toMatchObject({ data: { code: 'invalid_argument' } })
     await expect(call('ticket.reopen', { key, actor, reason: ' \n ' })).rejects.toMatchObject({ data: { code: 'invalid_argument' } })
-    expect(await get(key)).toMatchObject({ status: 'in_review', needsHumanDecision: true })
+    expect(await get(key)).toMatchObject({ status: 'in_progress', needsHumanDecision: true })
     expect((await tick()).picked_up).toEqual([])
     const reopened = await call('ticket.reopen', { key, actor, reason: brief })
     expect(reopened.status).toBe('todo')
@@ -276,7 +276,8 @@ describe('Ticket follow-up', () => {
     await call('ticket.comment', { key, body: feedback })
     const queued = await expectRework(key)
     const launches = vi.spyOn(runtime, 'launch')
-    expect(queued).toMatchObject({ e2e: [], meta: { rework: { verification: 'media' } } })
+    expect(queued).toMatchObject({ e2e: [] })
+    expect(queued.meta).not.toHaveProperty('rework')
     expect(queued.comments.at(-1)?.body).toContain('record the complete preview showing the caption and footer')
     expect((await thread(key)).filter(message => message.authorKind === 'user' && message.text === feedback)).toHaveLength(1)
     expect(await channelFeed()).toEqual(before)
@@ -291,10 +292,7 @@ describe('Ticket follow-up', () => {
     expect(launch?.env?.WRENYARD_EVIDENCE_DIR).toBe(inbox)
     expect(existsSync(join(inbox, 'previous.md'))).toBe(false)
     const system = launch?.systemPrompt
-    expect(system).toContain('For media verification, capture fresh product media only if the human rework brief explicitly requests it.')
-    expect(system).toContain('`evidence` tool')
-    expect(system).toContain('Markdown description.')
-    expect(system).toContain('The evidence tool creates the required description file and archive location automatically.')
+    expect(system).toContain('Only capture product media on explicit human request. When requested, call the `evidence` tool with the captured file and a Markdown description.')
     expect(system).not.toContain('Save any explicitly requested product media directly in $WRENYARD_EVIDENCE_DIR.')
     expect(system).not.toContain('/e2e/<id>/')
   })
@@ -303,7 +301,7 @@ describe('Ticket follow-up', () => {
     const { key } = await awaitingReview()
     await expect(call('ticket.instruct', { key, kind: 'rework', actor: 'ticket-bot' })).rejects.toMatchObject({ data: { code: 'forbidden_actor' } })
     expect(await call('ticket.chat.send', { key, message: 'Describe the preview' })).toMatchObject({ authorKind: 'bot', text: 'Awaiting a human instruction.' })
-    expect(await get(key)).toMatchObject({ status: 'in_review', needsHumanDecision: true, description })
+    expect(await get(key)).toMatchObject({ status: 'in_progress', needsHumanDecision: true, description })
   })
 
   it('delivers an automatically accepted ticket locally without notifying the inbox', async () => {
@@ -314,7 +312,7 @@ describe('Ticket follow-up', () => {
       expect(row.needsHumanDecision).toBeFalsy()
       return row
     }, poll).toMatchObject({ status: 'done', meta: { review_summary: { decisionNeeded: false } } })
-    expect(notices.some(notice => notice.url === `/needs-review?ticket=${key}` || notice.kind === 'in_review')).toBe(false)
+    expect(notices.some(notice => notice.url === `/needs-review?ticket=${key}`)).toBe(false)
     expect(readFileSync(join(checkout, 'preview.txt'), 'utf8')).toContain('visible caption')
   })
 })

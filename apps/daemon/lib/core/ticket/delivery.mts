@@ -1,7 +1,7 @@
 import { realpath } from 'node:fs/promises'
 import { join, relative, sep } from 'node:path'
 import { resolveWrenyardEvidenceDir, resolveWrenyardStateRoot } from '@wrenyard/paths'
-import { canPlanTicket } from '@wrenyard/protocol/common'
+import { acceptsVerdict, canPlanTicket, isAwaitingDecision } from '@wrenyard/protocol/common'
 import { withRouterPhase } from '../diagnostics/stall-context.mts'
 import { atomicWriteAsync } from './persistence.mts'
 import { retainBoundEvidence } from './e2e.mts'
@@ -147,7 +147,7 @@ export class TicketDelivery {
       const verifyEvidence = (current: TicketView) => deliveryEvidence(current, input.evidence, options)
       if (ticket.project !== project) throw stageInterrupted()
       deliveryTicket = ticket
-      if (ticket.status === 'in_progress' && !options.allowActiveDelivery) await this.mutateBoard(readDelivery)
+      if (ticket.status === 'in_progress' && !options.allowActiveDelivery && !acceptsVerdict(ticket)) await this.mutateBoard(readDelivery)
       const target = ticket.delivery_target
       const commands = projectCi(this.workspace, project)
       const todoId = ticket.meta?.todo_id
@@ -157,7 +157,7 @@ export class TicketDelivery {
         return todo ? this.state.writeDeliveryIntent(todo, value) : this.state.writeManualDelivery(key, value)
       }
       let intent = todo ? todo.delivery_intent : await this.state.readManualDeliveryAsync(key)
-      if (intent && (!['in_review', 'in_progress'].includes(ticket.status) || intent.worktree_id !== id)) {
+      if (intent && (ticket.status !== 'in_progress' || intent.worktree_id !== id)) {
         await writeIntent()
         throw stageInterrupted()
       }
@@ -175,20 +175,23 @@ export class TicketDelivery {
       if (!intent) {
         if (options.recoverOnly) throw new TicketError('delivery_deferred', 'Delivery can restart on the next tick.')
         let retryHead: string | undefined
-        if (ticket.status === 'in_review' && ticket.meta?.last_failure?.code === 'router_failed' &&
+        if (isAwaitingDecision(ticket) && ticket.meta?.last_failure?.code === 'router_failed' &&
             todo?.candidate_commit && ownsAttempt(ticket, todo) && !todo.spec_retry) {
           const path = await this.projects.resolveWorktreePath(todo.worktree_id, todo.project)
           retryHead = await worktreeHead(path)
           checkInputCommit(input, retryHead)
           await assertCandidate(path, retryHead, todo.branch)
         }
-        const checked = await this.mutateBoard(board => {
+        const checked = await this.mutateBoard(async board => {
           if (retryHead && todo?.candidate_commit) {
             const current = board.view(key)
             const latest = this.state.readTodo(todo.id)
             if (current.updated_at !== ticket.updated_at || !sameExecution(latest, todo) || latest.spec_retry ||
                 latest.candidate_commit !== todo.candidate_commit) throw stageInterrupted()
-            board.retryRouterDelivery(key, todo.candidate_commit, retryHead)
+            if (board.retryRouterDelivery(key, todo.candidate_commit, retryHead) && latest.candidate_commit !== retryHead) {
+              latest.candidate_commit = retryHead
+              await this.state.writeTodoAsync(latest)
+            }
           }
           return readDelivery(board, true)
         })
@@ -202,7 +205,8 @@ export class TicketDelivery {
       const candidate = ticket.meta?.candidate_commit ?? null
       const checkSnapshot = (current: TicketView) => {
         options.validate?.(current)
-        if (current.project !== project || current.status !== ticket.status || JSON.stringify(current.delivery_target) !== JSON.stringify(target) ||
+        if (current.project !== project || current.status !== ticket.status || isAwaitingDecision(current) !== isAwaitingDecision(ticket) ||
+            JSON.stringify(current.delivery_target) !== JSON.stringify(target) ||
             binding(current) !== binding(ticket) || reviewIntentHash(current) !== reviewHash) {
           throw new TicketError('candidate_changed', 'The ticket changed during delivery.')
         }
@@ -225,7 +229,9 @@ export class TicketDelivery {
         await commitIsMerged((await resolveProjectAsync(this.workspace, project)).checkout, target.branch, head)
       const needsIntegration = Boolean(worktree && head && target && !unchanged)
       if (ticket.status === 'in_progress' && needsIntegration && !options.allowActiveDelivery) {
-        throw new TicketError('delivery_gate_unmet', 'Move the candidate into review before delivery.')
+        if (!acceptsVerdict(ticket)) throw new TicketError('delivery_gate_unmet', 'Delivery of a managed ticket requires its completed review.')
+        // Completing by hand can skip the spec tests, but integrating a commit cannot.
+        if (!ticket.meta?.todo_id && !intent) await this.mutateBoard(board => board.delivery(key, input, false, false, true, ticket))
       }
       const integration = project && worktree && target && (needsIntegration || intent)
         ? await openIntegration(this.workspace, project, worktree, lock.holdProcess, options.signal, target.branch) : undefined
@@ -278,7 +284,7 @@ export class TicketDelivery {
         if (bound !== undefined && bound !== branch) {
           throw new TicketError('candidate_changed', 'The worktree no longer has its bound branch.')
         }
-        if (!intent) await assertCandidate(worktree, candidate ?? head, branch)
+        if (!intent) await assertCandidate(worktree, options.verified ? options.verified.candidate : head, branch)
       }
       const withCiLease = async <T,>(run: (acquire: () => Lease | undefined) => Promise<T>): Promise<T> => {
         let lease: Lease | undefined
@@ -616,7 +622,7 @@ export class TicketDelivery {
         try { await recoverMissingTarget?.() } catch { /* Keep the candidate and report the missing branch. */ }
         await this.mutateBoard(board => {
           const current = board.view(key)
-          if (['in_progress', 'in_review'].includes(current.status) && !current.meta?.pending_cleanup &&
+          if (current.status === 'in_progress' && !current.meta?.pending_cleanup &&
               binding(current) === binding(snapshot) && current.delivery_target?.branch === snapshot.delivery_target?.branch) board.block(key, error)
         }, this.events)
       }

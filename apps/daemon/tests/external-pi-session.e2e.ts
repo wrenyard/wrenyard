@@ -489,7 +489,7 @@ describe('External Pi sessions', () => {
   // Source: reported regression of 2026-12-07, Unified Bot, Worker, Messaging and Review Architecture §3.2 (Owner Bot ruling):
   // a reviewer session sets no ticket status precondition. The in_progress guard of working sessions refused it on a
   // backlog Story, and the refusal reached the channel as an empty concerns report.
-  it('runs a read-only reviewer on a backlog Story in the project checkout and returns its report to the ticket channel', async () => {
+  it('runs a read-only reviewer on a backlog Story in the project checkout without waking a ticket Bot', async () => {
     const { key } = await call('ticket.create', { title: 'Align the caption export', type: 'story', project: 'sample' })
     expect(await call('ticket.get', { key })).toMatchObject({ type: 'story', status: 'backlog', meta: null })
     const ref = await start(key, 'Check the caption plan against the project.', 'reviewer', 'alignment')
@@ -497,9 +497,10 @@ describe('External Pi sessions', () => {
     expect(reviewerCwds()).toEqual([checkout])
     expect(await settled(key, ref.sessionId)).toMatchObject({ kind: 'reviewer', focus: 'alignment', status: 'completed' })
     expect(await sessions.reviewReport(key, ref.sessionId)).toMatchObject({ report: { focus: 'alignment', verdict: 'pass', findings: [], summary: 'alignment verified the candidate' } })
-    await expect.poll(() => reported().length, poll).toBe(1)
-    expect(reported()[0]).toMatchObject({ id: `${ref.sessionId}@${(await sessions.reviewReport(key, ref.sessionId))!.run}`,
-      report: { focus: 'alignment', verdict: 'pass', findings: [], summary: 'alignment verified the candidate' } })
+    // A Story has no ticket channel: its report stays with the session.
+    await tickets.chat!.reconcile()
+    expect(tickets.chat!.hasActiveStages).toBe(false)
+    expect(reported()).toEqual([])
     // The review left the Story in planning.
     expect(await call('ticket.get', { key })).toMatchObject({ status: 'backlog', meta: null })
   })
@@ -509,7 +510,6 @@ describe('External Pi sessions', () => {
     const tree = await tickets.engine.projects.createWorktree('sample')
     await call('ticket.update', { key, worktree_id: tree.worktree_id })
     await call('ticket.transition', { key, to: 'in_progress' })
-    await call('ticket.transition', { key, to: 'in_review' })
     const inReview = await start(key, 'Verify the caption export.', 'reviewer', 'code')
     await settled(key, inReview.sessionId)
     // A delivered ticket that keeps its worktree is reviewed there.

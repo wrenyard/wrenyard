@@ -1,6 +1,6 @@
-import { READ_SCOPES, TICKET_CREATION_STATUSES } from '@wrenyard/protocol/common'
+import { READ_SCOPES, RETIRED_TICKET_TARGETS, TICKET_CREATION_STATUSES } from '@wrenyard/protocol/common'
 import { ACTIVITY_READ_IDS_LIMIT } from '@wrenyard/protocol/daemon'
-import { CHANGE_FILE_STATUSES, TICKET_CHANGE_NOTICES, TICKET_CHANGE_SOURCES, TICKET_DIFF_OMISSIONS, TICKET_DIFF_PATHS_LIMIT, TICKET_DIFF_SCOPES, TICKET_ACTIVE_KINDS, TICKET_LIVE_STAGE_KINDS, TICKET_SYSTEM_STAGES } from '@wrenyard/protocol/workspace'
+import { CHANGE_FILE_STATUSES, TICKET_CHANGE_NOTICES, TICKET_CHANGE_SOURCES, TICKET_DIFF_OMISSIONS, TICKET_DIFF_PATHS_LIMIT, TICKET_DIFF_SCOPES, TICKET_ACTIVE_KINDS, TICKET_LIVE_STAGE_KINDS, TICKET_RUN_PHASES, TICKET_SYSTEM_STAGES } from '@wrenyard/protocol/workspace'
 import type { TicketMethod } from '@wrenyard/protocol/workspace'
 import { ADMISSION_ZONES, PRESSURE_REASONS } from '../../core/resources/admission-controller.mts'
 import { ACCEPTANCE_MODES, REOPEN_TARGETS, SPEC_TEST_STATUSES, SYNC_WORK_TYPES, TICKET_INSTRUCTION_KINDS, TICKET_PRIORITIES,
@@ -56,16 +56,19 @@ const liveStage = object({ kind: enumeration(TICKET_LIVE_STAGE_KINDS), label: te
   retry_at: timestamp, attempts: count, inspect: { anyOf: [object({ kind: { const: 'session' }, sessionId: text }, ['kind', 'sessionId']),
     object({ kind: { const: 'ci' }, index: count, log_uri: text }, ['kind', 'index']), object({ kind: { const: 'discussion' } }, ['kind'])] },
 }, ['kind', 'label'])
-const listFilter = { type: array(options.type), priority: array(options.priority), status: array(options.status), project: nullable,
+const runState = object({ phase: enumeration(TICKET_RUN_PHASES), idle_since: timestamp,
+  topic: object({ channelId: text, threadRootId: text }, ['channelId', 'threadRootId']) })
+const listFilter = { type: array(options.type), priority: array(options.priority), status: array(enumeration([...TICKET_STATUSES, 'in_review'])), project: nullable,
   includeArchived: bool, labels: strings, parent: nullable, assignee: nullable, search: string, ...scope }
 const queueRow = object({ key: text, title: text, project: nullable, parent: nullable, ...options, env: string, updated_at: timestamp, labels: strings,
   syncState: enumeration(['syncing', 'failed', 'timed_out']), inboxVisible: { const: false }, activeSessions: count,
-  activeKind: enumeration(TICKET_ACTIVE_KINDS), activeStage: enumeration(TICKET_SYSTEM_STAGES),
-  automation: { const: true }, gateFailed: { const: true }, reviewNeeded: { const: true }, blockedReason: string, cancelledReason: string,
+  activeKind: enumeration(TICKET_ACTIVE_KINDS), activeStage: enumeration(TICKET_SYSTEM_STAGES), run_state: runState,
+  automation: { const: true }, gateFailed: { const: true }, mergeConflict: { const: true }, reviewNeeded: { const: true }, blockedReason: string, cancelledReason: string,
   upstream_paused: object({ reason: { const: 'upstream_paused' }, pause_kind: enumeration(['upstream_quota', 'upstream_unavailable']),
     pause_detail: string, paused_at: timestamp, resume_after: timestamp, count }, ['reason', 'pause_kind', 'pause_detail', 'paused_at', 'resume_after', 'count']),
   attentionSince: timestamp, blockedBy: strings, completed_at: timestamp,
   decision: object({ channelId: text, threadRootId: text, messageId: text, cardIndex: count, prompt: string }, ['channelId', 'threadRootId', 'messageId', 'cardIndex']),
+  projectChannelId: text, projectThreadRootId: text,
 }, ['key', 'title', 'project', 'type', 'priority', 'status', 'updated_at', 'labels', 'activeSessions'])
 const controller = object({ open: bool, limit: positive, zone: enumeration(ADMISSION_ZONES), reason: enumeration(PRESSURE_REASONS), changedAt: count },
   ['open', 'limit', 'zone', 'changedAt'])
@@ -88,7 +91,7 @@ export const ticketMethods = {
   'ticket.botReply': method({ key: text, actor: text, text: { type: 'string', pattern: '\\S', maxLength: 4000 } }, ['key', 'text'], { type: 'object', required: ['botId', 'channelId', 'threadRootId', 'messageId'] }),
   'ticket.instruct': method({ key: text, actor: text, kind: enumeration(TICKET_INSTRUCTION_KINDS),
     text: { ...string, maxLength: 4000 }, optionId: text, ...messageAttachments }, ['key', 'kind']),
-  'ticket.get': method({ key: text, ...scope }, ['key'], { ...view, required: [...view.required, 'ci', 'files'], properties: { live_stage: liveStage } }),
+  'ticket.get': method({ key: text, ...scope }, ['key'], { ...view, required: [...view.required, 'ci', 'files'], properties: { live_stage: liveStage, run_state: runState } }),
   'ticket.evidence': method({ key: text, ...scope }, ['key'], object({ key: text, type: options.type, env: string,
     meta: { anyOf: [object({ acceptance_evidence: array({ type: 'object' }), todo_id: nullable, candidate_commit: nullableString },
       ['acceptance_evidence', 'todo_id', 'candidate_commit']), { type: 'null' }] },
@@ -131,7 +134,8 @@ export const ticketMethods = {
   'ticket.list': method(listFilter, [], array({ type: 'object', required: ['key', 'status', 'spec_summary'] })),
   'ticket.summaries': method({ ...listFilter, revision: { ...text, maxLength: 96 }, keys: strings, ownerOnly: bool, attentionOnly: bool, quickSearch: { ...string, maxLength: 200 } }, [],
     object({ revision: text, rows: array(queueRow), removed: strings }, ['revision'])),
-  'ticket.transition': method({ key: text, to: options.status, actor: text, reason: string, resolution: enumeration(TICKET_RESOLUTIONS), close: bool }, ['key', 'to']),
+  // The service explains why it refuses a retired target.
+  'ticket.transition': method({ key: text, to: enumeration([...TICKET_STATUSES, ...RETIRED_TICKET_TARGETS]), actor: text, reason: string, resolution: enumeration(TICKET_RESOLUTIONS), close: bool }, ['key', 'to']),
   'ticket.reopen': method({ key: text, to: enumeration(REOPEN_TARGETS), actor: text,
     reason: { ...string, description: 'The concrete changes needed before the next review. Required when the project Bot reopens the ticket.' } }, ['key']),
   'ticket.retryDelivery': method({ key: text, actor: text }, ['key']),

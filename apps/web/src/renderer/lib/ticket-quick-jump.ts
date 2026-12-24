@@ -75,7 +75,7 @@ export type QuickJumpTicket = Pick<TicketQueueRow, 'key' | 'type' | 'title' | 'p
   (Pick<BoardTicket, 'sessions' | 'meta'> | Pick<TicketQueueRow, 'activeSessions' | 'automation'>);
 
 const statusLabels: Readonly<Record<string, string>> = { ...columnLabels, cancelled: '已取消' };
-const activeOrder: Readonly<Record<string, number>> = { in_progress: 1, in_review: 2, blocked: 3, todo: 4, backlog: 5 };
+const activeOrder: Readonly<Record<string, number>> = { in_progress: 1, blocked: 2, todo: 3, backlog: 4 };
 const keyOrder = new Intl.Collator(undefined, { numeric: true });
 
 export function quickJumpStatusLabel(status: string): string {
@@ -88,7 +88,7 @@ function isActive(ticket: QuickJumpTicket): boolean {
 }
 
 function activeRank(ticket: QuickJumpTicket): number {
-  return workingAgents(ticket).length ? 0 : activeOrder[ticket.status] ?? 6;
+  return workingAgents(ticket).length ? 0 : activeOrder[ticket.status] ?? 5;
 }
 
 function byUpdate<T extends QuickJumpTicket>(a: T, b: T): number {

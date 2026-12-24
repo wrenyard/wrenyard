@@ -1,6 +1,6 @@
 import type { EvidenceCardPayload } from '@wrenyard/protocol/channel'
 import { proposalSummary } from '@wrenyard/protocol/channel'
-import { ticketEventText, ticketSessionTitle, type TicketSessionLink, type TicketThreadEvent } from '@wrenyard/protocol/common'
+import { shownTransition, ticketEventText, ticketSessionTitle, type TicketSessionLink, type TicketThreadEvent } from '@wrenyard/protocol/common'
 import type { TicketChatMessage, TicketThreadMessage } from '../../protocol/methods/ticket-session.mts'
 import { ticketSessionRounds, type AcceptanceArtifactMeta, type TicketComment, type TicketHistoryEntry, type TicketSessionRef, type TicketView } from './types.mts'
 
@@ -92,8 +92,8 @@ function commentEntry(key: string, comment: TicketComment): TicketThreadMessage 
 function historyEvent(ticket: TicketView, entry: TicketHistoryEntry): TicketThreadEvent | undefined {
   if (entry.action === 'transition') {
     // Router transitions carry a failure code as their reason; only a written reason belongs on the line.
-    return entry.from_status && entry.to_status
-      ? { kind: 'status', from: entry.from_status, to: entry.to_status, ...(entry.reason && !/^[a-z0-9_]+$/i.test(entry.reason) && { reason: entry.reason }) } : undefined
+    const change = shownTransition(entry)
+    return change ? { kind: 'status', ...change, ...(entry.reason && !/^[a-z0-9_]+$/i.test(entry.reason) && { reason: entry.reason }) } : undefined
   }
   if (entry.action !== 'updated') return undefined
   if (entry.field === 'proposals') {

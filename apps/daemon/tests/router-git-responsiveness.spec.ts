@@ -269,7 +269,6 @@ it.each(['intent', 'HEAD'] as const)('rejects a delivery when its %s changes dur
   const { key } = await call('ticket.create', { project, title: 'Deliver the reviewed change' })
   await call('ticket.update', { key, worktree_id: id })
   await call('ticket.transition', { key, to: 'in_progress' })
-  await call('ticket.transition', { key, to: 'in_review' })
   const probe = gate()
   let head = candidate
   let paused = false
@@ -299,12 +298,12 @@ it.each(['intent', 'HEAD'] as const)('rejects a delivery when its %s changes dur
     await Promise.race([probe.entered, delivery.then(result => { throw new Error('Delivery finished before the Git probe.', { cause: result }) })])
     expect(await service.engine.state.tryDeliveryLock(project)).toBeNull()
     await expect(status()).resolves.toMatchObject({ active: 0 })
-    await expect(call('ticket.get', { key })).resolves.toMatchObject({ status: 'in_review' })
+    await expect(call('ticket.get', { key })).resolves.toMatchObject({ status: 'in_progress' })
     if (changed === 'intent') await call('ticket.update', { key, description: 'Review the adjusted requirements.' })
     else head = newer
   } finally { probe.release() }
   expect(await delivery).toMatchObject({ data: { code: 'candidate_changed' } })
-  await expect(call('ticket.get', { key })).resolves.toMatchObject({ status: 'in_review', meta: { worktree_id: id } })
+  await expect(call('ticket.get', { key })).resolves.toMatchObject({ status: 'in_progress', meta: { worktree_id: id } })
   const released = await service.engine.state.tryDeliveryLock(project)
   expect(released).not.toBeNull()
   await released?.release()

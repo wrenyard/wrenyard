@@ -114,7 +114,7 @@ async function verify_GC_1c() {
   put(join(workspaceRoot, 'projects', 'app', 'app.fmproj'), JSON.stringify({ name: 'app', description: 'App', hosts: { [hostname()]: checkout }, git: { remote: checkout, default_branch: 'main' } }))
   const projectManager = new ProjectManager({ workspaceRoot, stateRoot })
   const keep = [botRecord(10)]
-  for (const [index, status] of ['in_progress', 'in_review', 'blocked'].entries()) {
+  for (const [index, status] of ['in_progress', 'blocked'].entries()) {
     const key = `GC-${index + 1}`
     const id = String(index + 1).padStart(8, '0')
     const worktree = await projectManager.createWorktree('app', undefined, { id })

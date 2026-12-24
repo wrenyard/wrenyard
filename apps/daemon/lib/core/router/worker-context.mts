@@ -7,7 +7,7 @@ import { isMissing } from '../workspace/file-io.mts'
 import { commitMessagePrompt } from '../project/commit-hygiene.mts'
 import { TicketError, type Ticket } from '../ticket/types.mts'
 import { attachmentPrompt, type AttachmentSource } from '../ticket/attachments.mts'
-import { declaresE2E } from '../ticket/e2e.mts'
+import { declaresE2E, needsE2EMedia } from '../ticket/e2e.mts'
 import { workspaceSkills } from '../workspace/skills.mts'
 
 export const workerDeliveryPolicy = [
@@ -85,19 +85,15 @@ export function evidenceArchivePath(root: string, attempt: number, round: number
   return join(root, `attempt-${attempt}-round-${round}`)
 }
 
-function workerVisualEvidencePrompt(ticket: Pick<Ticket, 'e2e' | 'meta'>): string[] {
-  const fresh = ticket.meta?.rework?.verification === 'media'
+function workerVisualEvidencePrompt(ticket: Pick<Ticket, 'e2e'>): string[] {
+  const fresh = needsE2EMedia(ticket)
   const declared = declaresE2E(ticket)
-  if (!declared && !fresh) return ['Only capture product media on explicit human request. When requested, call the `evidence` tool with the captured file and a Markdown description. Never use commit history as visual evidence.']
-  const capture = declared
-    ? [
-      `For the declared E2E items (${ticket.e2e!.map(item => `${item.id}: ${item.title}`).join(', ')}), capture real product screenshots or demonstration videos, then call the \`evidence\` tool with file, description and the matching e2e id.`,
-      ...(fresh ? ['Capture fresh product media for the E2E items specified in the rework brief.'] : []),
-    ]
-    : [
-      'For media verification, capture fresh product media only if the human rework brief explicitly requests it.',
-      'When requested, call the `evidence` tool with the captured file and a Markdown description.',
-    ]
+  if (!declared) return ['Only capture product media on explicit human request. When requested, call the `evidence` tool with the captured file and a Markdown description. Any resolution is acceptable as long as the content is clearly observable. Never use commit history as visual evidence.']
+  const capture = [
+    `For the declared E2E items (${ticket.e2e!.map(item => `${item.id}: ${item.title}`).join(', ')}), capture real product screenshots or demonstration videos, then call the \`evidence\` tool with file, description and the matching e2e id.`,
+    ...(fresh ? ['Capture fresh product media for the unpassed E2E items without passing evidence.'] : []),
+    'Any screenshot or video resolution is acceptable as long as the content is clearly observable and proves the item.',
+  ]
   return [
     ...capture,
     'The evidence tool creates the required description file and archive location automatically.',

@@ -488,9 +488,9 @@ describe('Project automation CI', { timeout: 60_000 }, () => {
     const { key } = await create('gol', check)
     await expect.poll(async () => {
       const current = await ticket(key)
-      if (current.status !== 'in_review') await tick()
-      return (await ticket(key)).status
-    }, poll).toBe('in_review')
+      if (!current.meta?.awaiting_decision) await tick()
+      return (await ticket(key)).meta?.awaiting_decision
+    }, poll).toBeDefined()
     await expect.poll(() => service.chat?.isActive(key), poll).toBe(false)
     const approved = TicketBoard.run(workspace, false, board => board.instruct(key, { kind: 'approve', text: '批准交付' }, 'local'))
     const instruction = approved.instruction!
@@ -532,14 +532,14 @@ describe('Project automation CI', { timeout: 60_000 }, () => {
     // The Bot hands the first candidate to the human for a decision.
     await expect.poll(async () => {
       const current = await ticket(key)
-      if (current.status !== 'in_review') await tick()
+      if (!current.meta?.awaiting_decision) await tick()
       return (await ticket(key)).meta?.review_summary
     }, poll).toMatchObject({ decisionNeeded: true })
     await expect.poll(() => service.chat?.isActive(key), poll).toBe(false)
     const todo = await call('ticket.runtime.get', { id: (await ticket(key)).meta!.todo_id! })
     // Human approves the reviewed candidate.
     await call('ticket.instruct', { key, kind: 'approve', text: '批准交付' })
-    expect(await ticket(key)).toMatchObject({ status: 'in_review', meta: { pending_instruction: { kind: 'approve' }, human_approval: { instruction_id: expect.any(String) } } })
+    expect(await ticket(key)).toMatchObject({ status: 'in_progress', meta: { pending_instruction: { kind: 'approve' }, human_approval: { instruction_id: expect.any(String) } } })
     const approved = (await ticket(key)).meta!.human_approval!
     // The target advances before the approval is delivered, so integration fails after rebase.
     const target = upstream(ciFails ? 'reject-ci' : 'change.txt')
@@ -561,7 +561,7 @@ describe('Project automation CI', { timeout: 60_000 }, () => {
     // New handoff enters review again (review_required) and the Bot asks the human again.
     await expect.poll(async () => {
       const current = await ticket(key)
-      if (current.status !== 'in_review') await tick()
+      if (!current.meta?.awaiting_decision) await tick()
       return (await ticket(key)).meta?.review_summary
     }, poll).toMatchObject({ decisionNeeded: true })
     await expect.poll(() => service.chat?.isActive(key), poll).toBe(false)

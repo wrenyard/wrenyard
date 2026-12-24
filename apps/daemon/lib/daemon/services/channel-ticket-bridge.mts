@@ -1,5 +1,5 @@
 import { canRequestHumanDecision, isRequestedTicketReview, TICKET_BOT_AUTHOR_PREFIX } from '@wrenyard/protocol/channel'
-import { canPlanTicket } from '@wrenyard/protocol/common'
+import { canPlanTicket, isAwaitingDecision } from '@wrenyard/protocol/common'
 import { resolveHostVisibleProjects } from '../../core/project/visibility.mts'
 import { isTicketNotificationVisible } from '../../core/ticket/visibility.mts'
 import type { ChannelCardActionParams, ChannelCardActionResult, ChannelMessage, ChannelRecord, RichCardPayload } from '@wrenyard/protocol/channel'
@@ -25,6 +25,7 @@ export class ChannelTicketBridge {
   /** Wakes the owner in the discussion containing a durable channel message. */
   wakeOwner?: BotAgentKernel['wakeOwner']
   wakeEnrichment?: BotAgentKernel['wakeEnrichment']
+  wakeStoryAcVerification?: BotAgentKernel['wakeStoryAcVerification']
   /** Whether a bot is registered, enabled and runnable on this device. */
   botRunnable?: (botId: string) => boolean
 
@@ -98,6 +99,37 @@ export class ChannelTicketBridge {
     }
   }
 
+  /** Wakes the root project owner to check the Story criteria of a completed execution ticket, without affecting the completion. */
+  async verifyStoryAc(task: TicketView): Promise<boolean> {
+    if (canPlanTicket(task.type) || task.status !== 'done' || task.resolution !== 'done' || !task.story_ac_ids?.length) return false
+    const criteria = task.story_ac_ids
+    const completion = task.history.findLast(entry => entry.action === 'transition' && entry.to_status === 'done' && entry.resolution === 'done')
+    if (!completion) return false
+    try {
+      const story = await TicketBoard.readLatest(this.workspace, board => (board.view(task.key).ancestors ?? [])
+        .map(key => board.view(key)).findLast(ticket => ticket.type === 'story'))
+      if (!story?.project || story.status !== 'in_progress' || !story.story_fields) return false
+      const channel = await this.projectChannel(story.project)
+      if (!channel) return false
+      return await this.wakeStoryAcVerification?.(channel, { storyKey: story.key, taskKey: task.key, completionId: completion.id, criteria,
+        threadRootId: await this.storyThread(channel, story) }) ?? false
+    } catch (error) {
+      const reason = error instanceof Error ? error.message : String(error)
+      this.onError(new Error(`Could not hand off the acceptance check of ${task.key} to the project owner: ${reason}`, { cause: error }))
+      return false
+    }
+  }
+
+  /** The planning thread of a Story, else the thread it came from. A thread recorded on another device may be missing here. */
+  private async storyThread(channel: ChannelRecord, story: TicketView): Promise<string | undefined> {
+    for (const threadRootId of [story.sync_thread?.channel_id === channel.id ? story.sync_thread.thread_root_id : undefined,
+      story.sourceChannelId === channel.id ? story.sourceThreadId : undefined]) {
+      if (!threadRootId) continue
+      const thread = await this.channels.listThread({ channelId: channel.id, threadRootId, limit: 1 }).catch(() => undefined)
+      if (thread) return thread.root.id
+    }
+  }
+
   /** Sends a person's reply about a ticket to the project bot, in the thread of its open question or the one that already discusses it. */
   async replyToBot(ticket: TicketView, text: string) {
     const channel = await this.syncChannel(ticket.project)
@@ -108,20 +140,46 @@ export class ChannelTicketBridge {
     return { botId: channel.ownerBotId, channelId: channel.id, threadRootId: message.threadRootId ?? message.id, messageId: message.id }
   }
 
+  /** The channel topic that handles a ticket: the one it reported to or was raised from, else the one its plan was synced in. */
+  async ticketTopic(ticket: TicketView, syncThreads: readonly SyncThread[]): Promise<{ channelId: string; threadRootId: string } | undefined> {
+    const channel = await this.channels.getChannelByRootProject(ticket.project)
+    if (!channel) return
+    const threadRootId = await this.channels.reportedThread(channel.id, ticket) ??
+      await this.channels.existingThread(channel.id, [ticket.sourceChannelId === channel.id ? ticket.sourceThreadId : undefined,
+        ...syncThreads.filter(thread => thread.channel_id === channel.id).map(thread => thread.thread_root_id)])
+    return threadRootId ? { channelId: channel.id, threadRootId } : undefined
+  }
+
   async withDecision<T extends TicketSummary | TicketView>(ticket: T): Promise<T> {
     if (ticket.status === 'done' || ticket.status === 'cancelled') return ticket
     const channel = await this.channels.getChannelByRootProject(ticket.project)
-    const projected = ticket.project ? { ...ticket, projectChannelAvailable: Boolean(channel) } : ticket
+    const knownThreadRootId = channel && (ticket.meta?.escalation?.threadRootId ??
+      (ticket.sync_thread?.channel_id === channel.id ? ticket.sync_thread.thread_root_id : undefined) ??
+      (ticket.sourceChannelId === channel.id ? ticket.sourceThreadId : undefined))
+    const projected = ticket.project ? { ...ticket, projectChannelAvailable: Boolean(channel),
+      ...(channel && { projectChannelId: channel.id }), ...(knownThreadRootId && { projectThreadRootId: knownThreadRootId }) } : ticket
     const decisionCard = channel && await this.channels.pendingDecision(channel, ticket.key)
-    if (decisionCard) return { ...projected, needsHumanDecision: true, decisionCard }
+    if (decisionCard) return { ...projected, needsHumanDecision: true, decisionCard,
+      projectChannelId: channel.id, projectThreadRootId: decisionCard.threadRootId }
     if (!canRequestHumanDecision(ticket)) return projected
     if (ticket.meta?.review_summary?.channelMessageId) return projected
-    if (isRequestedTicketReview(ticket)) return { ...projected, needsHumanDecision: true }
+    const topicProjection = async () => {
+      if (!channel) return projected
+      const threadRootId = knownThreadRootId ?? await this.channels.ticketMessageThread(channel.id, ticket as TicketView)
+      return { ...projected, projectChannelId: channel.id, projectThreadRootId: threadRootId }
+    }
+    if (isRequestedTicketReview(ticket)) {
+      const escalation = ticket.meta?.escalation
+      if (channel && await this.channels.hasSettledDecision(channel, ticket.key, escalation?.escalatedAt ?? '')) {
+        return { ...projected, needsHumanDecision: false }
+      }
+      return { ...(await topicProjection()), needsHumanDecision: true }
+    }
     const escalation = ticket.meta?.escalation
     if (escalation && escalation.reason !== 'review_requested' && !canPlanTicket(ticket.type) &&
-      (ticket.status === 'in_review' || ticket.status === 'blocked')) {
+      (isAwaitingDecision(ticket) || ticket.status === 'blocked')) {
       if (channel && await this.channels.hasSettledDecision(channel, ticket.key, escalation.escalatedAt)) return projected
-      return { ...projected, needsHumanDecision: true }
+      return { ...(await topicProjection()), needsHumanDecision: true }
     }
     return projected
   }
@@ -141,7 +199,7 @@ export class ChannelTicketBridge {
     return this.serialize(async () => {
       const projects = resolveHostVisibleProjects(this.workspace)
       const localEnv = this.channels.envName()
-      const reviews = await TicketBoard.readLatest(this.workspace, board => board.list({ status: ['in_review'] })
+      const reviews = await TicketBoard.readLatest(this.workspace, board => board.list({ status: ['in_progress'] })
         .filter(ticket => ticket.project && isTicketNotificationVisible(ticket, projects, localEnv) && !canPlanTicket(ticket.type) &&
           isRequestedTicketReview(ticket) && !ticket.meta?.review_summary?.channelMessageId &&
           (!ticket.meta?.escalation || ticket.meta.escalation.reason === 'review_requested'))
@@ -201,6 +259,7 @@ export class ChannelTicketBridge {
           posted.add(event.id)
           continue
         }
+        // Older versions queued a review card for a Story.
         if (event.ticket.status === 'in_review' && (event.ticket.ticketType ?? ticket.type) === 'story') {
           posted.add(event.id)
           continue

@@ -1,4 +1,5 @@
 import type { ChannelMessage } from '@wrenyard/protocol/channel';
+import { currentTicketStatus } from '@wrenyard/protocol/common';
 import type { IntentTree, TicketFilter, TicketSummary, TicketView } from '@wrenyard/protocol/workspace';
 import type { WorkspaceResult } from '../../workspace-bridge';
 
@@ -22,7 +23,7 @@ export function receiptWins(receipt: TicketReceipt, row: Partial<TicketView> | u
 }
 
 export function optimisticTicket(method: string, params: Record<string, unknown>): TicketPatch {
-  if (method === 'ticket.transition') return { status: params.to as TicketView['status'],
+  if (method === 'ticket.transition') return { status: currentTicketStatus(String(params.to)) as TicketView['status'],
     cancelled_reason: params.to === 'cancelled' ? String(params.reason ?? '') : null };
   const patch: TicketPatch = {};
   if (typeof params.title === 'string') patch.title = params.title.trim();
@@ -33,18 +34,18 @@ export function optimisticTicket(method: string, params: Record<string, unknown>
 }
 
 export function detailWithReceipt(ticket: TicketView, current?: WorkspaceResult<'ticket.get'>): WorkspaceResult<'ticket.get'> {
-  return { ci: { items: [], passed: 0, total: 0 }, files: [], ...current, ...ticket,
+  return { ci: { items: [], passed: 0, total: 0 }, files: [], ...current, ...ticket, status: currentTicketStatus(ticket.status),
     env: ticket.env, deliver_to: ticket.deliver_to, cancelled_reason: ticket.cancelled_reason };
 }
 
 export function ticketSummary(ticket: TicketView): TicketSummary {
   const { description: _description, reporter: _reporter, created_at: _created, comments, history: _history, spec_tests: _tests,
     ancestors: _ancestors, children: _children, story_tasks: _tasks, story_key: _story, progress: _progress, ...row } = ticket;
-  return { ...row, comment_count: comments.length };
+  return { ...row, status: currentTicketStatus(row.status), comment_count: comments.length };
 }
 
 export function matchesTicket(row: TicketSummary, filter: TicketFilter) {
-  return (!filter.status || filter.status.includes(row.status)) && (!filter.type || filter.type.includes(row.type)) &&
+  return (!filter.status || filter.status.map(currentTicketStatus).includes(currentTicketStatus(row.status))) && (!filter.type || filter.type.includes(row.type)) &&
     (!filter.priority || filter.priority.includes(row.priority)) && (filter.project === undefined || filter.project === row.project) &&
     (filter.parent === undefined || filter.parent === row.parent) && (filter.assignee === undefined || filter.assignee === row.assignee) &&
     (filter.includeArchived !== false || !((row.type === 'epic' || row.type === 'story') && (row.status === 'done' || row.status === 'cancelled'))) &&
@@ -56,8 +57,8 @@ export function ticketOrder(a: TicketSummary, b: TicketSummary) {
 }
 
 export function patchTree(tree: IntentTree, patch: (key: string) => TicketPatch | undefined): IntentTree {
-  const visit = (node: IntentTree['roots'][number]): IntentTree['roots'][number] => ({ ...node, ...patch(node.key), children: node.children.map(visit) });
-  return { ...tree, roots: tree.roots.map(visit), bugs: tree.bugs?.map(bug => ({ ...bug, ...patch(bug.key) })) ?? [] };
+  const visit = (node: IntentTree['roots'][number]): IntentTree['roots'][number] => ({ ...node, ...patch(node.key), status: currentTicketStatus(node.status), children: node.children.map(visit) });
+  return { ...tree, roots: tree.roots.map(visit), bugs: tree.bugs?.map(bug => ({ ...bug, ...patch(bug.key), status: currentTicketStatus(bug.status) })) ?? [] };
 }
 
 export function mergeMessages(messages: ChannelMessage[], added: readonly ChannelMessage[]) {

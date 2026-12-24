@@ -192,6 +192,7 @@ export class RouterStateStore {
   private runtimeChanged() { runtimeRevisions.set(this.todosDir, this.runtimeRevision + 1) }
 
   private readonly stages = new Map<string, Set<TicketLiveStage>>()
+  private readonly stageEnds = new Map<string, number>()
 
   /** Scope a transient stage to the operation, including early returns and aborts. */
   enterStage(key: string, kind: TicketLiveStage['kind'], label: string, detail?: string) {
@@ -209,6 +210,7 @@ export class RouterStateStore {
       [Symbol.dispose]: () => {
         active.delete(stage)
         if (!active.size) this.stages.delete(key)
+        this.stageEnds.set(key, Date.now())
         notify()
       },
     }
@@ -220,6 +222,9 @@ export class RouterStateStore {
     const stages = [...active]
     return stages.findLast(stage => stage.kind !== 'waiting_lock') ?? stages[0]
   }
+
+  /** When the last transient stage of a ticket ended in this process. */
+  stageEndedAt(key: string) { return this.stageEnds.get(key) }
 
   constructor(private readonly workspace: string) {
     this.todosDir = resolveWrenyardTodosDir(workspace)

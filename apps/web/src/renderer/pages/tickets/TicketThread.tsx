@@ -8,10 +8,10 @@ import { ActionSheet, sheetAction } from '../../app/mobile/ActionSheet';
 import { useShellLayout } from '../../lib/layout';
 import { WorkStatusIcon } from '../../components/WorkStatusIcon';
 import { StatusDot } from '../../components/status-label';
-import { useNow } from '../../hooks/use-now';
+import { useNow, useNowPast } from '../../hooks/use-now';
 import { useDevices } from '../../lib/queries';
 import { offlineOwner, type OfflineOwner } from '../../lib/offline-owner';
-import { workStatus } from '../board/model';
+import { idleDeadlines, workStatus } from '../board/model';
 import { PRIORITY_LABELS } from '../board/PriorityIcon';
 import { pushSidePanel } from '../../lib/side-panel';
 import { CopyMessage, DayDivider, MessageRow, TimelineTime, timelineEntries, type TimelineEntry } from '../channels/ChannelTimeline';
@@ -169,6 +169,7 @@ interface Props {
 export function TicketThread({ split = false, ticket, messages, syncTasks, activity, attachments = [], generation, onRevealCi, onRevealSession, onCardAction, onLoadOlder, hasMore = false, totalCount = messages.length, olderPending = false, olderError = false, pending, error, offline }: Props) {
   const devices = useDevices();
   const tasks = new Map(syncTasks?.map(row => [row.key, row]));
+  const now = useNowPast(idleDeadlines(syncTasks ?? []));
   const key = ticket.key;
   const compact = useShellLayout() === 'compact';
   const [selected, setSelected] = useState<ThreadMessage | null>(null);
@@ -239,7 +240,7 @@ export function TicketThread({ split = false, ticket, messages, syncTasks, activ
         return <li key={ticketKey} className="border-t border-border/60">
           <button type="button" className="flex min-h-8 w-full items-center gap-2 px-2.5 py-1 text-left hover:bg-surface-container pointer-coarse:min-h-11"
             onClick={() => pushSidePanel({ view: 'ticket', ticketKey, generation })}>
-            <WorkStatusIcon status={row && workStatus(row, !!offlineOwner(row, devices), tasks)} />
+            <WorkStatusIcon status={row && workStatus(row, now, !!offlineOwner(row, devices), tasks)} />
             <span className="shrink-0 font-mono text-[11px] text-muted-foreground">{ticketKey}</span>
             <span className="min-w-0 flex-1 truncate text-[13px]" title={title}>{title}</span>
             {row && <span className="shrink-0 text-[11px] text-muted-foreground" title={`优先级 · ${PRIORITY_LABELS[row.priority]}`}>

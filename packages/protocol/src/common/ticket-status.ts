@@ -1,13 +1,73 @@
 export const TICKET_TYPES = ['epic', 'story', 'task', 'bug', 'subtask'] as const
-export const TICKET_STATUSES = ['backlog', 'todo', 'in_progress', 'in_review', 'blocked', 'done', 'cancelled'] as const
+export const TICKET_STATUSES = ['backlog', 'todo', 'in_progress', 'blocked', 'done', 'cancelled'] as const
 export const TICKET_CREATION_STATUSES = ['backlog', 'todo'] as const
 export const TICKET_STATUS_LABELS = {
-  backlog: '未启动', todo: '待处理', in_progress: '进行中', in_review: '待审核', blocked: '受阻', done: '已完成', cancelled: '已取消',
+  backlog: '未启动', todo: '待处理', in_progress: '进行中', blocked: '受阻', done: '已完成', cancelled: '已取消',
 } as const satisfies Record<TicketStatus, string>
 
 export type TicketType = typeof TICKET_TYPES[number]
 export type TicketStatus = typeof TICKET_STATUSES[number]
 export type TicketCreationStatus = typeof TICKET_CREATION_STATUSES[number]
+
+/** Older ticket files, history entries and devices can still carry the retired review status. */
+export type RecordedTicketStatus = TicketStatus | 'in_review'
+/** Retired transition targets that callers can still send. */
+export const RETIRED_TICKET_TARGETS = ['in_review', 'awaiting_acceptance'] as const
+
+export function currentTicketStatus(status: RecordedTicketStatus): TicketStatus
+export function currentTicketStatus(status: string): string
+export function currentTicketStatus(status: string): string {
+  return status === 'in_review' ? 'in_progress' : status
+}
+
+export function isRetiredTicketTarget(status: string): status is typeof RETIRED_TICKET_TARGETS[number] {
+  return (RETIRED_TICKET_TARGETS as readonly string[]).includes(status)
+}
+
+export function retiredTicketTargetMessage(status: string): string {
+  return `状态 ${status} 已移除。单据保持进行中（in_progress），验收通过后直接流转到 done。`
+}
+
+/** The status change to show for a history entry. Undefined when both ends are the same status today. */
+export function shownTransition(entry: { from_status?: RecordedTicketStatus; to_status?: RecordedTicketStatus }): { from: TicketStatus; to: TicketStatus } | undefined {
+  if (!entry.from_status || !entry.to_status) return undefined
+  const from = currentTicketStatus(entry.from_status)
+  const to = currentTicketStatus(entry.to_status)
+  return from === to ? undefined : { from, to }
+}
+
+/** Set while the candidate or failure of a Router ticket waits for the project channel or a person. */
+export interface AwaitingDecision {
+  at: string
+  actor: string
+  reason?: string
+}
+
+/** Whether automation must leave the ticket alone until its pending decision is made. */
+export function isAwaitingDecision(ticket: { status: string; meta?: { awaiting_decision?: unknown } | null }): boolean {
+  return ticket.status === 'in_progress' && !!ticket.meta?.awaiting_decision
+}
+
+type ReviewableTicket = { type?: TicketType; status: string; meta?: { todo_id?: string | null; awaiting_decision?: unknown } | null }
+
+/** Whether a verdict applies now: the ticket awaits a decision, or a person runs its work without the Router. */
+export function acceptsVerdict(ticket: ReviewableTicket): boolean {
+  return isAwaitingDecision(ticket) ||
+    ticket.status === 'in_progress' && !(ticket.type && canPlanTicket(ticket.type)) && !ticket.meta?.todo_id
+}
+
+type LegacyTicket = ReviewableTicket & { updated_at?: string; history?: unknown }
+
+/** Reads a record that still carries the review status. The input stays unchanged. */
+export function currentTicket<T extends LegacyTicket>(ticket: T): T {
+  if (ticket.status !== 'in_review') return ticket
+  const current = { ...ticket, status: 'in_progress' }
+  if (!ticket.meta?.todo_id || ticket.type && canPlanTicket(ticket.type)) return current
+  const entry = Array.isArray(ticket.history) ? ticket.history.findLast(item => item?.action === 'transition' && item.to_status === 'in_review') : undefined
+  const awaiting: AwaitingDecision = { at: entry?.timestamp ?? ticket.updated_at ?? '', actor: entry?.actor ?? 'system',
+    ...(entry?.reason && { reason: entry.reason }) }
+  return { ...current, meta: { ...ticket.meta, awaiting_decision: ticket.meta.awaiting_decision ?? awaiting } }
+}
 
 export function canPlanTicket(type: TicketType): boolean {
   return type === 'story' || type === 'epic'
@@ -20,9 +80,8 @@ export function defaultTicketStatus(type: TicketType): TicketCreationStatus {
 const transitions: Record<TicketStatus, readonly TicketStatus[]> = {
   backlog: ['todo', 'blocked'],
   todo: ['backlog', 'in_progress', 'blocked', 'cancelled'],
-  in_progress: ['todo', 'in_review', 'blocked', 'done', 'cancelled'],
-  in_review: ['in_progress', 'blocked', 'done', 'cancelled'],
-  blocked: ['backlog', 'todo', 'in_progress', 'in_review', 'cancelled'],
+  in_progress: ['todo', 'blocked', 'done', 'cancelled'],
+  blocked: ['backlog', 'todo', 'in_progress', 'cancelled'],
   done: ['todo', 'in_progress'],
   cancelled: ['todo', 'in_progress'],
 }
@@ -33,7 +92,6 @@ export const storyTransitions: Record<TicketStatus, readonly TicketStatus[]> = {
   done: [],
   cancelled: [],
   todo: [],
-  in_review: [],
   blocked: [],
 }
 
@@ -44,7 +102,6 @@ export const epicTransitions: Record<TicketStatus, readonly TicketStatus[]> = {
   done: ['in_progress', 'backlog'],
   cancelled: ['in_progress', 'backlog'],
   todo: [],
-  in_review: [],
   blocked: [],
 }
 

@@ -334,7 +334,6 @@ defineSpecSuite({ name: 'Web App single surface', requireItemIds: true, features
   async verify_WAS_2c() {
     const { key } = await api.ticket.create({ title: 'Approve the export', status: 'todo' });
     await api.ticket.transition({ key, to: 'in_progress' });
-    await api.ticket.transition({ key, to: 'in_review' });
     const { message } = await api.channel.card.post({ ...postAddress(), card: decision });
     const inspector = renderPanelContent({ view: 'ticket', generation, ticketKey: key }, api, null);
     const page = await render(<><div id="inspector">{inspector}</div><ChannelSurface /></>, 'compact');
