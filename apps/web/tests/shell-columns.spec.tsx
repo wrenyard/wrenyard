@@ -87,7 +87,7 @@ it('limits every desktop entry to its specified columns with the shortcut, split
   const story = await api.ticket.create({ type: 'story', title: 'Design the report' });
   await mount();
   expect([...host.querySelectorAll('[data-icon-rail] button')].map(el => el.getAttribute('aria-label')))
-    .toEqual(['啾啾工坊', '工作', '项目', '频道', '搜索与跳转', '节点状态', '动态', '设置']);
+    .toEqual(['啾啾工坊', '工作', '项目', '频道', '自动化', '搜索与跳转', '节点状态', '动态', '设置']);
   expect(columns()).toEqual(['queue', 'work-canvas']);
   await click(pane('queue').querySelector<HTMLButtonElement>('ul[aria-label="排队中"] button')!);
   await wait(() => expect(detail()?.textContent).toContain(task.key));
@@ -157,7 +157,7 @@ it('keeps the channel directory beside an open thread and lets Ctrl+B fold only 
   await wait(() => expect(location.search).toBe(`?id=${channel.id}`));
   expect(columns()).toEqual(['channel-directory', 'conversation']);
   const directory = pane('channel-directory').querySelector('nav')!;
-  const dm = directory.querySelector<HTMLButtonElement>('section[aria-label="DM"] button')!;
+  const dm = directory.querySelector<HTMLButtonElement>('section[aria-label="机器人"] button')!;
   await click(dm);
   expect(dm.getAttribute('aria-expanded')).toBe('false');
   await shortcut();
@@ -200,7 +200,7 @@ it('keeps the channel directory beside an open thread and lets Ctrl+B fold only 
 it('restores project and channel positions and closes detail and resets scroll on a repeated entry click', async () => {
   const { channel } = await api.channel.create({ name: 'reports', ownerBotId: 'owner' });
   const story = await api.ticket.create({ type: 'story', project: 'reports', title: 'Design report layout' });
-  const bot: AgentBot = { id: 'designer', name: 'Designer', location: 'workspace', status: 'idle', primary: true,
+  const bot: AgentBot = { id: 'designer', name: 'Designer', location: 'workspace', status: 'idle', primary: true, pinned: false,
     enabled: true, directory: 'bots/designer', queued: 0, tools: [] };
   cache.setQueryData(agentKeys.list, { bots: [bot] });
   await mount('/projects');
@@ -221,10 +221,10 @@ it('restores project and channel positions and closes detail and resets scroll o
   expect(list.scrollTop).toBe(0);
   await select('频道');
   expect(location.search).toBe(`?id=${channel.id}`);
-  await click(pane('channel-directory').querySelector<HTMLButtonElement>('section[aria-label="DM"] button[title]')!);
+  await click(pane('channel-directory').querySelector<HTMLButtonElement>('section[aria-label="机器人"] [data-bot-row] button')!);
   expect(columns()).toEqual(['channel-directory', 'conversation']);
   expect(location.pathname + location.search).toBe('/dm?id=designer');
-  expect(button('打开 Designer 的设置').closest('[data-column-header]')).not.toBeNull();
+  expect(button('查看 Designer 的档案').closest('[data-column-header]')).not.toBeNull();
   await select('项目');
   await select('频道');
   expect(location.pathname + location.search).toBe('/dm?id=designer');

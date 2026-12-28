@@ -6,7 +6,10 @@
  * persistent outbound reply delivery and 24-hour expiry marking.
  */
 
-import type { AgentConnectorSummary, ConnectorRecord, ConnectorSaveParams, ConnectorSetEnabledParams } from '@wrenyard/protocol/agent'
+import type {
+  AgentConnectorSummary, ConnectorRecord, ConnectorSaveParams, ConnectorSetEnabledParams,
+  ConnectorTestParams, ConnectorTestResult,
+} from '@wrenyard/protocol/agent'
 import type { ChannelCardActionParams, ChannelCardActionResult, ChannelMessage, ChannelRecord, DecisionCardPayload } from '@wrenyard/protocol/channel'
 import { createHash, randomUUID } from 'node:crypto'
 import { watch, type FSWatcher } from 'node:fs'
@@ -14,7 +17,7 @@ import { mkdir, readFile, rename, stat, unlink, writeFile } from 'node:fs/promis
 import { basename, dirname, join } from 'node:path'
 import { prepareChannelUpload, type ChannelUpload } from '../../channel-attachments.mts'
 import { ChannelStore, pendingDecisionCards, restoreReplyCards } from '../../channel-store.mts'
-import { collectSecretStrings, loadConnectorsConfig, sanitizeConnectorText } from './config.mts'
+import { collectSecretStrings, loadConnectorsConfig, maskCredentialHint, sanitizeConnectorText } from './config.mts'
 import {
   DECISION_DONE, DECISION_GONE, DECISION_NO_PERMISSION, DECISION_SUBMITTED, DECISION_SUBMIT_FAILED, decisionButtons, decisionChosenText,
   decisionHandledText, decisionPushText, decisionResult, newDecisionRef, parseDecisionCallback, readDecisionPushRecord,
@@ -22,6 +25,7 @@ import {
 import { createMockConnector, type MockConnector } from './mock.mts'
 import { ExternalRequestRefused } from './types.mts'
 import {
+  CONNECTOR_TEST_TIMEOUT_MS,
   EXTERNAL_EXPIRED_DELIVERY_REASON,
   EXTERNAL_REPLY_EXPIRY_MS,
   NON_MEMBER_NOTICE_WINDOW_MS,
@@ -41,7 +45,13 @@ import {
   type LoadedConnectorEntry,
   type OutboxEntry,
 } from './types.mts'
-import { ConnectorSettingsError, writeConnectorChange, type ConnectorChange } from './settings.mts'
+import {
+  ConnectorSettingsError,
+  removeConnectorsForBot,
+  resolveConnectorTestCredentials,
+  writeConnectorChange,
+  type ConnectorChange,
+} from './settings.mts'
 
 const CONFIG_POLL_MS = 5_000
 const EXPIRY_SWEEP_MS = 60_000
@@ -95,8 +105,14 @@ export interface CreateConnectorManagerOptions {
   wakeExternal: (request: ExternalWakeRequest) => Promise<boolean>
   proactiveEnabled?: (connectorId: string) => boolean
   alertEnabled?: (connectorId: string) => boolean
+  /** Whether proactive alerts are enabled for `botId` (`bot.json` `notifications !== false`). */
+  botNotificationsEnabled?: (botId: string) => boolean
+  /** Optional external Web App base URL for detail links in card summaries; omitted when unconfigured. */
+  webBaseUrl?: () => string | undefined
   /** Resolve a decision card exactly as the Web App does (`channel.card.action`). */
   actOnCard?: (params: ChannelCardActionParams) => Promise<ChannelCardActionResult>
+  /** Optional upper-bounded timeout (<= 10s) for `connector.test` probes. */
+  testTimeoutMs?: number
   now?: () => number
   log: (level: 'info' | 'warn' | 'error', message: string) => void
 }
@@ -112,6 +128,9 @@ export interface ConnectorManager {
   save(params: ConnectorSaveParams): Promise<ConnectorRecord>
   setEnabled(params: ConnectorSetEnabledParams): Promise<ConnectorRecord>
   remove(id: string): Promise<void>
+  test(params: ConnectorTestParams, signal?: AbortSignal): Promise<ConnectorTestResult>
+  /** Remove every local connector bound to `botId`, clear its credentials and reload adapters. */
+  removeForBot(botId: string, hooks?: { onCommitted?: () => void }): Promise<string[]>
   canReplyWithTickets(connectorId: string, botId: string): boolean
   sendProactive(botId: string, alertId: string, text: string): Promise<void>
   enqueueReply(reply: ExternalReplyRecord): Promise<void>
@@ -553,13 +572,20 @@ export function createConnectorManager(options: CreateConnectorManagerOptions): 
     return Promise.all([...ids].map(id => flushOutbox(id))).then(() => undefined)
   }
 
-  /** Stores a reply durably, then tries to deliver it. */
+  /** Stores a reply durably, then tries to deliver it. `live-run` cards are never broadcast externally. */
   async function enqueueReply(reply: ExternalReplyRecord): Promise<void> {
-    if (!state.outbox.some(item => item.deliveryId === reply.deliveryId)) {
-      state.outbox.push({ ...reply, status: 'pending' })
+    const filteredCards = reply.cards?.filter(card => card.kind !== 'live-run')
+    const normalized: ExternalReplyRecord = {
+      ...reply,
+      ...(filteredCards?.length ? { cards: filteredCards } : { cards: undefined }),
+    }
+    if (!normalized.cards) delete normalized.cards
+    if (!normalized.text.trim() && !normalized.cards?.length && !normalized.attachments?.length) return
+    if (!state.outbox.some(item => item.deliveryId === normalized.deliveryId)) {
+      state.outbox.push({ ...normalized, status: 'pending' })
       await persist()
     }
-    await flushOutbox(reply.connectorId)
+    await flushOutbox(normalized.connectorId)
   }
 
   function proactiveTargets(botId: string) {
@@ -568,6 +594,7 @@ export function createConnectorManager(options: CreateConnectorManagerOptions): 
   }
 
   function alertTargets(botId: string) {
+    if (options.botNotificationsEnabled?.(botId) === false) return []
     return [...runtimes.values()].filter(({ entry }) => entry.botId === botId && entry.enabled &&
       entry.members.length > 0 && (options.alertEnabled ? options.alertEnabled(entry.id) : options.proactiveEnabled?.(entry.id) !== false))
   }
@@ -594,6 +621,8 @@ export function createConnectorManager(options: CreateConnectorManagerOptions): 
     if (pending.length === 0) return
     const targets = proactiveTargets(channel.ownerBotId)
     if (targets.length === 0) return
+    const companionCards = (message.cards ?? []).filter(card => card.kind === 'ticket' || card.kind === 'evidence' || card.kind === 'diff')
+    const webBaseUrl = options.webBaseUrl?.()
     for (const live of targets) {
       for (const cardIndex of pending) {
         const card = message.cards![cardIndex]! as DecisionCardPayload
@@ -605,7 +634,11 @@ export function createConnectorManager(options: CreateConnectorManagerOptions): 
             messageId: message.id,
             cardIndex,
             chatId: member.id,
-            text: decisionPushText(channel, { ...card, ticketKey: card.ticketKey ?? message.ticketKey }),
+            text: decisionPushText(channel, { ...card, ticketKey: card.ticketKey ?? message.ticketKey }, {
+              bodyText: message.text,
+              companionCards,
+              webBaseUrl,
+            }),
             options: card.options.map(option => option.label),
             status: 'pending',
             createdAt: new Date(now()).toISOString(),
@@ -635,12 +668,14 @@ export function createConnectorManager(options: CreateConnectorManagerOptions): 
       const entry = loadedEntries.get(connectorId)
       const createdAtMs = Date.parse(push.createdAt)
       // A member this connection no longer lets wake the Bot is offered nothing.
-      const enabledForPush = 'botId' in push
-        ? (options.alertEnabled ? options.alertEnabled(connectorId) : options.proactiveEnabled?.(connectorId) !== false)
+      const isAlertPush = 'botId' in push
+      const enabledForPush = isAlertPush
+        ? (options.botNotificationsEnabled?.(push.botId) !== false &&
+          (options.alertEnabled ? options.alertEnabled(connectorId) : options.proactiveEnabled?.(connectorId) !== false))
         : options.proactiveEnabled?.(connectorId) !== false
       if ((Number.isFinite(createdAtMs) && currentTime - createdAtMs >= EXTERNAL_REPLY_EXPIRY_MS) ||
           !entry?.enabled || !enabledForPush || !entry.members.some(member => member.id === push.chatId) ||
-          ('botId' in push && entry.botId !== push.botId)) {
+          (isAlertPush && entry.botId !== push.botId)) {
         push.status = 'failed'
         await persist()
         continue
@@ -796,6 +831,7 @@ export function createConnectorManager(options: CreateConnectorManagerOptions): 
     const { chatType, chatId } = chat
     const key = `${connectorId}\n${chatType}\n${chatId}`
     if (active) {
+      if (typingConversations.has(key)) return
       typingConversations.set(key, { connectorId, chatType, chatId })
       // The first indicator goes out at once; the timer refreshes it while the turn runs.
       void sendTyping(key)
@@ -838,6 +874,7 @@ export function createConnectorManager(options: CreateConnectorManagerOptions): 
     const connector = factory(entry, {
       stateDir: options.stateDir,
       mockStateDir: options.mockStateDir,
+      webBaseUrl: () => options.webBaseUrl?.(),
       now,
       log: (level, message) => options.log(level, `connector ${entry.id}: ${sanitizeConnectorText(message, secrets)}`),
     })
@@ -922,13 +959,16 @@ export function createConnectorManager(options: CreateConnectorManagerOptions): 
     return runtimes.get(entry.id)?.status ?? { status: 'disconnected', reason: '尚未连接' }
   }
 
-  /** One entry without its credential values: each credential field only says whether it holds a value. */
+  /** One entry without its credential values: each credential field only says whether it holds a value and a masked hint. */
   function recordOf(entry: LoadedConnectorEntry): ConnectorRecord {
     const snapshot = snapshotOf(entry)
     const rejected = state.lastRejectedMemberId[entry.id]
     const credentialsConfigured: Record<string, boolean> = {}
+    const credentialsHint: Record<string, string> = {}
     for (const [key, value] of Object.entries(entry.credentials)) {
-      credentialsConfigured[key] = typeof value === 'string' ? value.trim() !== '' : value !== null && value !== undefined
+      const configured = typeof value === 'string' ? value.trim() !== '' : value !== null && value !== undefined
+      credentialsConfigured[key] = configured
+      if (configured) credentialsHint[key] = maskCredentialHint(value)
     }
     return {
       id: entry.id,
@@ -937,6 +977,7 @@ export function createConnectorManager(options: CreateConnectorManagerOptions): 
       members: entry.members.map(member => ({ ...member })),
       enabled: entry.enabled,
       credentialsConfigured,
+      credentialsHint,
       status: snapshot.status,
       ...(snapshot.reason ? { reason: snapshot.reason } : {}),
       ...(snapshot.account ? { account: snapshot.account } : {}),
@@ -953,6 +994,22 @@ export function createConnectorManager(options: CreateConnectorManagerOptions): 
       })
       options.log('info', `connector settings: ${change.kind} ${id}`)
       await reload()
+      if (change.kind === 'remove') {
+        await stopRuntime(id)
+        let stateChanged = false
+        if (Object.prototype.hasOwnProperty.call(state.lastRejectedMemberId, id)) {
+          delete state.lastRejectedMemberId[id]
+          stateChanged = true
+        }
+        const prefix = `${id}\n`
+        for (const key of Object.keys(state.rejectedNoticeAt)) {
+          if (key.startsWith(prefix)) {
+            delete state.rejectedNoticeAt[key]
+            stateChanged = true
+          }
+        }
+        if (stateChanged) await persist()
+      }
       return id
     })
     writeChain = committed.catch(() => {})
@@ -1076,6 +1133,71 @@ export function createConnectorManager(options: CreateConnectorManagerOptions): 
 
     async remove(id): Promise<void> {
       await commit({ kind: 'remove', params: { id } })
+    },
+
+    async test(params, signal): Promise<ConnectorTestResult> {
+      const resolved = await resolveConnectorTestCredentials(options.configPath, params, {
+        platforms: [...factories.keys()],
+      })
+      const factory = factories.get(params.platform)
+      if (!factory?.test) {
+        return { ok: false, message: `该平台暂不支持连通性测试：${params.platform}` }
+      }
+      const timeoutMs = Math.max(1, Math.min(options.testTimeoutMs ?? CONNECTOR_TEST_TIMEOUT_MS, CONNECTOR_TEST_TIMEOUT_MS))
+      let outcome: ConnectorTestResult
+      try {
+        outcome = await factory.test(resolved.credentials, { timeoutMs, ...(signal ? { signal } : {}) })
+      } catch (error) {
+        outcome = { ok: false, message: errorText(error) || '连通性测试失败' }
+      }
+      const account = outcome.account !== undefined ? sanitizeConnectorText(outcome.account, resolved.secrets).trim() : ''
+      const message = outcome.message !== undefined ? sanitizeConnectorText(outcome.message, resolved.secrets).trim() : ''
+      return {
+        ok: outcome.ok,
+        ...(account ? { account } : {}),
+        ...(message ? { message } : {}),
+      }
+    },
+
+    removeForBot(botId: string, hooks?: { onCommitted?: () => void }): Promise<string[]> {
+      const removed = writeChain.then(async () => {
+        const { changed, ids } = await removeConnectorsForBot(options.configPath, botId)
+        if (!changed) return []
+        hooks?.onCommitted?.()
+        const removedSet = new Set(ids)
+        options.log('info', `connector settings: removeForBot ${botId}${ids.length > 0 ? ` (${ids.join(', ')})` : ''}`)
+        state.outbox = state.outbox.filter(item => !removedSet.has(item.connectorId))
+        state.decisionPushes = state.decisionPushes.filter(push =>
+          !removedSet.has(push.connectorId) && (!('botId' in push) || push.botId !== botId))
+        for (const id of removedSet) {
+          delete state.lastRejectedMemberId[id]
+          for (const key of Object.keys(state.rejectedNoticeAt)) {
+            if (key.startsWith(`${id}\n`)) delete state.rejectedNoticeAt[key]
+          }
+        }
+        let failure: unknown
+        try {
+          await persist()
+        } catch (error) {
+          failure = error
+        }
+        try {
+          await reload()
+        } catch (error) {
+          failure ??= error
+        }
+        for (const id of removedSet) {
+          try {
+            await stopRuntime(id)
+          } catch (error) {
+            failure ??= error
+          }
+        }
+        if (failure !== undefined) throw failure
+        return ids
+      })
+      writeChain = removed.catch(() => {})
+      return removed
     },
 
     canReplyWithTickets(connectorId, botId) {

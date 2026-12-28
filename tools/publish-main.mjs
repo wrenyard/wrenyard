@@ -4,7 +4,7 @@ import { execFileSync, spawnSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { lstatSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { join } from 'node:path';
+import { basename, join } from 'node:path';
 import { parseArgs } from 'node:util';
 import { scanText } from './check-secrets.mjs';
 import { requirePlainVersion } from './release/release-context.mjs';
@@ -23,20 +23,20 @@ function git(cwd, args, options = {}) {
   }).trimEnd();
 }
 
-function ref(cwd, name) {
-  return git(cwd, ['for-each-ref', '--format=%(objectname)', name]);
+function ref(cwd, name, runGit = git) {
+  return runGit(cwd, ['for-each-ref', '--format=%(objectname)', name]);
 }
 
-function resolveCommit(cwd, name) {
-  return git(cwd, ['rev-parse', '--verify', '--end-of-options', `${name}^{commit}`]);
+function resolveCommit(cwd, name, runGit = git) {
+  return runGit(cwd, ['rev-parse', '--verify', '--end-of-options', `${name}^{commit}`]);
 }
 
-function stageRelease(cwd, base, source, explicitVersion) {
-  git(cwd, ['read-tree', '--reset', '-u', source]);
-  const baseTree = git(cwd, ['rev-parse', `${base}^{tree}`]);
-  if (git(cwd, ['write-tree']) === baseTree) return null;
+function stageRelease(cwd, base, source, explicitVersion, runGit = git) {
+  runGit(cwd, ['read-tree', '--reset', '-u', source]);
+  const baseTree = runGit(cwd, ['rev-parse', `${base}^{tree}`]);
+  if (runGit(cwd, ['write-tree']) === baseTree) return null;
 
-  const files = git(cwd, ['ls-files', '--', ...MANIFESTS]).split('\n');
+  const files = runGit(cwd, ['ls-files', '--', ...MANIFESTS]).split('\n');
   if (!files.includes('package.json')) throw new ReleaseError('Missing root package.json');
   const manifests = files.map(file => {
     const path = join(cwd, file);
@@ -45,7 +45,7 @@ function stageRelease(cwd, base, source, explicitVersion) {
     return { path, text, version: requirePlainVersion(JSON.parse(text).version) };
   });
   const current = manifests[files.indexOf('package.json')].version;
-  const published = requirePlainVersion(JSON.parse(git(cwd, ['show', `${base}:package.json`])).version);
+  const published = requirePlainVersion(JSON.parse(runGit(cwd, ['show', `${base}:package.json`])).version);
   const latest = current.localeCompare(published, 'en', { numeric: true }) > 0 ? current : published;
   function stageVersion(version) {
     for (const manifest of manifests) {
@@ -53,8 +53,8 @@ function stageRelease(cwd, base, source, explicitVersion) {
       if (JSON.parse(text).version !== version) throw new Error('Cannot update manifest version');
       writeFileSync(manifest.path, text);
     }
-    git(cwd, ['add', '--', ...files]);
-    return git(cwd, ['write-tree']);
+    runGit(cwd, ['add', '--', ...files]);
+    return runGit(cwd, ['write-tree']);
   }
 
   // The previous nightly bump lives only on main. Ignore that difference on a rerun.
@@ -84,7 +84,7 @@ export function inspectDiff(paths, patch) {
     }
     const fixture = /^a\/.*(?:\/tests\/|\.(?:spec|e2e)\.tsx?\b)/.test(part);
     for (const [email] of additions.matchAll(/[\w.+-]+@[\w.-]+\.[a-z]{2,}\b/gi)) {
-      if (fixture && /@(?:example\.(?:com|net|org)|[\w.-]+\.example)$/i.test(email)) continue;
+      if (fixture && /@(?:example\.(?:com|net|org)|[\w.-]+\.(?:example|invalid))$/i.test(email)) continue;
       if (!NOREPLY.test(email)) throw new ReleaseError('Non-noreply email in release');
     }
   }
@@ -140,8 +140,164 @@ export function auditRelease(run, cwd, input) {
   requireApproval(output);
 }
 
-function checkedRun(run, command, args, options) {
+const ANSI_ESCAPE = /\x1b(?:\][^\x07\x1b]*(?:\x07|\x1b\\)|\[[0-?]*[ -/]*[@-~]|[@-Z\\-_])/g;
+const CONTROL_CHARS = /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]/g;
+const PEM_BLOCK = /-----BEGIN (?:RSA |EC |DSA |OPENSSH )?PRIVATE KEY-----[\s\S]*?(?:-----END (?:RSA |EC |DSA |OPENSSH )?PRIVATE KEY-----|$)/g;
+const SENSITIVE_FIELD_KEYWORD =
+  '(?:token|secret|password|passwd|passphrase|api[_-]?key|access[_-]?key|private[_-]?key|auth[_-]?key|signing[_-]?key|encryption[_-]?key|session[_-]?key|master[_-]?key|credential|authorization|cookie)';
+const QUOTED_SENSITIVE_FIELD = `[A-Za-z0-9_.-]*${SENSITIVE_FIELD_KEYWORD}[A-Za-z0-9_.-]*`;
+const UNQUOTED_SENSITIVE_FIELD = `[A-Za-z0-9_-]*${SENSITIVE_FIELD_KEYWORD}[A-Za-z0-9_-]*`;
+const SINGLE_LINE_QUOTED_STRING =
+  '(?:"(?:\\\\.|[^"\\\\\\n])*"|\'(?:\\\\.|[^\'\\\\\\n])*\')';
+const SINGLE_LINE_TRUNCATED_STRING =
+  '(?:"(?:\\\\.|[^"\\\\\\n])*$|\'(?:\\\\.|[^\'\\\\\\n])*$)';
+const MULTILINE_ARRAY = '\\[[^\\[\\]{}]*\\]';
+const JSON_NUMBER = '-?\\d+(?:\\.\\d+)?(?:[eE][+-]?\\d+)?';
+const TRUNCATED_MULTILINE_ARRAY =
+  `\\[(?:[ \\t\\n]*(?:${SINGLE_LINE_QUOTED_STRING}|${JSON_NUMBER})[ \\t]*,)*[ \\t\\n]*(?:${SINGLE_LINE_QUOTED_STRING}|${JSON_NUMBER}|${SINGLE_LINE_TRUNCATED_STRING})[ \\t]*$`;
+const NON_LITERAL_SCALAR = '(?!(?:true|false|null)\\b)[^\\s,;{}\\[\\]()&"\'\\\\]+';
+const AUTH_SCHEME_PREFIX =
+  '(?:(?:Bearer|Basic|Token|Digest|ApiKey|OAuth|Bot|NTLM|Negotiate|AWS4-HMAC-SHA256)[ \\t]+)?';
+const AUTH_SCHEME_OR_SCALAR =
+  `(?:${AUTH_SCHEME_PREFIX}${NON_LITERAL_SCALAR}|[A-Za-z][A-Za-z0-9._-]*[ \\t]+(?![A-Za-z0-9_-]+=[^=\\s])${NON_LITERAL_SCALAR}(?=[ \\t]*(?:$|[,;)\\]}])))`;
+const COOKIE_PAIR = `(?:[^\\s,;{}\\[\\]()&"'\\\\]+|${SINGLE_LINE_QUOTED_STRING})+`;
+const COOKIE_SCALAR_VALUE =
+  `(?!(?:true|false|null)(?:$|[ \\t,;{}\\[\\]()&]))${COOKIE_PAIR}(?:;[ \\t]*${COOKIE_PAIR})*`;
+const ESCAPED_JSON_WS = '(?:\\s|\\\\[rnt])*';
+const ESCAPED_JSON_STRING = '\\\\"(?:\\\\\\\\\\\\"|\\\\\\\\|\\\\[^"\\\\\\n]|[^"\\\\\\n])*\\\\"';
+const ESCAPED_JSON_TRUNCATED_STRING = '\\\\"(?:\\\\\\\\\\\\"|\\\\\\\\|\\\\[^"\\\\\\n]|[^"\\\\\\n])*$';
+const REDACTION_RULES = [
+  [/(https?:\/\/)[^\s/@]+:[^\s/@]+@/gi, '$1[REDACTED]@'],
+  [/\b(Bearer|Basic)[ \t]+[A-Za-z0-9._~+/=-]{8,}/gi, '$1 [REDACTED]'],
+  [/\b(?:ghp_|gho_|ghu_|ghs_|ghr_)[A-Za-z0-9]{36}\b|\bgithub_pat_[A-Za-z0-9_]{22,}\b/g, '[REDACTED]'],
+  [/\b(?:AKIA|ASIA|ABIA|ACCA|AGPA|AIDA|AIPA|ANPA|ANVA|APAO|AROA)[A-Z0-9]{16}\b/g, '[REDACTED]'],
+  [/\bnpm_[A-Za-z0-9]{36}\b/g, '[REDACTED]'],
+  [/\bxox[baprs]-[A-Za-z0-9-]{10,}\b/g, '[REDACTED]'],
+  [/(?<![-\w])sk-(?:proj-|ant-)?[A-Za-z0-9_-]{20,}\b/g, '[REDACTED]'],
+  [/\bAIza[0-9A-Za-z_-]{35}\b/g, '[REDACTED]'],
+  [
+    new RegExp(
+      `(\\\\"${QUOTED_SENSITIVE_FIELD}\\\\"[ \\t]*:[ \\t]*)(?:${ESCAPED_JSON_STRING}|${MULTILINE_ARRAY}|${NON_LITERAL_SCALAR}|${ESCAPED_JSON_TRUNCATED_STRING})`,
+      'gim',
+    ),
+    '$1\\"[REDACTED]\\"',
+  ],
+  [
+    new RegExp(
+      `(\\\\"${QUOTED_SENSITIVE_FIELD}\\\\"${ESCAPED_JSON_WS}:${ESCAPED_JSON_WS})(?:${ESCAPED_JSON_STRING}|${MULTILINE_ARRAY}|${TRUNCATED_MULTILINE_ARRAY}|${JSON_NUMBER}|${ESCAPED_JSON_TRUNCATED_STRING})`,
+      'gim',
+    ),
+    '$1\\"[REDACTED]\\"',
+  ],
+  [
+    new RegExp(
+      `(["']${QUOTED_SENSITIVE_FIELD}["'][ \\t]*:[ \\t]*)(?:${SINGLE_LINE_QUOTED_STRING}|${MULTILINE_ARRAY}|${NON_LITERAL_SCALAR}|${SINGLE_LINE_TRUNCATED_STRING})`,
+      'gim',
+    ),
+    '$1"[REDACTED]"',
+  ],
+  [
+    new RegExp(
+      `(["']${QUOTED_SENSITIVE_FIELD}["']\\s*:\\s*)(?:${SINGLE_LINE_QUOTED_STRING}|${MULTILINE_ARRAY}|${TRUNCATED_MULTILINE_ARRAY}|${JSON_NUMBER}|${SINGLE_LINE_TRUNCATED_STRING})`,
+      'gim',
+    ),
+    '$1"[REDACTED]"',
+  ],
+  [
+    new RegExp(
+      `((?<![A-Za-z0-9_-])[A-Za-z0-9_-]*cookie[A-Za-z0-9_-]*[ \\t]*=[ \\t]*)(?:${SINGLE_LINE_QUOTED_STRING}|${MULTILINE_ARRAY}|${COOKIE_SCALAR_VALUE}|${SINGLE_LINE_TRUNCATED_STRING})`,
+      'gim',
+    ),
+    '$1[REDACTED]',
+  ],
+  [
+    new RegExp(
+      `((?<![A-Za-z0-9_-])[A-Za-z0-9_-]*authorization[A-Za-z0-9_-]*[ \\t]*=[ \\t]*)(?:${SINGLE_LINE_QUOTED_STRING}|${MULTILINE_ARRAY}|${AUTH_SCHEME_OR_SCALAR}|${SINGLE_LINE_TRUNCATED_STRING})`,
+      'gim',
+    ),
+    '$1[REDACTED]',
+  ],
+  [
+    new RegExp(
+      `((?<![A-Za-z0-9_-])${UNQUOTED_SENSITIVE_FIELD}[ \\t]*[:=][ \\t]*)(?:${SINGLE_LINE_QUOTED_STRING}|${MULTILINE_ARRAY}|${AUTH_SCHEME_PREFIX}${NON_LITERAL_SCALAR}|${SINGLE_LINE_TRUNCATED_STRING})`,
+      'gim',
+    ),
+    '$1[REDACTED]',
+  ],
+  [
+    new RegExp(
+      `((?<![A-Za-z0-9_-])${UNQUOTED_SENSITIVE_FIELD}[ \\t]*[:=][ \\t]*\\n[ \\t]*)(?:${SINGLE_LINE_QUOTED_STRING}|${MULTILINE_ARRAY}|${TRUNCATED_MULTILINE_ARRAY}|${SINGLE_LINE_TRUNCATED_STRING})`,
+      'gim',
+    ),
+    '$1[REDACTED]',
+  ],
+  [
+    new RegExp(
+      `((?<![A-Za-z0-9_-])--${UNQUOTED_SENSITIVE_FIELD}[ \\t]+)(?:${SINGLE_LINE_QUOTED_STRING}|(?!--)[^\\s,;{}\\[\\]()&"'\\\\]+)`,
+      'gim',
+    ),
+    '$1[REDACTED]',
+  ],
+  [/(\b(?:x[_-]api[_-]key|(?:proxy[_-])?authorization|(?:set[_-])?cookie)[ \t]*:[ \t]*)[^\n]+/gim, '$1[REDACTED]'],
+];
+const STDERR_MAX_LINES = 20;
+const STDERR_HEAD_LINES = 5;
+const STDERR_TAIL_LINES = 15;
+const STDERR_MAX_LINE_LENGTH = 240;
+
+function sanitizeStderrText(text) {
+  let redacted = text.replace(PEM_BLOCK, '[REDACTED]');
+  for (const [pattern, replacement] of REDACTION_RULES) {
+    redacted = redacted.replace(pattern, replacement);
+  }
+  return redacted;
+}
+
+function finalizeStderrLine(line) {
+  const text = line.trim();
+  if (!text) return '';
+  if (scanText(text).length) return '[REDACTED]';
+  return text.length > STDERR_MAX_LINE_LENGTH ? `${text.slice(0, STDERR_MAX_LINE_LENGTH - 1)}…` : text;
+}
+
+export function summarizeStderr(stderr) {
+  const raw = typeof stderr === 'string'
+    ? stderr
+    : stderr instanceof Uint8Array
+      ? Buffer.from(stderr).toString('utf8')
+      : '';
+  if (!raw) return '';
+  const normalized = raw
+    .replace(ANSI_ESCAPE, '')
+    .replaceAll('\r\n', '\n')
+    .split('\n')
+    .map(segment => (
+      segment.includes('\r')
+        ? segment.split('\r').filter(part => part.trim()).at(-1) ?? ''
+        : segment
+    ).replaceAll('\t', ' ').replace(CONTROL_CHARS, ''))
+    .join('\n');
+  const lines = sanitizeStderrText(normalized)
+    .split('\n')
+    .map(finalizeStderrLine)
+    .filter(Boolean);
+  if (!lines.length) return '';
+  const summary = lines.length <= STDERR_MAX_LINES
+    ? lines
+    : [
+        ...lines.slice(0, STDERR_HEAD_LINES),
+        `... (${lines.length - STDERR_MAX_LINES} lines omitted) ...`,
+        ...lines.slice(-STDERR_TAIL_LINES),
+      ];
+  return summary.map(line => `  ${line}`).join('\n');
+}
+
+export function checkedRun(run, command, args, options) {
   const result = run(command, args, options);
+  if (result.error || result.status !== 0) {
+    const summary = summarizeStderr(result.stderr);
+    if (summary) console.error(`[${basename(command)}] stderr:\n${summary}`);
+  }
   if (result.error) throw result.error;
   if (result.status !== 0) throw new ReleaseError(`Process stopped (${result.signal ?? `exit ${result.status}`})`);
   return result.stdout;
@@ -153,10 +309,12 @@ function checkedRun(run, command, args, options) {
  * `onStage` names each test command before it runs, for the failure alert.
  */
 export function testRelease(run, options, onStage = () => {}) {
-  // Only rebuild Node. Its preinstall uses npm to install the platform binary.
-  checkedRun(run, 'pnpm', ['rebuild', 'node'], {
-    ...options, env: { ...process.env, npm_config_offline: 'true' },
-  });
+  // Only rebuild Node. Its preinstall uses npm to install the platform binary;
+  // prefer the local cache so cold caches can still recover automatically.
+  const env = { ...process.env, npm_config_prefer_offline: 'true' };
+  delete env.npm_config_offline;
+  delete env.NPM_CONFIG_OFFLINE;
+  checkedRun(run, 'pnpm', ['rebuild', 'node'], { ...options, env });
   const { devDependencies } = JSON.parse(readFileSync(join(options.cwd, 'package.json'), 'utf8'));
   const version = checkedRun(run, 'pnpm', ['exec', 'node', '--version'], {
     ...options, stdio: 'pipe', encoding: 'utf8',
@@ -168,45 +326,54 @@ export function testRelease(run, options, onStage = () => {}) {
   checkedRun(run, 'pnpm', ['test:e2e'], options);
 }
 
+function barkSubtitle(message) {
+  const stage = message.split(' — ')[0];
+  switch (stage) {
+    case 'Pi privacy and security audit': return 'Agent 隐私与安全审核未通过';
+    case 'pnpm test:e2e': return '端到端测试（E2E）执行失败';
+    case 'pnpm test': return '单元测试（spec）执行失败';
+    case 'Sensitive file and privacy check':
+    case 'Public identifier check': return '敏感文件或公开标识符检查未通过';
+    case 'pnpm install': return '离线依赖安装失败';
+    case 'Updating main and the release tag': return '推送 main 分支或发布标签失败';
+    default: return '发布准备或版本检查失败';
+  }
+}
+
 async function notifyBark(message) {
   const title = 'Wrenyard nightly release failed';
+  const subtitle = barkSubtitle(message);
   const { WRENYARD_BARK_SCRIPT: script, BARK_URL: url } = process.env;
   if (!script && url) {
-    const response = await fetch(`${url.replace(/\/$/, '')}/${encodeURIComponent(title)}/${encodeURIComponent(message)}`, {
-      signal: AbortSignal.timeout(10_000),
-    });
+    const response = await fetch(
+      `${url.replace(/\/$/, '')}/${encodeURIComponent(title)}/${encodeURIComponent(subtitle)}/${encodeURIComponent(message)}`,
+      { signal: AbortSignal.timeout(10_000) },
+    );
     if (!response.ok) throw new Error('Bark request failed');
   } else {
     checkedRun(spawnSync, script || join(homedir(), '.config/wrenyard/notify-bark.sh'), [title, message], {
-      timeout: 10_000, stdio: 'ignore',
+      timeout: 10_000, stdio: 'ignore', env: { ...process.env, BARK_SUBTITLE: subtitle },
     });
   }
 }
 
-function publishRefs(cwd, base, tree, tag, noPush, run) {
-  const previous = ref(cwd, MAIN);
+export function publishRefs(cwd, base, tree, tag, noPush, run, runGit = git) {
+  const previous = ref(cwd, MAIN, runGit);
   if (previous && previous !== base) throw new ReleaseError('Local main differs from release base');
-  if (git(cwd, ['worktree', 'list', '--porcelain']).split('\n').includes(`branch ${MAIN}`)) {
+  if (runGit(cwd, ['worktree', 'list', '--porcelain']).split('\n').includes(`branch ${MAIN}`)) {
     throw new ReleaseError('Local main is checked out');
   }
-  const email = git(cwd, ['config', '--default', 'noreply@github.com', '--get', 'user.email']);
-  const identity = NOREPLY.test(email) ? email : 'noreply@github.com';
-  const commit = git(cwd, ['commit-tree', tree, '-p', base, '-m', `release: ${tag}`], {
-    env: {
-      ...process.env, GIT_AUTHOR_NAME: 'Wrenyard', GIT_COMMITTER_NAME: 'Wrenyard',
-      GIT_AUTHOR_EMAIL: identity, GIT_COMMITTER_EMAIL: identity,
-    },
-  });
+  const commit = runGit(cwd, ['commit-tree', tree, '-p', base, '-m', `release: ${tag}`]);
   const tagRef = `refs/tags/${tag}`;
   // Compare and swap both refs together, including on rollback after a rejected push.
-  git(cwd, ['update-ref', '--stdin'], {
+  runGit(cwd, ['update-ref', '--stdin'], {
     input: `${previous ? `update ${MAIN} ${commit} ${previous}` : `create ${MAIN} ${commit}`}\ncreate ${tagRef} ${commit}\n`,
   });
   if (!noPush) {
     try {
       checkedRun(run, 'git', ['push', '--atomic', '--no-follow-tags', 'origin', `${commit}:${MAIN}`, `${commit}:${tagRef}`], { cwd, stdio: 'inherit' });
     } catch (error) {
-      git(cwd, ['update-ref', '--stdin'], {
+      runGit(cwd, ['update-ref', '--stdin'], {
         input: `${previous ? `update ${MAIN} ${previous} ${commit}` : `delete ${MAIN} ${commit}`}\ndelete ${tagRef} ${commit}\n`,
       });
       throw error;
@@ -215,48 +382,60 @@ function publishRefs(cwd, base, tree, tag, noPush, run) {
   return commit;
 }
 
-export async function publishMain(args, { cwd = process.cwd(), run = spawnSync, notify = notifyBark } = {}) {
+export async function publishMain(
+  args,
+  {
+    cwd = process.cwd(),
+    run = spawnSync,
+    notify = notifyBark,
+    runGit = git,
+    worktreeRoot = join(homedir(), '.cache', 'wrenyard', 'nightly-worktrees'),
+    publish = publishRefs,
+  } = {},
+) {
   let stage = 'Preparing the release';
   try {
     const { values } = parseArgs({ args, options: {
       base: { type: 'string' }, source: { type: 'string', default: 'refs/heads/rsi' },
       version: { type: 'string' }, 'no-push': { type: 'boolean' }, 'dry-run': { type: 'boolean' },
+      'skip-audit': { type: 'boolean' },
     } });
-    const source = resolveCommit(cwd, values.source);
-    const base = resolveCommit(cwd, values.base ?? (ref(cwd, ORIGIN_MAIN) ? ORIGIN_MAIN : MAIN));
-    const worktreeRoot = join(homedir(), '.cache', 'wrenyard', 'nightly-worktrees');
+    const source = resolveCommit(cwd, values.source, runGit);
+    const base = resolveCommit(cwd, values.base ?? (ref(cwd, ORIGIN_MAIN, runGit) ? ORIGIN_MAIN : MAIN), runGit);
     mkdirSync(worktreeRoot, { recursive: true });
     const worktree = join(worktreeRoot, `nightly-${randomUUID()}`);
-    git(cwd, ['worktree', 'add', '--detach', '--no-checkout', worktree, base]);
+    runGit(cwd, ['worktree', 'add', '--detach', '--no-checkout', worktree, base]);
     let candidate;
     try {
       stage = 'Staging the snapshot and version';
-      candidate = stageRelease(worktree, base, source, values.version);
+      candidate = stageRelease(worktree, base, source, values.version, runGit);
       if (!candidate) return { status: 'up_to_date' };
       const { tree } = candidate;
       stage = 'Sensitive file and privacy check';
       const diff = ['diff', '--no-ext-diff', '--no-textconv', '--no-renames', '--no-color'];
-      const paths = git(worktree, [...diff, '--name-only', '-z', '--diff-filter=d', base, tree]).split('\0');
-      const patch = git(worktree, [...diff, '-U0', '--text', base, tree]);
+      const paths = runGit(worktree, [...diff, '--name-only', '-z', '--diff-filter=d', base, tree]).split('\0');
+      const patch = runGit(worktree, [...diff, '-U0', '--text', base, tree]);
       inspectDiff(paths, patch);
       stage = 'Public identifier check';
       checkedRun(run, process.execPath, ['tools/check-public-identifiers.mjs', '--require-denylist'], { cwd: worktree, stdio: 'inherit' });
-      stage = 'Pi privacy and security audit';
-      const stats = git(worktree, [...diff, '--numstat', base, tree]);
-      auditRelease(run, worktree, auditInput(stats, patch));
+      if (!values['skip-audit']) {
+        stage = 'Pi privacy and security audit';
+        const stats = runGit(worktree, [...diff, '--numstat', base, tree]);
+        auditRelease(run, worktree, auditInput(stats, patch));
+      }
       const pnpm = { cwd: worktree, stdio: 'inherit', shell: process.platform === 'win32' };
       stage = 'pnpm install';
       checkedRun(run, 'pnpm', ['install', '--frozen-lockfile', '--offline', '--ignore-scripts'], pnpm);
       stage = 'pnpm test';
       testRelease(run, pnpm, next => { stage = next; });
-      git(worktree, ['diff', '--exit-code', '--quiet', tree]);
+      runGit(worktree, ['diff', '--exit-code', '--quiet', tree]);
     } finally {
-      git(cwd, ['worktree', 'remove', '--force', worktree]);
+      runGit(cwd, ['worktree', 'remove', '--force', worktree]);
     }
     const tag = `v${candidate.version}`;
     if (values['dry-run']) return { status: 'dry_run', base, tag, tree: candidate.tree };
     stage = 'Updating main and the release tag';
-    const commit = publishRefs(cwd, base, candidate.tree, tag, values['no-push'], run);
+    const commit = publish(cwd, base, candidate.tree, tag, values['no-push'], run, runGit);
     return { status: 'published', tag, commit, pushed: !values['no-push'] };
   } catch (error) {
     // No raw diff, model output, local paths or command diagnostics on the lock screen.

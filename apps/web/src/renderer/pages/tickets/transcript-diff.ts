@@ -7,11 +7,19 @@ interface FileChangePreview {
   truncation: string[];
 }
 
+function positiveNumber(value: unknown): number | undefined {
+  return typeof value === 'number' && Number.isFinite(value) && value > 0 ? value : undefined;
+}
+
 export function fileDetail(step: TraceStep) {
   if (step.name === 'read') {
-    const { offset, limit } = step.fileArgs ?? {};
-    const start = typeof offset === 'number' && offset > 0 ? offset : 1;
-    if (typeof limit === 'number' && limit > 0) return `#L${start}-${start + limit - 1}`;
+    const args = step.fileArgs ?? {};
+    const offset = positiveNumber(args.offset) ?? positiveNumber(args.StartLine) ?? positiveNumber(args.startLine) ?? positiveNumber(args.start_line);
+    const limit = positiveNumber(args.limit) ?? positiveNumber(args.Limit);
+    const endLine = positiveNumber(args.EndLine) ?? positiveNumber(args.endLine) ?? positiveNumber(args.end_line);
+    const start = offset ?? 1;
+    if (limit) return `#L${start}-${start + limit - 1}`;
+    if (endLine && endLine >= start) return `#L${start}-${endLine}`;
     return offset ? `#L${start}` : '';
   }
   const preview = fileChangePreview(step);
@@ -49,23 +57,30 @@ function appendText(preview: FileChangePreview, text: string, kind: 'added' | 'r
 
 export function fileChangePreview(step: TraceStep): FileChangePreview | undefined {
   const args = step.fileArgs;
-  if (step.name === 'write' && typeof args?.content === 'string') {
-    const preview: FileChangePreview = { lines: [], copy: args.content, truncation: [] };
-    appendText(preview, args.content, 'added', true);
-    return preview;
+  if (step.name === 'write') {
+    const written = typeof args?.content === 'string' ? args.content
+      : typeof args?.Content === 'string' ? args.Content
+        : typeof args?.CodeContent === 'string' ? args.CodeContent : undefined;
+    if (written !== undefined) {
+      const preview: FileChangePreview = { lines: [], copy: written, truncation: [] };
+      appendText(preview, written, 'added', true);
+      return preview;
+    }
   }
   if (step.name !== 'edit') return;
-  const fromPatch = step.patch && patchPreview(step.patch);
+  const fromPatch = (step.patch && patchPreview(step.patch)) || (typeof args?.patch === 'string' && patchPreview(args.patch));
   if (fromPatch) return fromPatch;
   if (!args) return;
 
-  const edits: unknown[] = Array.isArray(args.edits) ? args.edits : [args];
+  const edits: unknown[] = Array.isArray(args.edits) ? args.edits
+    : Array.isArray(args.Edits) ? args.Edits
+      : Array.isArray(args.ReplacementChunks) ? args.ReplacementChunks : [args];
   const preview: FileChangePreview = { lines: [], copy: step.input, truncation: [] };
   for (const [index, edit] of edits.entries()) {
     if (!edit || typeof edit !== 'object' || Array.isArray(edit)) return;
     const fields = edit as Record<string, unknown>;
-    const oldText = fields.oldText ?? fields.old_string;
-    const newText = fields.newText ?? fields.new_string;
+    const oldText = fields.oldText ?? fields.old_string ?? fields.Target ?? fields.TargetContent;
+    const newText = fields.newText ?? fields.new_string ?? fields.Replacement ?? fields.ReplacementContent;
     if (typeof oldText !== 'string' || typeof newText !== 'string') return;
     if (index > 0) preview.lines.push({ kind: 'gap' });
     appendText(preview, oldText, 'removed');

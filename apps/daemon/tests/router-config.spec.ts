@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { describe, expect, it, vi } from 'vitest'
 import { normalizeWrenyardServiceConfig } from '../lib/config/normalize.mts'
-import { PiRuntimeService } from '../lib/daemon/execution/pi-runtime-service.mts'
+import { AgentExecutor } from "../lib/daemon/execution/index.mts"
 import { TicketRouterService } from '../lib/daemon/services/ticket-router-service.mts'
 import { registerTicketHandlers } from '../lib/server/handlers/ticket.mts'
 import { RpcRouter } from '../lib/server/rpc-router.mts'
@@ -22,10 +22,12 @@ describe('router configuration and public admission status', () => {
     expect(router.concurrency).toBe(8)
   })
 
-  it('drops invalid workerTimeoutMs values', () => {
+  it('drops invalid workerTimeoutMs values and ignores retired timeout and reviewer tool-call keys', () => {
     for (const workerTimeoutMs of [0, -1, 1.5, '600000', null]) {
       expect(normalize({ workerTimeoutMs })?.workerTimeoutMs).toBeUndefined()
     }
+    expect(normalize({ botTimeoutMs: 1_800_000, reviewerMaxToolCalls: 200 })).toBeUndefined()
+    expect(normalizeWrenyardServiceConfig({ bots: { turnTimeoutMs: 1_800_000 } }, { configDir: tmpdir(), env: {} })).not.toHaveProperty('bots')
   })
 
   it('rejects the removed IPC argument and reports the sampled admission state and resource watermarks', async () => {
@@ -33,7 +35,7 @@ describe('router configuration and public admission status', () => {
     vi.stubEnv('WRENYARD_STATE_HOME', join(root, 'state'))
     const readConfig = () => normalizeWrenyardServiceConfig({ workspace: { root } }, { configDir: root })
     const budget = await fixedBudget(3)
-    const runtime = new PiRuntimeService({ readConfig })
+    const runtime = new AgentExecutor({ readConfig })
     const service = new TicketRouterService(root, readConfig, budget, runtime)
     const rpc = new RpcRouter()
     registerTicketHandlers(rpc, service, runtime, readConfig)

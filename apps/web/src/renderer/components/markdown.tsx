@@ -114,6 +114,8 @@ const EMPTY_ATTACHMENT_CONTEXT: AttachmentContext = {
 
 /** The current message's directory, read by the parsed anchor / image hooks. */
 const AttachmentDirectory = createContext<AttachmentContext>(EMPTY_ATTACHMENT_CONTEXT);
+/** Ticket attachment image renderer passed via context so inline callbacks never remount Markdown `img` nodes. */
+const TicketAttachmentImage = createContext<MarkdownProps['attachmentImage']>(undefined);
 
 /**
  * Build the per-message directory from the task files the session produced.
@@ -395,7 +397,7 @@ function ticketRefsPlugin() {
   return visit;
 }
 
-function createComponents(onOpenExternal: OpenExternal | undefined, compact: boolean, attachmentImage?: MarkdownProps['attachmentImage']): Components {
+function createComponents(onOpenExternal: OpenExternal | undefined, compact: boolean): Components {
   return {
     ...(compact && {
       table: ({ node: _node, ...props }: ComponentProps<'table'> & ExtraProps) => <ScrollX><table {...props} /></ScrollX>,
@@ -411,6 +413,7 @@ function createComponents(onOpenExternal: OpenExternal | undefined, compact: boo
       return <MarkdownLink {...props} onOpenExternal={onOpenExternal} />;
     },
     img: (props) => {
+      const attachmentImage = useContext(TicketAttachmentImage);
       const src = props.src;
       if (typeof src === 'string' && src.startsWith(ticketImagePrefix)) {
         const alt = props.alt || '图片';
@@ -485,18 +488,19 @@ export function Markdown({
   // The ticket plugin runs after the default raw/sanitize/harden plugins, on the sanitized tree, so its anchors
   // are never stripped; it wraps every key it finds and the link component decides against the board.
   const linkTickets = ticketLinks !== undefined;
+  const hasAttachmentImage = attachmentImage !== undefined;
   const rehypePlugins = useMemo<RehypePlugins | undefined>(() => {
-    if (context.files.size === 0 && !compact && !attachmentImage && !linkTickets) return undefined;
+    if (context.files.size === 0 && !compact && !hasAttachmentImage && !linkTickets) return undefined;
     const refs = [...context.files.values()].map(attachmentRefUrl);
     return [
-      ...(attachmentImage ? [ticketImagesPlugin] : []),
+      ...(hasAttachmentImage ? [ticketImagesPlugin] : []),
       ...Object.values(defaultRehypePlugins),
       ...(linkTickets ? [ticketRefsPlugin] : []),
       ...(compact ? [scrollFencesPlugin] : []),
       [attachmentReferencesPlugin, { refs }],
     ];
-  }, [context, compact, attachmentImage, linkTickets]);
-  const components = useMemo(() => createComponents(onOpenExternal, compact, attachmentImage), [onOpenExternal, compact, attachmentImage]);
+  }, [context, compact, hasAttachmentImage, linkTickets]);
+  const components = useMemo(() => createComponents(onOpenExternal, compact), [onOpenExternal, compact]);
   // Streamdown takes a [light, dark] pair; pin both slots to the active theme so
   // highlighting follows the resolved appearance instead of the CSS `dark:` class.
   const shikiTheme: [string, string] = dark
@@ -506,6 +510,7 @@ export function Markdown({
   return (
     <MermaidDarkContext.Provider value={dark}>
       <TicketLinks.Provider value={ticketLinks}>
+      <TicketAttachmentImage.Provider value={attachmentImage}>
       <AttachmentDirectory.Provider value={context}>
         <Streamdown
           mode={attachmentStatic ? 'static' : streaming ? 'streaming' : 'static'}
@@ -541,6 +546,7 @@ export function Markdown({
           {children}
         </Streamdown>
       </AttachmentDirectory.Provider>
+      </TicketAttachmentImage.Provider>
       </TicketLinks.Provider>
     </MermaidDarkContext.Provider>
   );

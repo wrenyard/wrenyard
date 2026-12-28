@@ -1,11 +1,9 @@
+import { recordMerge } from '../../../tests/spec/_ticket-delivery.ts'
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
-import { ProjectManager } from '../lib/core/project/manager.mts'
-import { RouterStateStore } from '../lib/core/router/state-store.mts'
-import { renderTerminalPng } from '../lib/core/router/acceptance.mts'
-import { TicketDelivery } from '../lib/core/ticket/delivery.mts'
+import { renderTerminalPng, verifyAcceptanceArtifact } from '../lib/core/router/acceptance.mts'
 import { intentHash } from '../lib/core/ticket/intent-tree.mts'
 import { TicketBoard } from '../lib/core/ticket/store.mts'
 import { openPlanner } from './planner-fixture.ts'
@@ -60,7 +58,7 @@ it('accepts only the running planner bound to the round and persists the complet
   const prototype = 'docs/design.html'
   writeFileSync(join(dir, prototype), '<title>Design</title>')
   const tasks: SyncWorkInput[] = [{ title: '显示进度', blocked_by: ['a'], priority: 'high', attachments: [upload.sha256], spec_paths: [path, prototype],
-    e2e: [{ title: '导出' }], spec_tests: [{ feature: '报表', rule: '编码', example: '中文', kind: 'example', command: 'verify' }] },
+    ac: [{ title: '导出' }], spec_tests: [{ feature: '报表', rule: '编码', example: '中文', kind: 'example', command: 'verify' }] },
     { ref: 'a', title: '生成报表' }]
   const files = await prepareSyncFiles(dir, run(b => b.view(key)), tasks)
   const saved = run(b => b.syncPlanned(key, '导出', actor, tasks, id, ['是否需要合计？'], files))
@@ -69,7 +67,7 @@ it('accepts only the running planner bound to the round and persists the complet
   expect(saved.sessions?.[0].planner?.plans[key].questions).toEqual(['是否需要合计？'])
   expect(first.blocks).toEqual([second.key])
   expect(run(b => b.view(second.key))).toMatchObject({ blocked_by: [first.key], priority: 'high', reporter: actor, spec_paths: [path, prototype],
-    attachments: [{ id: upload.sha256 }], e2e: [{ title: '导出' }], spec_tests: [{ status: 'pending', command: 'verify' }] })
+    attachments: [{ id: upload.sha256 }], ac: [{ title: '导出' }], spec_tests: [{ status: 'pending', command: 'verify' }] })
 })
 
 it.each(['cycle', 'unknown', 'foreign'])('rejects a %s dependency without creating any work', kind => {
@@ -105,7 +103,7 @@ it('counts execution tickets at every planning level and excludes cancelled bran
     b.create({ type: 'task', title: 'Add export menu', parent, project: 'reports' })
     const bug = b.create({ type: 'bug', title: 'Fix CSV encoding', parent: leaf, project: 'reports' })
     b.move(bug.key, 'in_progress', 'local')
-    b.move(bug.key, 'done', 'local')
+    recordMerge(b, bug.key)
     const partial = { completed: 1, total: 2 }, full = { completed: 1, total: 1 }
     expect(b.tree().roots[0]).toMatchObject({ progress: partial, children: [
       { key: parent, progress: partial, children: [
@@ -120,6 +118,41 @@ it('counts execution tickets at every planning level and excludes cancelled bran
     b.move(epic, 'cancelled', 'local', 'Deferred reporting')
     expect(b.view(parent).progress).toEqual({ completed: 0, total: 0 })
   })
+})
+
+it('rolls up Story acceptance criteria counts onto tree nodes and excludes cancelled branches', () => {
+  const epic = run(b => b.create({ type: 'epic', title: 'Reporting', project: 'reports' })).key
+  const first = run(b => b.create({
+    type: 'story', title: 'Export CSV', project: 'reports', parent: epic,
+    story_fields: {
+      user_value: 'Export CSV files',
+      acceptance_criteria: [
+        { given: 'data exists', when: 'export runs', then: 'CSV downloads' },
+        { given: 'empty table', when: 'export runs', then: 'header row downloads' },
+      ],
+    },
+  })).key
+  const second = run(b => b.create({
+    type: 'story', title: 'Export PDF', project: 'reports', parent: epic,
+    story_fields: {
+      user_value: 'Export PDF files',
+      acceptance_criteria: [{ given: 'report ready', when: 'print clicked', then: 'PDF renders' }],
+    },
+  })).key
+  TicketBoard.run(dir, false, b => {
+    const firstAcId = b.view(first).story_fields!.acceptance_criteria[0]!.id
+    b.move(first, 'in_progress', 'local')
+    const task = b.create({ type: 'task', title: 'Implement CSV', project: 'reports', parent: first, story_ac_ids: [firstAcId] }).key
+    b.move(task, 'in_progress', 'local')
+    recordMerge(b, task)
+    b.markAc(first, firstAcId, 'passed', 'Verified in test', 'bot:reports-bot')
+    const root = b.tree().roots[0]!
+    expect(root.ac).toEqual({ passed: 1, total: 3 })
+    expect(root.children.find(child => child.key === first)?.ac).toEqual({ passed: 1, total: 2 })
+    expect(root.children.find(child => child.key === second)?.ac).toEqual({ passed: 0, total: 1 })
+    b.move(second, 'cancelled', 'local', 'Out of scope')
+    expect(b.tree().roots[0]?.ac).toEqual({ passed: 1, total: 2 })
+  }, undefined, id => id === 'reports-bot')
 })
 
 it('SYN_1a projects a Story sync state alongside the in-flight flag', () => {
@@ -196,20 +229,22 @@ it('SYN_3a ends sync while the planned tasks with the Story labels are still que
   expect(run(b => b.list({ type: ['story'] }))[0].syncState).toBeUndefined()
   const [first, second] = tasks.map(task => task.key)
   review(first)
-  const delivery = new TicketDelivery(dir, new ProjectManager({ workspaceRoot: dir }), new RouterStateStore(dir))
-  await delivery.deliver(first, { evidence: [await image(first)] })
+  const artifact = { uri: `state://evidence/${first}/result.png`, ...await verifyAcceptanceArtifact(await image(first), join(dir, 'evidence', first)) }
+  run(b => recordMerge(b, first, [artifact]))
   expect(run(b => b.view(key)).status).toBe('in_progress')
   review(second)
-  run(b => b.move(second, 'done', 'router'))
-  // The Story stays in progress for a person to close.
+  run(b => recordMerge(b, second))
+  expect(() => run(b => b.move(key, 'done', 'router'))).toThrow(expect.objectContaining({ code: 'forbidden_actor' }))
+  await TicketBoard.mutateAsync(dir, b => b.autoCloseStories(key))
   const synced = run(b => b.view(key))
-  expect(synced).toMatchObject({ status: 'in_progress', syncState: undefined, spec_tests: [{ status: 'pending' }] })
+  expect(synced).toMatchObject({ status: 'done', resolution: 'done', syncState: undefined, spec_tests: [{ status: 'pending' }] })
   expect(synced.sync_round).toBeUndefined()
   expect(synced.meta?.review_summary).toBeUndefined()
   expect(synced.meta?.acceptance_evidence).toBeUndefined()
-  expect(synced.history.at(-1)).toMatchObject({ field: 'sync_round', reason: '导出缺少合计行。', summary: 'Sync round completed' })
-  expect(() => run(b => b.move(key, 'done', 'router'))).toThrow(expect.objectContaining({ code: 'forbidden_actor' }))
-  expect(run(b => b.move(key, 'done', 'local')).status).toBe('done')
+  expect(synced.history.slice(-2)).toMatchObject([
+    { field: 'sync_round', reason: '导出缺少合计行。', summary: 'Sync round completed' },
+    { actor: 'system', to_status: 'done', reason: '全部子单已完成，自动关闭' },
+  ])
   expect(run(b => b.view(first)).meta?.acceptance_evidence.map(item => item.uri)).toEqual([`state://evidence/${first}/result.png`])
 })
 
@@ -230,7 +265,7 @@ it('SYN_3c waits for the plan before completing sync, even when an early task al
   run(b => openPlanner(b, key))
   const early = run(b => b.create({ type: 'task', title: '修正导出编码', project: 'reports', parent: key, status: 'todo' })).key
   review(early)
-  run(b => b.move(early, 'done', 'router'))
+  run(b => recordMerge(b, early))
   expect(run(b => b.view(key)).status).toBe('in_progress')
   const planned = plan(key, '只剩编码问题，已修复。')
   expect(planned).toMatchObject({ status: 'in_progress', syncState: undefined })

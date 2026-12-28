@@ -1,7 +1,7 @@
 import { Activity, useCallback, useEffect, useEffectEvent, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
 import { PanelLeftClose, PanelLeftOpen } from 'lucide-react';
-import { DEFAULT_SHELL_PAGE, SHELL_PAGES, type ShellPage } from '../../shell-contract';
+import { DEFAULT_SHELL_PAGE, SHELL_PAGES, type AgentBot, type ShellPage } from '../../shell-contract';
 import { Button } from '../components/ui/button';
 import { useAppearance } from '../lib/appearance';
 import { useChannelReadMarker } from '../lib/channel-read';
@@ -13,10 +13,15 @@ import { useShellLayout } from '../lib/layout';
 import { resumeDetailHistory, type ConversationLocation } from '../lib/mobile-stack';
 import { navigate, registerSettingsInterceptor, TOGGLE_LEFT_COLUMN } from '../lib/navigation';
 import { closeSettingsModal, openSettingsModal, useSettingsModalState } from '../lib/settings-modal';
-import { backSidePanel, closeSidePanel, getSidePanelState, openSidePanel, toggleSidePanelFullscreen, useSidePanelState, type DetailTrail } from '../lib/side-panel';
+import { backSidePanel, closeSidePanel, getSidePanelState, openChannelPanel, openSidePanel, toggleSidePanelFullscreen, useSidePanelState, type DetailTrail } from '../lib/side-panel';
 import { useTicketQuickJumpOpen } from '../lib/ticket-quick-jump';
 import { listen } from '../lib/window-events';
 import { AgentsPage } from '../pages/agents';
+import { useUpdateAgentMutation } from '../pages/agents/queries';
+import { prefillBotDraft } from '../pages/bots/BotComposer';
+import { CreateBotDialog } from '../pages/bots/CreateBotDialog';
+import { AutomationPage } from '../pages/automation';
+import { pipelineItemKey } from '../pages/automation/model';
 import { BoardPage } from '../pages/board/BoardPage';
 import { Onboarding } from '../pages/board/Onboarding';
 import { CreateTicketHost } from '../pages/board/CreateTicketButton';
@@ -55,14 +60,37 @@ function escapeDetail(event: KeyboardEvent) {
   backSidePanel();
 }
 
-/** Move a stable portal between pane slots while retaining its subtree. */
+function isSlotVisible(slot: HTMLElement) {
+  return !slot.hidden && !slot.closest('[hidden], [inert]');
+}
+
+/** Move a stable portal between pane slots while retaining its subtree and scroll positions. */
 function usePaneHost(className: string) {
   const [host] = useState(() => Object.assign(document.createElement('div'), { className }));
+  const savedScroll = useRef(new WeakMap<HTMLElement, { top: number; left: number }>());
   const attach = useCallback((slot: HTMLDivElement | null) => {
     if (!slot) return;
     slot.append(host);
+    if (isSlotVisible(slot)) {
+      for (const scroller of host.querySelectorAll<HTMLElement>('[data-page-scroller]')) {
+        if (scroller.closest('[hidden], [inert], [style*="display: none"]')) continue;
+        const pos = savedScroll.current.get(scroller);
+        if (pos) {
+          scroller.scrollTop = pos.top;
+          scroller.scrollLeft = pos.left;
+        }
+      }
+    }
     return () => {
-      if (host.parentNode === slot) host.remove();
+      if (host.parentNode === slot) {
+        if (isSlotVisible(slot)) {
+          for (const scroller of host.querySelectorAll<HTMLElement>('[data-page-scroller]')) {
+            if (scroller.closest('[hidden], [inert], [style*="display: none"]')) continue;
+            savedScroll.current.set(scroller, { top: scroller.scrollTop, left: scroller.scrollLeft });
+          }
+        }
+        host.remove();
+      }
     };
   }, [host]);
   return { host, attach };
@@ -74,9 +102,19 @@ function ExpandDirectory({ label, onClick }: { label: string; onClick: () => voi
 
 /** Retain each conversation while its entry or the compact directory is visible. */
 function ConversationPage({ page, workspace, actions }: { page: 'dm' | 'channel'; workspace: Workspace; actions?: ReactNode }) {
-  const selection = useRef<Pick<Workspace, 'location' | 'selectedId' | 'generation'> | undefined>(undefined);
-  if (workspace.location?.page === page && workspace.selectedId) {
-    selection.current = { location: workspace.location, selectedId: workspace.selectedId, generation: workspace.generation };
+  const selection = useRef<Pick<Workspace, 'location' | 'selectedId' | 'selectedMessageId' | 'selectedJumpKey' | 'selectedDraft' | 'selectedDraftKey' | 'generation'> | undefined>(undefined);
+  if (workspace.location?.page === page) {
+    selection.current = workspace.selectedId
+      ? {
+          location: workspace.location,
+          selectedId: workspace.selectedId,
+          selectedMessageId: workspace.selectedMessageId,
+          selectedJumpKey: workspace.selectedJumpKey,
+          selectedDraft: workspace.selectedDraft,
+          selectedDraftKey: workspace.selectedDraftKey,
+          generation: workspace.generation,
+        }
+      : undefined;
   }
   const displayed = selection.current?.generation === workspace.generation ? { ...workspace, ...selection.current } : workspace;
   return page === 'dm' ? <WorkspacePage page={page} workspace={displayed} actions={actions} /> : <ChannelsPage workspace={displayed} actions={actions} />;
@@ -110,10 +148,39 @@ export function AppShell() {
   const [visited, setVisited] = useState<ReadonlySet<ShellPage>>(() => new Set([activePage]));
   const [queueOpen, setQueueOpen] = useState(true);
   const [channelDirectoryOpen, setChannelDirectoryOpen] = useState(true);
+  const [createBotOpen, setCreateBotOpen] = useState(false);
+  const [automationSelectedKey, setAutomationSelectedKey] = useState<string | undefined>(undefined);
   const [projectJump, setProjectJump] = useState<ProjectJump & { generation: number }>();
   const afterDetail = useRef<{ page: ShellPage; generation: number; run: () => void }>(undefined);
   const { dark } = useAppearance();
   const { mutate: savePreference } = usePreferenceMutation();
+  const updateAgent = useUpdateAgentMutation();
+  const toggleBotPin = useCallback((id: string, pinned: boolean) => {
+    updateAgent.mutate({ id, pinned });
+  }, [updateAgent]);
+  const pinningBotId = updateAgent.isPending ? updateAgent.variables?.id : undefined;
+  const openCreateBot = useCallback(() => setCreateBotOpen(true), []);
+  const handleBotCreated = useCallback((bot: AgentBot) => {
+    mobileNavigation.setClosedId(undefined);
+    void workspace.select({ page: 'dm', id: bot.id });
+  }, [mobileNavigation, workspace]);
+  const handleBotDeleted = useCallback((deletedBotId: string) => {
+    closeSidePanel();
+    if (compact) {
+      mobileNavigation.setClosedId(`dm:${deletedBotId}`);
+    }
+    if (workspace.location?.page === 'dm' && workspace.selectedId === deletedBotId) {
+      void navigate('dm', undefined, { replace: true });
+    }
+  }, [compact, mobileNavigation, workspace.location?.page, workspace.selectedId]);
+  const handleBotDraftPrefill = useCallback((botId: string, text: string) => {
+    closeSidePanel();
+    mobileNavigation.setClosedId(undefined);
+    if (workspace.location?.page !== 'dm' || workspace.selectedId !== botId) {
+      void workspace.select({ page: 'dm', id: botId });
+    }
+    prefillBotDraft(botId, text, { conflict: 'confirm' });
+  }, [mobileNavigation, workspace]);
   const positions = useRef<Partial<Record<PrimaryPage, EntryPosition>>>({});
   const resetScroll = useRef(false);
   const activityOverlay = useActivityOverlay(compact);
@@ -145,6 +212,10 @@ export function AppShell() {
   useEffect(() => {
     if (quickJumpOpen && settingsDialogOpen) closeSettingsModal();
   }, [quickJumpOpen, settingsDialogOpen]);
+
+  useEffect(() => {
+    setAutomationSelectedKey(undefined);
+  }, [generation]);
 
   useEffect(() => setVisited(previous => previous.has(activePage) ? previous : new Set(previous).add(activePage)), [activePage]);
   useLayoutEffect(() => {
@@ -203,8 +274,33 @@ export function AppShell() {
   const activityRead = useActivityReadState(activityItems);
   const activityFeed = <ActivityFeedView items={activityItems} {...activityRead} pending={activity.isPending} failed={activity.isError}
     retry={() => { void activity.refetch(); }} onOpen={item => activityOverlay.close(() => {
-      if (item.kind === 'bot.alert') void workspace.select({ page: 'dm', id: item.botId });
-      else workspace.openTicket(item.ticketKey, item.ticketType);
+      if (item.kind === 'bot.alert') {
+        mobileNavigation.setClosedId(undefined);
+        if (item.channelId) {
+          void workspace.select({
+            page: 'channel',
+            id: item.channelId,
+            ...(item.messageId && !item.threadRootId ? { messageId: item.messageId } : {}),
+          });
+          if (item.threadRootId) {
+            openChannelPanel({
+              view: 'thread',
+              channelId: item.channelId,
+              threadRootId: item.threadRootId,
+              ...(item.messageId ? { messageId: item.messageId } : {}),
+              generation,
+            });
+          }
+        } else {
+          void workspace.select({
+            page: 'dm',
+            id: item.botId,
+            ...(item.messageId ? { messageId: item.messageId } : {}),
+          });
+        }
+      } else {
+        workspace.openTicket(item.ticketKey, item.ticketType);
+      }
     })} />;
 
   useEffect(() => listen(TOGGLE_COLOR_MODE, () => savePreference({ id: 'appearance.colorMode', value: dark ? 'light' : 'dark' })), [dark, savePreference]);
@@ -258,12 +354,14 @@ export function AppShell() {
   async function selectEntry(next: PrimaryPage) {
     if (entry === next) {
       if (page === 'work') workEntry.current = generation;
+      if (compact && page === 'automation') setAutomationSelectedKey(undefined);
       if (detailOpen) {
         resetScroll.current = true;
         closeSidePanel();
       } else scrollEntryToTop();
       return;
     }
+    if (compact) setAutomationSelectedKey(undefined);
     activityOverlay.close();
     const remembered = positions.current[next];
     const position = !compact && remembered?.generation === generation ? remembered : undefined;
@@ -335,10 +433,10 @@ export function AppShell() {
   }
 
   const workspaceReady = workspace.workspaceStatus === 'configured';
-  const endpointReady = workspace.models.data?.endpointConfigured === true;
+  const piReady = workspace.models.data?.piReady === true;
   const projects = Array.isArray(workspace.projects.data) ? workspace.projects.data.map(project => project.name) : [];
-  const showSetup = workspace.workspaceStatus && (!workspaceReady || !projects.length || !endpointReady || !workspace.tickets.data?.length);
-  const onboarding = showSetup && <Onboarding generation={generation} workspaceReady={workspaceReady} endpointReady={endpointReady}
+  const showSetup = workspace.workspaceStatus && (!workspaceReady || !projects.length || !piReady || !workspace.tickets.data?.length);
+  const onboarding = showSetup && <Onboarding generation={generation} workspaceReady={workspaceReady} piReady={piReady}
     projects={projects} onWorkspace={() => openSetup('session')} onModels={() => openSetup('models')} />;
 
   function renderPage(id: ShellPage) {
@@ -360,7 +458,25 @@ export function AppShell() {
       return <WorkQueue key={generation} work={work} tickets={tickets.data ?? []} channels={channels.data?.channels} devices={devices}
         generation={generation} selected={activePage === id ? panel.stack[0]?.id : undefined} emptyState={emptyState || (compact && onboarding)} onCollapse={() => setQueueOpen(false)} />;
     }
-    return id === 'agents' ? <AgentsPage /> : <RoutinesPage />;
+    if (id === 'automation') {
+      const { pipelines, devices } = workspace;
+      return (
+        <AutomationPage
+          generation={generation}
+          pipelines={pipelines.data?.pipelines ?? []}
+          loading={pipelines.isPending}
+          fetching={pipelines.isFetching}
+          error={pipelines.isError ? pipelines.error : null}
+          onRetry={() => { void pipelines.refetch(); }}
+          devices={devices}
+          api={shell}
+          selectedKey={automationSelectedKey}
+          onSelectKey={setAutomationSelectedKey}
+          mobileTopBarManaged={compact}
+        />
+      );
+    }
+    return id === 'agents' ? <AgentsPage generation={generation} /> : <RoutinesPage />;
   }
 
   const workCanvas = activePage === 'work' && !panel.fullscreen;
@@ -372,6 +488,9 @@ export function AppShell() {
       : workspace.workReady ? <WorkEmpty queued={workspace.work.queued.length} generation={generation} />
       : <p role="status" className="m-auto text-sm text-muted-foreground">正在读取工作队列…</p>}
   </>;
+  const selectedAutomationPipeline = automationSelectedKey
+    ? workspace.pipelines.data?.pipelines.find(item => pipelineItemKey(item.project, item.config.id) === automationSelectedKey)
+    : undefined;
   const unreadActivity = activityRead.unreadIds.size;
   const content = <div ref={shellRoot} data-app-shell="" className="flex h-full min-h-0 flex-col overflow-clip bg-surface-shell">
     {!compact && createPortal(<>
@@ -382,16 +501,19 @@ export function AppShell() {
       </header>
       <ChannelDirectory page={activePage} selectedId={workspace.selectedId} channels={workspace.channels.data?.channels}
         unreadChannelIds={workspace.channels.data?.unreadChannelIds} bots={workspace.bots.data?.bots}
-        botModel={workspace.models.data?.effective.bots?.primary.model} channelsFailed={workspace.channels.isError}
-        botsFailed={workspace.bots.isError} onSelect={workspace.select} />
+        channelsFailed={workspace.channels.isError} botsFailed={workspace.bots.isError}
+        onSelect={workspace.select} onTogglePin={toggleBotPin} pinningBotId={pinningBotId} onCreateBot={openCreateBot} />
     </>, channelDirectory.host)}
     {!compact && <div data-shell-top-edge="" aria-hidden="true" className="hidden shrink-0 bg-surface-shell" />}
     {compact ? <>
       <MobileShell workspace={workspace} page={page} navigation={mobileNavigation} unreadActivity={unreadActivity}
-        unreadChannels={unreadChannels.size} activityOpen={activityOverlay.open} onActivity={activityOverlay.toggle} onSelectEntry={selectEntry}>
+        unreadChannels={unreadChannels.size} activityOpen={activityOverlay.open} onActivity={activityOverlay.toggle} onSelectEntry={selectEntry}
+        automationTitle={selectedAutomationPipeline?.config.name}
+        onBackAutomation={() => setAutomationSelectedKey(undefined)}
+        onTogglePin={toggleBotPin} pinningBotId={pinningBotId} onCreateBot={openCreateBot}>
         <div ref={pages.attach} className="contents" />
       </MobileShell>
-      <SidePanel api={shell} workspace={workspace} onLocateTicket={locateTicket} />
+      <SidePanel api={shell} workspace={workspace} onLocateTicket={locateTicket} onBotDeleted={handleBotDeleted} onBotDraftPrefill={handleBotDraftPrefill} />
     </> : <div data-shell-content="" className="flex min-h-0 flex-1">
       <IconRail page={activePage} settingsOpen={settingsDialogOpen} workspace={workspace} unreadChannels={unreadChannels.size}
         onSelect={selectEntry}
@@ -403,7 +525,7 @@ export function AppShell() {
           directory={<div className="contents" ref={activePage === 'work' ? pages.attach : channelDirectory.attach} />}
           main={<div ref={pages.attach} className="contents" />}
           detail={(full, narrow) => <SidePanel api={shell} workspace={workspace} overlay={full} narrow={narrow} workCanvas={workCanvas}
-            onLocateTicket={jump => locateTicket(jump, narrow)} actions={workCanvas ? expandQueue : undefined} />}
+            onLocateTicket={jump => locateTicket(jump, narrow)} onBotDeleted={handleBotDeleted} onBotDraftPrefill={handleBotDraftPrefill} actions={workCanvas ? expandQueue : undefined} />}
           parkedPage={<div ref={pages.attach} hidden inert />}
           workEmpty={workEmpty} />
       </div>
@@ -418,6 +540,7 @@ export function AppShell() {
     </section>}
     {!compact && <SettingsDialog open={settingsDialogOpen} requestToken={settingsModal.requestToken}
       target={settingsModal.target} onClose={closeSettingsModal} />}
+    <CreateBotDialog open={createBotOpen} onOpenChange={setCreateBotOpen} onCreated={handleBotCreated} />
     <TicketQuickJump generation={generation} channels={workspace.channels} bots={workspace.bots} dark={dark} leftOpen={leftOpen}
       onProjectTicket={activePage === 'projects' ? revealProjectNode : undefined}
       onPage={openSearchPage} onProject={group => openProject({ group })} onConversation={openSearchConversation} />

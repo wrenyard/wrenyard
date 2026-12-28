@@ -1,20 +1,23 @@
+import type { TicketType } from './common/ticket-status.ts'
+
 const v3Defaults = ['blocked', 'ticket.escalated', 'rsi_update.failed', 'done', 'in_progress', 'in_review', 'channel.bot_message'] as const
 const v7Decisions = ['review', 'ticket.escalated', 'rsi_update.failed'] as const
 export const notificationKindGroups = {
   decisions: ['review', 'ticket.escalated'],
   system_critical: ['workspace_sync.failed', 'system.resource_brake', 'rsi_update.failed'],
+  outcomes: ['story.done', 'bug.done'],
   system_performance: ['system.resource_pressure'],
   tickets: ['done', 'blocked'],
   channel: ['channel.bot_message'],
 } as const
-export const defaultNotificationKinds = [...notificationKindGroups.decisions, ...notificationKindGroups.system_critical] as const
+export const defaultNotificationKinds = [...notificationKindGroups.decisions, ...notificationKindGroups.system_critical, ...notificationKindGroups.outcomes] as const
 export const notificationKinds = [...defaultNotificationKinds, ...notificationKindGroups.system_performance,
   ...notificationKindGroups.tickets, ...notificationKindGroups.channel] as const
 export type NotificationKind = typeof notificationKinds[number]
 // Older clients can still save retired kinds. A saved `in_review` keeps its group; the others are dropped.
 const retiredKinds = ['in_progress', 'in_review', 'resource.peak'] as const
 type SavedNotificationKind = NotificationKind | typeof retiredKinds[number]
-export const notificationFiltersVersion = 8
+export const notificationFiltersVersion = 9
 
 export function isNotificationKinds(value: unknown): value is NotificationKind[] {
   return Array.isArray(value) && value.every(kind => notificationKinds.includes(kind))
@@ -47,11 +50,15 @@ export function upgradeNotificationFilters(filters?: readonly SavedNotificationK
   if (version < 8 && v7Decisions.some(kind => saved.has(kind))) {
     for (const kind of defaultNotificationKinds) saved.add(kind)
   }
+  if (version < 9 && notificationKindGroups.decisions.some(kind => saved.has(kind))) {
+    for (const kind of notificationKindGroups.outcomes) saved.add(kind)
+  }
   return Object.values(notificationKindGroups).flatMap(kinds => kinds.some(kind => saved.has(kind)) ? kinds : [])
 }
 
 export interface WebNotification {
   id: string
+  ticketType?: TicketType
   kind: NotificationKind | 'bot.alert' | 'test'
   title: string
   body: string

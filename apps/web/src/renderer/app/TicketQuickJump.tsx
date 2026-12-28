@@ -91,7 +91,13 @@ function TicketQuickJumpSearch({ generation, channels, bots, dark, leftOpen, onP
     if (ticket.project) projects.set(ticket.project, ticket.project);
   }
   for (const project of catalog.data ?? []) projects.set(project.name, project.displayName || project.name);
-  const pageResults: NamedResult[] = PAGES.map(({ id, label, icon }) => ({ id: `page:${id}`, label, icon, open: () => onPage(id) }));
+  const pageResults: NamedResult[] = PAGES.map(({ id, label, icon }) => ({
+    id: `page:${id}`,
+    label,
+    ...(id === 'automation' ? { aliases: ['automation', 'pipeline', 'pipelines', '管线', '流水线'] } : {}),
+    icon,
+    open: () => onPage(id),
+  }));
   const projectResults: NamedResult[] = [...projects].flatMap(([id, label]) => {
     const group = rootProjectOf(id);
     return group ? [{ id: `project:${id}`, label, aliases: [id], hint: label === id ? undefined : id,

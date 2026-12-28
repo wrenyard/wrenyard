@@ -142,6 +142,7 @@ export class MeshLan {
   async call(nodeId: string, request: MeshHubRequest): Promise<MeshHubReply | undefined> {
     const address = this.neighbors.get(nodeId)
     if (!address) return undefined
+    if (request.signal.aborted) return { error: 'timeout' }
     return new Promise(resolve => {
       const { method, headers, body, signal, maxResponseBytes } = request
       let connected = false

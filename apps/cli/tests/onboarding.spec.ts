@@ -3,19 +3,17 @@ import { hostname, tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { PassThrough } from 'node:stream'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { inspectPi } from '@wrenyard/client-pi'
+import { discoverPiModels, inspectPi } from '@wrenyard/daemon/daemon/execution'
 import { loadWrenyardServiceConfig } from '@wrenyard/daemon/config'
 import { discoverProjects } from '@wrenyard/daemon/core/project/loader'
 import { runGit } from '@wrenyard/daemon/core/vcs/git'
 import { checkPrerequisites } from '../src/commands/init.mts'
 import { runWrenyardCli } from '../src/index.mts'
 
-vi.mock('@wrenyard/client-pi', () => ({ inspectPi: vi.fn() }))
+vi.mock('@wrenyard/daemon/daemon/execution', async original => ({ ...await original<typeof import('@wrenyard/daemon/daemon/execution')>(), inspectPi: vi.fn(), discoverPiModels: vi.fn() }))
 vi.mock('@wrenyard/daemon/core/vcs/git', () => ({ runGit: vi.fn() }))
 
 let sandbox: string, workspace: string, config: string, checkout: string
-const request = vi.fn<typeof fetch>()
-const key = 'example-credential'
 
 beforeEach(() => {
   sandbox = mkdtempSync(join(tmpdir(), 'onboarding-'))
@@ -24,7 +22,6 @@ beforeEach(() => {
   checkout = join(sandbox, 'demo')
   vi.stubEnv('WRENYARD_CONFIG_HOME', sandbox)
   vi.stubEnv('WRENYARD_WORKSPACE', undefined)
-  vi.stubEnv('WRENYARD_ENDPOINT_TOKEN', undefined)
   vi.spyOn(console, 'log').mockImplementation(() => {})
   vi.spyOn(console, 'error').mockImplementation(() => {})
   vi.mocked(inspectPi).mockResolvedValue({ installation: { state: 'installed', version: '1.0', executable: 'pi' } })
@@ -37,8 +34,10 @@ beforeEach(() => {
     const stdout = outputs[args.join(' ')]
     return { code: stdout ? 0 : 1, stdout: stdout ?? '', stderr: '' }
   })
-  request.mockImplementation(async () => Response.json({ data: [{ id: 'one' }, { id: 'two' }] }))
-  vi.stubGlobal('fetch', request)
+  vi.stubGlobal('fetch', vi.fn())
+  vi.mocked(discoverPiModels).mockResolvedValue({ available: true, status: 'ready', defaultModel: 'openai-codex/gpt-6.2-sol', models: [
+    ['openai-codex', 'gpt-6.2-sol'], ['google-ai-ultra', 'gemini-pro'],
+  ].map(([provider, model]) => ({ provider, model, id: `${provider}/${model}`, displayName: model, reasoning: true, input: ['text'] })) })
 })
 
 afterEach(() => {
@@ -55,15 +54,20 @@ describe('wrenyard init', () => {
     vi.mocked(inspectPi).mockResolvedValue({ installation: { state: 'missing' } })
     vi.mocked(runGit).mockResolvedValue({ code: 1, stdout: '', stderr: '' })
     await expect(checkPrerequisites('24.18.9')).rejects.toThrow(/Node.js >= 24.19.*\nGit unavailable.*\nPi unavailable.*npm install/)
-    expect(await runWrenyardCli(['init', '--yes', '--workspace', workspace, '--endpoint-url', 'Ollama'])).toBe(1)
-    expect(request).not.toHaveBeenCalled()
+    expect(await runWrenyardCli(['init', '--yes', '--workspace', workspace])).toBe(1)
+    expect(discoverPiModels).not.toHaveBeenCalled()
     expect(existsSync(workspace)).toBe(false)
   })
 
-  it('interactively selects a model and hides the API key', async () => {
+  it.each([
+    ['2', 'google-ai-ultra/gemini-pro'],
+    ['openai-codex/gpt-6.2-sol', 'openai-codex/gpt-6.2-sol'],
+    ['', undefined],
+  ])('selects a local OAuth model or follows Pi with input "%s"', async (choice, model) => {
+    if (!choice) writeFileSync(config, JSON.stringify({ models: { default: { model: 'old' } } }))
     const input = Object.assign(new PassThrough(), { isTTY: true })
     vi.spyOn(process, 'stdin', 'get').mockReturnValue(input as unknown as typeof process.stdin)
-    const answers = [workspace, 'Anthropic', key, '2']
+    const answers = [workspace, choice]
     let output = ''
     vi.spyOn(process.stderr, 'write').mockImplementation(chunk => {
       output += String(chunk)
@@ -73,62 +77,61 @@ describe('wrenyard init', () => {
       return true
     })
     expect(await runWrenyardCli(['init'])).toBe(0)
-    expect(request).toHaveBeenCalledWith('https://api.anthropic.com/v1/models', expect.objectContaining({
-      headers: { 'x-api-key': key, 'anthropic-version': '2023-06-01' },
-    }))
-    expect(loadWrenyardServiceConfig(config)).toMatchObject({ workspaceRoot: workspace, models: { default: { model: 'two' } } })
-    expect(output).not.toContain(key)
-    expect(JSON.stringify(vi.mocked(console.log).mock.calls)).not.toContain(key)
+    expect(discoverPiModels).toHaveBeenCalledOnce()
+    expect(console.error).toHaveBeenCalledWith('1. openai-codex/gpt-6.2-sol (Pi default)\n2. google-ai-ultra/gemini-pro')
+    const saved = JSON.parse(readFileSync(config, 'utf8'))
+    expect(saved.workspace.root).toBe(workspace)
+    expect(saved.models?.default).toEqual(model ? { model } : undefined)
+    expect(saved).not.toHaveProperty('endpoint')
+    expect(fetch).not.toHaveBeenCalled()
+    expect(output).not.toMatch(/Provider|URL|API key/i)
   })
 
-  it('probes a custom endpoint, writes private config and preserves existing instructions and role settings', async () => {
+  it.each(['group/worker', 'magpie/group/worker'])('accepts %s and preserves legacy fields and role settings', async model => {
+    vi.mocked(discoverPiModels).mockResolvedValue({ available: true, status: 'ready', models: [{
+      provider: 'magpie', model: 'group/worker', id: 'magpie/group/worker', displayName: 'Worker', reasoning: true, input: ['text'],
+    }] })
     mkdirSync(workspace)
     writeFileSync(join(workspace, 'AGENTS.md'), 'keep')
-    writeFileSync(config, JSON.stringify({ models: { worker: { model: 'one' } }, extra: true }))
-    const url = 'https://models.example.org/v1'
-    vi.stubEnv('WRENYARD_ENDPOINT_TOKEN', key)
-    expect(await runWrenyardCli(['init', '--yes', '--workspace', workspace, '--endpoint-url', `${url}/`, '--model', 'two'])).toBe(0)
-    vi.stubEnv('WRENYARD_ENDPOINT_TOKEN', undefined)
-    expect(request).toHaveBeenCalledWith(`${url}/models`, expect.objectContaining({ headers: { Authorization: `Bearer ${key}` } }))
-    expect(loadWrenyardServiceConfig(config)).toMatchObject({
-      workspaceRoot: workspace, endpoint: { url, token: key }, models: { default: { model: 'two' }, worker: { model: 'one' } },
+    const previous = { endpoint: { url: 'https://example.test' }, models: { worker: { model: 'group/worker' }, default: { model: 'old', vision: true } }, extra: true }
+    writeFileSync(config, JSON.stringify(previous))
+    expect(await runWrenyardCli(['init', '--yes', '--workspace', workspace, '--model', model])).toBe(0)
+    expect(JSON.parse(readFileSync(config, 'utf8'))).toEqual({
+      ...previous, workspace: { root: workspace }, models: { ...previous.models, default: { model, vision: true } },
     })
     if (process.platform !== 'win32') expect(statSync(config).mode & 0o777).toBe(0o600)
-    expect(JSON.parse(readFileSync(config, 'utf8')).extra).toBe(true)
     expect(readFileSync(join(workspace, 'AGENTS.md'), 'utf8')).toBe('keep')
     expect(statSync(join(workspace, 'MEMORY.md')).isFile()).toBe(true)
     for (const dir of ['projects', 'docs', 'tickets']) expect(statSync(join(workspace, dir)).isDirectory()).toBe(true)
     expect(console.log).toHaveBeenCalledWith(expect.stringContaining('wrenyard daemon run'))
     expect(await runWrenyardCli(['init', '--yes'])).toBe(0)
-    expect(loadWrenyardServiceConfig(config)).toMatchObject({ workspaceRoot: workspace, models: { default: { model: 'two' } } })
+    expect(loadWrenyardServiceConfig(config)).toMatchObject({ workspaceRoot: workspace, models: { default: { model: `pi:${model}` } } })
   })
 
-  it.each([
-    ['OpenRouter', 'https://openrouter.ai/api/v1'], ['OpenAI', 'https://api.openai.com/v1'], ['Ollama', 'http://localhost:11434/v1'],
-  ])('uses the %s preset and the default workspace', async (preset, url) => {
+  it('uses the Pi default without saving credentials or pinning the first model', async () => {
     vi.stubEnv('HOME', sandbox)
     vi.stubEnv('USERPROFILE', sandbox)
-    if (preset !== 'Ollama') vi.stubEnv('WRENYARD_ENDPOINT_TOKEN', key)
-    expect(await runWrenyardCli(['init', '--yes', '--endpoint-url', preset])).toBe(0)
-    expect(loadWrenyardServiceConfig(config)).toMatchObject({ workspaceRoot: join(sandbox, 'wrenyard-workspace'), endpoint: { url }, models: { default: { model: 'one' } } })
+    expect(await runWrenyardCli(['init', '--yes'])).toBe(0)
+    expect(JSON.parse(readFileSync(config, 'utf8'))).toEqual({ workspace: { root: join(sandbox, 'wrenyard-workspace') } })
   })
 
-  it('does not forward saved tokens to a different host or save a failed probe or invalid choice', async () => {
-    vi.stubEnv('WRENYARD_ENDPOINT_TOKEN', key)
-    expect(await runWrenyardCli(['init', '--yes'])).toBe(1)
-    vi.stubEnv('WRENYARD_ENDPOINT_TOKEN', undefined)
-    expect(request).not.toHaveBeenCalled()
-    const previous = JSON.stringify({ endpoint: { url: 'https://models.example.org/v1', token: key } })
+  it.each(['no_auth', 'probe_failed'] as const)('explains %s before creating a workspace or configuration', async status => {
+    vi.mocked(discoverPiModels).mockResolvedValueOnce({ available: false, status, models: [] })
+    expect(await runWrenyardCli(['init', '--yes', '--workspace', workspace])).toBe(1)
+    expect(console.error).toHaveBeenCalledWith(expect.stringMatching(/pi auth login openai-codex.*pi auth login google-ai-ultra.*~\/.pi\/agent\/models.json/))
+    expect(existsSync(config)).toBe(false)
+    expect(existsSync(workspace)).toBe(false)
+  })
+
+  it('rejects missing, blank and ambiguous model IDs without changing existing configuration', async () => {
+    const previous = JSON.stringify({ models: { default: { model: 'old' } } })
     writeFileSync(config, previous)
-    const args = ['init', '--yes', '--workspace', workspace, '--endpoint-url', 'OpenAI']
-    expect(await runWrenyardCli(args)).toBe(1)
-    expect(request).not.toHaveBeenCalled()
-    vi.stubEnv('WRENYARD_ENDPOINT_TOKEN', 'replacement')
-    request.mockResolvedValueOnce(new Response(key, { status: 401 }))
-    expect(await runWrenyardCli(args)).toBe(1)
-    expect(console.error).toHaveBeenCalledWith(expect.stringContaining('401'))
-    expect(await runWrenyardCli([...args, '--model', 'missing'])).toBe(1)
-    expect(JSON.stringify(vi.mocked(console.error).mock.calls)).not.toContain(key)
+    vi.mocked(discoverPiModels).mockResolvedValue({ available: true, status: 'ready', models: ['one', 'two'].map(provider => ({
+      provider, model: 'shared', id: `${provider}/shared`, displayName: 'Shared', reasoning: true, input: ['text'],
+    })) })
+    for (const model of ['missing', ' ', 'shared']) {
+      expect(await runWrenyardCli(['init', '--yes', '--workspace', workspace, '--model', model])).toBe(1)
+    }
     expect(readFileSync(config, 'utf8')).toBe(previous)
     expect(existsSync(workspace)).toBe(false)
   })
@@ -151,7 +154,7 @@ describe('wrenyard project add', () => {
     expect(discoverProjects(workspace).get('demo')).toMatchObject({
       file: join(dir, 'demo.wyproj'), config: {
         name: 'demo', hosts: { [hostname()]: checkout }, git: { default_branch: 'release' },
-        automation: { ci: ['pnpm run ci', 'cargo test', 'go test ./...', 'python -m pytest'].map(command => ({ command })) },
+        delivery: { checks: ['pnpm run ci', 'cargo test', 'go test ./...', 'python -m pytest'].map(command => ({ command })) },
         worktree: { prewarm: ['node_modules', 'target', 'vendor', '.venv'] },
       },
     })
@@ -175,7 +178,7 @@ describe('wrenyard project add', () => {
     expect(runGit).toHaveBeenCalledWith(process.cwd(), ['rev-parse', '--show-toplevel'])
     expect(await runWrenyardCli(args)).toBe(1)
     expect(discoverProjects(workspace, true).get('service')?.config).toMatchObject({
-      git: { default_branch: 'feature' }, worktree: { pool: 3, prewarm: ['target'] }, automation: { ci: [{ command }, { command: 'cargo check' }] },
+      git: { default_branch: 'feature' }, worktree: { pool: 3, prewarm: ['target'] }, delivery: { checks: [{ command }, { command: 'cargo check' }] },
     })
   })
 

@@ -1,7 +1,7 @@
 import { INVALID_PARAMS, ProtocolError } from '@wrenyard/protocol/common'
 import type { BotAlertsConfig } from '../../config/types.mts'
 import { WrenyardConfigManager } from '../../config/manager.mts'
-import { parseBarkUrl, testBark } from '../../daemon/services/bot-agents/alerts.mts'
+import { BarkDeliveryError, parseBarkUrl, testBark, type BarkLog } from '../../daemon/services/bark.mts'
 import type { ConnectorManager } from '../../daemon/services/bot-agents/connectors/manager.mts'
 import { ConnectorSettingsError } from '../../daemon/services/bot-agents/connectors/settings.mts'
 import type { RpcRouter } from '../rpc-router.mts'
@@ -10,6 +10,7 @@ export interface ConnectorRpcHandlerOptions {
   connectors: ConnectorManager
   configPath: string
   refreshConfig?: () => Promise<void>
+  log?: BarkLog
 }
 
 function alertSettings(alerts: BotAlertsConfig = {}) {
@@ -34,6 +35,11 @@ function toProtocolError(error: ConnectorSettingsError): ProtocolError {
   )
 }
 
+function signalOf(context: unknown): AbortSignal | undefined {
+  return context && typeof context === 'object' && 'signal' in context && context.signal instanceof AbortSignal
+    ? context.signal : undefined
+}
+
 /**
  * Register the external connector and alert settings over the owner IPC
  * transport. They are not Bot tools and never return credentials.
@@ -54,6 +60,12 @@ export function registerConnectorHandlers(router: RpcRouter, options: ConnectorR
     } catch (error) {
       if (error instanceof ProtocolError) throw error
       if (error instanceof ConnectorSettingsError) throw toProtocolError(error)
+      if (error instanceof BarkDeliveryError) {
+        throw new ProtocolError(
+          { code: INVALID_PARAMS.code, message: error.message },
+          { code: error.code, ...(error.status !== undefined ? { status: error.status } : {}) },
+        )
+      }
       throw new ProtocolError({
         code: INVALID_PARAMS.code,
         message: error instanceof Error ? error.message : 'Connector request rejected',
@@ -76,9 +88,16 @@ export function registerConnectorHandlers(router: RpcRouter, options: ConnectorR
           alerts.connectors = { ...alerts.connectors, [params.connectorId]: params.enabled }
         } else if ('barkUrl' in params) {
           const url = params.barkUrl === '' ? '' : barkAddress(params.barkUrl)
-          alerts.bark = { ...alerts.bark, url, enabled: !!url }
+          alerts.bark = {
+            minSeverity: alerts.bark?.minSeverity === 'info' || alerts.bark?.minSeverity === 'critical'
+              ? alerts.bark.minSeverity
+              : 'warning',
+            ...alerts.bark,
+            url,
+            enabled: !!url,
+          }
         } else {
-          if (!alerts.bark?.url) throw new Error('Missing Bark URL')
+          if (!alerts.bark?.url) throw new Error('未配置 Bark 推送地址，无法开启推送')
           if (params.barkEnabled) barkAddress(alerts.bark.url)
           alerts.bark.enabled = params.barkEnabled
         }
@@ -88,8 +107,10 @@ export function registerConnectorHandlers(router: RpcRouter, options: ConnectorR
     }))
   router.register('agent.alerts.testBark', (params, _message, context) =>
     call(context, 'agent.alerts.testBark', async () => {
-      const url = barkAddress(params.url ?? (await readAlerts())?.bark?.url)
-      await testBark(url)
+      const rawUrl = params.url ?? (await readAlerts())?.bark?.url
+      if (!rawUrl?.trim()) throw new Error('未配置 Bark 推送地址，请先填写或保存推送地址')
+      const url = barkAddress(rawUrl)
+      await testBark(url, { log: options.log })
       return { sent: true as const }
     }))
 
@@ -104,4 +125,6 @@ export function registerConnectorHandlers(router: RpcRouter, options: ConnectorR
       await connectors.remove(params.id)
       return { deleted: true as const }
     }))
+  router.register('connector.test', (params, _message, context) =>
+    call(context, 'connector.test', () => connectors.test(params, signalOf(context))))
 }

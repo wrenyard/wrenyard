@@ -7,7 +7,7 @@
  */
 
 import type { ConnectorStatus } from '@wrenyard/protocol/agent'
-import type { ExternalChatType, TicketCardPayload } from '@wrenyard/protocol/channel'
+import type { ExternalChatType, RichCardPayload } from '@wrenyard/protocol/channel'
 
 export type { ConnectorStatus, ExternalChatType }
 
@@ -15,6 +15,8 @@ export const UNAUTHORIZED_EXTERNAL_REPLY = '当前未在授权名单内，请联
 export const EXTERNAL_REPLY_EXPIRY_MS = 24 * 60 * 60 * 1000
 export const NON_MEMBER_NOTICE_WINDOW_MS = 24 * 60 * 60 * 1000
 export const EXTERNAL_EXPIRED_DELIVERY_REASON = '连接断开超过 24 小时未送达，已放弃补发。'
+/** Hard upper bound for a single read-only connector connectivity probe. */
+export const CONNECTOR_TEST_TIMEOUT_MS = 10_000
 
 /** A line appended to the text of an external message for each attachment the workshop could not receive. */
 export function unreceivedAttachmentNote(name: string): string {
@@ -78,8 +80,8 @@ export interface ExternalOutgoingMessage {
   /** Keep the source intact when a connector needs the full markup to resume. */
   text: string
   sentTextParts?: number
-  /** The ticket cards still to send, after the text and before the attachments. */
-  cards?: TicketCardPayload[]
+  /** The rich cards still to send, after the text and before the attachments. */
+  cards?: RichCardPayload[]
   /** The attachments still to send, after the text and cards. */
   attachments?: ExternalOutgoingAttachment[]
   replyToMessageId?: string
@@ -205,8 +207,8 @@ export interface ExternalReplyRecord {
   chatType: ExternalChatType
   chatId: string
   text: string
-  /** Board snapshots of the reply, in send order after its text. */
-  cards?: TicketCardPayload[]
+  /** Hydrated rich cards of the reply, in send order after its text. */
+  cards?: RichCardPayload[]
   /** Digests of the reply message's attachments, in send order. */
   attachments?: string[]
   replyToMessageId?: string
@@ -260,12 +262,29 @@ export interface AlertPushRecord {
   sentAt?: string
 }
 
-export type ConnectorFactory = (
+export interface ConnectorTestOutcome {
+  ok: boolean
+  account?: string
+  message?: string
+}
+
+export type ConnectorTester = (
+  credentials: Record<string, unknown>,
+  context: {
+    timeoutMs: number
+    signal?: AbortSignal
+  },
+) => Promise<ConnectorTestOutcome>
+
+export type ConnectorFactory = ((
   entry: ConnectorEntryConfig,
   context: {
     stateDir: string
     mockStateDir?: string
+    webBaseUrl?: () => string | undefined
     now: () => number
     log: (level: 'info' | 'warn' | 'error', message: string) => void
   },
-) => ExternalConnector
+) => ExternalConnector) & {
+  test?: ConnectorTester
+}

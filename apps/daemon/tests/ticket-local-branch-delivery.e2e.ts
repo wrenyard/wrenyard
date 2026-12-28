@@ -8,7 +8,7 @@ import { normalizeWrenyardServiceConfig } from '../lib/config/normalize.mts'
 import { invalidateProjectCache } from '../lib/core/project/loader.mts'
 import { TicketBoard } from '../lib/core/ticket/store.mts'
 import type { TicketView } from '../lib/core/ticket/types.mts'
-import { PiRuntimeService } from '../lib/daemon/execution/pi-runtime-service.mts'
+import { AgentExecutor } from "../lib/daemon/execution/index.mts"
 import { TicketRouterService } from '../lib/daemon/services/ticket-router-service.mts'
 import { TicketSessionService } from '../lib/daemon/services/ticket-session-service.mts'
 import { registerTicketHandlers } from '../lib/server/handlers/ticket.mts'
@@ -26,7 +26,7 @@ let checkout: string
 let remote: string
 let rpc: RpcRouter
 let service: TicketRouterService
-let runtime: PiRuntimeService
+let runtime: AgentExecutor
 let sessions: TicketSessionService
 
 function git(cwd: string, ...args: string[]) {
@@ -40,9 +40,9 @@ function commit(cwd: string, file: string, message = 'feat: update ledger') {
   return git(cwd, 'rev-parse', 'HEAD')
 }
 
-function configureProject(path = checkout, auto_push = false, env?: Record<string, string>) {
+function configureProject(path = checkout, env?: Record<string, string>) {
   writeFileSync(join(workspace, 'projects', project, `${project}.wyproj`), JSON.stringify({
-    name: project, description: 'Ledger project', hosts: { [hostname()]: path, 'other-device': path }, git: { remote, default_branch: 'trunk', auto_push }, env,
+    name: project, description: 'Ledger project', hosts: { [hostname()]: path, 'other-device': path }, git: { remote, default_branch: 'trunk' }, env,
   }))
   invalidateProjectCache()
 }
@@ -69,7 +69,7 @@ async function bindWorktree(key: string) {
 async function dispatch(key: string) {
   expect(await tick()).toMatchObject({ picked_up: [key] })
   const todo = todoFor(key)
-  await runtime.get(todo.worker.run_id!)?.wait()
+  await runtime.get(todo.worker.run_id!)?.result
   expect(existsSync(todo.worker.result_file)).toBe(true)
   return { ...todo, path: todo.worktree_path!, head: git(todo.worktree_path!, 'rev-parse', 'HEAD') }
 }
@@ -89,16 +89,15 @@ beforeEach(async ({ onTestFinished }) => {
   remote = join(root, 'origin.git')
   mkdirSync(join(workspace, 'projects', project), { recursive: true })
   git(root, 'init', '-q', '-b', 'trunk', checkout)
-  git(root, 'init', '-q', '--bare', '-b', 'trunk', remote)
   git(checkout, 'config', 'user.name', 'Fixture')
   git(checkout, 'config', 'user.email', 'noreply@github.com')
-  git(checkout, 'remote', 'add', 'origin', remote)
   commit(checkout, 'ledger.txt')
   git(checkout, 'switch', '-qc', target)
   commit(checkout, 'feature.txt', 'feat: prepare ledger RPT-19')
   git(checkout, 'switch', '-q', 'trunk')
   commit(checkout, 'trunk.txt')
-  git(checkout, 'push', '-q', 'origin', 'trunk', target)
+  git(root, 'clone', '-q', '--bare', checkout, remote)
+  git(checkout, 'remote', 'add', '-f', 'origin', remote)
   configureProject()
   vi.stubEnv('WRENYARD_STATE_HOME', join(root, 'state'))
   vi.stubEnv('PI_CODING_AGENT_DIR', join(root, 'pi'))
@@ -117,7 +116,7 @@ console.log(JSON.stringify({ type: 'message_end', message: { role: 'assistant', 
   const config = () => normalizeWrenyardServiceConfig({ workspace: { root: workspace },
     models: { default: { model: 'fixture/model' } } }, { configDir: workspace })
   const budget = await fixedBudget()
-  runtime = new PiRuntimeService({ readConfig: config, resolveExecutable: async () => executable })
+  runtime = new AgentExecutor({ readConfig: config, resolveExecutable: async () => executable })
   service = new TicketRouterService(workspace, config, budget, runtime)
   sessions = new TicketSessionService(workspace, service.engine.projects, runtime, config)
   rpc = new RpcRouter()
@@ -137,10 +136,10 @@ console.log(JSON.stringify({ type: 'message_end', message: { role: 'assistant', 
 describe('Setting a local delivery branch', () => {
   it('creates and updates an exact existing local target and displays its name', async () => {
     const { key, delivery_target } = await create({ prefix: 'RPT' })
-    expect(delivery_target).toEqual({ branch: target, push: false, isDefault: false })
+    expect(delivery_target).toEqual({ branch: target, isDefault: false })
     expect(formatDetail(await view(key))).toContain(`交付到 ${target}\n`)
     git(checkout, 'branch', 'release')
-    expect(await call('ticket.update', { key, deliver_to: 'release' })).toMatchObject({ deliver_to: 'release', delivery_target: { branch: 'release', push: false, isDefault: false } })
+    expect(await call('ticket.update', { key, deliver_to: 'release' })).toMatchObject({ deliver_to: 'release', delivery_target: { branch: 'release', isDefault: false } })
     git(checkout, 'branch', 'origin/release')
     git(checkout, 'branch', 'wrenyard/managed')
     const saved = recorded(key)
@@ -176,7 +175,7 @@ describe('Setting a local delivery branch', () => {
     configureProject(join(checkout, 'nested'))
     mkdirSync(join(checkout, 'nested'))
     await expect(create()).rejects.toMatchObject({ data: { code: 'unsupported_delivery_target' }, message: expect.stringContaining('no Git checkout') })
-    expect(await create({ deliver_to: 'trunk', env: 'other-device' })).toMatchObject({ delivery_target: { branch: 'trunk', push: false } })
+    expect(await create({ deliver_to: 'trunk', env: 'other-device' })).toMatchObject({ delivery_target: { branch: 'trunk', isDefault: true } })
   })
 
   it('locks the branch after a binding or dispatch and rejects remote targets', async () => {
@@ -189,14 +188,13 @@ describe('Setting a local delivery branch', () => {
     await dispatch(key)
     await expect(call('ticket.update', { key, deliver_to: target })).rejects.toMatchObject(locked)
     await expect(call('ticket.update', { key, deliver_to: 'origin/trunk' })).rejects.toMatchObject({ data: { code: 'unsupported_delivery_target' } })
-    expect(await call('ticket.update', { key, deliver_to: null })).toMatchObject({ delivery_target: { branch: 'trunk', push: false } })
+    expect(await call('ticket.update', { key, deliver_to: null })).toMatchObject({ delivery_target: { branch: 'trunk', isDefault: true } })
   })
 })
 
 // Deliver to any local branch spec, section 5 (ST-2 and ST-3).
 describe('Executing and integrating into the selected branch', () => {
   it.each(['unchecked', 'main checkout', 'linked checkout'])('fast-forwards a target in %s and keeps the default branch and origin at their old tips', async occupancy => {
-    configureProject(checkout, true)
     const trunk = trunkHead()
     const origin = remoteRefs()
     const base = targetHead()
@@ -218,7 +216,7 @@ describe('Executing and integrating into the selected branch', () => {
     await tick()
     const delivered = await view(key)
     expect(delivered.meta?.last_failure).toBeUndefined()
-    expect(delivered).toMatchObject({ status: 'done', meta: { merged_branch: target, pushed: false, remote_ref: null, worktree_id: null } })
+    expect(delivered).toMatchObject({ status: 'done', meta: { merged_branch: target, worktree_id: null } })
     expect(targetHead()).toBe(delivered.meta?.commit)
     expect(git(checkout, 'rev-parse', `${targetRef}^`)).toBe(upstream)
     expect(git(checkout, 'ls-tree', '--name-only', targetRef)).toBe('candidate.txt\nfeature.txt\nledger.txt\nupstream.txt')
@@ -231,7 +229,7 @@ describe('Executing and integrating into the selected branch', () => {
   })
 
   it('passes a spec test that reads a project variable in a real shell without an export', async () => {
-    configureProject(checkout, false, { LEDGER_ROOT: '${worktree}', LEDGER_CHECKOUT: '${checkout}' })
+    configureProject(checkout, { LEDGER_ROOT: '${worktree}', LEDGER_CHECKOUT: '${checkout}' })
     const command = 'test "$LEDGER_ROOT" -ef . && test "$LEDGER_CHECKOUT" -ef "' + checkout + '" && grep -qx ready "$LEDGER_ROOT/candidate.txt"'
     const { key } = await create({ spec_tests: [{ feature: 'Ledger', rule: 'Read the project variable', example: 'The current worktree', kind: 'example', status: 'pending', command }] })
     const candidate = await dispatch(key)
@@ -365,21 +363,16 @@ describe('Executing and integrating into the selected branch', () => {
     expect(await view(key)).toMatchObject({ status: 'todo', meta: { commit: null, merged_branch: null, delivery_base: null } })
   })
 
-  it('retires an approval when manual delivery finds the branch missing', async () => {
+  it('retries manual delivery when the missing branch returns', async () => {
     const base = targetHead()
     const { key } = await create()
     const tree = await bindWorktree(key)
     const head = commit(tree.path, 'entry.txt')
     await transition(key, 'in_progress')
-    const id = TicketBoard.run(workspace, false, board => board.instruct(key, { kind: 'approve' }, 'local').instruction!.id)
     git(checkout, 'branch', '-D', target)
-    expect(await service.engine.deliverInstruction(key, id)).toMatchObject({ status: 'blocked', failure: { code: 'missing_target_branch' } })
-    const { meta } = await view(key)
-    expect(meta?.pending_instruction).toBeUndefined()
-    expect(meta?.human_approval).toBeUndefined()
+    await expect(call('ticket.deliver', { key })).rejects.toMatchObject({ data: { code: 'missing_target_branch' } })
     expect(git(tree.path, 'rev-parse', 'HEAD')).toBe(head)
     git(checkout, 'branch', target, base)
-    await transition(key, 'in_progress')
     expect(await call('ticket.deliver', { key })).toMatchObject({ status: 'done', meta: { merged_branch: target, commit: head } })
   })
 
@@ -393,7 +386,7 @@ describe('Executing and integrating into the selected branch', () => {
     expect(targetHead()).toBe(head)
     git(checkout, 'branch', '-D', target)
     git(checkout, 'worktree', 'unlock', tree.path)
-    expect(await call('ticket.deliver', { key })).toMatchObject({ status: 'done', meta: { commit: head, merged_branch: target, pushed: false } })
+    expect(await call('ticket.deliver', { key })).toMatchObject({ status: 'done', meta: { commit: head, merged_branch: target } })
     expect(existsSync(tree.path)).toBe(false)
     expect(git(checkout, 'rev-parse', tree.branch)).toBe(head)
     expect(branchNames()).not.toContain(targetRef)

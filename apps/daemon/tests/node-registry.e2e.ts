@@ -8,6 +8,8 @@ import { join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { Sandbox } from '../../../tests/spec/_sandbox.ts'
 const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/u
+/** A synthetic shared credential of the mesh. It never leaves the daemon; only the subkeys derived from it do. */
+const meshToken = 'mesh-spec-token-5e1d4c3b2a697887a6b5c4d3e2f1a0b9c'
 
 /** Every WebSocket the tunnel opens, recorded instead of connected: `ws` is replaced for this file, so the relay is never reached. */
 const { FakeWebSocket } = await vi.hoisted(async () => {
@@ -63,5 +65,20 @@ describe('Stable node identity of the daemon process', () => {
     writeFileSync(file, 'not-an-identity')
     await expect(box.start()).rejects.toThrow(/node identity file .* does not hold a lowercase UUID/u)
     expect(readFileSync(file, 'utf8')).toBe('not-an-identity')
+  }, 60_000)
+
+  // Source: duplicate offline ghost nodes of one device. A process that keeps a private state root but reads the
+  // regular configuration is a temporary process of this device: with an identity of its own it must not join the mesh.
+  it('stays off the mesh with a private state root and the regular configuration, and joins with both roots private', async () => {
+    box = new Sandbox()
+    await box.init({ nodes: { meshToken, lan: { enabled: false } } })
+    // The regular configuration root is under the home directory of the sandbox, which stays private as well.
+    const { WRENYARD_CONFIG_HOME: _regular, ...env } = box.env
+    await box.start(undefined, { env })
+    expect(await health()).not.toHaveProperty('mesh')
+    expect(readFileSync(join(box.env.WRENYARD_STATE_HOME, 'logs', 'daemon.log'), 'utf8')).toContain('stays off the mesh and announces nothing')
+    await box.cli('daemon', 'stop', '--config', box.config, '--force')
+    await box.start()
+    expect(await health()).toHaveProperty('mesh')
   }, 60_000)
 })

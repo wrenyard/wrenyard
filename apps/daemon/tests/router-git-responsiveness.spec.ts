@@ -11,7 +11,7 @@ import { TicketBoard } from '../lib/core/ticket/store.mts'
 import { runGit } from '../lib/core/vcs/git.mts'
 import * as acceptance from '../lib/core/router/acceptance.mts'
 import * as registry from '../lib/daemon/execution/run-registry.mts'
-import { PiRuntimeService } from '../lib/daemon/execution/pi-runtime-service.mts'
+import { AgentExecutor } from "../lib/daemon/execution/index.mts"
 import { TicketRouterService } from '../lib/daemon/services/ticket-router-service.mts'
 import { registerTicketHandlers } from '../lib/server/handlers/ticket.mts'
 import { RpcRouter } from '../lib/server/rpc-router.mts'
@@ -65,7 +65,7 @@ beforeEach(async ({ onTestFinished }) => {
   vi.stubEnv('WRENYARD_STATE_HOME', state)
   const config = () => normalizeWrenyardServiceConfig({ workspace: { root: workspace }, envName: 'fixture', models: { default: { model: 'fixture/model' } } }, { configDir: workspace })
   const budget = await fixedBudget()
-  const runtime = new PiRuntimeService({ readConfig: config })
+  const runtime = new AgentExecutor({ readConfig: config })
   service = new TicketRouterService(workspace, config, budget, runtime)
   rpc = new RpcRouter()
   registerTicketHandlers(rpc, service, runtime, config)
@@ -97,7 +97,7 @@ it.for([1, 4])('handles %i unexpected fast-forward failures on a verified delive
   engine.state.writeTodo({ id, ticket_key: key, project, status: 'ready', attempt: 1, worktree_id: id, worktree_path: path,
     branch, base_sha: base, candidate_commit: candidate, verified_commit: candidate, verified_intent: hash, merged_commit: null,
     delivery_intent: { key: `deliver:${key}:${candidate}`, candidate, target_branch: 'main', target_before: base, rebased: candidate,
-      step: 'verified', review_hash: hash, push: false, worktree_id: id, branch, input: { todo_id: id } },
+      step: 'verified', review_hash: hash, worktree_id: id, branch, input: {} },
     worker: { client: 'pi', model: 'fixture/model', reasoning_effort: 'low', pid: null, started_at: now, finished_at: now,
       exit_code: 0, result_file: join(root, 'result') }, error: null, blocked_reason: null, created_at: now, updated_at: now })
   const gitDir = join(checkout, '.git', 'worktrees', id)
@@ -113,6 +113,10 @@ it.for([1, 4])('handles %i unexpected fast-forward failures on a verified delive
     if (args.includes('rev-parse') || args.includes('merge-base')) return success(base)
     return success()
   })
+  const stored = engine.state.readTodo(id)
+  Object.assign(stored.delivery_intent!, { push: true })
+  engine.state.writeTodo(stored)
+  expect((await call('ticket.runtime.get', { id })).delivery_intent).not.toHaveProperty('push')
   const log = vi.spyOn(console, 'warn').mockImplementation(() => {})
   let attempts = 0
   const rebase = vi.fn()
@@ -138,6 +142,7 @@ it.for([1, 4])('handles %i unexpected fast-forward failures on a verified delive
     await engine.reconcile()
   }
   expect(rebase).not.toHaveBeenCalled()
+  expect(vi.mocked(runGit).mock.calls.some(([, args]) => args.includes('push'))).toBe(false)
   expect(engine.state.readTodo(id).router_retry).toBeUndefined()
   const updated = await call('ticket.get', { key })
   const history = updated.history.filter(entry => entry.field === 'last_failure')
@@ -206,6 +211,7 @@ it.for([false, true])('retries corrected and failed gates without a Worker (reba
   await writeFile(join(gitDir, 'index'), 'fixture index')
   vi.mocked(runGit).mockImplementation(async (_cwd, args) => {
     if (args.includes('--absolute-git-dir')) return success(gitDir)
+    if (args[0] === 'merge-base') return { code: 1, stdout: '', stderr: '' }
     if (args[0] === 'branch') return success(branch)
     if (args[0] === 'for-each-ref') return success(`refs/heads/main\0${base}\0${checkout}\0`)
     if (args.includes('--show-toplevel')) return success(checkout)
@@ -229,16 +235,13 @@ it.for([false, true])('retries corrected and failed gates without a Worker (reba
     return { passed, exit: passed ? '0' : '1', matched: false, output: '', outputLength: 0 }
   })
   const failure = vi.spyOn(service.chat!, 'gateFailed').mockResolvedValue()
-  const first = await call('ticket.retryDelivery', { key })
+  await expect(call('ticket.deliver', { key })).rejects.toMatchObject({ data: { code: 'failed_spec_tests' } })
+  const first = await call('ticket.get', { key })
   expect(first.spec_tests.map(test => test.status)).toEqual(['passed', 'failed', 'failed', 'passed', 'passed'])
-  expect(first.meta?.last_failure?.code).toBe('failed_spec_tests')
   expect(first.meta?.candidate_commit).toBe(candidate)
-  expect(first.meta?.review_summary).toBeUndefined()
-  expect(failure).toHaveBeenCalledOnce()
+  expect(failure).not.toHaveBeenCalled()
   expect(apply).not.toHaveBeenCalled()
   TicketBoard.run(service.workspace, false, board => {
-    if (rebased) board.recordGateFailure(key, { code: 'checkout_not_ready', detail: 'Checkout unavailable' })
-    board.handOffFailure(key, 'Correct the command')
     board.update(key, { specs: {
       changes: [{ id: 'reset', status: 'pending' }],
       remove: ['broken', 'recreated'],
@@ -247,7 +250,7 @@ it.for([false, true])('retries corrected and failed gates without a Worker (reba
   })
   recovered = true
   runCommand.mockClear()
-  const delivery = call('ticket.retryDelivery', { key, actor: 'bot:sample-bot' })
+  const delivery = call('ticket.deliver', { key })
   try {
     await Promise.race([applyGate.entered, delivery.then(result => { throw new Error('Delivery finished before integration apply.', { cause: result }) })])
     await expect(TicketBoard.mutateAsync(service.workspace, board => board.comment(key, 'Edited during integration', 'fixture'))).resolves.toBeDefined()
@@ -260,8 +263,7 @@ it.for([false, true])('retries corrected and failed gates without a Worker (reba
   const result = await delivery
   expect(result).toMatchObject({ status: 'done', spec_summary: { passed: 5 }, meta: { candidate_commit: candidate, worker_rounds: 1, commit } })
   expect(result.meta?.last_failure).toBeUndefined()
-  expect(result.meta?.delivery_retry).toBeUndefined()
-  expect(runCommand.mock.calls.map(([, command]) => command)).toEqual([...(rebased ? ['heavy'] : []), 'flaky', 'reset', 'corrected', 'recreated'])
+  expect(runCommand.mock.calls.map(([, command]) => command)).toEqual(['heavy', 'flaky', 'reset', 'corrected', 'recreated'])
   expect(apply).toHaveBeenCalledWith(commit, base, branch)
 })
 
@@ -282,6 +284,9 @@ it.each(['intent', 'HEAD'] as const)('rejects a delivery when its %s changes dur
       case 'for-each-ref': return success(`refs/heads/main\0${base}\0${checkout}\0`)
       case 'branch': return success(cwd === path ? branch : 'main')
       case 'merge-base': return { code: 1, stdout: '', stderr: '' }
+      case 'log':
+        if (args.includes('--patch') && args.includes(`${base}..${candidate}`)) return success('>Updated monthly totals')
+        break
       case '--no-replace-objects': return success()
       case '--no-optional-locks':
         if (cwd === path && !paused) {
@@ -293,7 +298,7 @@ it.each(['intent', 'HEAD'] as const)('rejects a delivery when its %s changes dur
     throw new Error(`Unexpected Git command: ${args.join(' ')}`)
   })
 
-  const delivery = call('ticket.deliver', { key, commit: candidate }).catch(error => error)
+  const delivery = call('ticket.deliver', { key }).catch(error => error)
   try {
     await Promise.race([probe.entered, delivery.then(result => { throw new Error('Delivery finished before the Git probe.', { cause: result }) })])
     expect(await service.engine.state.tryDeliveryLock(project)).toBeNull()

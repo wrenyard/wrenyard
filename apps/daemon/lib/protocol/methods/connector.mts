@@ -15,6 +15,8 @@ export type {
   ConnectorSaveResult,
   ConnectorSetEnabledParams,
   ConnectorSetEnabledResult,
+  ConnectorTestParams,
+  ConnectorTestResult,
 } from '@wrenyard/protocol/agent'
 
 const idSchema = { type: 'string', minLength: 1, maxLength: 64 } as const
@@ -35,6 +37,7 @@ const connectorRecordSchema = {
     members: { type: 'array', items: memberSchema },
     enabled: { type: 'boolean' },
     credentialsConfigured: { type: 'object', additionalProperties: { type: 'boolean' } },
+    credentialsHint: { type: 'object', additionalProperties: { type: 'string' } },
     status: { type: 'string', enum: CONNECTOR_STATUSES },
     reason: { type: 'string', minLength: 1 },
     account: { type: 'string', minLength: 1 },
@@ -98,4 +101,21 @@ export const connectorDeleteParamsSchema = {
 export const connectorDeleteResultSchema = {
   type: 'object', required: ['deleted'], additionalProperties: false,
   properties: { deleted: { const: true } },
+} as const satisfies JsonSchema
+
+export const connectorTestParamsSchema = {
+  type: 'object', required: ['platform'], additionalProperties: false,
+  properties: {
+    id: idSchema,
+    platform: { type: 'string', minLength: 1, maxLength: 64 },
+    credentials: { type: 'object', additionalProperties: { type: 'string' } },
+  },
+} as const satisfies JsonSchema
+export const connectorTestResultSchema = {
+  type: 'object', required: ['ok'], additionalProperties: false,
+  properties: {
+    ok: { type: 'boolean' },
+    account: { type: 'string', minLength: 1 },
+    message: { type: 'string', minLength: 1 },
+  },
 } as const satisfies JsonSchema

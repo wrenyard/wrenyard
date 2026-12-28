@@ -3,7 +3,7 @@ import { createContext, createElement, useContext, useSyncExternalStore } from '
 import type { ReactNode } from 'react';
 import type { ShellPage } from '@/shell-contract';
 
-export type ColumnHeaderSlotKind = 'title' | 'actions';
+export type ColumnHeaderSlotKind = 'title' | 'subtitle' | 'actions' | 'mobileAction';
 
 type ColumnHeaderSlotEntry = Record<ColumnHeaderSlotKind, HTMLElement | null>;
 
@@ -13,7 +13,7 @@ const slotListeners = new Set<() => void>();
 function slotEntry(page: ShellPage): ColumnHeaderSlotEntry {
   let entry = slots.get(page);
   if (!entry) {
-    entry = { title: null, actions: null };
+    entry = { title: null, subtitle: null, actions: null, mobileAction: null };
     slots.set(page, entry);
   }
   return entry;

@@ -1,9 +1,8 @@
 import { randomBytes, randomUUID } from 'node:crypto'
 import { isRequestedTicketReview, projectBotId, rootProjectOf } from '@wrenyard/protocol/channel'
 import type { PlannerState, SyncTaskLists } from '@wrenyard/protocol/workspace'
-import { acceptsVerdict, canPlanTicket, currentTicket, currentTicketStatus, isAwaitingDecision, isReviewMedia, shownTransition, ticketStatusDestinations, verifiedTicketArtifacts, type TicketDeliveryTarget } from '@wrenyard/protocol/common'
+import { acceptsVerdict, canPlanTicket, currentTicket, currentTicketStatus, isAwaitingDecision, isNonLocalBranch, isReviewMedia, isUnpassedAc, shownTransition, TICKET_AC_DECISIONS, ticketStatusDestinations, verifiedTicketArtifacts, type TicketAcDecision, type TicketAcStatus, type TicketDeliveryTarget } from '@wrenyard/protocol/common'
 import { assertWorktreeAvailable, RouterStateStore } from '../router/state-store.mts'
-import { currentTicketLabels, normalizeLegacyDelivery } from './delivery-migration.mts'
 import { resolveEnvName } from '../../config/env-name.mts'
 import { orderSyncWork } from './sync-plan.mts'
 import { DEFAULT_PI_SESSION_TIMEOUT_MS, type WrenyardServiceConfig } from '../../config/types.mts'
@@ -24,7 +23,8 @@ import { gitOperationInProgress, gitOperationInProgressAsync } from '../vcs/work
 import { hostVisibleProjects, isProjectVisible } from '../project/visibility.mts'
 import { isLocalPlanner, matchesTicketEnv } from './visibility.mts'
 import { selectTicketHost } from './environment.mts'
-import { resolveWrenyardAttachmentsDir } from '@wrenyard/paths'
+import { resolveWrenyardAttachmentsDir, resolveWrenyardStateRoot } from '@wrenyard/paths'
+import { evidencePathSync } from '@wrenyard/paths/evidence'
 import { readChannelEvents, readChannelEventsAsync, ticketCard, type ChannelTicketEvent } from './channel-events.mts'
 import { acquireBoardLockAsync, boardTransactionPending, boardWriter, CHANNEL_EVENTS_FILE, KEY_PATTERN, localBoardWriter, persist, persistAsync, readJson, readJsonIfPresent, underLock } from './persistence.mts'
 import { commentEvent, escalationEvent, type TicketEvent, type TicketEventBus } from './event-bus.mts'
@@ -33,18 +33,18 @@ import { checkEnrichmentUpdate, pendingEnrichment, type EnrichmentRequest } from
 import { portableTicketText } from './portable-text.mts'
 import { checkDescriptionExpansion, checkHumanInput, checkTicketDescription, checkTicketTitle, normalizeStoryFields, placeholderTitle, projectEpicDescription, projectStoryDescription, validateEpicFields } from './authoring.mts'
 import { ticketAttachmentFor, validTicketAttachment, writeTicketAttachment, writeTicketAttachmentAsync, type AttachmentSource, type PreparedTicketUpload } from './attachments.mts'
-import { bindTicketE2EEvidence, evidenceFileId, hasUnpassedE2E, migrateTicketE2E, portableE2ENote, pruneDanglingEvidence, resetTicketE2E, retainBoundEvidence, ticketE2EItems, validTicketE2E } from './e2e.mts'
-import { approvalMatches, buildIntentTree, intentHash, intentProgress, isArchivedTicket, isCancelledTicket, reviewIntentHash, storySyncState, syncIssue, syncRoundDeadline, testsPassed,
+import { bindTicketACEvidence, evidenceFileId, hasUnpassedAC, migrateTicketAC, portableACNote, pruneDanglingEvidence, retainBoundEvidence, ticketACItems, validTicketAC } from './ac.mts'
+import { buildIntentTree, intentHash, intentProgress, isArchivedTicket, isCancelledTicket, reviewIntentHash, storySyncState, syncIssue, syncRoundDeadline, testsPassed,
   type IntentTreeFilter } from './intent-tree.mts'
-import { ancestors, executionUnitOf, guardIntent, isHumanActor, isProjectBot, requireHuman, storyOf } from './intent.mts'
+import { ancestors, executionUnitOf, guardIntent, isAuthorizedBot, isBotDelivery, isHumanActor, requireHuman, storyOf, type BotProjectScope } from './intent.mts'
 import { entersReview, exceptionalClose, initialStatus, reopen, transition } from './state-machine.mts'
 import type { CommitMessageRules } from '../project/commit-hygiene.mts'
 import {
   type EscalationInput, type IntegrationFailure, type TicketCiRun, type TicketFailure, type TicketReviewSummary,
-  ACCEPTANCE_MODES, DEFAULT_TICKET_PREFIX, SPEC_TEST_STATUSES, TICKET_ENRICHMENT_STATUSES, TICKET_PRIORITIES, TICKET_REVIEW_FOCUSES, TICKET_SESSION_KINDS, TICKET_SESSION_STATUSES, TICKET_STATUSES, TICKET_TYPES, TicketError, logicalSessionId, mergeTicketSessions,
+  ACCEPTANCE_MODES, DEFAULT_TICKET_PREFIX, SPEC_TEST_STATUSES, TICKET_ENRICHMENT_STATUSES, TICKET_PRIORITIES, TICKET_SESSION_KINDS, TICKET_SESSION_STATUSES, TICKET_STATUSES, TICKET_TYPES, TicketError, isTicketReviewFocusSelection, logicalSessionId, mergeTicketSessions, normalizeTicketReviewFocus,
   type AcceptanceArtifactMeta, type CreateInput, type DeliveryInput, type DeliveryResult, type PendingDeliveryCleanup, type ReopenTarget,
   type SpecTestItem, type StoryWorkContext, type Ticket, type TicketAcceptanceSpec, type TicketDeliveryMeta, type TicketEnrichment, type TicketFilter, type TicketHistoryEntry, type TicketLinks, type TicketResolution,
-  type TicketInstruction, type TicketInstructionInput, type TicketSessionInput, type TicketSessionRef, type TicketStatus, type TicketSummary, type TicketType, type TicketView, type UpdateInput, type ReworkVerification,
+  type TicketSessionInput, type TicketSessionRef, type TicketStatus, type TicketSummary, type TicketType, type TicketView, type UpdateInput, type ReworkVerification, type StoryFields, type TicketACItem,
 } from './types.mts'
 
 const WORKTREE_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/
@@ -66,6 +66,12 @@ function syncRunning(): never {
 }
 
 const summaries = new WeakMap<StoredTicket, Omit<TicketSummary, 'delivery_target' | 'syncState'>>()
+
+export function acceptanceSummary(items: readonly { status: TicketAcStatus }[] = []) {
+  const counts = { passed: 0, failed: 0, pending: 0, skipped: 0, total: items.length }
+  for (const item of items) counts[item.status]++
+  return counts
+}
 
 function summary(ticket: StoredTicket, delivery_target: TicketDeliveryTarget | null): TicketSummary {
   let row = summaries.get(ticket)
@@ -102,7 +108,7 @@ function validSession(ref: TicketSessionRef | null): boolean {
     typeof ref.updatedAt === 'string' && (ref.piSessionId === undefined || typeof ref.piSessionId === 'string') &&
     (ref.interrupt_reason === undefined || ref.interrupt_reason === 'daemon_restart' && ref.status === 'interrupted') &&
     (ref.restart_count === undefined || Number.isSafeInteger(ref.restart_count) && ref.restart_count >= 0) &&
-    (ref.focus === undefined || (ref.kind === 'reviewer' && (TICKET_REVIEW_FOCUSES as readonly string[]).includes(ref.focus))) &&
+    (ref.focus === undefined || (ref.kind === 'reviewer' && isTicketReviewFocusSelection(ref.focus))) &&
     (ref.origin === undefined || ref.origin?.by === 'router' || ref.origin?.by === 'user' || (ref.origin?.by === 'bot' && typeof ref.origin.id === 'string') || validBotOrigin(ref.origin)) &&
     (ref.legacyStart === undefined || ref.legacyStart === true) &&
     (ref.continuations === undefined || Array.isArray(ref.continuations) && ref.continuations.every(run =>
@@ -134,9 +140,31 @@ async function readTicket(dir: string, name: string): Promise<StoredTicket> {
   return parseTicket(path, name, await readJsonIfPresent(path))
 }
 
+function normalizeLegacyAc<T extends { ac?: TicketACItem[]; story_fields?: StoryFields }>(record: T): T {
+  const legacy = record as T & { e2e?: TicketACItem[] }
+  if (legacy.e2e !== undefined) {
+    if (record.ac === undefined) record.ac = legacy.e2e
+    delete legacy.e2e
+  }
+  if (record.story_fields?.acceptance_criteria) {
+    for (const criterion of record.story_fields.acceptance_criteria) {
+      for (const item of criterion.evidence ?? []) {
+        const legacyItem = item as typeof item & { e2e_id?: string }
+        if (legacyItem.e2e_id !== undefined) {
+          if (legacyItem.ac_id === undefined) legacyItem.ac_id = legacyItem.e2e_id
+          delete legacyItem.e2e_id
+        }
+      }
+    }
+  }
+  return record
+}
+
 function parseTicket(path: string, name: string, record: unknown): StoredTicket {
   const stored = record as StoredTicket | null | undefined
   const ticket = stored && currentRecord(stored)
+  const legacyE2E = (ticket as (StoredTicket & { e2e?: TicketACItem[] }) | null | undefined)?.e2e
+  if (ticket) normalizeLegacyAc(ticket)
   if (ticket?.key !== name.slice(0, -5) || !TICKET_TYPES.includes(ticket.type) || !TICKET_STATUSES.includes(ticket.status) ||
       (ticket.project != null && typeof ticket.project !== 'string') ||
       (ticket.env !== undefined && typeof ticket.env !== 'string') ||
@@ -149,7 +177,8 @@ function parseTicket(path: string, name: string, record: unknown): StoredTicket 
       [ticket.sourceChannelId, ticket.sourceThreadId].some(id => id !== undefined && typeof id !== 'string') ||
       !TICKET_PRIORITIES.includes(ticket.priority) || typeof ticket.title !== 'string' || typeof ticket.description !== 'string' ||
       !Array.isArray(ticket.history) || !Array.isArray(ticket.comments) || !Array.isArray(ticket.spec_tests) ||
-      (ticket.e2e !== undefined && !(Array.isArray(ticket.e2e) && ticket.e2e.every(validTicketE2E))) ||
+      (legacyE2E !== undefined && !(Array.isArray(legacyE2E) && legacyE2E.every(validTicketAC))) ||
+      (ticket.ac !== undefined && !(Array.isArray(ticket.ac) && ticket.ac.every(validTicketAC))) ||
       !ticket.spec_tests.every(item => item && SPEC_TEST_STATUSES.includes(item.status)) ||
       ![ticket.blocks, ticket.blocked_by, ticket.labels, ticket.spec_paths].every(list => Array.isArray(list) && list.every(value => typeof value === 'string'))) {
     throw new TicketError('invalid_file', `Invalid ticket record in ${path}. Check its key and ticket fields.`)
@@ -162,6 +191,13 @@ function parseTicket(path: string, name: string, record: unknown): StoredTicket 
   const result = ticket.sync_plan?.result
   for (const snapshot of [ticket, result, ...(result?.children ?? [])]) {
     if (!snapshot) continue
+    normalizeLegacyAc(snapshot)
+    Reflect.deleteProperty(snapshot, 'delivery')
+    if (snapshot.meta) {
+      Reflect.deleteProperty(snapshot.meta, 'pushed')
+      Reflect.deleteProperty(snapshot.meta, 'remote_ref')
+      if (snapshot.meta.pending_cleanup) Reflect.deleteProperty(snapshot.meta.pending_cleanup.result, 'pushed')
+    }
     Reflect.deleteProperty(snapshot, 'lock')
     Reflect.deleteProperty(snapshot, 'iteration')
     Reflect.deleteProperty(snapshot, 'sync_snapshot')
@@ -182,26 +218,26 @@ function parseTicket(path: string, name: string, record: unknown): StoredTicket 
     catch { throw new TicketError('invalid_file', `Invalid ticket record in ${path}. Check its key and ticket fields.`) }
   }
   ticket.sessions ??= []
-  ticket.e2e ??= []
+  ticket.ac ??= []
   if (ticket.story_ac_ids !== undefined && !(Array.isArray(ticket.story_ac_ids) && ticket.story_ac_ids.every(value => typeof value === 'string'))) delete ticket.story_ac_ids
-  for (const item of ticket.e2e) if (typeof item.story_ac_id !== 'string' || !item.story_ac_id.trim()) delete item.story_ac_id
+  for (const item of ticket.ac) if (typeof item.story_ac_id !== 'string' || !item.story_ac_id.trim()) delete item.story_ac_id
   ticket.acceptance ??= null
   // Commands attached to the retired mode were never executable gates.
   const acceptance: { mode: string } | null = ticket.acceptance
   if (acceptance?.mode === 'manual') ticket.acceptance = { mode: 'cli-render', expect_output: [] }
   ticket.meta ??= null
   if (ticket.meta) {
-    const meta = ticket.meta as TicketDeliveryMeta & { auto_repair_attempts?: unknown; hygiene_repairs?: unknown; rework?: unknown }
+    const meta = ticket.meta as TicketDeliveryMeta & { auto_repair_attempts?: unknown; hygiene_repairs?: unknown; pending_instruction?: unknown; human_approval?: unknown }
+    delete meta.pending_instruction
+    delete meta.human_approval
     delete meta.auto_repair_attempts
     delete meta.hygiene_repairs
     delete meta.rework
     if (meta.last_failure) delete (meta.last_failure as TicketFailure & { hygiene_repair?: unknown }).hygiene_repair
   }
   if (canPlanTicket(ticket.type)) readPlanningStatus(ticket)
+  ticket.labels = currentTicketLabels(ticket.labels)
   committedTickets.add(ticket)
-  if (ticket.deliver_to?.startsWith('origin/') || ticket.meta?.human_approval?.delivery_target?.push ||
-    Object.hasOwn(ticket, 'delivery') || ticket.labels.some(label => label.startsWith('delivery:')) ||
-    ticket.meta?.human_approval && Object.hasOwn(ticket.meta.human_approval, 'delivery')) legacyTickets.add(ticket)
   return ticket
 }
 
@@ -225,8 +261,11 @@ function publishSnapshot(dir: string, snapshot?: BoardSnapshot) {
 interface BoardRefresh { canonical?: string; snapshot: Promise<BoardSnapshot | undefined> }
 const refreshes = new Map<string, BoardRefresh>()
 const committedTickets = new WeakSet<StoredTicket>()
-const legacyTickets = new WeakSet<StoredTicket>()
 const batchSize = 64
+
+function currentTicketLabels(labels: string[]): string[] {
+  return labels.filter(label => !label.startsWith('delivery:'))
+}
 
 function isTicketFile(name: string): boolean {
   return name.endsWith('.json') && KEY_PATTERN.test(name.slice(0, -5))
@@ -379,8 +418,6 @@ function restoreLegacyStorySync(story: Pick<Ticket, 'status' | 'resolution' | 'm
     delete meta.review_summary
     delete meta.review_reply
     delete meta.escalation
-    delete meta.pending_instruction
-    delete meta.human_approval
     delete meta.review_required
   }
 }
@@ -428,7 +465,7 @@ function acceptanceSpec(patch: Partial<TicketAcceptanceSpec>, current?: TicketAc
 function emptyMeta(): TicketDeliveryMeta {
   return {
     todo_id: null, worktree_id: null, branch: null, candidate_commit: null, commit: null, delivery_base: null,
-    merged_branch: null, remote_ref: null, pushed: false, merged_at: null, attempts: 0, acceptance_evidence: [],
+    merged_branch: null, merged_at: null, attempts: 0, acceptance_evidence: [],
   }
 }
 
@@ -436,16 +473,16 @@ function ticketBotActor(ticket: Ticket): 'ticket-bot' | `story-bot:${string}` {
   return ticket.type === 'story' ? `story-bot:${ticket.key}` : 'ticket-bot'
 }
 
-/** The refusal names the exact project channel the ticket Bot reports to, or that there is none. */
+/** The refusal names the exact project Bot the ticket Bot reports to, or that there is none. */
 function workerRoundExhausted(ticket: Ticket, limit: number): TicketError {
   const root = rootProjectOf(ticket.project)
   return new TicketError('worker_round_limit', root
-    ? `Worker round budget exhausted (${limit}). Report to the project channel "#${root}" with message.`
-    : `Worker round budget exhausted (${limit}). This ticket has no project channel to report to.`)
+    ? `Worker round budget exhausted (${limit}). Report privately to "@${projectBotId(root)}" with message.`
+    : `Worker round budget exhausted (${limit}). This ticket has no project Bot to report to.`)
 }
 
 type Entry = Omit<TicketHistoryEntry, 'id' | 'actor' | 'timestamp'>
-type DeviceConfig = Pick<WrenyardServiceConfig, 'envName'>
+type BoardOptions = Pick<WrenyardServiceConfig, 'envName'> & { botScope?: BotProjectScope }
 
 /** Whether a ticket counts as started work for the Epics and Stories above it. */
 function hasStarted(ticket: Ticket): boolean {
@@ -456,8 +493,7 @@ function hasStarted(ticket: Ticket): boolean {
 // Only executable checks with a bound worktree can wait for the pre-merge gate.
 function reviewSpecs(ticket: Ticket) {
   if (!ticket.meta?.worktree_id) return ticket.spec_tests
-  return ticket.spec_tests.filter(test => !test.command?.trim() ||
-    test.status !== 'pending' && !(ticket.meta?.delivery_retry && test.status === 'failed'))
+  return ticket.spec_tests.filter(test => !test.command?.trim() || test.status !== 'pending')
 }
 
 /** One consistent snapshot per command. Validation and edits complete in memory before publication. */
@@ -472,33 +508,20 @@ export class TicketBoard {
   private readonly dir: string
 
   private readonly changes: TicketEvent[] = []
-  private readonly legacyDelivery = new Set<StoredTicket>()
+  /** Execution channels to retire after this transaction commits, including children closed recursively. */
+  readonly closedExecutions = new Set<string>()
   private projects?: ReturnType<typeof discoverProjects>
 
   private constructor(dir: string, snapshot?: BoardSnapshot, private readonly events?: TicketEventBus,
-    private readonly isRegisteredBot?: (id: string) => boolean, private readonly config: DeviceConfig = {},
+    private readonly isRegisteredBot?: (id: string) => boolean, private readonly config: BoardOptions = {},
     private readonly deliveryChecks?: (() => Promise<void>)[], private readonly reservationToken?: symbol) {
     this.dir = dir
     this.projects = snapshot?.projects
     if (!snapshot) return
-    for (const { ticket } of snapshot.files.values()) {
-      if (legacyTickets.has(ticket)) {
-        const migrated = structuredClone(ticket)
-        normalizeLegacyDelivery(migrated, () => this.deliveryTarget(migrated))
-        this.legacyDelivery.add(migrated)
-        this.tickets.set(ticket.key, migrated)
-      } else this.tickets.set(ticket.key, ticket)
-    }
-  }
-
-  private prepareCommit() {
-    for (const ticket of this.legacyDelivery) {
-      if (this.writes[`${ticket.key}.json`]) this.recordDeliveryMigration(ticket)
-    }
+    for (const { ticket } of snapshot.files.values()) this.tickets.set(ticket.key, ticket)
   }
 
   private commit() {
-    this.prepareCommit()
     if (this.channelEvents.length) this.writes[CHANNEL_EVENTS_FILE] = [...readChannelEvents(this.dir), ...this.channelEvents]
     for (const [path, bytes] of this.attachmentWrites) writeTicketAttachment(resolveWrenyardAttachmentsDir(dirname(this.dir)), path, bytes)
     persist(this.dir, this.writes)
@@ -510,7 +533,6 @@ export class TicketBoard {
 
   private async commitAsync() {
     await this.validateDeliveryTargets()
-    this.prepareCommit()
     if (this.channelEvents.length) this.writes[CHANNEL_EVENTS_FILE] = [...await readChannelEventsAsync(this.dir), ...this.channelEvents]
     for (const [path, bytes] of this.attachmentWrites) await writeTicketAttachmentAsync(resolveWrenyardAttachmentsDir(dirname(this.dir)), path, bytes)
     if (Object.keys(this.writes).length) {
@@ -541,7 +563,7 @@ export class TicketBoard {
 
   /** A synchronous transaction for fixtures and offline tools. It never waits for the lock or runs Git; the daemon uses `mutateAsync`. */
   static run<T>(root: string, readOnly: boolean, action: (board: TicketBoard) => T, events?: TicketEventBus,
-    isRegisteredBot?: (id: string) => boolean, config?: DeviceConfig): T {
+    isRegisteredBot?: (id: string) => boolean, config?: BoardOptions): T {
     const dir = join(root, 'tickets')
     if (readOnly && !existsSync(dir)) return action(new TicketBoard(dir))
     requireStableWorkspaceSync(root)
@@ -682,7 +704,7 @@ export class TicketBoard {
   }
 
   static async mutateAsync<T>(root: string, action: (board: TicketBoard) => T | Promise<T>, events?: TicketEventBus,
-    isRegisteredBot?: (id: string) => boolean, config?: DeviceConfig, waitForLocal = true, reservationToken?: symbol): Promise<T> {
+    isRegisteredBot?: (id: string) => boolean, config?: BoardOptions, waitForLocal = true, reservationToken?: symbol): Promise<T> {
     const dir = join(root, 'tickets')
     const release = await acquireBoardLockAsync(dir, waitForLocal, 'board.write')
     let board: TicketBoard
@@ -711,27 +733,16 @@ export class TicketBoard {
     return result
   }
 
-  migrateDeliveryTargets(): number {
-    const count = this.legacyDelivery.size
-    for (const ticket of this.legacyDelivery) this.recordDeliveryMigration(ticket)
-    this.legacyDelivery.clear()
-    return count
-  }
-
-  migrateE2EItems(): number {
+  migrateACItems(): number {
     let count = 0
     for (const key of this.tickets.keys()) {
       const ticket = this.get(key)
-      const migrated = migrateTicketE2E(ticket, this.now)
+      const migrated = migrateTicketAC(ticket, this.now)
       if (!migrated) continue
       count += migrated
-      this.record(ticket, 'system', { action: 'updated', field: 'e2e', summary: 'Migrated legacy E2E items' })
+      this.record(ticket, 'system', { action: 'updated', field: 'ac', summary: 'Migrated legacy AC items' })
     }
     return count
-  }
-
-  private recordDeliveryMigration(ticket: StoredTicket): void {
-    this.record(ticket, 'system', { action: 'updated', field: 'deliver_to', to: ticket.deliver_to, summary: 'Migrated legacy delivery mode' })
   }
 
   private projectCatalog() {
@@ -754,7 +765,7 @@ export class TicketBoard {
     if (!ticket.project || canPlanTicket(ticket.type)) return null
     const defaultBranch = this.projectGit(ticket.project)?.default_branch ?? 'main'
     const branch = ticket.deliver_to ?? defaultBranch
-    return { branch, push: false, isDefault: branch === defaultBranch }
+    return isNonLocalBranch(branch) ? null : { branch, isDefault: branch === defaultBranch }
   }
 
   private normalizeDeliveryTarget(type: Ticket['type'], project: string | null, target: string | null | undefined, checks?: (() => Promise<void>)[]): string | undefined {
@@ -767,7 +778,7 @@ export class TicketBoard {
     if (target.startsWith('wrenyard/')) {
       throw new TicketError('unsupported_delivery_target', `'${target}' is reserved for managed worktrees.`)
     }
-    if (target.startsWith('origin/')) {
+    if (isNonLocalBranch(target)) {
       throw new TicketError('unsupported_delivery_target', `'${target}' is a remote delivery target. Choose a local branch.`)
     }
     if (target === branch && target !== 'HEAD') return undefined
@@ -887,9 +898,11 @@ export class TicketBoard {
     ticket.updated_at = this.now
     this.writes[`${ticket.key}.json`] = ticket
     if (entry.action === 'transition' && entry.to_status) {
+      if (!canPlanTicket(ticket.type) && (entry.to_status === 'done' || entry.to_status === 'cancelled')) this.closedExecutions.add(ticket.key)
       this.wrenyardEvents.push({ id: `${ticket.key}:${ticket.history.length}`, kind: 'ticket.status_changed', source: 'ticket-board',
         severity: entry.to_status === 'blocked' ? 'warning' : 'info', refs: {}, occurredAt: this.now,
-        data: { key: ticket.key, type: ticket.type, title: ticket.title, status: entry.to_status, workspace: dirname(this.dir) } })
+        data: { key: ticket.key, type: ticket.type, ticketType: ticket.type, resolution: ticket.resolution, storyKey: this.parentStory(ticket.key),
+          title: ticket.title, status: entry.to_status, workspace: dirname(this.dir) } })
       // Bot handoffs notify devices without triggering another bot round.
       if (actor === 'ticket-bot' || actor.startsWith('story-bot:')) return
     }
@@ -899,7 +912,7 @@ export class TicketBoard {
     }
   }
 
-  list(filter: TicketFilter = {}, keys?: ReadonlySet<string>): TicketSummary[] {
+  private matchingTickets(filter: TicketFilter, keys?: Pick<ReadonlySet<string>, 'has'>) {
     const search = filter.search?.toLowerCase()
     const status = filter.status?.map(value => currentTicketStatus(value))
     const found = [...this.tickets.values()].filter(ticket =>
@@ -910,12 +923,36 @@ export class TicketBoard {
       (!filter.labels || filter.labels.every(label => ticket.labels.includes(label))) &&
       (!search || [ticket.key, ticket.title, ticket.description].some(field => field.toLowerCase().includes(search))))
     return found.sort((a, b) => Number(a.key.split('-')[1]) - Number(b.key.split('-')[1]) || a.key.localeCompare(b.key, 'en'))
-      .map(ticket => summary(ticket, this.deliveryTarget(ticket)))
+  }
+
+  list(filter: TicketFilter = {}, keys?: ReadonlySet<string>): TicketSummary[] {
+    return this.matchingTickets(filter, keys).map(ticket => summary(ticket, this.deliveryTarget(ticket)))
+  }
+
+  /** Aggregate over authorized tickets before applying display filters. Avoid cloning session and delivery records. */
+  overview(filter: TicketFilter, workspace: boolean, allowed?: (project: string) => boolean, key?: string) {
+    const projects = workspace ? null : this.visibleProjects()
+    const visible = new Map([...this.tickets].filter(([, ticket]) => isProjectVisible(ticket.project, projects) &&
+      (!allowed || !!ticket.project && allowed(ticket.project))))
+    const progress = intentProgress(visible, key)
+    const open = new Map<string, number>()
+    for (const ticket of visible.values()) {
+      if (ticket.status === 'done' || ticket.status === 'cancelled') continue
+      for (const parent of ancestors(ticket, visible)) open.set(parent.key, (open.get(parent.key) ?? 0) + 1)
+    }
+    const selected = key ? new Set(visible.has(key) ? [key] : []) : visible
+    return this.matchingTickets(filter, selected).map(ticket => {
+      const { key, type, status, priority, project, parent, title, updated_at } = ticket
+      return { key, type, status, priority, project, parent, title, updated_at,
+        progress: progress.get(key) ?? null, open_descendant_count: open.get(key) ?? 0,
+        ac_summary: acceptanceSummary(ticket.story_fields?.acceptance_criteria) }
+    })
   }
 
   /** The full records are shared with the board snapshot, so callers must not change or return them. Copying every history blocks the event loop. */
   activityTickets(): { ticket: Readonly<Ticket>; review: TicketSummary }[] {
-    return [...this.tickets.values()].filter(ticket => ticket.type !== 'epic').map(ticket => ({ ticket, review: summary(ticket, this.deliveryTarget(ticket)) }))
+    return [...this.tickets.values()].filter(ticket => ticket.type !== 'epic' || ticket.status === 'done')
+      .map(ticket => ({ ticket, review: summary(ticket, this.deliveryTarget(ticket)) }))
   }
 
   tree(project?: string | null, rootProject?: string, projects: ReadonlySet<string> | null = null, filter: IntentTreeFilter = {}) {
@@ -1044,7 +1081,7 @@ export class TicketBoard {
     const refs = new Map<string, string>()
     const created: string[] = []
     for (const task of orderSyncWork(tasks, ticket, this.tickets)) {
-      const { type = 'task', title, description, parent: parentKey, priority, spec_paths, e2e, story_ac_ids } = task
+      const { type = 'task', title, description, parent: parentKey, priority, spec_paths, ac, story_ac_ids } = task
       const parent = parentKey === undefined ? ticket : this.get(parentKey)
       if (parent.type !== 'story' || (parent !== ticket && (
         rootProjectOf(parent.project) !== rootProjectOf(ticket.project) ||
@@ -1061,7 +1098,7 @@ export class TicketBoard {
         return upload
       })
       const work = this.create({ type, title, description, parent: parent.key, project: task.project ?? parent.project, env: task.env, labels: [...parent.labels], reporter: actor,
-        priority, spec_paths, e2e, story_ac_ids, blocked_by: task.blocked_by?.map(key => refs.get(key) ?? key),
+        priority, spec_paths, ac, story_ac_ids, blocked_by: task.blocked_by?.map(key => refs.get(key) ?? key),
         spec_tests: task.spec_tests?.map(test => ({ ...test, status: 'pending' })) }, files)
       if (task.ref) refs.set(task.ref, work.key)
       created.push(work.key)
@@ -1332,26 +1369,10 @@ export class TicketBoard {
     return this.view(key)
   }
 
-  private queueChannelEvent(ticket: TicketView, escalation?: ChannelTicketEvent['escalation']): TicketView {
-    if ((!ticket.story_key || ticket.meta?.todo_id) && (ticket.sourceChannelId || escalation)) {
-      this.enqueue({
-        id: `ticket_${ticket.key}_${ticket.history.at(-1)!.id}`,
-        ...(escalation ? { escalation } : { channelId: ticket.sourceChannelId, threadRootId: ticket.sourceThreadId }),
-        ticket: ticketCard(ticket), reason: ticket.blocked_reason ?? ticket.history.at(-1)?.reason,
-        evidence: ticket.status === 'done' ? ticket.meta?.acceptance_evidence : undefined,
-      })
-    }
-    return ticket
-  }
-
-  private enqueue(event: ChannelTicketEvent) {
-    this.channelEvents.push(event)
-  }
-
-  private normalizeStoryAcIds(type: TicketType, parent: string | null, requested: unknown, e2e: readonly { story_ac_id?: unknown }[]): string[] | undefined {
+  private normalizeStoryAcIds(type: TicketType, parent: string | null, requested: unknown, ac: readonly { story_ac_id?: unknown }[]): string[] | undefined {
     const requestedIds = Array.isArray(requested) ? requested.filter((id): id is string => typeof id === 'string' && !!id.trim()).map(id => id.trim()) : []
-    const e2eIds = e2e.flatMap(item => typeof item.story_ac_id === 'string' && item.story_ac_id.trim() ? [item.story_ac_id.trim()] : [])
-    const ids = [...new Set([...requestedIds, ...e2eIds])]
+    const acIds = ac.flatMap(item => typeof item.story_ac_id === 'string' && item.story_ac_id.trim() ? [item.story_ac_id.trim()] : [])
+    const ids = [...new Set([...requestedIds, ...acIds])]
     if (!ids.length) return undefined
     if (!['task', 'bug', 'subtask'].includes(type)) throw new TicketError('invalid_argument', '只有执行单可以关联验收标准。')
     const synthetic = { key: '__new-ticket', type, parent } as Ticket
@@ -1363,17 +1384,17 @@ export class TicketBoard {
     return ids.sort(compareTicketKeys)
   }
 
-  private collectStoryEvidence(ticket: StoredTicket): void {
+  private collectStoryEvidence(ticket: StoredTicket, skipArchived: boolean): void {
     if (ticket.resolution !== 'done' || !ticket.story_ac_ids?.length) return
     const storyKey = storyOf(ticket, this.tickets)
     const story = storyKey ? this.get(storyKey) : undefined
-    if (!story?.story_fields || story.status === 'cancelled') return
+    if (!story?.story_fields || story.status === 'cancelled' || skipArchived && story.status === 'done') return
     const artifacts = (ticket.meta?.acceptance_evidence ?? []).filter(item =>
       (item.kind === 'screenshot' || item.kind === 'video') && isReviewMedia(item.uri))
-    const byId = new Map((ticket.e2e ?? []).flatMap(item => item.story_ac_id ? [[item.id, item.story_ac_id] as const] : []))
+    const byId = new Map((ticket.ac ?? []).flatMap(item => item.story_ac_id ? [[item.id, item.story_ac_id] as const] : []))
     const evidenceByAc = new Map<string, AcceptanceArtifactMeta[]>()
     for (const artifact of artifacts) {
-      const bound = (ticket.e2e ?? []).find(item => item.evidence.includes(evidenceFileId(artifact.uri)))
+      const bound = (ticket.ac ?? []).find(item => item.evidence.includes(evidenceFileId(artifact.uri)))
       const ids = bound?.story_ac_id ? [bound.story_ac_id] : ticket.story_ac_ids
       for (const id of ids) {
         if (!story.story_fields.acceptance_criteria.some(item => item.id === id)) continue
@@ -1386,13 +1407,15 @@ export class TicketBoard {
     const nextCriteria = story.story_fields.acceptance_criteria.map(criterion => {
       if (!ticket.story_ac_ids!.includes(criterion.id)) return criterion
       const retained = (criterion.evidence ?? []).filter(item => item.ticket_key !== ticket.key)
-      const additions = (evidenceByAc.get(criterion.id) ?? []).map(artifact => ({
-        ticket_key: ticket.key, kind: artifact.kind, uri: artifact.uri, sha256: artifact.sha256, bytes: artifact.bytes,
-        ...(artifact.width !== undefined && { width: artifact.width }), ...(artifact.height !== undefined && { height: artifact.height }),
-        ...(byId.size && [...byId].find(([e2eId]) => (ticket.e2e ?? []).find(item => item.id === e2eId)?.evidence.includes(evidenceFileId(artifact.uri)))?.[0]
-          ? { e2e_id: [...byId].find(([e2eId]) => (ticket.e2e ?? []).find(item => item.id === e2eId)?.evidence.includes(evidenceFileId(artifact.uri)))![0] } : {}),
-        captured_at: this.now,
-      }))
+      const additions = (evidenceByAc.get(criterion.id) ?? []).map(artifact => {
+        const boundAcId = byId.size ? [...byId].find(([acId]) => (ticket.ac ?? []).find(item => item.id === acId)?.evidence.includes(evidenceFileId(artifact.uri)))?.[0] : undefined
+        return {
+          ticket_key: ticket.key, kind: artifact.kind, uri: artifact.uri, sha256: artifact.sha256, bytes: artifact.bytes,
+          ...(artifact.width !== undefined && { width: artifact.width }), ...(artifact.height !== undefined && { height: artifact.height }),
+          ...(boundAcId ? { ac_id: boundAcId } : {}),
+          captured_at: this.now,
+        }
+      })
       const evidence = [...retained, ...additions.filter(item => !retained.some(old => old.uri === item.uri))]
       if (JSON.stringify(evidence) === JSON.stringify(criterion.evidence ?? [])) return criterion
       changed = true
@@ -1404,27 +1427,32 @@ export class TicketBoard {
     this.record(story, 'system', { action: 'updated', field: 'story_fields', summary: `Collected evidence from ${ticket.key}` })
   }
 
-  markStoryAc(key: string, id: string, status: 'pending' | 'passed' | 'failed', note?: string, actor = 'local'): TicketView {
-    const story = this.get(key)
+  private authorizedBot(ticket: Ticket, actor: string): boolean {
+    return isAuthorizedBot(ticket.project, actor, this.config.botScope, this.isRegisteredBot)
+  }
+
+  markAc(key: string, id: string, status: TicketAcDecision, note: string, actor = 'local'): TicketView {
+    const ticket = this.get(key)
+    const allowed = actor === 'ticket-bot' ? !canPlanTicket(ticket.type) && status !== 'skipped'
+      : this.authorizedBot(ticket, actor) && this.isRegisteredBot?.(actor.slice(4))
+    if (!allowed) throw new TicketError('forbidden_actor', '仅允许获项目授权的 Bot 标记验收标准，单据助手只能对执行单标记通过或未通过。')
+    if (!TICKET_AC_DECISIONS.includes(status) || typeof note !== 'string' || !note.trim()) {
+      throw new TicketError('invalid_argument', '标记验收标准时必须填写有效状态和备注。')
+    }
+    if (!canPlanTicket(ticket.type)) return this.markExecutionAc(ticket, id, status, note, actor)
+    const story = ticket
     if (story.type !== 'story' || !story.story_fields) throw new TicketError('invalid_argument', `${story.key} 没有结构化验收标准。`)
-    if (story.status === 'cancelled') throw new TicketError('invalid_transition', '已取消的 Story 不能勾选验收标准。')
+    if (story.status !== 'in_progress') throw new TicketError('invalid_transition', 'Bot 只能在进行中的 Story 上勾选验收标准。')
     const criterion = story.story_fields.acceptance_criteria.find(item => item.id === id)
     if (!criterion) throw new TicketError('unknown_story_ac', `${story.key} 没有验收标准 ${id}。`)
-    const human = isHumanActor(actor, this.isRegisteredBot)
-    if (!human && !isProjectBot(story.project, actor)) throw new TicketError('forbidden_actor', '仅允许人工或所属根项目的项目频道 Bot 勾选验收标准。')
-    if (!human) {
-      if (story.status !== 'in_progress') throw new TicketError('invalid_transition', '项目频道 Bot 只能在进行中的 Story 上勾选验收标准。')
-      if (typeof note !== 'string' || !note.trim()) throw new TicketError('invalid_argument', '项目频道 Bot 勾选验收标准时必须填写备注。')
-      if (status === 'passed') {
-        const tasks = this.storyTasks(story.key).filter(task => task.story_ac_ids?.includes(id) && !isCancelledTicket(task))
-        if (!tasks.length) throw new TicketError('story_ac_unmet', `${id} 没有关联任务，需要人工勾选。`)
-        const open = tasks.filter(task => task.status !== 'done')
-        if (open.length) throw new TicketError('story_ac_unmet', `${id} 还有未完成的关联任务：${open.map(task => task.key).join('、')}。`)
-      }
+    if (status === 'passed') {
+      const tasks = this.storyTasks(story.key).filter(task => task.story_ac_ids?.includes(id) && !isCancelledTicket(task))
+      if (!tasks.length) throw new TicketError('story_ac_unmet', `${id} 没有关联的有效任务。`)
+      const open = tasks.filter(task => task.status !== 'done')
+      if (open.length) throw new TicketError('story_ac_unmet', `${id} 还有未完成的关联任务：${open.map(task => task.key).join('、')}。`)
     }
     criterion.status = status
-    if (note === undefined || !note.trim()) delete criterion.note
-    else criterion.note = portableTicketText(note.trim())
+    criterion.note = portableTicketText(note.trim())
     criterion.checked_by = actor
     criterion.checked_at = this.now
     story.description = projectStoryDescription(story.story_fields)
@@ -1448,11 +1476,11 @@ export class TicketBoard {
     }
     const epicFields = input.epic_fields === undefined ? undefined : validateEpicFields(input.epic_fields)
     const storyFields = input.story_fields === undefined ? undefined : normalizeStoryFields(input.story_fields)
-    if ((type === 'epic' || type === 'story') && input.e2e?.some(item => typeof item?.story_ac_id === 'string' && item.story_ac_id.trim())) {
+    if ((type === 'epic' || type === 'story') && input.ac?.some(item => typeof item?.story_ac_id === 'string' && item.story_ac_id.trim())) {
       throw new TicketError('invalid_argument', '只有执行单可以关联验收标准。')
     }
-    const e2e = ticketE2EItems(input.e2e, type, this.now)
-    const storyAcIds = this.normalizeStoryAcIds(type, parent, input.story_ac_ids, e2e)
+    const ac = ticketACItems(input.ac, type, this.now)
+    const storyAcIds = this.normalizeStoryAcIds(type, parent, input.story_ac_ids, ac)
     const structuredDescription = epicFields ? projectEpicDescription(epicFields) : storyFields ? projectStoryDescription(storyFields) : undefined
     const humanInput = input.human_input === undefined ? undefined : checkHumanInput(input.human_input)
     // A ticket raised from a person's words alone still needs a readable title until a Bot completes it.
@@ -1493,7 +1521,7 @@ export class TicketBoard {
       priority: input.priority ?? 'medium', labels, assignee: input.assignee ?? null, reporter: actor,
       parent, blocked_reason: null, resolution: null, blocks: [], blocked_by: [],
       spec_paths: revisedList([], input.spec_paths), spec_tests: editSpecs([], { add: input.spec_tests }, this.now),
-      e2e, ...(storyAcIds === undefined ? {} : { story_ac_ids: storyAcIds }),
+      ac, ...(storyAcIds === undefined ? {} : { story_ac_ids: storyAcIds }),
       acceptance: input.acceptance ? acceptanceSpec(input.acceptance) : null, sessions: [],
       meta: enrichment ? { ...emptyMeta(), enrichment } : null,
       ...(input.sourceChannelId === undefined ? {} : { sourceChannelId: bridgeId(input.sourceChannelId, 'source channel') }),
@@ -1509,7 +1537,7 @@ export class TicketBoard {
     this.attach(key, uploads, actor)
     const view = this.links(key, { blocks: input.blocks, blocked_by: input.blocked_by }, false, actor)
     if (this.events && !view.story_key) this.changes.push({ type: 'ticket.created', ticket: structuredClone(view) })
-    return this.queueChannelEvent(view)
+    return view
   }
 
   update(key: string, input: UpdateInput, actor: string, enrichment?: EnrichmentRequest, uploads?: PreparedTicketUpload[]): TicketView {
@@ -1517,7 +1545,7 @@ export class TicketBoard {
     assertWorktreeAvailable(dirname(this.dir), ticket.meta?.worktree_id, this.reservationToken)
     const type = input.type ?? ticket.type
     const storyDefinitionChanged = input.title !== undefined || input.description !== undefined || input.human_input !== undefined ||
-      input.type !== undefined || input.parent !== undefined || input.acceptance !== undefined || input.e2e !== undefined ||
+      input.type !== undefined || input.parent !== undefined || input.acceptance !== undefined || input.ac !== undefined ||
       input.epic_fields !== undefined || input.story_fields !== undefined || input.supersedes !== undefined || input.priority !== undefined ||
       input.assignee !== undefined || input.labels !== undefined || input.addLabels?.length || input.removeLabels?.length ||
       input.addPaths?.length || input.removePaths?.length || input.specs?.replace || input.specs?.add?.length || input.specs?.remove?.length ||
@@ -1531,14 +1559,14 @@ export class TicketBoard {
     }
     const supersedes = input.supersedes === undefined || input.supersedes === null
       ? undefined : this.validateSupersedes({ key: ticket.key, type, project: ticket.project }, input.supersedes).key
-    // Test results (status and evidence) are execution data. The definitions are intent: the project Bot may edit
+    // Test results (status and evidence) are execution data. The definitions are intent: an authorized Bot may edit
     // the title, structured fields and spec definitions of a Story, and everything else belongs to a person.
-    if ([input.description, input.human_input, input.type, input.parent, input.acceptance, input.e2e, input.epic_fields, input.supersedes].some(field => field !== undefined) ||
+    if ([input.description, input.human_input, input.type, input.parent, input.acceptance, input.ac, input.epic_fields, input.supersedes].some(field => field !== undefined) ||
       input.addPaths?.length || input.removePaths?.length) {
       guardIntent(ticket, actor, this.isRegisteredBot)
     } else if (input.title !== undefined || input.story_fields !== undefined ||
       input.specs?.replace || input.specs?.add?.length || input.specs?.remove?.length) {
-      if (!isProjectBot(ticket.project, actor) || ticket.type !== 'story') guardIntent(ticket, actor, this.isRegisteredBot)
+      if (!this.authorizedBot(ticket, actor) || ticket.type !== 'story') guardIntent(ticket, actor, this.isRegisteredBot)
     }
     if (input.type && canPlanTicket(input.type) && isAwaitingDecision(ticket)) {
       throw new TicketError('invalid_transition', 'A ticket that awaits a decision cannot become an Epic or Story. Settle the decision first.')
@@ -1577,10 +1605,10 @@ export class TicketBoard {
     // automated review round holds a candidate.
     const reviewing = isAwaitingDecision(ticket) || !!(ticket.meta?.todo_id && ticket.meta.candidate_commit) ||
       !!ticket.meta?.pending_cleanup || !!ticket.meta?.review_summary
-    if (input.e2e !== undefined && (reviewing || ticket.history.some(entersReview))) {
-      throw new TicketError('e2e_locked', 'E2E declarations cannot be replaced after the ticket enters review.')
+    if (input.ac !== undefined && (reviewing || ticket.history.some(entersReview))) {
+      throw new TicketError('ac_locked', 'AC declarations cannot be replaced after the ticket enters review.')
     }
-    if (input.e2e !== undefined) ticketE2EItems(input.e2e, type, this.now)
+    if (input.ac !== undefined) ticketACItems(input.ac, type, this.now)
     // A person's own words belong to that person: an agent may record words a ticket has none of, but never rewrite them.
     const humanInput = input.human_input === undefined ? undefined : checkHumanInput(input.human_input)
     if (humanInput !== undefined && ticket.human_input !== undefined && humanInput !== ticket.human_input &&
@@ -1666,8 +1694,8 @@ export class TicketBoard {
     if (input.worktree_id !== undefined) this.bindWorktree(ticket, input.worktree_id?.trim() ?? null, actor)
     change('labels', currentTicketLabels(revisedList(input.labels ?? ticket.labels, input.addLabels, input.removeLabels)))
     change('spec_paths', revisedList(ticket.spec_paths, input.addPaths, input.removePaths))
-    if (input.e2e !== undefined) change('e2e', ticketE2EItems(input.e2e, type, this.now))
-    else if (planning && ticket.e2e?.length) change('e2e', [])
+    if (input.ac !== undefined) change('ac', ticketACItems(input.ac, type, this.now))
+    else if (planning && ticket.ac?.length) change('ac', [])
     if (input.specs) {
       const before = ticket.spec_tests
       ticket.spec_tests = editSpecs(before, input.specs, this.now)
@@ -1677,10 +1705,7 @@ export class TicketBoard {
       if (changed.length) this.record(ticket, actor, { action: 'spec_updated', field: 'spec_tests', summary: `Updated spec tests: ${changed.join(', ')}` })
     }
     this.attach(key, uploads, actor)
-    const approval = ticket.meta?.human_approval
-    const view = this.view(key)
-    if (approval && !approvalMatches(view, approval)) approval.invalidated = true
-    return view
+    return this.view(key)
   }
 
   attach(key: string, uploads: PreparedTicketUpload[] | undefined, actor: string, references: string[] = []): string[] {
@@ -1757,83 +1782,6 @@ export class TicketBoard {
     return sources
   }
 
-  /** A person may send any instruction. The project channel Bot may approve or rework execution tickets under its root project. */
-  authorizeInstruction(key: string, { kind, text }: Pick<TicketInstructionInput, 'kind' | 'text'>, actor: string): void {
-    if (isHumanActor(actor, this.isRegisteredBot)) return
-    const ticket = this.get(key)
-    if ((kind !== 'approve' && kind !== 'rework') || canPlanTicket(ticket.type) || !isProjectBot(ticket.project, actor)) {
-      throw new TicketError('forbidden_actor', 'Only a person or the channel Bot of the root project can instruct the ticket bot.')
-    }
-    if (kind === 'rework' && (!text?.trim() || text.trim() === '打回返工')) {
-      throw new TicketError('invalid_argument', 'Supply the concrete changes to make when requesting rework as the project Bot.')
-    }
-  }
-
-  instruct(key: string, input: TicketInstructionInput, actor: string, commentId?: string) {
-    this.authorizeInstruction(key, input, actor)
-    const ticket = this.get(key)
-    const pending = ticket.meta?.pending_instruction
-    const previous = ticket.history.findLast(entry => entry.instruction)?.instruction
-    const text = portableTicketText(input.text?.trim() || (input.kind === 'approve' ? '批准交付' : input.kind === 'rework' ? '打回返工' : input.optionId ?? (input.attachments?.length ? '附件' : undefined)))
-    if ((pending?.kind === 'approve' || (ticket.status === 'done' && previous?.kind === 'approve')) && input.kind === 'approve') {
-      return { ticket: this.view(key), instruction: pending }
-    }
-    if (pending && !(pending.kind === 'approve' && input.kind === 'rework' && ticket.meta?.last_failure)) {
-      if (pending.comment_id === commentId && pending.kind === input.kind && pending.optionId === input.optionId && pending.text === text &&
-        JSON.stringify(pending.attachments ?? []) === JSON.stringify(input.attachments ?? [])) return { ticket: this.view(key), instruction: pending }
-      throw new TicketError('instruction_pending', 'The ticket bot is still processing an instruction.')
-    }
-    if (input.kind === 'rework' && ticket.status === 'todo' && previous?.kind === 'rework') return { ticket: this.view(key) }
-    const hash = reviewIntentHash(ticket)
-    const specs = specSummary(reviewSpecs(ticket))
-    if (input.kind === 'approve') this.retryManualIntegration(ticket)
-    if (input.kind === 'approve' && (!acceptsVerdict(ticket) || ticket.meta?.review_required ||
-      specs.pending || specs.failed || ticket.meta?.last_failure ||
-      (ticket.meta?.todo_id && (!ticket.meta.candidate_commit || (!ticket.meta.escalation && !isRequestedTicketReview(this.view(key))) ||
-        (ticket.meta.review_summary && ticket.meta.review_summary.intent_hash !== hash))))) {
-      throw new TicketError('approval_unavailable', 'Wait for the current requirements to be reviewed before approving delivery.')
-    }
-    if (input.kind === 'rework' && !acceptsVerdict(ticket) && !['blocked', 'done'].includes(ticket.status) && !(ticket.status === 'in_progress' && ticket.meta?.last_failure)) {
-      throw new TicketError('invalid_transition', 'Rework requires a reviewed, blocked or completed ticket.')
-    }
-    if (!text) throw new TicketError('invalid_argument', 'Supply instruction text or an option.')
-    if (input.kind === 'approve') this.markE2ERelease(ticket, actor)
-    const instruction: TicketInstruction = { ...input, id: randomUUID(), at: this.now, text, ...(commentId && { comment_id: commentId }),
-      intent_hash: hash, candidate_commit: ticket.meta?.candidate_commit ?? null }
-    const meta = ticket.meta ??= emptyMeta()
-    this.resetWorkerRoundBudget(key)
-    meta.pending_instruction = instruction
-    if (pending?.kind === 'approve') delete meta.human_approval
-    if (instruction.kind === 'approve') meta.human_approval = { instruction_id: instruction.id,
-      intent_hash: hash, delivery_target: this.deliveryTarget(ticket) }
-    this.record(ticket, actor, { action: 'updated', field: 'pending_instruction', instruction, summary: `Ticket instruction: ${instruction.kind}` })
-    return { ticket: this.view(key), instruction }
-  }
-
-  finishInstruction(key: string, id: string, reviewAgain = false, reply?: string): boolean {
-    const ticket = this.get(key)
-    const meta = ticket.meta
-    if (meta?.pending_instruction?.id !== id || meta.pending_cleanup) return false
-    const kind = meta.pending_instruction.kind
-    delete meta.pending_instruction
-    delete meta.human_approval
-    if (acceptsVerdict(ticket) && (kind === 'follow_up' || kind === 'option') && reply) {
-      meta.review_reply = Array.from(portableTicketText(reply).trim().replace(/\s+/g, ' ')).slice(0, 180).join('')
-    }
-    // An approval that did not deliver leaves automation: either the Bot reviews again, or the ticket returns to the human.
-    const approvalStopped = kind === 'approve' && ticket.status === 'in_progress' && !isAwaitingDecision(ticket) && !meta.last_failure
-    if (meta.todo_id && (reviewAgain || (approvalStopped && !meta.review_summary?.decisionNeeded && !meta.escalation))) {
-      delete meta.escalation
-      delete meta.review_summary
-      meta.review_required = true
-      this.resumeAutomation(key)
-    } else if (approvalStopped) {
-      this.awaitDecision(ticket, ticketBotActor(ticket))
-    }
-    this.record(ticket, 'ticket-bot', { action: 'updated', field: 'pending_instruction', summary: 'Ticket instruction finished' })
-    return true
-  }
-
   comment(key: string, body: string, author: string, references?: string[], uploads?: PreparedTicketUpload[], notify = true): TicketView {
     const attachments = this.attach(key, uploads, author, references)
     if (!body.trim() && !attachments.length) throw new TicketError('invalid_argument', 'Supply comment text or an attachment.')
@@ -1862,8 +1810,76 @@ export class TicketBoard {
   move(key: string, to: TicketStatus, actor: string, reason?: string, resolution?: TicketResolution, close = false, decision?: TicketHistoryEntry['decision']): TicketView {
     const ticket = this.get(key)
     this.moveTicket(ticket, to, actor, reason, resolution, close, decision)
-    const view = this.view(key)
-    return to === 'blocked' || to === 'done' || to === 'cancelled' ? this.queueChannelEvent(view) : view
+    return this.view(key)
+  }
+
+  parentStory(key: string): string | undefined {
+    const ticket = this.tickets.get(key)
+    if (!ticket || ticket.type === 'epic') return
+    if (ticket.type !== 'story') return storyOf(ticket, this.tickets)
+    if (ticket.parent && this.tickets.get(ticket.parent)?.type === 'story') return ticket.parent
+  }
+
+  /** Follow parent links through archived nodes too. Parents precede their children. */
+  private descendantState(key: string) {
+    const children = new Map<string, string[]>()
+    for (const ticket of this.tickets.values()) {
+      if (!ticket.parent) continue
+      const siblings = children.get(ticket.parent) ?? []
+      siblings.push(ticket.key)
+      children.set(ticket.parent, siblings)
+    }
+    const branch = new Set([key])
+    const open: string[] = []
+    let hasDone = false
+    for (const parent of branch) {
+      for (const child of children.get(parent) ?? []) {
+        if (branch.has(child)) throw new TicketError('link_cycle', `Cyclic ticket parent at ${child}.`)
+        branch.add(child)
+        const { status, resolution } = this.tickets.get(child)!
+        if (status === 'done' && !exceptionalClose(resolution)) hasDone = true
+        if (status !== 'done' && status !== 'cancelled') open.push(child)
+      }
+    }
+    return { open, hasDone }
+  }
+
+  openDescendants(key: string): string[] {
+    return this.descendantState(key).open
+  }
+
+  async autoCloseStories(key: string, pendingDecision?: (project: string | null, key: string) => Promise<boolean>): Promise<void> {
+    let story = this.tickets.get(key)
+    while (story?.type === 'story' && story.status === 'in_progress') {
+      const criteria = story.story_fields?.acceptance_criteria ?? []
+      if (story.sync_round || criteria.some(isUnpassedAc)) return
+      if (story.blocked_by.some(id => {
+        const status = this.tickets.get(id)?.status
+        return status !== 'done' && status !== 'cancelled'
+      })) return
+      const { open, hasDone } = this.descendantState(story.key)
+      if (open.length || !hasDone || await pendingDecision?.(story.project, story.key)) return
+      const reason = criteria.length ? '全部子单已完成且 AC 核验通过，自动关闭' : '全部子单已完成，自动关闭'
+      this.moveTicket(this.get(story.key), 'done', 'system', reason, 'done', false, undefined, 'auto-close')
+      story = story.parent ? this.tickets.get(story.parent) : undefined
+    }
+  }
+
+  completeBranch(key: string, actor: string, reason?: string): TicketView {
+    requireHuman(actor, this.isRegisteredBot)
+    const root = this.get(key)
+    const open = this.openDescendants(root.key)
+    if (!canPlanTicket(root.type)) throw new TicketError('invalid_transition', 'Only a Story or Epic can complete a branch.')
+    const completing = new Set([...open.reverse(), root.key])
+    for (const id of completing) {
+      const ticket = this.get(id)
+      if (!canPlanTicket(ticket.type)) {
+        throw new TicketError('delivery_gate_unmet', `请先通过 ticket.deliver 合入 ${id}，或通过 ticket.close 取消。`)
+      }
+      this.moveTicket(ticket, 'done', actor, reason, 'done', false, undefined, { completing })
+    }
+    this.settleAncestors(root, actor)
+    return this.view(root.key)
   }
 
   private requirePlanningHuman(actor: string): void {
@@ -1873,8 +1889,8 @@ export class TicketBoard {
   private guardPlanningActor(ticket: Ticket, to: TicketStatus, actor: string): void {
     if (ticket.type === 'story' && ticket.status !== to && !ticketStatusDestinations(ticket.type, ticket.status).includes(to)) return
     if (canPlanTicket(ticket.type) && ['done', 'cancelled'].some(state => state === ticket.status || state === to) &&
-        !isHumanActor(actor, this.isRegisteredBot) && !isProjectBot(ticket.project, actor)) {
-      throw new TicketError('forbidden_actor', '仅允许人工或所属根项目的项目频道 Bot 完成、取消或重新打开 Epic 与 Story。')
+        !isHumanActor(actor, this.isRegisteredBot) && !this.authorizedBot(ticket, actor)) {
+      throw new TicketError('forbidden_actor', '仅允许人工或获项目授权的 Bot 完成、取消或重新打开 Epic 与 Story。')
     }
   }
 
@@ -1887,19 +1903,19 @@ export class TicketBoard {
   }
 
   private moveTicket(ticket: StoredTicket, to: TicketStatus, actor: string, reason?: string, resolution?: TicketResolution, close = false,
-    decision?: TicketHistoryEntry['decision'], operation?: 'resume-review' | 'deliver' | 'target-missing' | 'resume-integration'): void {
+    decision?: TicketHistoryEntry['decision'], operation?: 'auto-close' | 'resume-review' | 'deliver' | 'target-missing' | 'resume-integration' | { completing: ReadonlySet<string> }, ignoreChecks = false): void {
+    const completing = typeof operation === 'object' ? operation.completing : undefined
     assertWorktreeAvailable(dirname(this.dir), ticket.meta?.worktree_id, this.reservationToken)
     if (ticket.meta?.pending_cleanup) throw new TicketError('cleanup_pending', 'Complete ticket delivery before moving the ticket.')
     const from = ticket.status
     const planning = canPlanTicket(ticket.type)
     if (planning && to === 'done' && exceptionalClose(resolution)) to = 'cancelled'
-    this.guardPlanningActor(ticket, to, actor)
+    if (operation !== 'auto-close') this.guardPlanningActor(ticket, to, actor)
     if (from === 'cancelled' && ticket.meta?.close_cleanup_requested) throw new TicketError('cleanup_pending', 'Complete worktree cleanup before reopening the ticket.')
     if (!planning && to === 'cancelled' && !isHumanActor(actor, this.isRegisteredBot)) {
-      const root = rootProjectOf(ticket.project)
-      if (!root || actor !== `bot:${projectBotId(root)}`) throw new TicketError('forbidden_actor', '仅允许人工或项目 Bot 取消执行单。')
+      if (!this.authorizedBot(ticket, actor)) throw new TicketError('forbidden_actor', '仅允许人工或获项目授权的 Bot 取消执行单。')
     }
-    if (planning && to === 'done') {
+    if (planning && to === 'done' && !completing) {
       const openStories = this.descendantStories(ticket.key).filter(child => !isCancelledTicket(child) && child.status !== 'done')
       if (openStories.length) throw new TicketError('open_child_stories', `请先完成或取消未完结的子 Story：${openStories.map(child => child.key).join('、')}。`)
       if (ticket.type === 'story') {
@@ -1910,15 +1926,15 @@ export class TicketBoard {
     const text = portableTicketText(reason)
     const cancelReason = text?.trim()
     if (to === 'cancelled' && planning && !cancelReason) throw new TicketError('invalid_argument', '取消 Epic 或 Story 时必须填写取消原因。')
-    // A resumed review keeps its verdict, evidence and E2E judgments: automation continues the same review.
+    // A resumed review keeps its verdict, evidence and AC judgments: automation continues the same review.
     const awaiting = isAwaitingDecision(ticket)
     const resumed = awaiting && operation === 'resume-review'
     // Work resumes under the same status once the decision is settled.
     const settled = awaiting && to === from
-    if (!settled) transition(ticket, to, other => this.get(other), resolution, text, close, operation === 'deliver')
-    if (to === 'done' && ticket.type !== 'story' && ticket.resolution === 'done') this.collectStoryEvidence(ticket)
+    if (!settled) transition(ticket, to, other => this.get(other), resolution, text, operation === 'deliver', completing, ignoreChecks)
+    if (to === 'done' && ticket.type !== 'story' && ticket.resolution === 'done') this.collectStoryEvidence(ticket, !!completing)
     if (to === 'cancelled') ticket.cancelled_reason = cancelReason || null
-    if ((to === 'cancelled' || close && exceptionalClose(resolution)) && ticket.meta?.worktree_id) {
+    if (to === 'cancelled' && ticket.meta?.worktree_id) {
       ticket.meta.close_cleanup_requested = true
     }
     const reviewed = ticket.meta?.reviewed_story
@@ -1938,13 +1954,9 @@ export class TicketBoard {
       delete ticket.meta.escalation
       delete ticket.meta.review_reply
     }
-    if (ticket.meta && to !== 'in_progress') delete ticket.meta.delivery_retry
     if (ticket.meta && ['done', 'cancelled', 'blocked', 'todo', 'backlog'].includes(to)) {
-      delete ticket.meta.pending_instruction
-      delete ticket.meta.human_approval
       delete ticket.meta.review_required
     }
-    if (ticket.meta && from === 'todo' && to !== 'todo') delete ticket.meta.awaiting_rework_details
     if (ticket.meta && from === 'blocked') {
       delete ticket.meta.escalation
       if (operation !== 'resume-integration') {
@@ -1960,8 +1972,8 @@ export class TicketBoard {
       return
     }
     this.record(ticket, actor, { action: 'transition', from_status: from, to_status: to, reason: to === 'cancelled' ? cancelReason : reason,
-      resolution: ticket.resolution, ...(decision && { decision }), summary: `${from} -> ${to}` })
-    if (['in_progress', 'done'].includes(to)) this.settleAncestors(ticket, actor)
+      resolution: ticket.resolution, ...(decision && { decision }), summary: `${close && !planning ? '直接 close · ' : ''}${from} -> ${to}` })
+    if (!completing && ['in_progress', 'done'].includes(to)) this.settleAncestors(ticket, actor)
   }
 
   /** Holds a managed ticket for the project channel or a person. The Router leaves it alone until the hold is cleared. */
@@ -1970,30 +1982,19 @@ export class TicketBoard {
     const meta = ticket.meta
     if (!meta?.todo_id || isAwaitingDecision(ticket)) return
     if (meta.pending_cleanup) throw new TicketError('cleanup_pending', 'Complete ticket delivery before moving the ticket.')
-    delete meta.delivery_retry
     const text = portableTicketText(reason)
     meta.awaiting_decision = { at: this.now, actor, ...(text && { reason: text }) }
     this.record(ticket, actor, { action: 'updated', field: 'awaiting_decision', to: meta.awaiting_decision, reason, summary: 'Awaiting a decision' })
   }
 
-  /** A person who delivers again has handled the failed integration of a ticket the Router does not manage. */
-  private retryManualIntegration(ticket: StoredTicket): void {
-    const meta = ticket.meta
-    if (!meta?.integration_failure || !acceptsVerdict(ticket) || meta.todo_id || meta.pending_cleanup ||
-      meta.last_failure?.code !== meta.integration_failure.code) return
-    delete meta.last_failure
-    this.writes[`${ticket.key}.json`] = ticket
-  }
-
-  /** Ends the current review round: its verdict, replies, escalation and E2E judgments no longer apply to the next candidate. */
+  /** Review replies and escalation are round-specific. AC decisions and their media persist. */
   private endReviewRound(ticket: Ticket): void {
-    resetTicketE2E(ticket, this.now, false)
     if (!ticket.meta) return
     delete ticket.meta.escalation
     delete ticket.meta.review_reply
     delete ticket.meta.review_summary
     ticket.meta.acceptance_evidence = retainBoundEvidence(ticket, [])
-    this.pruneE2EEvidence(ticket)
+    this.pruneACEvidence(ticket)
   }
 
   claim(key: string, input: { todo_id: string; worktree_id: string; branch: string }): TicketView {
@@ -2007,12 +2008,12 @@ export class TicketBoard {
     const worktreeId = previous?.worktree_id ?? input.worktree_id
     this.assertWorktreeFree(ticket, worktreeId)
     ticket.meta = {
-      ...emptyMeta(), todo_id: previous?.todo_id ?? input.todo_id, worktree_id: worktreeId,
+      ...emptyMeta(), acceptance_evidence: retainBoundEvidence(ticket, []), todo_id: previous?.todo_id ?? input.todo_id, worktree_id: worktreeId,
       branch: previous?.branch ?? input.branch, attempts: (previous?.attempts ?? 0) + 1,
       ...(previous?.worker_rounds && { worker_rounds: previous.worker_rounds }),
       ...(previous?.enrichment && { enrichment: previous.enrichment }),
     }
-    this.pruneE2EEvidence(ticket)
+    this.pruneACEvidence(ticket)
     return this.move(key, 'in_progress', 'router')
   }
 
@@ -2030,10 +2031,6 @@ export class TicketBoard {
     this.comment(key, reason, 'router')
   }
 
-  /**
-   * Sends a reviewed, done or blocked ticket back for rework. In-flight
-   * rework keeps its bindings. Reopening a completed ticket starts a new dispatch.
-   */
   reopen(key: string, to: ReopenTarget, actor: string, reason?: string): TicketView {
     const ticket = this.get(key)
     if (ticket.type === 'story') reopen(ticket, to)
@@ -2046,20 +2043,16 @@ export class TicketBoard {
     if (newDispatch) assertWorktreeAvailable(dirname(this.dir), meta.worktree_id, this.reservationToken)
     else if (meta?.worktree_id != null) this.assertWorktreeFree(ticket, meta.worktree_id)
     reopen(ticket, to)
-    resetTicketE2E(ticket, this.now, true)
     delete ticket.sync_requested
     delete ticket.sync_round
     delete ticket.sync_plan
     // Keep the superseded delivery in the audit trail; the bindings themselves stay.
     const delivered = meta?.commit ? { from: { commit: meta.commit, merged_branch: meta.merged_branch }, to: null } : {}
     if (meta) {
-      delete meta.pending_instruction
-      delete meta.human_approval
       delete meta.review_required
       delete meta.awaiting_decision
       delete meta.review_summary
       delete meta.review_reply
-      delete meta.awaiting_rework_details
       delete meta.rework
       delete meta.reviewed_story
       delete meta.close_cleanup_requested
@@ -2075,73 +2068,35 @@ export class TicketBoard {
         delete meta.worktree_retained
       }
       ticket.meta = {
-        ...meta, candidate_commit: null, commit: null, delivery_base: null, merged_branch: null, remote_ref: null, pushed: false, merged_at: null, acceptance_evidence: [],
+        ...meta, candidate_commit: null, commit: null, delivery_base: null, merged_branch: null, merged_at: null, acceptance_evidence: retainBoundEvidence(ticket, []),
       }
     }
-    if (from === to) this.record(ticket, actor, { action: 'updated', field: 'awaiting_decision', to: null, reason, summary: 'Reopened after the pending decision' })
-    else this.record(ticket, actor, { action: 'transition', from_status: from, to_status: to, reason, resolution: null, summary: `${from} -> ${to} (reopened)`, ...delivered })
+    this.record(ticket, actor, { action: 'transition', from_status: from, to_status: to, reason, resolution: null, summary: `${from} -> ${to} (reopened)`, ...delivered })
     this.settleAncestors(ticket, actor)
     return this.view(key)
   }
 
-  supplyReworkDetails(key: string, brief: string, actor: string, commentId?: string): TicketView {
+  queueRework(key: string, text: string, actor = 'ticket-bot'): TicketView {
     const ticket = this.get(key)
-    if (ticket.status !== 'todo' || !ticket.meta?.awaiting_rework_details) {
-      throw new TicketError('invalid_transition', 'The ticket is no longer waiting for rework details.')
+    if (canPlanTicket(ticket.type) || ticket.status === 'done' || ticket.status === 'cancelled') {
+      throw new TicketError('invalid_transition', 'Rework requires an open Task, Bug or Subtask.')
     }
-    delete ticket.meta.awaiting_rework_details
-    this.record(ticket, actor, { action: 'updated', field: 'awaiting_rework_details', reason: brief,
-      ...(commentId && { comment_id: commentId }), summary: 'Rework brief ready' })
-    return this.view(key)
-  }
-
-  reworkInstruction(key: string, id: string, brief: string, needsDetails = false, verification?: ReworkVerification, limit = 1, turnId?: string): TicketView {
-    const ticket = this.get(key)
-    const instruction = ticket.meta?.pending_instruction
-    if (instruction?.id !== id || instruction.kind === 'approve') {
-      throw new TicketError('instruction_required', 'Rework requires an active human instruction.')
-    }
-    const meta = ticket.meta!
-    if (ticket.status === 'in_progress' && meta.todo_id && meta.integration_failure && meta.last_failure?.code === meta.integration_failure.code) {
-      if (needsDetails) {
-        this.finishInstruction(key, id)
-        this.addComment(ticket, brief, 'ticket-bot', [])
-      } else {
-        delete meta.pending_instruction
-        this.requestWorkerRound(key, { id, text: brief, ...(turnId && { turnId }) }, limit, verification)
-        this.addComment(ticket, brief, 'ticket-bot', [])
-      }
-      return this.view(key)
-    }
-    return this.queueRework(key, brief, verification, needsDetails)
-  }
-
-  queueRework(key: string, brief: string, verification?: ReworkVerification, needsDetails = false): TicketView {
-    const ticket = this.get(key)
-    if (verification === 'spec_tests' && !ticket.spec_tests.some(test => test.command?.trim())) {
-      throw new TicketError('invalid_argument', 'Verification-only rework requires an executable spec test on the ticket.')
-    }
-    if (ticket.meta?.human_approval || ticket.meta?.pending_cleanup) {
-      throw new TicketError('approval_required', 'Complete the current delivery before queuing rework.')
-    }
-    if (ticket.status === 'backlog' || ticket.status === 'in_progress' && !acceptsVerdict(ticket)) {
-      const wasRunning = ticket.status === 'in_progress'
-      this.move(key, 'todo', 'ticket-bot', brief)
-      if (wasRunning && ticket.meta) delete ticket.meta.last_failure
-    } else if (ticket.status === 'todo') {
-      if (ticket.meta?.awaiting_rework_details) this.supplyReworkDetails(key, brief, 'ticket-bot')
-      else this.record(ticket, 'ticket-bot', { action: 'updated', field: 'rework', reason: brief, summary: 'Rework brief ready' })
-    } else {
-      this.reopen(key, 'todo', 'ticket-bot', brief)
-    }
+    const brief = text?.trim()
+    if (!brief) throw new TicketError('invalid_argument', 'Supply the concrete changes to make.')
+    if (ticket.meta?.pending_cleanup) throw new TicketError('cleanup_pending', 'Complete delivery before queuing rework.')
+    if (ticket.status !== 'todo') this.moveTicket(ticket, 'todo', actor, brief)
+    else this.record(ticket, actor, { action: 'updated', field: 'rework', reason: brief, summary: 'Rework brief ready' })
     const revision = ticket.history.at(-1)!
-    revision.comment_id = this.addComment(ticket, brief, 'ticket-bot', [])
+    revision.comment_id = this.addComment(ticket, brief, actor, [])
     const meta = ticket.meta ??= emptyMeta()
-    delete meta.pending_instruction
+    this.endReviewRound(ticket)
+    meta.candidate_commit = null
     delete meta.worker_rounds
     delete meta.worker_request
-    if (needsDetails) meta.awaiting_rework_details = true
-    delete meta.rework
+    delete meta.awaiting_decision
+    delete meta.review_required
+    delete meta.integration_failure
+    delete meta.last_failure
     return this.view(key)
   }
 
@@ -2154,8 +2109,11 @@ export class TicketBoard {
     const sessions = ticket.sessions ?? []
     if (sessions.some(ref => ref.sessionId === sessionId)) throw new TicketError('session_exists', `${ticket.key} already records session ${sessionId}.`)
     if (!model) throw new TicketError('invalid_argument', `Supply a model for new session ${sessionId}.`)
-    const focus = input.focus
-    if (focus !== undefined && input.kind !== 'reviewer') throw new TicketError('invalid_argument', 'Only a reviewer session has a review focus.')
+    const focus = input.focus === undefined ? undefined : normalizeTicketReviewFocus(input.focus)
+    if (input.focus !== undefined) {
+      if (input.kind !== 'reviewer') throw new TicketError('invalid_argument', 'Only a reviewer session has a review focus.')
+      if (!focus) throw new TicketError('invalid_argument', 'A reviewer session requires a review focus: code, alignment, evidence, security or privacy.')
+    }
     const ref: TicketSessionRef = {
       sessionId, kind: input.kind ?? 'manual', ...(focus && { focus }), ...(piSessionId ? { piSessionId } : {}), model,
       ...(input.planner && { planner: input.planner }), ...(input.origin && { origin: input.origin }), ...(input.continuation && { continuations: [input.continuation] }),
@@ -2213,10 +2171,9 @@ export class TicketBoard {
     ticket.meta.candidate_commit = candidateCommit
     if (artifacts) {
       const combined = retainBoundEvidence(ticket, artifacts)
-      bindTicketE2EEvidence(ticket, combined, this.now)
+      bindTicketACEvidence(ticket, combined, this.now)
       ticket.meta.acceptance_evidence = combined
     }
-    ticket.meta.pushed = false
     // The ticket stays in progress: gates, the ticket Bot review and delivery all run under the same status.
     this.record(ticket, ticketBotActor(ticket), { action: 'updated', field: 'candidate_commit', to: candidateCommit, summary: 'Candidate ready for automated review' })
     return this.view(key)
@@ -2231,7 +2188,7 @@ export class TicketBoard {
     return this.view(key)
   }
 
-  /** Advances the tracked candidate commit from a clean managed worktree; patch-equivalent clean rebases preserve review and E2E state. */
+  /** Advances the tracked candidate commit from a clean managed worktree; patch-equivalent clean rebases preserve review and AC state. */
   updateCandidateCommit(key: string, fromCommit: string | null, toCommit: string, rebasedCleanly: boolean): TicketView {
     const ticket = this.get(key)
     const meta = ticket.meta
@@ -2258,35 +2215,6 @@ export class TicketBoard {
     return this.view(key)
   }
 
-  retryDelivery(key: string, candidate: string, actor: string, instructionId?: string): TicketView {
-    const ticket = this.get(key)
-    const meta = ticket.meta
-    if (canPlanTicket(ticket.type) || !meta?.todo_id || !meta.worktree_id || !candidate ||
-        (!isAwaitingDecision(ticket) && !(['in_progress', 'blocked'].includes(ticket.status) && (meta.last_failure || meta.integration_failure || meta.candidate_commit)))) {
-      throw new TicketError('delivery_gate_unmet', 'Retry requires a Router candidate in review or with a delivery failure.')
-    }
-    if (meta.pending_cleanup) throw new TicketError('cleanup_pending', 'Delivery is already completing.')
-    const pending = meta.pending_instruction
-    if (pending) {
-      if (!(pending.kind === 'follow_up' && pending.id === instructionId || pending.kind === 'approve' && meta.last_failure)) {
-        throw new TicketError('instruction_pending', 'The ticket bot is processing an instruction.')
-      }
-      this.finishInstruction(key, pending.id)
-    }
-    if (ticket.status === 'blocked') this.moveTicket(ticket, 'in_progress', 'router')
-    else this.resumeAutomation(key)
-    delete meta.last_failure
-    delete meta.integration_failure
-    delete meta.review_required
-    delete meta.review_summary
-    delete meta.review_reply
-    delete meta.escalation
-    meta.candidate_commit = candidate
-    meta.delivery_retry = reviewIntentHash(ticket)
-    this.record(ticket, actor, { action: 'updated', field: 'delivery_retry', to: candidate, summary: 'Requested delivery retry' })
-    return this.delivery(key, {}, false, true, true)
-  }
-
   /** Returns a blocked ticket with an integration CI failure to in_progress while preserving its failure receipt for gate re-verification. */
   resumeUnblockedIntegration(key: string, reason: string): TicketView {
     const ticket = this.get(key)
@@ -2303,28 +2231,6 @@ export class TicketBoard {
     const last = ticket.history.at(-1)
     if (last?.field === 'delivery_failure' && last.summary === summary) return
     this.record(ticket, 'router', { action: 'updated', field: 'delivery_failure', summary })
-  }
-
-  /** Older Router failures cleared the candidate after integration CI and attempted to undo the rebase. */
-  retryRouterDelivery(key: string, candidate: string, head: string): boolean {
-    const ticket = this.get(key)
-    const meta = ticket.meta
-    if (!isAwaitingDecision(ticket) || meta?.last_failure?.code !== 'router_failed') return false
-    const handoff = ticket.history.findLast(entry => entry.field === 'candidate_commit')
-    const run = meta.ci_runs?.at(-1)
-    if (!handoff || handoff.to !== candidate || run?.phase !== 'integration' || run.started_at < handoff.timestamp ||
-        !run.items.length || !run.items.every(item => item.status === 'passed')) return false
-    const review = ticket.history.findLast(entry => entry.field === 'review_summary')?.to as TicketDeliveryMeta['review_summary']
-    const hash = reviewIntentHash(ticket)
-    if (review && (review.decisionNeeded || review.candidate_commit !== candidate || review.intent_hash !== hash)) return false
-    meta.candidate_commit = head
-    if (meta.review_summary?.candidate_commit === candidate && meta.review_summary.intent_hash === hash) {
-      meta.review_summary = { ...meta.review_summary, candidate_commit: head }
-    }
-    delete meta.last_failure
-    delete meta.integration_failure
-    this.record(ticket, 'router', { action: 'updated', field: 'candidate_commit', to: head, summary: 'Retrying delivery after a Router failure' })
-    return true
   }
 
   clearIntegrationFailure(key: string): void {
@@ -2344,28 +2250,16 @@ export class TicketBoard {
     this.writes[`${ticket.key}.json`] = ticket
   }
 
-  recordIntegrationFailure(key: string, failure: IntegrationFailure, detail: string): TicketView {
+  recordIntegrationFailure(key: string, failure: IntegrationFailure, detail: string, actor = 'router'): TicketView {
     const ticket = this.get(key)
     const meta = ticket.meta ??= emptyMeta()
-    // A human approval covers the candidate it reviewed. The candidate that failed the integration gate
-    // (after rebase) is not that candidate, so retire the approval and route the next handoff back through
-    // review (branch delivery automation spec, B3.6: a resumed Worker goes through the regular gates and
-    // review). The old approval must never deliver a later candidate on its own.
-    const approval = meta.human_approval
-    if (approval && meta.pending_instruction?.id === approval.instruction_id) {
-      delete meta.pending_instruction
-      delete meta.human_approval
-      meta.review_required = true
-      this.record(ticket, 'router', { action: 'updated', field: 'pending_instruction', summary: 'Integration failure retired the human approval' })
-    }
-    delete meta.delivery_retry
     meta.integration_failure = failure
     meta.last_failure = { code: failure.code, detail: portableTicketText(detail), ...(failure.conflicts && { conflicts: failure.conflicts }) }
     delete meta.worker_request
     // A failed integration ends the review round of its candidate. The ticket stays in progress while the ticket Bot handles it.
     if (ticket.status === 'in_progress' && !isAwaitingDecision(ticket)) this.endReviewRound(ticket)
     else this.moveTicket(ticket, 'in_progress', 'router', failure.code)
-    this.record(ticket, 'router', { action: 'updated', field: 'last_failure', summary: failure.code })
+    this.record(ticket, actor, { action: 'updated', field: 'last_failure', summary: failure.code })
     this.addComment(ticket, detail, 'system', [])
     return this.view(key)
   }
@@ -2374,8 +2268,7 @@ export class TicketBoard {
     const ticket = this.get(key)
     const meta = ticket.meta
     if (!meta?.todo_id || ticket.status !== 'in_progress') throw new TicketError('invalid_transition', 'A gate failure requires an active Router ticket.')
-    if (!meta.delivery_retry) meta.candidate_commit = null
-    delete meta.delivery_retry
+    meta.candidate_commit = null
     delete meta.integration_failure
     meta.last_failure = { ...failure, detail: portableTicketText(failure.detail),
       ...(failure.conflicts && { conflicts: failure.conflicts.map(path => portableTicketText(path)) }) }
@@ -2383,7 +2276,7 @@ export class TicketBoard {
     delete meta.review_summary
     delete meta.review_reply
     meta.acceptance_evidence = retainBoundEvidence(ticket, [])
-    this.pruneE2EEvidence(ticket)
+    this.pruneACEvidence(ticket)
     // A gate failure is automation's to handle: a ticket that awaits a decision goes back to the ticket Bot.
     if (isAwaitingDecision(ticket)) this.moveTicket(ticket, 'in_progress', ticketBotActor(ticket), failure.code)
     this.record(ticket, 'router', { action: 'updated', field: 'last_failure', summary: failure.code,
@@ -2428,9 +2321,7 @@ export class TicketBoard {
     }
     // The Bot continues a ticket that holds its candidate or failure: awaiting a decision, or between handoff and delivery.
     const active = isAwaitingDecision(ticket) || ticket.status === 'in_progress' && !!(meta?.candidate_commit || meta?.last_failure)
-    const retrying = meta?.delivery_retry && meta.delivery_retry === reviewIntentHash(ticket) && !hasUnpassedE2E(ticket)
-    if (!meta?.todo_id || !active || meta.pending_cleanup || meta.escalation || retrying ||
-      meta.review_summary || meta.pending_instruction && !meta.human_approval) {
+    if (!meta?.todo_id || !active || meta.pending_cleanup || meta.escalation || meta.review_summary) {
       throw new TicketError('worker_unavailable', 'The ticket needs an active Router review with no other disposition.')
     }
     if ((meta.worker_rounds ?? 0) >= limit) throw workerRoundExhausted(ticket, limit)
@@ -2439,7 +2330,6 @@ export class TicketBoard {
     }
     delete meta.rework
     meta.worker_rounds = (meta.worker_rounds ?? 0) + 1
-    delete meta.delivery_retry
     meta.worker_request = { ...request, text: portableTicketText(request.text) }
     delete meta.last_failure
     meta.candidate_commit = null
@@ -2471,10 +2361,9 @@ export class TicketBoard {
     const ticket = this.get(key)
     // An applied delivery must finish its receipt even if cleanup needs operator help.
     if (ticket.meta?.pending_cleanup) {
+      if (ticket.meta.escalation?.reason === '环境阻塞' && ticket.meta.escalation.summary === portableTicketText(summary)) return this.view(key)
       this.recordDeliveryFailure(key, summary)
-      return this.queueChannelEvent(this.view(key), { reason: '环境阻塞', summary })
-    }
-    this.moveTicket(ticket, 'blocked', 'router', summary)
+    } else this.moveTicket(ticket, 'blocked', 'router', summary)
     return this.queueEscalation(ticket, { reason: '环境阻塞', summary }, 'router')
   }
 
@@ -2482,10 +2371,11 @@ export class TicketBoard {
     const reason = portableTicketText(input.reason)
     const summary = portableTicketText(input.summary)
     const suggestedOptions = input.suggestedOptions?.map(option => portableTicketText(option))
-    const meta = ticket.meta!
+    const meta = ticket.meta ??= emptyMeta()
+    // Keep the historical field as the durable escalation id. New events have no public thread.
     meta.escalation = { threadRootId: `ticket_${ticket.key}_${ticket.history.at(-1)!.id}`, reason, summary, suggestedOptions, escalatedBy: actor, escalatedAt: this.now }
     const view = this.view(ticket.key)
-    this.queueChannelEvent(view, { reason, summary, suggestedOptions })
+    this.channelEvents.push({ id: meta.escalation.threadRootId, ticket: ticketCard(view), escalation: { reason, summary, suggestedOptions } })
     this.changes.push(escalationEvent(structuredClone(view)))
     if (isRequestedTicketReview(view)) {
       this.wrenyardEvents.push({ id: meta.escalation.threadRootId, kind: 'ticket.escalated', source: 'ticket-board',
@@ -2494,32 +2384,30 @@ export class TicketBoard {
     return view
   }
 
-  private pruneE2EEvidence(ticket: StoredTicket): void {
+  private pruneACEvidence(ticket: StoredTicket): void {
     if (pruneDanglingEvidence(ticket, this.now)) this.writes[`${ticket.key}.json`] = ticket
   }
 
-  markE2E(key: string, id: string, status: 'passed' | 'failed', note: string, actor = 'ticket-bot'): TicketView {
-    const ticket = this.get(key)
-    if (!acceptsVerdict(ticket) && !(ticket.status === 'in_progress' && ticket.meta?.candidate_commit)) {
-      throw new TicketError('invalid_transition', 'E2E judgments require a ticket with its candidate in automated or human review.')
+  private markExecutionAc(ticket: StoredTicket, id: string, status: TicketAcDecision, note: string, actor: string): TicketView {
+    if (actor === 'ticket-bot' && !acceptsVerdict(ticket) && !(ticket.status === 'in_progress' && ticket.meta?.candidate_commit)) {
+      throw new TicketError('invalid_transition', 'AC judgments require a ticket with its candidate in automated or human review.')
     }
-    const item = ticket.e2e?.find(item => item.id === id)
-    if (!item) throw new TicketError('unknown_e2e_id', `Unknown E2E item '${id}'.`)
+    const item = ticket.ac?.find(item => item.id === id)
+    if (!item) throw new TicketError('unknown_ac_id', `Unknown AC item '${id}'.`)
     const before = item.evidence.length
-    this.pruneE2EEvidence(ticket)
-    if (status === 'passed') {
-      if (!item.evidence.length) {
-        // The refusal aborts this transaction, so persist the pruning on its own: a stale id must not survive on disk.
-        if (before) this.rejectedWrites = { [`${ticket.key}.json`]: ticket }
-        throw new TicketError('e2e_evidence_missing', 'An E2E item cannot pass without resolvable bound evidence.')
-      }
+    this.pruneACEvidence(ticket)
+    if (actor === 'ticket-bot' && status === 'passed' && !ticket.meta?.acceptance_evidence.some(artifact =>
+      item.evidence.includes(evidenceFileId(artifact.uri)) && evidencePathSync(resolveWrenyardStateRoot(), ticket.key, artifact.uri))) {
+      // Persist pruning even when the decision is rejected.
+      if (before !== item.evidence.length) this.rejectedWrites = { [`${ticket.key}.json`]: ticket }
+      throw new TicketError('ac_evidence_missing', 'An AC item cannot pass without resolvable bound evidence.')
     }
     item.status = status
-    item.note = portableE2ENote(note)
+    item.note = portableACNote(note)
     item.checked_by = actor
     item.updated_at = this.now
-    this.record(ticket, actor, { action: 'updated', field: 'e2e', summary: `E2E ${id}: ${status}` })
-    return this.view(key)
+    this.record(ticket, actor, { action: 'updated', field: 'ac', summary: `AC ${id}: ${status}` })
+    return this.view(ticket.key)
   }
 
   /** Check custom branch names before opening a delivery transaction. */
@@ -2533,21 +2421,6 @@ export class TicketBoard {
     return ticket
   }
 
-  private markE2ERelease(ticket: Ticket, actor: string): void {
-    const human = isHumanActor(actor, this.isRegisteredBot)
-    const checkedBy = human ? 'user' : actor
-    let changed = false
-    for (const item of ticket.e2e ?? []) {
-      if (item.status === 'passed') continue
-      item.note = human ? '人工放行' : '频道 Bot 放行'
-      item.checked_by = checkedBy
-      item.updated_at = this.now
-      changed = true
-    }
-    if (changed) this.record(ticket, checkedBy, { action: 'updated', field: 'e2e',
-      summary: `Released unmet E2E items by ${human ? 'human' : 'project channel Bot'} approval` })
-  }
-
   recordReview(key: string, commit: string, hash: string, summary: TicketReviewSummary, artifacts: AcceptanceArtifactMeta[]): TicketView {
     const ticket = this.get(key)
     if (ticket.status !== 'in_progress' || ticket.meta?.candidate_commit !== commit || reviewIntentHash(ticket) !== hash) {
@@ -2555,6 +2428,10 @@ export class TicketBoard {
     }
     const specs = specSummary(reviewSpecs(ticket))
     if (specs.failed || specs.pending) throw new TicketError('delivery_gate_unmet', 'Complete the spec tests before recording a review.')
+    return this.saveReview(ticket, commit, hash, summary, artifacts)
+  }
+
+  private saveReview(ticket: StoredTicket, commit: string, hash: string, summary: TicketReviewSummary, artifacts: AcceptanceArtifactMeta[]): TicketView {
     const actor = ticketBotActor(ticket)
     // Only a verdict that needs a human takes the ticket out of the automated flow, before its report is written.
     if (summary.decisionNeeded) this.awaitDecision(ticket, actor)
@@ -2565,13 +2442,14 @@ export class TicketBoard {
       ...(question !== undefined && { question: portableTicketText(question) }),
       ...(options && { options: options.map(option => ({ ...option, label: portableTicketText(option.label) })) }),
     }
-    delete ticket.meta.review_required
-    ticket.meta.review_summary = { ...review, candidate_commit: commit, intent_hash: hash }
+    const meta = ticket.meta!
+    delete meta.review_required
+    meta.review_summary = { ...review, candidate_commit: commit, intent_hash: hash }
     const combined = retainBoundEvidence(ticket, artifacts)
-    ticket.meta.acceptance_evidence = combined
-    this.record(ticket, actor, { action: 'updated', field: 'review_summary', to: ticket.meta.review_summary, summary: review.reason })
+    meta.acceptance_evidence = combined
+    this.record(ticket, actor, { action: 'updated', field: 'review_summary', to: meta.review_summary, summary: review.reason })
     this.addReviewComment(ticket, review, combined)
-    return review.decisionNeeded && !review.channelMessageId ? this.queueReviewEscalation(ticket, review) : this.view(key)
+    return review.decisionNeeded && !review.channelMessageId ? this.queueReviewEscalation(ticket, review) : this.view(ticket.key)
   }
 
   /** Restores the channel handoff for a persisted verdict that predates it. */
@@ -2609,8 +2487,10 @@ export class TicketBoard {
 
   block(key: string, reason: string | MissingTargetBranch): TicketView {
     if (typeof reason === 'string') return this.move(key, 'blocked', 'router', reason)
-    this.moveTicket(this.get(key), 'blocked', 'router', reason.message, undefined, false, undefined, 'target-missing')
-    return this.queueChannelEvent(this.view(key))
+    const ticket = this.get(key)
+    this.moveTicket(ticket, 'blocked', 'router', reason.message, undefined, false, undefined, 'target-missing')
+    if (ticket.meta?.worktree_id) ticket.meta.last_failure = { code: reason.code, detail: reason.message }
+    return this.view(key)
   }
 
   recordSpecResults(key: string, results: Pick<SpecTestItem, 'id' | 'status' | 'evidence'>[]): TicketView {
@@ -2618,51 +2498,38 @@ export class TicketBoard {
     return this.update(key, { specs: { changes } }, 'router')
   }
 
-  delivery(key: string, input: DeliveryInput, allowManualCompletion = false, allowActiveDelivery = false, beforeCi = false, checked?: TicketView) {
+  delivery(key: string, input: DeliveryInput, beforeCi = false, checked?: TicketView) {
     const ticket = this.get(key)
     const { meta } = ticket
-    const awaiting = isAwaitingDecision(ticket)
-    this.retryManualIntegration(ticket)
-    const manualCompletion = allowManualCompletion && ticket.status === 'in_progress' && !awaiting && (!ticket.project || !meta?.candidate_commit)
-    const approval = meta?.human_approval
-    const approved = !!approval && meta.pending_instruction?.kind === 'approve' && meta.pending_instruction.id === approval.instruction_id &&
-      !meta.last_failure && approvalMatches(this.view(key), approval)
-    const review = meta?.review_summary
-    // Automation delivers a ticket in progress once its candidate has no pending disposition:
-    // no Bot verdict yet, or one for this candidate that needs no human decision.
-    const automatic = !!meta?.candidate_commit && !meta.escalation && !meta.pending_instruction && !meta.review_required && !meta.last_failure &&
-      (!review || !review.decisionNeeded && review.candidate_commit === meta.candidate_commit && review.intent_hash === reviewIntentHash(ticket))
-    const activeDelivery = ticket.status === 'in_progress' && (manualCompletion || !!meta?.pending_cleanup || allowActiveDelivery && (approved || automatic))
-    if (canPlanTicket(ticket.type) || (!acceptsVerdict(ticket) && !activeDelivery)) {
-      throw new TicketError('delivery_gate_unmet', 'Delivery requires a Task, Bug or Subtask with a completed review.')
+    const projectBot = isBotDelivery(ticket.project, input)
+    if (input.ignore_checks && !projectBot) throw new TicketError('forbidden_actor', 'Only a Bot authorized for this project may bypass checks.')
+    if (canPlanTicket(ticket.type) || ticket.status !== 'in_progress') {
+      throw new TicketError('invalid_transition', 'Delivery requires an in-progress Task, Bug or Subtask.')
     }
-    // Only a current approval delivers a managed ticket that awaits a decision. A recorded failure is reported below.
-    if (awaiting && meta?.todo_id && !meta.pending_cleanup && !meta.last_failure && !approved) {
-      throw new TicketError('instruction_required', 'Use ticket.instruct with kind approve to deliver this managed ticket.')
+    if (checked && (ticket.project !== checked.project || ticket.type !== checked.type || ticket.deliver_to !== checked.deliver_to)) {
+      throw new TicketError('candidate_changed', 'The delivery target changed during verification.')
     }
-    if (checked) {
-      if (ticket.project !== checked.project || ticket.type !== checked.type || ticket.deliver_to !== checked.deliver_to) {
-        throw new TicketError('candidate_changed', 'The delivery target changed during verification.')
+    if (!meta?.pending_cleanup) {
+      if (!projectBot && hasUnpassedAC(ticket)) throw new TicketError('delivery_gate_unmet', 'All acceptance criteria must be passed or skipped.')
+      if (!input.actor && (isAwaitingDecision(ticket) || meta?.escalation || meta?.review_required || meta?.last_failure)) {
+        throw new TicketError('delivery_gate_unmet', 'Automatic delivery requires a completed review.')
       }
-    } else if (!meta?.pending_cleanup && ticket.deliver_to !== undefined) this.normalizeDeliveryTarget(ticket.type, ticket.project, ticket.deliver_to)
-    if (ticket.meta?.last_failure && !ticket.meta.pending_cleanup) {
-      throw new TicketError(ticket.meta.last_failure.code, ticket.meta.last_failure.detail)
+      const specs = beforeCi ? ticket.spec_tests.filter(test => !test.command?.trim()) : ticket.spec_tests
+      transition({ ...ticket, spec_tests: specs }, 'done', other => this.get(other), undefined, undefined, true, undefined, input.ignore_checks)
     }
-    if (input.actor && isHumanActor(input.actor, this.isRegisteredBot)) this.markE2ERelease(ticket, input.actor)
-    // Only a verified candidate delivers a managed ticket. An unmanaged one completes by hand; its integration
-    // still needs every spec test resolved.
-    const specs = beforeCi ? reviewSpecs(ticket) : ticket.spec_tests
-    transition({ ...ticket, spec_tests: specs }, 'done', other => this.get(other),
-      undefined, undefined, false, ticket.status === 'in_progress' && !manualCompletion)
-    if (!meta?.todo_id && !meta?.pending_cleanup && !manualCompletion && specs.some(item => item.status === 'pending')) {
-      throw new TicketError('pending_spec_tests', 'Resolve pending spec tests before delivery.')
-    }
-    const todoId = ticket.meta?.todo_id ?? null
-    if (input.todo_id !== undefined && todoId !== input.todo_id) {
-      throw new TicketError('delivery_gate_unmet', 'The todo must match the ticket dispatch.')
-    }
-    if (input.commit !== undefined && !/^[a-f0-9]{7,64}$/i.test(input.commit)) {
-      throw new TicketError('delivery_gate_unmet', 'Invalid delivered commit.')
+    return this.view(key)
+  }
+
+  prepareDelivery(key: string, head: string, input: DeliveryInput): TicketView {
+    const ticket = this.get(key)
+    const meta = ticket.meta!
+    if (ticket.status === 'blocked' && meta.last_failure) this.moveTicket(ticket, 'in_progress', 'router')
+    this.delivery(key, input, true)
+    if (meta.last_failure || meta.integration_failure || meta.candidate_commit !== head) {
+      delete meta.last_failure
+      delete meta.integration_failure
+      meta.candidate_commit = head
+      this.record(ticket, input.actor ?? 'router', { action: 'updated', field: 'candidate_commit', to: head, summary: 'Deliver worktree HEAD' })
     }
     return this.view(key)
   }
@@ -2696,8 +2563,7 @@ export class TicketBoard {
     const ticket = this.get(key)
     ticket.meta = {
       ...(ticket.meta ?? emptyMeta()), candidate_commit: result.candidate, commit: result.commit, delivery_base: result.base ?? null,
-      merged_branch: result.mergedBranch ?? null, remote_ref: result.pushed ? `origin/${result.mergedBranch}` : null,
-      pushed: result.pushed, merged_at: result.mergedBranch ? this.now : null, acceptance_evidence: result.evidence,
+      merged_branch: result.mergedBranch ?? null, merged_at: result.mergedBranch ? this.now : null, acceptance_evidence: result.evidence,
     }
     if (result.released) {
       ticket.meta.worktree_id = null
@@ -2708,12 +2574,26 @@ export class TicketBoard {
     delete ticket.meta.integration_failure
     delete ticket.meta.rework
     if (result.mergedBranch && result.commit) {
+      // Persist the Bot's verdict with the successful merge. Failed attempts remain retryable.
+      if (input.actor === 'ticket-bot' && (input.whatChanged || input.whatVerified || input.reason)) {
+        const { whatChanged = '', whatVerified = '', reason = '' } = input
+        this.saveReview(ticket, result.candidate ?? result.commit, reviewIntentHash(ticket),
+          { whatChanged, whatVerified, reason, decisionNeeded: false }, result.evidence)
+      }
+      if (input.actor && isBotDelivery(ticket.project, input)) {
+        for (const item of ticket.ac ?? []) {
+          if (item.status === 'pending' || item.status === 'failed') {
+            this.markExecutionAc(ticket, item.id, 'skipped', '获授权的 Bot 放行交付，条目跳过', input.actor)
+          }
+        }
+      }
       const reported = new Set(ticket.comments.flatMap(comment => comment.attachments ?? []))
       const evidence = result.evidence.filter(item => !reported.has(item.uri))
-      this.addComment(ticket, `已合入 ${result.mergedBranch} @${result.commit}${result.pushed ? '，已推送至远端。' : '。'}`,
+      this.addComment(ticket, `已合入 ${result.mergedBranch} @${result.commit}。`,
         'system', evidence.map(item => item.uri), evidence)
     }
-    this.moveTicket(ticket, 'done', input.actor ?? 'router', input.evidence_summary, 'done', false, result.decision, 'deliver')
-    return this.queueChannelEvent(this.view(key))
+    const summary = [input.whatChanged, input.whatVerified, input.reason, input.evidence_summary].filter(Boolean).join('\n')
+    this.moveTicket(ticket, 'done', input.actor ?? 'router', summary || undefined, 'done', false, result.decision, 'deliver', input.ignore_checks)
+    return this.view(key)
   }
 }

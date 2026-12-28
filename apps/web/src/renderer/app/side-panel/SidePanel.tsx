@@ -1,16 +1,26 @@
 import { Activity, useRef, useState, type ReactNode } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
-import { GitCompareArrows, LocateFixed } from 'lucide-react';
+import { GitCompareArrows, LocateFixed, Plus } from 'lucide-react';
 import type { ChannelDecision } from '@wrenyard/protocol/channel';
 import { cn } from 'cn';
+import { Button } from '../../components/ui/button';
 import { MobileStackView } from '../mobile/MobileStackView';
+import { platformLabel } from '../../lib/connector-labels';
 import { useShellLayout } from '../../lib/layout';
+import { BotProfilePanel } from '../../pages/bots/BotProfilePanel';
+import { ConnectorListContent } from '../../pages/bots/BotConnectorsListPage';
+import { ConnectorEditorForm } from '../../pages/bots/BotConnectorEditorPage';
+import { prefillBotDraft } from '../../pages/bots/BotComposer';
+import { BotRoutinesListContent } from '../../pages/bots/BotRoutinesListPage';
+import { BotRoutineDetailContent } from '../../pages/bots/BotRoutineDetailPage';
+import { BotRoutineHistoryContent } from '../../pages/bots/BotRoutineHistoryPage';
+import { routineCreateDraft, routineEditDraft, routineTitle } from '../../pages/bots/routine-shared';
 import { ChannelDrawer } from '../../pages/channels/ChannelDrawer';
 import type { Workspace } from '../useWorkspace';
 import type { WorkspaceBridge, WorkspaceResult } from '../../../workspace-bridge';
 import { renderPanelContent, SIDE_PANEL_TITLES } from './views';
 import { DetailHeader, detailPresentation } from './SidePanelView';
-import { useSidePanelState, type DetailEntry } from '../../lib/side-panel';
+import { backSidePanel, closeSidePanel, pushSidePanel, useSidePanelState, type DetailEntry, type SidePanelViewId } from '../../lib/side-panel';
 import { workspacePageUrl } from '../../lib/detail-route';
 import { projectJumpForTicket, workDecisionKey, type ProjectJump } from '../../pages/board/model';
 import { ChannelReviewCard } from '../../pages/tickets/TicketReviewCard';
@@ -34,19 +44,155 @@ function LocateTicket({ api, generation, ticketKey, workspace, onLocate }: {
   </IntentIconButton>;
 }
 
-export function SidePanel({ api, workspace, overlay = false, narrow = false, workCanvas = false, actions, onLocateTicket }: {
+function isBotPanelView(view: SidePanelViewId): boolean {
+  return (
+    view === 'bot-profile'
+    || view === 'bot-connectors'
+    || view === 'bot-connector-editor'
+    || view === 'bot-routines'
+    || view === 'bot-routine-detail'
+    || view === 'bot-routine-history'
+  );
+}
+
+export function SidePanel({ api, workspace, overlay = false, narrow = false, workCanvas = false, actions, onLocateTicket, onBotDeleted, onBotDraftPrefill }: {
   api: WorkspaceBridge; workspace?: Workspace; overlay?: boolean; narrow?: boolean; workCanvas?: boolean; actions?: ReactNode;
   onLocateTicket?: (jump: ProjectJump) => void;
+  onBotDeleted?: (botId: string) => void;
+  onBotDraftPrefill?: (botId: string, text: string) => void;
 }) {
   const panel = useSidePanelState();
   const compact = useShellLayout() === 'compact';
   const top = panel.stack.at(-1);
   const [fileActions, setFileActions] = useState<HTMLSpanElement | null>(null);
+  function jumpToBotDraft(botId: string, text: string) {
+    if (onBotDraftPrefill) {
+      onBotDraftPrefill(botId, text);
+      return;
+    }
+    closeSidePanel();
+    if (workspace && (workspace.location?.page !== 'dm' || workspace.selectedId !== botId)) {
+      void workspace.select({ page: 'dm', id: botId });
+    }
+    prefillBotDraft(botId, text, { conflict: 'confirm' });
+  }
   function content(entry: DetailEntry) {
     const resource = entry.channelPanel ?? entry.target;
-    if (workspace && 'generation' in resource && resource.generation !== workspace.generation) return null;
+    if (workspace && !isBotPanelView(resource.view) && 'generation' in resource && resource.generation !== workspace.generation) return null;
     if (entry.channelPanel) return workspace && <ChannelDrawer api={api} panel={entry.channelPanel} workspace={workspace} />;
     if (entry.target.view === 'work-decision') return workspace && <WorkDecision api={api} workspace={workspace} decisionKey={entry.target.decisionKey} />;
+    if (entry.target.view === 'bot-profile') {
+      const { botId, botName, generation } = entry.target;
+      const bot = workspace?.bots?.data?.bots.find(candidate => candidate.id === botId);
+      const isBuiltInProjectBot = workspace?.channels?.data?.channels.some(
+        channel => channel.rootProject !== undefined && channel.ownerBotId === botId,
+      ) ?? false;
+      return (
+        <BotProfilePanel
+          botId={botId}
+          botName={bot?.name ?? botName}
+          bot={bot}
+          isBuiltInProjectBot={isBuiltInProjectBot}
+          inSidePanel
+          generation={generation}
+          onDeleted={onBotDeleted}
+        />
+      );
+    }
+    if (entry.target.view === 'bot-connectors') {
+      const { botId, botName, generation } = entry.target;
+      const bot = workspace?.bots?.data?.bots.find(candidate => candidate.id === botId);
+      const resolvedName = bot?.name ?? botName;
+      return (
+        <div data-page="bot-connectors-list" className="mx-auto flex w-full max-w-2xl flex-col gap-4 p-5">
+          <ConnectorListContent
+            botId={botId}
+            onAdd={initialPlatform => pushSidePanel({
+              view: 'bot-connector-editor',
+              botId,
+              botName: resolvedName,
+              initialPlatform,
+              generation,
+            })}
+            onEdit={connector => pushSidePanel({
+              view: 'bot-connector-editor',
+              botId,
+              botName: resolvedName,
+              connector,
+              generation,
+            })}
+          />
+        </div>
+      );
+    }
+    if (entry.target.view === 'bot-connector-editor') {
+      const { botId, connector, initialPlatform } = entry.target;
+      return (
+        <div data-page="bot-connector-editor" className="mx-auto flex w-full max-w-2xl flex-col gap-4 p-5">
+          <ConnectorEditorForm
+            botId={botId}
+            connector={connector}
+            initialPlatform={initialPlatform}
+            onCancel={backSidePanel}
+            onSaved={backSidePanel}
+            onDeleted={backSidePanel}
+          />
+        </div>
+      );
+    }
+    if (entry.target.view === 'bot-routines') {
+      const { botId, botName, generation } = entry.target;
+      const bot = workspace?.bots?.data?.bots.find(candidate => candidate.id === botId);
+      const resolvedName = bot?.name ?? botName;
+      return (
+        <div data-page="bot-routines" className="mx-auto flex w-full max-w-2xl flex-col gap-4 p-5">
+          <BotRoutinesListContent
+            botId={botId}
+            onSelectRoutine={(routine) => pushSidePanel({
+              view: 'bot-routine-detail',
+              botId,
+              routineId: routine.id,
+              botName: resolvedName,
+              routineTitle: routineTitle(routine),
+              generation,
+            })}
+            onCreate={() => jumpToBotDraft(botId, routineCreateDraft())}
+          />
+        </div>
+      );
+    }
+    if (entry.target.view === 'bot-routine-detail') {
+      const { botId, routineId, botName, generation } = entry.target;
+      const bot = workspace?.bots?.data?.bots.find(candidate => candidate.id === botId);
+      const resolvedName = bot?.name ?? botName;
+      return (
+        <div data-page="bot-routine-detail" className="mx-auto flex w-full max-w-2xl flex-col gap-4 p-5">
+          <BotRoutineDetailContent
+            botId={botId}
+            routineId={routineId}
+            onOpenHistory={(routine) => pushSidePanel({
+              view: 'bot-routine-history',
+              botId,
+              routineId: routine.id,
+              botName: resolvedName,
+              routineTitle: routineTitle(routine),
+              generation,
+            })}
+            onEdit={(routine) => jumpToBotDraft(botId, routineEditDraft(routine))}
+            onDeleted={backSidePanel}
+            onBack={backSidePanel}
+          />
+        </div>
+      );
+    }
+    if (entry.target.view === 'bot-routine-history') {
+      const { routineId } = entry.target;
+      return (
+        <div data-page="bot-routine-history" className="mx-auto flex w-full max-w-2xl flex-col gap-4 p-5">
+          <BotRoutineHistoryContent routineId={routineId} />
+        </div>
+      );
+    }
     return renderPanelContent(entry.target, api, entry === top ? fileActions : null);
   }
   /** The ticket an entry shows or belongs to: the ticket itself, a ticket card of a channel, or the diff of one. */
@@ -58,6 +204,39 @@ export function SidePanel({ api, workspace, overlay = false, narrow = false, wor
   function headerAction(entry: DetailEntry) {
     const target = entry.target ?? entry.channelPanel;
     if (target.view === 'ticket-file' && entry === top) return <span className="contents" ref={setFileActions} />;
+    if (target.view === 'bot-connectors') {
+      const { botId, botName, generation } = target;
+      const bot = workspace?.bots?.data?.bots.find(candidate => candidate.id === botId);
+      return (
+        <Button
+          type="button"
+          size="xs"
+          onClick={() => pushSidePanel({
+            view: 'bot-connector-editor',
+            botId,
+            botName: bot?.name ?? botName,
+            generation,
+          })}
+        >
+          <Plus className="size-3.5" aria-hidden="true" />
+          添加连接
+        </Button>
+      );
+    }
+    if (target.view === 'bot-routines') {
+      const { botId } = target;
+      return (
+        <Button
+          type="button"
+          size="xs"
+          data-create-routine-header=""
+          onClick={() => jumpToBotDraft(botId, routineCreateDraft())}
+        >
+          <Plus className="size-3.5" aria-hidden="true" />
+          新建
+        </Button>
+      );
+    }
     const key = ticketKeyOf(entry);
     if (target.view === 'ticket' && key && onLocateTicket) {
       return <LocateTicket api={api} generation={target.generation} ticketKey={key} workspace={workspace} onLocate={onLocateTicket} />;
@@ -65,6 +244,25 @@ export function SidePanel({ api, workspace, overlay = false, narrow = false, wor
   }
   function breadcrumb(entry: DetailEntry) {
     const target = entry.target ?? entry.channelPanel;
+    if (target.view === 'bot-profile') {
+      return <span className="block truncate text-sm font-semibold text-foreground">机器人资料</span>;
+    }
+    if (target.view === 'bot-connectors') {
+      return <span className="block truncate text-sm font-semibold text-foreground">外部连接</span>;
+    }
+    if (target.view === 'bot-connector-editor') {
+      const title = target.connector ? `编辑 ${platformLabel(target.connector.platform)} 连接` : '添加外部连接';
+      return <span className="block truncate text-sm font-semibold text-foreground">{title}</span>;
+    }
+    if (target.view === 'bot-routines') {
+      return <span className="block truncate text-sm font-semibold text-foreground">例行任务</span>;
+    }
+    if (target.view === 'bot-routine-detail') {
+      return <span className="block truncate text-sm font-semibold text-foreground">{target.routineTitle || '例行任务详情'}</span>;
+    }
+    if (target.view === 'bot-routine-history') {
+      return <span className="block truncate text-sm font-semibold text-foreground">运行历史</span>;
+    }
     if (target.view === 'transcript' && !target.label) return <TranscriptHeading {...target} api={api} />;
     const key = ticketKeyOf(entry);
     if (!key) return;
@@ -75,7 +273,15 @@ export function SidePanel({ api, workspace, overlay = false, narrow = false, wor
   }
   if (compact) return <MobileStackView stack={panel.stack} renderEntry={content} titleForEntry={entry => {
     const target = entry.channelPanel ?? entry.target;
-    const channel = target.view === 'thread' && workspace?.channels.data?.channels.find(c => c.id === target.channelId);
+    if (target.view === 'bot-profile') return '机器人资料';
+    if (target.view === 'bot-connectors') return '外部连接';
+    if (target.view === 'bot-connector-editor') {
+      return target.connector ? `编辑 ${platformLabel(target.connector.platform)} 连接` : '添加外部连接';
+    }
+    if (target.view === 'bot-routines') return '例行任务';
+    if (target.view === 'bot-routine-detail') return target.routineTitle || '例行任务详情';
+    if (target.view === 'bot-routine-history') return '运行历史';
+    const channel = target.view === 'thread' && workspace?.channels?.data?.channels.find(c => c.id === target.channelId);
     return channel ? `Thread · #${channel.name}` : detailPresentation(entry).title;
   }} topBarTitleForEntry={breadcrumb} topBarActionForEntry={headerAction} />;
   if (!top || panel.view === null) return null;
@@ -88,10 +294,13 @@ export function SidePanel({ api, workspace, overlay = false, narrow = false, wor
       workCanvas={workCanvas && (panel.stack[0].target?.view === 'ticket' || panel.stack[0].target?.view === 'work-decision')} />
     {/* The diff view is an editor layout and fills the panel; the other objects read as a centred column. */}
     <div className={cn('min-h-0 flex-1', overlay && panel.view !== 'ticket' && panel.view !== 'ticket-diff' && 'mx-auto w-full max-w-5xl')}>
-      {panel.stack.map((entry, index) => <Activity key={`${index}:${entry.id}`} mode={entry === top ? 'visible' : 'hidden'}>
-        <div className={cn('h-full overflow-auto', (entry.channelPanel ?? entry.target).view === 'ticket' && 'overscroll-none')}
-          aria-label={detailPresentation(entry).label} aria-hidden={entry !== top}>{content(entry)}</div>
-      </Activity>)}
+      {panel.stack.map((entry, index) => {
+        const entryView = (entry.channelPanel ?? entry.target).view;
+        return <Activity key={`${index}:${entry.id}`} mode={entry === top ? 'visible' : 'hidden'}>
+          <div className={cn('h-full', entryView === 'bot-profile' ? 'overflow-x-hidden overflow-y-auto' : 'overflow-auto', entryView === 'ticket' && 'overscroll-none')}
+            aria-label={detailPresentation(entry).label} aria-hidden={entry !== top}>{content(entry)}</div>
+        </Activity>;
+      })}
     </div>
   </aside>;
 }

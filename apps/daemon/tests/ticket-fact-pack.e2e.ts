@@ -15,7 +15,7 @@ import { workerEventsCopy, workerFiles } from '../lib/core/router/state-store.mt
 import { workerFacts } from '../lib/core/router/worker-runner.mts'
 import type { RuntimeTodoRecord } from '../lib/core/router/types.mts'
 import { TicketBoard } from '../lib/core/ticket/store.mts'
-import { PiRuntimeService } from '../lib/daemon/execution/pi-runtime-service.mts'
+import { AgentExecutor } from "../lib/daemon/execution/index.mts"
 import { TicketRouterService } from '../lib/daemon/services/ticket-router-service.mts'
 import { fixedBudget } from './resource-fixtures.ts'
 
@@ -62,7 +62,7 @@ const textOf = (text: string | string[]) => Array.isArray(text) ? text.join('') 
 
 function limitInput(): FactPackInput {
   const ticket = board(store => store.create({ title: 'Preview', description: '主'.repeat(32_000), project: 'sample', spec_tests: [gate],
-    e2e: [{ title: 'Caption', description: 'The caption is readable' }, { title: 'Second view' }] }))
+    ac: [{ title: 'Caption', description: 'The caption is readable' }, { title: 'Second view' }] }))
   ticket.comments = [{ id: 'comment', author: 'editor', created_at: '2025-01-01T00:00:00.000Z', body: '新'.repeat(9_000) }]
   const largePatch = Array.from({ length: 4 }, (_, index) => `diff --git a/src/file${index} b/src/file${index}\n${(`+${'文'.repeat(60)}\n`).repeat(500)}`).join('')
   return { ticket, parent: { ...ticket, type: 'story' },
@@ -117,7 +117,7 @@ describe('Deterministic ticket fact packs', () => {
     expect(sections.files.content.uploads).toMatchObject([{ id: 'a'.repeat(64), text: expect.anything(),
       truncation: { start: 30_000, originalLength: 32_000 } }])
     expect(textOf(sections.files.content.uploads[0].text).length).toBeLessThanOrEqual(30_000)
-    expect(sections.e2e.content).toMatchObject([{ id: 'e1', status: 'pending' }, { id: 'e2', status: 'pending' }])
+    expect(sections.ac.content).toMatchObject([{ id: 'ac1', status: 'pending' }, { id: 'ac2', status: 'pending' }])
   })
 
   it('stores byte-identical inputs once and returns only sections with changed hashes', async () => {
@@ -133,9 +133,9 @@ describe('Deterministic ticket fact packs', () => {
     const next = buildFactPack({ ...input, specs: [input.specs[0], { ...input.specs[1], text: uncutBodyChange }] })
     expect(factPackDelta(next, hashes)).toEqual({ version: 1, sections: { specs: next.sections.specs }, unchanged: Object.keys(first.sections).filter(name => name !== 'specs') })
     const changedUpload = buildFactPack({ ...input, files: [{ ...input.files[0], text: 'Changed upload text' }, ...input.files.slice(1)] })
-    expect(factPackDelta(changedUpload, hashes)).toMatchObject({ sections: { files: changedUpload.sections.files }, unchanged: expect.arrayContaining(['e2e', 'specs']) })
-    const changedE2e = buildFactPack({ ...input, ticket: { ...input.ticket, e2e: [{ id: 'e1', title: 'Caption', status: 'passed', evidence: [], updated_at: '' }] } })
-    expect(factPackDelta(changedE2e, hashes)).toMatchObject({ sections: { e2e: changedE2e.sections.e2e }, unchanged: expect.arrayContaining(['files', 'specs']) })
+    expect(factPackDelta(changedUpload, hashes)).toMatchObject({ sections: { files: changedUpload.sections.files }, unchanged: expect.arrayContaining(['ac', 'specs']) })
+    const changedAc = buildFactPack({ ...input, ticket: { ...input.ticket, ac: [{ id: 'ac1', title: 'Caption', status: 'passed', evidence: [], updated_at: '' }] } })
+    expect(factPackDelta(changedAc, hashes)).toMatchObject({ sections: { ac: changedAc.sections.ac }, unchanged: expect.arrayContaining(['files', 'specs']) })
     expect(await storeFactPack(workspace, input.ticket.key, first)).toBe(1)
     expect(await storeFactPack(workspace, input.ticket.key, same)).toBe(1)
     expect(await readFile(join(factDir(input.ticket.key), '1.json'), 'utf8')).toBe(`${JSON.stringify(first, null, 2)}\n`)
@@ -176,7 +176,8 @@ describe('Deterministic ticket fact packs', () => {
     const rules = board(store => store.commitMessageRules(ticket, todo.id))
     const pack = await collectFactPack(workspace, ticket, todo, candidate, defaultBranch, rules, tests, { status: 'not-run' }, [])
     const { sections } = pack
-    expect(sections.commits.content).toMatchObject({ base, dispatchBase, target, candidate })
+    expect(sections.commits.content).toMatchObject({ base, dispatchBase, target })
+    expect(sections.commits.content).not.toHaveProperty('candidate')
     expect(sections.commits.content.text).not.toContain('advance target')
     expect(textOf(sections.diff.content.text)).not.toContain('upstream.txt')
     expect(sections.commits.content.text).toContain(`${candidate} chore: remove a draft`)
@@ -248,7 +249,8 @@ describe('Deterministic ticket fact packs', () => {
     const argvLog = join(root, 'review-input.json')
     const model = String.raw`
 import { execFileSync } from 'node:child_process'
-import { appendFileSync, copyFileSync, mkdirSync, writeFileSync } from 'node:fs'
+import { appendFileSync, copyFileSync, existsSync, mkdirSync, writeFileSync } from 'node:fs'
+import { setTimeout as delay } from 'node:timers/promises'
 import { join } from 'node:path'
 const prompt = process.argv.at(-1)
 const emit = record => console.log(JSON.stringify(record))
@@ -256,9 +258,10 @@ if (prompt.startsWith('[ticket-trigger-batch ')) {
   const input = JSON.parse(prompt.split('\n')[1])
   writeFileSync(process.env.FACT_REVIEW_INPUT, JSON.stringify(input))
   if (input.triggers.some(trigger => trigger.kind === 'gate.failed')) process.exit(0)
+  while (!existsSync(process.env.FACT_REVIEW_INPUT + '.deliver')) await delay(20)
   const { sections } = input.factPack
   const response = await fetch(process.env.WRENYARD_BOT_TOOL_URL, { method: 'POST',
-    headers: { authorization: process.env.WRENYARD_BOT_TOOL_TOKEN }, body: JSON.stringify({ id: 'approve', name: 'ticket_approve_done', arguments: JSON.stringify({
+    headers: { authorization: process.env.WRENYARD_BOT_TOOL_TOKEN }, body: JSON.stringify({ id: 'approve', name: 'ticket_deliver', arguments: JSON.stringify({
       whatChanged: sections.commits.content.text.split('\n')[0], whatVerified: sections.gates.content.text.split('\n').find(line => line.startsWith('ST-1:')), reason: sections.ticket.content.title
     }) }) })
   if (!response.ok) throw new Error(await response.text())
@@ -292,7 +295,7 @@ emit({ type: 'agent_end', messages: [] })
 `
     await writeFile(executable, `#!${process.execPath}\n${model}`, { mode: 0o755 })
     const config = () => normalizeWrenyardServiceConfig({ workspace: { root: workspace }, models: { default: { model: 'fixture/model' } } }, { configDir: workspace })
-    const runtime = new PiRuntimeService({ readConfig: config, resolveExecutable: async () => executable, env: { ...process.env, FACT_REVIEW_INPUT: argvLog } })
+    const runtime = new AgentExecutor({ readConfig: config, resolveExecutable: async () => executable, env: { ...process.env, FACT_REVIEW_INPUT: argvLog } })
     const service = new TicketRouterService(workspace, config, await fixedBudget(), runtime)
     registerTicketHandlers(new RpcRouter(), service, runtime, config)
     onTestFinished(async () => { await service.stop(); await runtime.shutdown() })
@@ -321,6 +324,7 @@ emit({ type: 'agent_end', messages: [] })
     }
     const path = join(factDir(ticket.key), '1.json')
     if (outcome === 'fails') {
+      await writeFile(`${argvLog}.deliver`, '')
       await expect.poll(inspect, poll).toMatchObject({ status: 'in_progress', spec_summary: { failed: 1 }, meta: { last_failure: { code: 'failed_spec_tests' } } })
       const failed = service.engine.state.readTodo((await inspect()).meta!.todo_id!).failed_fact_pack
       const { sections } = JSON.parse(await readFile(join(factDir(ticket.key), `${failed}.json`), 'utf8')) as FactPack
@@ -330,17 +334,18 @@ emit({ type: 'agent_end', messages: [] })
       expect(JSON.parse(await readFile(path, 'utf8')).sections.ticket.content.spec_tests[0].status).toBe('pending')
       return
     }
-    await expect.poll(inspect, poll).toMatchObject({ status: 'done', spec_summary: { passed: 1 }, meta: {
-      review_summary: { whatChanged: expect.stringContaining('feat: add preview caption'), whatVerified: 'ST-1: pending' },
-    } })
+    // Inspect the actual review input before the direct tool call reclaims the Bot's fact packs.
+    await expect.poll(inspect, poll).toMatchObject({ meta: { candidate_commit: expect.any(String) } })
+    await expect.poll(() => readFile(argvLog, 'utf8'), poll).toContain('worker.finished')
     const review = JSON.parse(await readFile(argvLog, 'utf8'))
-    expect(review.triggers).toMatchObject([{ kind: 'worker.finished', candidate: { factPack: 1, commit: expect.stringMatching(/^[a-f0-9]{40}$/) } }])
+    expect(review.triggers).toMatchObject([{ kind: 'worker.finished' }])
+    expect(JSON.stringify(review)).not.toMatch(/"(?:candidate|candidate_commit|todoId)":/)
     const packNames = await readdir(factDir(ticket.key))
     expect(packNames).toEqual(['1.json', '2.json'])
     expect(review.factPack.sections).toEqual(JSON.parse(await readFile(join(factDir(ticket.key), '2.json'), 'utf8')).sections)
     expect(review.factPack.sections.ticket.content.title).toBe(ticket.title)
     const { sections } = JSON.parse(await readFile(path, 'utf8')) as FactPack
-    expect(sections.ticket.content).toMatchObject({ key: ticket.key, delivery_target: { branch: defaultBranch, push: false, isDefault: true }, labels: ['preview'], spec_tests: [{ id: gate.id, status: 'pending' }] })
+    expect(sections.ticket.content).toMatchObject({ key: ticket.key, delivery_target: { branch: defaultBranch, isDefault: true }, labels: ['preview'], spec_tests: [{ id: gate.id, status: 'pending' }] })
     expect(sections.thread.content.text).toContain('Keep the caption visible.')
     expect(sections.parent.content).toMatchObject({ key: parent.key, text: expect.stringContaining('The complete story.') })
     expect(sections.parent.content?.text).toContain(gate.example)
@@ -362,5 +367,11 @@ emit({ type: 'agent_end', messages: [] })
     expect(JSON.parse(sections.evidence.content.text)).toMatchObject({ id: expect.stringMatching(/^state:\/\/evidence\//),
       kind: 'screenshot', sha256: hash(await readFile(screenshot)), width: expect.any(Number), height: expect.any(Number),
       derivatives: [expect.objectContaining({ file: 'image.jpg', kind: 'image' })], description: 'Look for the preview caption.' })
+    await writeFile(`${argvLog}.deliver`, '')
+    await expect.poll(inspect, poll).toMatchObject({ status: 'done', spec_summary: { passed: 1 } })
+    const done = await service.operations['ticket.get']({ key: ticket.key })
+    expect(done.history.at(-1)?.reason).toContain('feat: add preview caption')
+    expect(done.history.at(-1)?.reason).toContain('ST-1: pending')
+    await expect.poll(() => readdir(factDir(ticket.key)).catch(error => error.code), poll).toBe('ENOENT')
   }, 20_000)
 })

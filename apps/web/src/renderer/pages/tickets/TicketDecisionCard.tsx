@@ -13,42 +13,27 @@ import { TicketFilePicker, uploadTicketFiles, useTicketFiles } from './TicketFil
 import { OfflineOwnerNotice } from './OfflineOwnerNotice';
 
 type Ticket = Omit<BoardTicket, 'comment_count'>;
-type Instruction = Parameters<WorkspaceBridge['ticket']['instruct']>[0];
-const defaultOptions = [
-  { id: 'approve', label: '批准交付', kind: 'approve' },
-  { id: 'rework', label: '打回返工', kind: 'rework' },
-] as const;
 
 export function TicketDecisionCard({ ticket, api, generation, refresh, media, inWorkbench, offline }: {
   ticket: Ticket; api: WorkspaceBridge; generation: number; refresh: () => Promise<unknown>; inWorkbench?: boolean;
   media: Parameters<typeof EvidenceGallery>[0]['items'];
-  /** The offline device of the ticket: the decision and every instruction wait for it. */
   offline?: OfflineOwner;
 }) {
   const { key, meta } = ticket;
   const summary = meta?.review_summary;
   const headline = summary?.headline || ticket.title;
   const context = summary?.whatChanged?.trim();
-  const question = summary?.reason?.trim() || '请确认是否接受本次交付。';
+  const question = summary?.reason?.trim();
   const explanation = summary?.question?.trim() ? summary.question : [...new Set([context, question].filter(Boolean))].join('；');
-  const options = (summary?.options ?? defaultOptions).slice(0, 4);
-  function useOption({ id, label, kind }: typeof options[number]) {
-    const text = kind === 'rework' ? draft.trim() || (summary?.options && label) : summary?.options && label;
-    action.mutate({ key, kind, ...(summary?.options && { optionId: id }), ...(text && { text }), ...(kind === 'rework' && { files: selection.files }) });
-  }
   const [draft, setDraft] = useState('');
-  const action = useMutation({ mutationFn: async ({ files, ...input }: Instruction & { files?: File[] }) => {
-    const uploads = files?.length ? await uploadTicketFiles(api.ticket, files) : undefined;
-    return api.ticket.instruct({ ...input, ...(uploads && { uploads }) });
-  }, retry: false, onSuccess: (_, input) => {
-    if (input.kind === 'follow_up' || input.kind === 'rework') {
-      setDraft('');
-      selection.clear();
-    }
+  const action = useMutation({ mutationFn: async ({ body, files }: { body: string; files: File[] }) => {
+    const uploads = await uploadTicketFiles(api.ticket, files);
+    await api.ticket.comment({ key, body, ...(uploads && { uploads }) });
+  }, retry: false, onSuccess: () => {
+    setDraft('');
+    selection.clear();
   }, onSettled: refresh });
-  const working = action.isPending || Boolean(meta?.pending_instruction);
-  // Every control waits while the Bot works and while the device of the ticket is offline.
-  const pending = working || !!offline;
+  const pending = action.isPending || !!offline;
   const hint = offline ? DEVICE_OFFLINE_NOTICE : undefined;
   const selection = useTicketFiles(pending);
   const canSend = !pending && (!!draft.trim() || !!selection.files.length);
@@ -62,16 +47,12 @@ export function TicketDecisionCard({ ticket, api, generation, refresh, media, in
     </header>
     <p aria-label="验收问题" className="select-text whitespace-pre-wrap wrap-anywhere">{explanation}</p>
     {media.length > 0 && <EvidenceGallery items={media} strip inset />}
-    <div aria-label="Bot 选项" className="flex flex-wrap gap-2">{options.map(({ id, kind, label }) => <button key={id} type="button"
-      disabled={pending} title={hint} className={`min-w-0 rounded-lg px-3 py-2 text-sm font-medium wrap-anywhere disabled:opacity-60 ${kind === 'approve'
-        ? 'bg-primary text-primary-foreground hover:bg-primary/90' : 'bg-surface-container hover:bg-surface-container-high'}`}
-      onClick={() => useOption({ id, label, kind })}>{label}</button>)}</div>
     <form className="space-y-1" {...selection.inputEvents} onSubmit={event => {
       event.preventDefault();
-      if (canSend) action.mutate({ key, kind: 'follow_up', text: draft.trim(), files: selection.files });
+      if (canSend) action.mutate({ body: draft.trim(), files: selection.files });
     }}>
       <div className={cn('flex items-center gap-2 rounded-lg bg-surface-container px-2 py-1 focus-within:bg-surface-container-high', selection.over && 'bg-primary/10')}>
-        <input aria-label="给单据 Bot 发指令" placeholder={offline ? DEVICE_OFFLINE_NOTICE : '给单据 Bot 发指令…'} value={draft} disabled={pending} title={hint}
+        <input aria-label="添加评论" placeholder={offline ? DEVICE_OFFLINE_NOTICE : '添加评论…'} value={draft} disabled={pending} title={hint}
           className="min-w-0 flex-1 bg-transparent px-1 py-2 outline-none disabled:opacity-60" onChange={event => setDraft(event.target.value)}
           onKeyDown={event => {
             if (event.key !== 'Enter' || event.nativeEvent.isComposing || event.keyCode === 229) return;
@@ -84,7 +65,7 @@ export function TicketDecisionCard({ ticket, api, generation, refresh, media, in
       <TicketFilePicker selection={selection} disabled={pending} inset />
     </form>
     {action.error && <p role="alert" data-surface="inset" className="rounded-lg bg-surface-container-low px-3 py-1.5 text-xs text-destructive">{requestFailure(action.error, '发送失败：')}</p>}
-    {working ? <p role="status" className="text-xs text-muted-foreground">单据 Bot 处理中…</p>
+    {action.isPending ? <p role="status" className="text-xs text-muted-foreground">正在发送评论…</p>
       : meta?.review_reply && <p role="status" className="wrap-anywhere text-xs text-muted-foreground" title={meta.review_reply}>单据 Bot：{meta.review_reply}</p>}
   </article>;
 }

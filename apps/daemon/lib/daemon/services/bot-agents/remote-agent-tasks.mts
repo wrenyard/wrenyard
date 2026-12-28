@@ -88,6 +88,7 @@ function formatCandidates(devices: readonly KnownDevice[]): string {
  */
 export function selectTaskDevice(input: {
   node?: string
+  canonicalNames?: boolean
   project?: string
   localNodeId: string
   localEnvName: string
@@ -119,7 +120,11 @@ export function selectTaskDevice(input: {
     }
 
     const lowered = query.toLowerCase()
-    const folded = devices.filter(device => device.envName.trim().toLowerCase() === lowered)
+    let folded = devices.filter(device => device.envName.trim().toLowerCase() === lowered)
+    if (!folded.length && input.canonicalNames) {
+      const host = canonicalize(query)
+      folded = devices.filter(device => canonicalize(device.envName) === host)
+    }
     if (folded.length === 1) return { ok: true, nodeId: folded[0].nodeId, envName: folded[0].envName, local: folded[0].nodeId === localNodeId }
     if (folded.length > 1) {
       return {

@@ -17,8 +17,20 @@ const input = { workspace: '/workspace', checkout: { path: '/checkout', head: 'm
 it('directs the planner to resolve details without collecting questions in intent_sync_plan', () => {
   expect(plannerSystem).toContain('Do not ask the user')
   expect(plannerSystem).not.toContain('List unresolved decisions in questions')
+  expect(plannerSystem).not.toContain('workspace_doc_')
+  expect(plannerSystem).not.toContain('document tools')
+  expect(plannerSystem).toContain('native read-only file tools')
   const { parameters } = rpcToolSpec('intent_sync_plan', 'ticket.syncPlanned')
   expect(parameters.properties).not.toHaveProperty('questions')
+})
+
+it('guides the planner to read referenced documents with native read using workspace-relative paths', () => {
+  const { prompt } = buildPlannerContext({
+    ...input,
+    request: { ...input.request, documents: [{ id: '2026-01-01-export', title: 'Export', path: 'docs/specs/2026-01-01/export.md' }] },
+  })
+  expect(prompt).not.toContain('workspace_doc_')
+  expect(prompt).toContain('Read request.documents only as needed with read using their workspace-relative path.')
 })
 
 it('preserves verbatim discussion and checkout facts without relying on optional feedback', () => {

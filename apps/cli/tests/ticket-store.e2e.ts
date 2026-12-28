@@ -94,7 +94,7 @@ describe('Ticket board over IPC', () => {
     const path = join(root, 'tickets', `${key}.json`)
     const stored = JSON.parse(readFileSync(path, 'utf8'))
     writeFileSync(path, JSON.stringify({ ...stored, acceptance: { mode: 'manual', command: 'old instructions' } }))
-    expect((await run('show', key)).value.acceptance).toEqual({ mode: 'cli-render', expect_output: [] })
+    await expect.poll(async () => (await run('show', key)).value.acceptance).toEqual({ mode: 'cli-render', expect_output: [] })
   })
 
   it('ignores a leftover board metadata file: keys derive from ticket files and the file is never rewritten', async () => {

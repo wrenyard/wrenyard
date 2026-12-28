@@ -902,15 +902,20 @@ async function markerObject(root: string, path: string): Promise<Record<string, 
 }
 
 function protectsSessionRecord(ticket: Record<string, unknown> | undefined): boolean {
-  if (!ticket || (ticket.status !== 'done' && ticket.status !== 'todo' && ticket.status !== 'backlog')) return true
-  const meta = ticket.meta as { pending_cleanup?: unknown; pending_instruction?: unknown } | undefined
-  return !!(meta?.pending_cleanup || meta?.pending_instruction) ||
+  if (!ticket || (ticket.status !== 'done' && ticket.status !== 'cancelled' && ticket.status !== 'todo' && ticket.status !== 'backlog')) return true
+  const meta = ticket.meta as { pending_cleanup?: unknown } | undefined
+  return !!meta?.pending_cleanup ||
     (Array.isArray(ticket.sessions) && ticket.sessions.some(ref => ref?.status === 'running'))
 }
 
-async function ticketSessionBlock(stateRoot: string, workspace: string, key: string): Promise<string | undefined> {
+async function ticketSessionBlock(stateRoot: string, workspace: string, key: string, channelDir?: string): Promise<string | undefined> {
   const ticket = await markerObject(workspace, join(workspace, 'tickets', `${key}.json`))
   if (ticket?.key !== key || protectsSessionRecord(ticket)) return 'ticket is active, pending, or unverified; protected'
+  if (channelDir && ticket.status !== 'done' && ticket.status !== 'cancelled') {
+    for (const file of ['bot.json', 'triggers.jsonl']) {
+      if (!(await inspectPath(stateRoot, join(channelDir, file))).missing) return 'durable ticket channel; protected'
+    }
+  }
   const todoId = (ticket.meta as { todo_id?: unknown } | undefined)?.todo_id
   if (typeof todoId === 'string' && /^[0-9a-f]{8}$/.test(todoId)) {
     const router = resolveWrenyardRouterDir(workspace, { WRENYARD_STATE_HOME: stateRoot })
@@ -961,13 +966,8 @@ async function sessionRecordBlock(
   if (stats.mtimeMs >= cutoff) return 'session record changed within the retention window; protected'
   if (record.botId !== undefined) return botPiSessionBlock(stateRoot, workspace, record)
   if (record.key) {
-    if (record.kind === 'chat-dir' || record.kind === 'chat-file') {
-      const channelDir = record.kind === 'chat-dir' ? record.path : record.path.slice(0, -6)
-      for (const file of ['bot.json', 'triggers.jsonl']) {
-        if (!(await inspectPath(stateRoot, join(channelDir, file))).missing) return 'durable ticket channel; protected'
-      }
-    }
-    const block = await ticketSessionBlock(stateRoot, workspace, record.key)
+    const channelDir = record.kind === 'chat-dir' ? record.path : record.kind === 'chat-file' ? record.path.slice(0, -6) : undefined
+    const block = await ticketSessionBlock(stateRoot, workspace, record.key, channelDir)
     if (block) return block
     if (record.kind === 'chat-dir') {
       const thread = await inspectPath(stateRoot, `${record.path}.jsonl`)

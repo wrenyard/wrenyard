@@ -3,6 +3,7 @@ import { useShellLayout } from '../../lib/layout';
 import { Check } from 'lucide-react';
 import { cn } from 'cn';
 import { EvidencePreview } from '../tickets/EvidenceGallery';
+import { TicketDiffView } from '../tickets/TicketDiffView';
 import { TicketWorkbench } from '../tickets/TicketWorkbench';
 import type { WorkspaceBridge } from '../../../workspace-bridge';
 import type { Workspace } from '../../app/useWorkspace';
@@ -25,6 +26,7 @@ export function ChannelDrawer({ api, panel, workspace }: {
     </div>;
   }
   if (panel.view === 'evidence') return <EvidencePreview api={api} generation={panel.generation} card={panel.card} />;
+  if (panel.view === 'ticket-diff') return <TicketDiffView api={api} generation={panel.generation} ticketKey={panel.ticketKey} target={panel} />;
   const card = panel.card;
   const summary = card.kind !== 'ticket' &&
     <div className="space-y-3 break-words px-4 pt-4 pb-2 text-sm">

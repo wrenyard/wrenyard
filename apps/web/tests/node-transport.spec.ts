@@ -5,6 +5,7 @@
 // RPC and event answers.
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import type { ActivityReadState } from '@wrenyard/protocol/daemon';
+import { createWorkspaceBridge, type WorkspaceResult } from '../src/workspace-bridge';
 import { DEVICE_OFFLINE_NOTICE } from '../src/renderer/lib/offline-owner';
 import type { NodeTransport } from '../src/renderer/lib/node-transport';
 
@@ -130,7 +131,27 @@ afterEach(() => {
   vi.unstubAllGlobals(); vi.restoreAllMocks(); vi.useRealTimers();
 });
 
-it('never sends model credentials to a custom node over remote HTTP', async () => {
+it('routes Pi refresh and role selection to the selected node with only the model RPC payloads', async () => {
+  const net = network();
+  twoDevices(net, { local: publishing('A'), b: health('B') });
+  net.rpc(local, { 'project.catalog': () => [] });
+  const models = { worker: { model: 'example/worker' } };
+  const snapshot = { piReady: true, piStatus: 'ready', availableModels: [{ id: 'example/worker', displayName: 'Worker' }], slots: {}, effective: {} };
+  net.rpc(tunnelB, { 'project.catalog': () => [], 'config.models.get': () => snapshot, 'config.models.set': () => ({ ...snapshot, slots: models }) });
+  const transport = await setup({ net });
+  const { config } = createWorkspaceBridge((method, params) => transport.invoke<WorkspaceResult<typeof method>>(method, params));
+  expect(Object.keys(config.models).sort()).toEqual(['get', 'set']);
+  const nodeKey = nodeIdOf('B');
+  await expect(config.models.get({ nodeKey, refresh: true })).resolves.toEqual(snapshot);
+  await expect(config.models.set({ nodeKey, models })).resolves.toMatchObject({ slots: models });
+  const calls = net.rpcCalls().filter(call => call.method.startsWith('config.models.'));
+  expect(calls.map(({ url, method, params }) => ({ url, method, params }))).toEqual([
+    { url: `${tunnelB}/api/rpc`, method: 'config.models.get', params: { refresh: true } },
+    { url: `${tunnelB}/api/rpc`, method: 'config.models.set', params: { models } },
+  ]);
+});
+
+it('never sends push credentials to a custom node over remote HTTP', async () => {
   const net = network();
   const remote = 'http://node.example';
   net.healthReply(local, offline());
@@ -138,7 +159,7 @@ it('never sends model credentials to a custom node over remote HTTP', async () =
   net.healthReply(remote, health('Remote'));
   net.rpc(remote, { 'project.catalog': () => [] });
   const transport = await setup({ net, cache: { [profileKey]: { remotes: [{ url: remote }] } } });
-  for (const method of ['config.models.endpoint.test', 'config.models.endpoint.set']) {
+  for (const method of ['agent.alerts.set', 'agent.alerts.testBark']) {
     await expect(transport.invoke(method, { nodeKey: nodeIdOf('Remote'), url: 'https://models.example', token: 'example-credential' })).rejects.toThrow('HTTPS');
     expect(net.rpcCalls().some(call => call.method === method)).toBe(false);
   }
@@ -445,6 +466,28 @@ it('forgets a device unseen for seven days, lists it again while a node saw it w
   expect(meshCache()[nodeBId]).toMatchObject({ route: 'direct', base: tunnelB });
 });
 
+// Source: duplicate offline ghost nodes of one device. A public address belongs to one device: under one address the
+// device seen there last stays, the one answering there above all; a cached device seen there earlier was a temporary
+// process of it and leaves the cache and the list.
+it('forgets a cached offline device whose public address answers for another device, or lists another device seen later, and keeps one whose address is its own', async () => {
+  const now = Date.now();
+  const net = network();
+  const silent = 'https://silent.example';
+  // Four devices of one name are remembered: two under addresses that answer for A, one under an address a directory
+  // names A under, and one under an address of its own.
+  twoDevices(net, { local: offline(), a: health('A') });
+  net.healthReply(silent, offline());
+  const ghosts = { [nodeIdOf('gh1')]: { name: 'A', version: '2.0.0', publicUrl: tunnelA, seenAt: now - 3 * day },
+    [nodeIdOf('gh2')]: { name: 'A', version: '2.0.0', publicUrl: hosted, seenAt: now - 3 * day },
+    [nodeIdOf('gh3')]: { name: 'A', version: '2.0.0', publicUrl: 'https://listed.example', seenAt: now - 3 * day } };
+  net.healthReply('https://listed.example', offline());
+  net.healthReply(tunnelA, health('A', { mesh: { nodes: [{ nodeId: nodeAId, envName: 'A', version: '2.0.0', publicUrl: 'https://listed.example', ageMs: 0 }] } }));
+  const transport = await setup({ net, cache: { [meshKey]: { ...ghosts,
+    [nodeIdOf('silent')]: { name: 'A', version: '2.0.0', publicUrl: silent, seenAt: now - 3 * day } } } });
+  expect(transport.nodes().map(node => [node.nodeId, node.online])).toEqual([[nodeAId, true], [nodeIdOf('silent'), false]]);
+  expect(Object.keys(meshCache()).sort()).toEqual([nodeAId, nodeIdOf('silent')].sort());
+});
+
 it('knows a daemon that publishes no identity by its name for this page only, and by its identity without a duplicate once it publishes one', async () => {
   const net = network();
   // B runs an older daemon that answers without a `nodeId`.
@@ -732,22 +775,22 @@ it('routes Story start transitions to the online project host and preserves the 
   net.rpc(tunnelA, {
     'ticket.get': () => story, 'ticket.list': () => [story, shared],
     'project.catalog': () => [{ name: 'reports', hostVisible: true }, { name: story.project, hostVisible: false }, { name: shared.project, hostVisible: true }],
-    'ticket.transition': (params) => ({ ...story, ...params, status: 'in_progress' }),
+    'ticket.start': (params) => ({ ...story, ...params, status: 'in_progress' }),
   });
   net.rpc(tunnelB, {
     'project.catalog': () => [{ name: story.project, hostVisible: true }, { name: shared.project, hostVisible: true }],
     'workspace.doc.list': () => ({ documents: [] }),
-    'ticket.transition': (params) => ({ ...story, ...params, status: 'in_progress' }),
+    'ticket.start': (params) => ({ ...story, ...params, status: 'in_progress' }),
   });
   const transport = await setup({ net });
   await transport.invoke('workspace.doc.list', { project: story.project });
   expect(net.rpcCalls().filter(call => call.method === 'workspace.doc.list').map(call => call.url)).toEqual([`${tunnelB}/api/rpc`]);
-  const request = { key: story.key, to: 'in_progress' as const, reason: 'Include totals' };
-  await expect(transport.invoke('ticket.transition', request)).resolves.toMatchObject({ status: 'in_progress' });
+  const request = { key: story.key, reason: 'Include totals' };
+  await expect(transport.invoke('ticket.start', request)).resolves.toMatchObject({ status: 'in_progress' });
   await transport.invoke('ticket.list');
-  await expect(transport.invoke('ticket.transition', { key: shared.key, to: 'in_progress' })).resolves.toMatchObject({ status: 'in_progress' });
-  expect(net.rpcCalls().filter(call => call.method === 'ticket.transition').map(call => [call.url, call.params]))
-    .toEqual([[`${tunnelB}/api/rpc`, request], [`${tunnelA}/api/rpc`, { key: shared.key, to: 'in_progress' }]]);
+  await expect(transport.invoke('ticket.start', { key: shared.key })).resolves.toMatchObject({ status: 'in_progress' });
+  expect(net.rpcCalls().filter(call => call.method === 'ticket.start').map(call => [call.url, call.params]))
+    .toEqual([[`${tunnelB}/api/rpc`, request], [`${tunnelA}/api/rpc`, { key: shared.key }]]);
 });
 
 it.each(['story', 'epic'])('reads the %s activity transcript on its planner device and leaves other sessions on their owners', async type => {
@@ -967,87 +1010,151 @@ it('follows the event stream of every online node and drops a node that goes off
   expect(signals[0]?.aborted).toBe(true);
 });
 
-it('bounces to the Access login of one tunnel node at a time, each on a 30 second cooldown', async () => {
+it('bounces to the Access login of one public node at a time only while no node is online, each on a 30 second cooldown', async () => {
   vi.useFakeTimers({ toFake: ['Date'] });
   vi.setSystemTime(new Date('2026-12-09T12:00:00Z'));
   const needsLogin = (init?: RequestInit) => init?.redirect === 'manual' ? { type: 'opaqueredirect' } as unknown as Response : offline();
   const net = network();
-  // This device's daemon answers and publishes the registry; the compat entry and both registered tunnels need the login.
-  twoDevices(net, { local: publishing('A'), a: needsLogin, b: needsLogin });
+  // No node is online yet; the compat entry and custom remote tunnels all need Access login.
+  net.healthReply(local, offline());
   net.healthReply(hosted, needsLogin);
+  net.healthReply(tunnelA, needsLogin);
+  net.healthReply(tunnelB, needsLogin);
+  const cache = { [profileKey]: { remotes: [{ url: tunnelA, token: '' }, { url: tunnelB, token: '' }] } };
   const to = `?to=${encodeURIComponent(`${hostedPage}/`)}`;
   const compatReturn = `${hosted}/api/auth-return${to}`;
   const tunnelReturn = (base: string) => `${base}/api/auth-return${to}`;
-  const transport = await setup({ net });
-  // The compat entry comes before the registered tunnels, and only the first node redirects; the loopback candidate never does.
+  const transport = await setup({ net, cache });
+  // The compat entry comes before custom remotes, and only the first node redirects; the loopback candidate never does.
   expect(assign.mock.calls.map(call => call[0])).toEqual([compatReturn]);
   // The same document never redirects twice, whatever further probe rounds find.
   await transport.refresh(); await transport.refresh();
   expect(assign).toHaveBeenCalledTimes(1);
-  // Back from the login: the first node is in cooldown, so the next tunnel node takes its turn.
-  await setup({ net, keepSession: true });
+  // Back from the login: the first node is in cooldown, so the next public node takes its turn.
+  await setup({ net, cache, keepSession: true });
   expect(assign.mock.calls.map(call => call[0])).toEqual([compatReturn, tunnelReturn(tunnelA)]);
-  await setup({ net, keepSession: true });
+  await setup({ net, cache, keepSession: true });
   expect(assign.mock.calls.map(call => call[0])).toEqual([compatReturn, tunnelReturn(tunnelA), tunnelReturn(tunnelB)]);
   // Thirty seconds later the cooldown is over and the first node is tried again.
   vi.setSystemTime(new Date('2026-12-09T12:00:31Z'));
-  await setup({ net, keepSession: true });
+  await setup({ net, cache, keepSession: true });
   expect(assign.mock.calls[3]![0]).toBe(compatReturn);
 });
 
-// Source: 2026-12-10 self-hosted relay and daemon outbound tunnel spec, section 7.2.
-it('bounces to the relay login once while a device is not online over local or tunnel, and never once every device is', async () => {
+it('never redirects the page when a local or LAN primary route is online, on RPC failure, or on media fetch errors', async () => {
   vi.useFakeTimers({ toFake: ['Date'] });
   vi.setSystemTime(new Date('2026-12-10T12:00:00Z'));
   const needsLogin = (init?: RequestInit) => init?.redirect === 'manual' ? { type: 'opaqueredirect' } as unknown as Response : offline();
-  const to = `?to=${encodeURIComponent(`${hostedPage}/`)}`;
-  const tunnelReturn = `${tunnelA}/api/auth-return${to}`;
-  const relayReturn = `${relay}/_relay/auth-return${to}`;
-  /** B is registered without a tunnel, so only the relay could reach it. */
   const untunneled = [{ name: 'A', tunnel: tunnelA }, { name: 'B' }];
-  /** The two devices over `answers`, with the relay enabled and every relay address answering `relayReply`. */
-  const relayed = (relayReply: Reply, answers: Parameters<typeof twoDevices>[1] = {}) => {
-    const net = network();
-    twoDevices(net, { ...answers, relayEnabled: true });
-    net.healthReply(`${relay}/n/A`, relayReply); net.healthReply(`${relay}/n/B`, relayReply);
-    return net;
-  };
-  const loginChecks = (net: Network) => net.calls.filter(call => call.url.includes(relay) && call.init?.redirect === 'manual');
 
-  // Every device is already online over local or tunnel: a relay login would add nothing, so the relay is not even asked.
-  const allUp = relayed(needsLogin, { a: publishing('A', peers, true), b: health('B') });
-  await setup({ net: allUp });
+  // 1. Local primary online while hosted, peer tunnels and legacy relay all have expired Access cookies.
+  const multiRoute = network();
+  twoDevices(multiRoute, { local: publishing('A', untunneled, true), a: needsLogin, b: needsLogin, relayEnabled: true });
+  multiRoute.healthReply(hosted, needsLogin);
+  multiRoute.healthReply(`${relay}/n/A`, needsLogin);
+  multiRoute.healthReply(`${relay}/n/B`, needsLogin);
+  const localPrimary = await setup({ net: multiRoute });
+  expect(localPrimary.primary()?.route).toBe('local');
   expect(assign).not.toHaveBeenCalled();
-  expect(loginChecks(allUp)).toHaveLength(0);
 
-  // B is registered without a tunnel and is not reached: one login hop to the relay, on behalf of every relay address.
-  const bOffline = () => relayed(needsLogin, { a: publishing('A', untunneled, true) });
-  const transport = await setup({ net: bOffline() });
-  expect(transport.nodes().map(node => [node.name, node.online])).toEqual([['A', true]]);
-  expect(assign.mock.calls.map(call => call[0])).toEqual([relayReturn]);
-  // The same document never redirects twice.
-  await transport.refresh(); await transport.refresh();
-  expect(assign).toHaveBeenCalledTimes(1);
-  // Back from the login within the cooldown, no relay candidate redirects again.
-  await setup({ net: bOffline(), keepSession: true });
-  expect(assign).toHaveBeenCalledTimes(1);
+  // Subsequent background probe rounds after cooldown still must not navigate the page away.
+  vi.setSystemTime(new Date('2026-12-10T12:01:00Z'));
+  await localPrimary.refresh();
+  expect(assign).not.toHaveBeenCalled();
 
-  // A tunnel that needs the login comes first; the relay takes its turn only once that tunnel is in cooldown.
-  vi.setSystemTime(new Date('2026-12-10T12:00:31Z'));
-  const aNeedsLogin = () => relayed(needsLogin, { local: publishing('A', untunneled, true), hosted: offline(), a: needsLogin });
-  await setup({ net: aNeedsLogin(), keepSession: true });
-  expect(assign.mock.calls.map(call => call[0])).toEqual([relayReturn, tunnelReturn]);
-  await setup({ net: aNeedsLogin(), keepSession: true });
-  expect(assign.mock.calls.map(call => call[0])).toEqual([relayReturn, tunnelReturn, relayReturn]);
-  // Both in cooldown: a page that still reaches nothing settles instead of looping.
-  await setup({ net: aNeedsLogin(), keepSession: true });
-  expect(assign).toHaveBeenCalledTimes(3);
+  // 2. Peer online over LAN (`route: 'lan'`) while its backup direct tunnel and hosted gateway have expired Access cookies:
+  // probes, background refreshes, and a failing RPC routed to that LAN peer must never redirect.
+  const lanNet = network();
+  const lanPeer = forwarded(local, 'studio-lan');
+  lanNet.healthReply(local, meshHealth('local-host', meshEntry('studio-lan', { reach: 'lan', publicUrl: tunnelA })));
+  lanNet.healthReply(lanPeer, health('studio-lan'));
+  lanNet.healthReply(hosted, needsLogin);
+  lanNet.healthReply(tunnelA, needsLogin);
+  lanNet.rpc(local, { 'ticket.get': () => ({ key: 'TEST-2', type: 'task', env: 'studio-lan' }) });
+  lanNet.replies.set(`${lanPeer}/api/rpc`, () => offline());
+  const lanTransport = await setup({ net: lanNet });
+  expect(lanTransport.nodes().find(node => node.name === 'studio-lan')).toMatchObject({ online: true, route: 'lan', base: lanPeer });
+  expect(assign).not.toHaveBeenCalled();
+  vi.setSystemTime(new Date('2026-12-10T12:02:00Z'));
+  await lanTransport.refresh();
+  expect(assign).not.toHaveBeenCalled();
+  await expect(lanTransport.invoke('ticket.runtime.get', { key: 'TEST-2' })).rejects.toThrow();
+  expect(assign).not.toHaveBeenCalled();
 
-  // With no reachable node publishing an enabled relay, no request names a relay address at all.
+  // 3. Independent RPC failure while primary is online must never redirect.
+  const rpcNet = network();
+  rpcNet.healthReply(local, offline());
+  rpcNet.healthReply(hosted, health('remote-primary'));
+  rpcNet.healthReply(tunnelB, needsLogin);
+  rpcNet.replies.set(`${hosted}/api/rpc`, () => offline());
+  const rpcTransport = await setup({ net: rpcNet });
+  expect(rpcTransport.primary()?.route).toBe('direct');
+  expect(assign).not.toHaveBeenCalled();
+  // Even if hosted starts returning opaqueredirect on health when RPC fails, the active session stays intact.
+  rpcNet.healthReply(hosted, needsLogin);
+  await expect(rpcTransport.invoke('daemon.status')).rejects.toThrow();
+  expect(assign).not.toHaveBeenCalled();
+
+  // 4. Clean media fetch failure test (never polluted by a startup bounce): primary online, media endpoint fails.
+  const mediaPath = `/api/evidence/TEST-1/${'a'.repeat(64)}`;
+  const mediaNet = network();
+  mediaNet.healthReply(local, health('local-primary'));
+  mediaNet.healthReply(hosted, needsLogin);
+  mediaNet.rpc(local, { 'ticket.get': () => ({ key: 'TEST-1', type: 'task', env: 'local-primary' }) });
+  mediaNet.replies.set(`${local}${mediaPath}`, () => offline());
+  const mediaTransport = await setup({ net: mediaNet });
+  expect(assign).not.toHaveBeenCalled();
+  await expect(mediaTransport.fetch(mediaPath)).rejects.toThrow();
+  expect(assign).not.toHaveBeenCalled();
+
+  // 5. Once a remote primary node has been online in this document, later Access expiry on background probes
+  // and subsequent media failures must not kick the user out of their current page.
+  const expiring = network();
+  let expired = false;
+  expiring.healthReply(local, offline());
+  expiring.healthReply(hosted, init => expired ? needsLogin(init) : health('remote')());
+  const remoteSession = await setup({ net: expiring });
+  expect(remoteSession.primary()?.route).toBe('direct');
+  expect(assign).not.toHaveBeenCalled();
+  expired = true;
+  await remoteSession.refresh();
+  await remoteSession.refresh();
+  expect(remoteSession.primary()).toBeUndefined();
+  expect(assign).not.toHaveBeenCalled();
+  expiring.replies.set(`${hosted}${mediaPath}`, () => offline());
+  await expect(remoteSession.fetch(mediaPath)).rejects.toThrow();
+  expect(assign).not.toHaveBeenCalled();
+
+  // 6. With no reachable node publishing an enabled relay, no request names a relay address at all.
   const closed = network();
   twoDevices(closed, { a: publishing('A'), b: health('B') });
   await setup({ net: closed });
   expect(closed.calls.filter(call => call.url.includes(relay))).toHaveLength(0);
+});
+
+it('verifies workspace identity in resolveMedia just like fetchPath before exposing a cross-origin media URL', async () => {
+  const net = network();
+  const evidencePath = `/api/evidence/TEST-1/${'c'.repeat(64)}`;
+  let remoteRoot = '/workspace/shared';
+  net.healthReply(local, health('A'));
+  net.healthReply(tunnelB, health('B'));
+  net.rpc(local, {
+    'daemon.status': () => ({ workspaceConfigured: true, workspaceRoot: '/workspace/shared' }),
+    'workspace.vcs.status': () => ({ upstream: 'origin/main' }),
+    'ticket.get': () => ({ key: 'TEST-1', type: 'task', env: 'B' }),
+  });
+  net.rpc(tunnelB, {
+    'daemon.status': () => ({ workspaceConfigured: true, workspaceRoot: remoteRoot }),
+    'workspace.vcs.status': () => ({ upstream: remoteRoot === '/workspace/shared' ? 'origin/main' : 'origin/other' }),
+  });
+  const transport = await setup({ net, cache: { [profileKey]: { remotes: [{ url: tunnelB, token: '' }] } } });
+  await transport.workspaceStatus(true);
+  // While node B shares the active workspace, resolveMedia returns node B.
+  expect(await transport.resolveMedia(evidencePath)).toMatchObject({ name: 'B', base: tunnelB });
+  // Once node B switches to another workspace, resolveMedia refuses to expose its URL.
+  remoteRoot = '/workspace/other';
+  await transport.refreshWorkspace();
+  await expect(transport.resolveMedia(evidencePath)).rejects.toThrow('设备已切换到其他工作区');
 });
 
 it('lists the devices of the cache as offline with their last version and time until a round answers, and keeps them so once they stop answering', async () => {
@@ -1106,4 +1213,301 @@ it('maps the retired review status of an older device to in progress in every ti
   expect(answers.at(-1)).toMatchObject({ messages: [{ id: 'm2', text: '状态：进行中 → 已完成' }] });
   expect(JSON.stringify(answers)).toContain('in_progress');
   expect(JSON.stringify(answers)).not.toMatch(/in_review|待审核/);
+});
+
+// WY-886: Cross-node fan-out & attribution for connector.list and agent.list, plus nodeKey routing for connector mutations.
+it('fans out connector.list across online nodes in the workspace, annotates host nodeKey/nodeName, tolerates partial failure, and isolates other workspaces', async () => {
+  const net = network();
+  const tunnelC = 'https://c.example';
+  const pc3Id = nodeIdOf('OFFICE-PC3');
+  const macId = nodeIdOf('Mac-Studio');
+  const otherId = nodeIdOf('Other-WS');
+  net.healthReply(local, offline());
+  net.healthReply(hosted, publishing('Mac-Studio', [
+    { name: 'Mac-Studio', tunnel: tunnelA },
+    { name: 'OFFICE-PC3', tunnel: tunnelB },
+    { name: 'Other-WS', tunnel: tunnelC },
+  ]));
+  net.healthReply(tunnelA, health('Mac-Studio'));
+  net.healthReply(tunnelB, health('OFFICE-PC3'));
+  net.healthReply(tunnelC, health('Other-WS'));
+
+  const wecom = {
+    id: 'wecom-pc3-01',
+    platform: 'wecom',
+    botId: 'ops-bot',
+    members: [{ id: 'wx-u1', displayName: '张三' }],
+    enabled: true,
+    credentialsConfigured: { botId: true, secret: true },
+    credentialsHint: { botId: '••••7a9b', secret: '••••4321' },
+    status: 'connected',
+    account: '企微值班助手',
+  };
+  const otherConn = {
+    id: 'tg-other-01',
+    platform: 'telegram',
+    botId: 'ops-bot',
+    members: [],
+    enabled: true,
+    credentialsConfigured: { token: true },
+    status: 'connected',
+  };
+
+  net.rpc(tunnelA, {
+    'daemon.status': () => ({ workspaceConfigured: true, workspaceRoot: '/ws/main' }),
+    'workspace.vcs.status': () => ({ upstream: 'origin/main' }),
+    'connector.list': () => ({ connectors: [] }),
+  });
+  net.rpc(tunnelB, {
+    'daemon.status': () => ({ workspaceConfigured: true, workspaceRoot: '/ws/main' }),
+    'workspace.vcs.status': () => ({ upstream: 'origin/main' }),
+    'connector.list': () => ({ connectors: [wecom] }),
+  });
+  net.rpc(tunnelC, {
+    'daemon.status': () => ({ workspaceConfigured: true, workspaceRoot: '/ws/other' }),
+    'workspace.vcs.status': () => ({ upstream: 'origin/other' }),
+    'connector.list': () => ({ connectors: [otherConn] }),
+  });
+
+  const transport = await setup({ net });
+  await transport.workspaceStatus(true);
+  expect(transport.primary()?.name).toBe('Mac-Studio'); // direct routes tie-break alphabetically
+
+  // Also upgrade Mac-Studio to local route so OFFICE-PC3 is unambiguously a non-primary remote node.
+  net.healthReply(local, publishing('Mac-Studio', [
+    { name: 'Mac-Studio', tunnel: tunnelA },
+    { name: 'OFFICE-PC3', tunnel: tunnelB },
+    { name: 'Other-WS', tunnel: tunnelC },
+  ]));
+  net.rpc(local, {
+    'daemon.status': () => ({ workspaceConfigured: true, workspaceRoot: '/ws/main' }),
+    'workspace.vcs.status': () => ({ upstream: 'origin/main' }),
+    'connector.list': () => ({ connectors: [] }),
+  });
+  await transport.refresh();
+  await transport.workspaceStatus(true);
+  expect(transport.primary()).toMatchObject({ name: 'Mac-Studio', nodeId: macId, route: 'local' });
+
+  const listed = await transport.invoke<{ connectors: Array<Record<string, unknown>> }>('connector.list');
+  expect(listed.connectors).toEqual([
+    { ...wecom, nodeKey: pc3Id, nodeName: 'OFFICE-PC3' },
+  ]);
+  expect(listed.connectors.some(entry => entry.id === 'tg-other-01')).toBe(false);
+
+  // Partial failure on primary must not hide connectors on OFFICE-PC3.
+  net.replies.set(`${local}/api/rpc`, init => {
+    const { method } = JSON.parse(String(init?.body)) as { method: string };
+    if (method === 'connector.list') return new Response(null, { status: 500 });
+    return Response.json({ result: { workspaceConfigured: true, workspaceRoot: '/ws/main' } });
+  });
+  const resilient = await transport.invoke<{ connectors: Array<Record<string, unknown>> }>('connector.list');
+  expect(resilient.connectors).toEqual([
+    { ...wecom, nodeKey: pc3Id, nodeName: 'OFFICE-PC3' },
+  ]);
+  expect(transport.nodes().some(node => node.nodeId === otherId)).toBe(true);
+});
+
+it('routes connector.save, setEnabled, delete, and test to the owning nodeKey, strips nodeKey on the wire, and refuses when offline', async () => {
+  const net = network();
+  const pc3Id = nodeIdOf('OFFICE-PC3');
+  const pc3Peers = [{ name: 'Mac-Studio', tunnel: tunnelA }, { name: 'OFFICE-PC3', tunnel: tunnelB }];
+  net.healthReply(local, publishing('Mac-Studio', pc3Peers));
+  net.healthReply(hosted, publishing('Mac-Studio', pc3Peers));
+  net.healthReply(tunnelA, health('Mac-Studio'));
+  net.healthReply(tunnelB, health('OFFICE-PC3'));
+
+  let stored = {
+    id: 'wecom-pc3-01',
+    platform: 'wecom',
+    botId: 'ops-bot',
+    members: [{ id: 'wx-u1', displayName: '张三' }],
+    enabled: true,
+    credentialsConfigured: { botId: true, secret: true },
+    credentialsHint: { botId: '••••7a9b', secret: '••••4321' },
+    status: 'connected',
+    account: '企微值班助手',
+  };
+
+  net.rpc(local, {
+    'connector.list': () => ({ connectors: [] }),
+  });
+  net.rpc(tunnelB, {
+    'connector.list': () => ({ connectors: [stored] }),
+    'connector.setEnabled': params => {
+      expect(params).not.toHaveProperty('nodeKey');
+      stored = { ...stored, enabled: Boolean(params.enabled), status: params.enabled ? 'connecting' : 'disconnected' };
+      return { connector: stored };
+    },
+    'connector.save': params => {
+      expect(params).not.toHaveProperty('nodeKey');
+      stored = { ...stored, members: params.members as typeof stored.members };
+      return { connector: stored };
+    },
+    'connector.test': params => {
+      expect(params).not.toHaveProperty('nodeKey');
+      return { ok: true, account: '企微值班助手' };
+    },
+    'connector.delete': params => {
+      expect(params).not.toHaveProperty('nodeKey');
+      return { deleted: true };
+    },
+  });
+
+  const transport = await setup({ net });
+  expect(transport.primary()?.name).toBe('Mac-Studio');
+
+  // Populate ownership index from fan-out.
+  const listed = await transport.invoke<{ connectors: Array<{ id: string; nodeKey?: string; nodeName?: string }> }>('connector.list');
+  expect(listed.connectors).toMatchObject([{ id: 'wecom-pc3-01', nodeKey: pc3Id, nodeName: 'OFFICE-PC3' }]);
+
+  // 1. Explicit nodeKey routes connector.setEnabled to OFFICE-PC3 and preserves node attribution in response.
+  const toggled = await transport.invoke<{ connector: { id: string; enabled: boolean; nodeKey?: string; nodeName?: string } }>(
+    'connector.setEnabled',
+    { id: 'wecom-pc3-01', enabled: false, nodeKey: pc3Id },
+  );
+  expect(toggled.connector).toMatchObject({ id: 'wecom-pc3-01', enabled: false, nodeKey: pc3Id, nodeName: 'OFFICE-PC3' });
+
+  // 2. Implicit routing (no nodeKey passed) still resolves OFFICE-PC3 from indexed connector ownership.
+  const saved = await transport.invoke<{ connector: { id: string; nodeKey?: string; nodeName?: string } }>(
+    'connector.save',
+    { id: 'wecom-pc3-01', platform: 'wecom', botId: 'ops-bot', members: [{ id: 'wx-u2', displayName: '李四' }], enabled: true },
+  );
+  expect(saved.connector).toMatchObject({ id: 'wecom-pc3-01', nodeKey: pc3Id, nodeName: 'OFFICE-PC3' });
+
+  // 3. Explicit nodeKey routes connector.test to OFFICE-PC3 without leaking nodeKey in RPC payload.
+  const tested = await transport.invoke<{ ok: boolean; account?: string }>(
+    'connector.test',
+    { id: 'wecom-pc3-01', platform: 'wecom', nodeKey: pc3Id },
+  );
+  expect(tested).toEqual({ ok: true, account: '企微值班助手' });
+
+  // 4. Explicit nodeKey routes connector.delete to OFFICE-PC3.
+  const deleted = await transport.invoke<{ deleted: true }>(
+    'connector.delete',
+    { id: 'wecom-pc3-01', nodeKey: pc3Id },
+  );
+  expect(deleted).toEqual({ deleted: true });
+
+  const connectorWriteCalls = net.rpcCalls().filter(call =>
+    ['connector.setEnabled', 'connector.save', 'connector.test', 'connector.delete'].includes(call.method),
+  );
+  expect(connectorWriteCalls.map(call => [call.url, call.method])).toEqual([
+    [`${tunnelB}/api/rpc`, 'connector.setEnabled'],
+    [`${tunnelB}/api/rpc`, 'connector.save'],
+    [`${tunnelB}/api/rpc`, 'connector.test'],
+    [`${tunnelB}/api/rpc`, 'connector.delete'],
+  ]);
+  for (const call of connectorWriteCalls) {
+    expect(call.params).not.toHaveProperty('nodeKey');
+  }
+
+  // 5. Offline target rejects with NodeOfflineError and never falls back to primary.
+  net.healthReply(tunnelB, offline());
+  await transport.refresh();
+  await transport.refresh();
+  await expect(
+    transport.invoke('connector.setEnabled', { id: 'wecom-pc3-01', enabled: true, nodeKey: pc3Id }),
+  ).rejects.toMatchObject({ name: 'NodeOfflineError', code: 'NODE_OFFLINE', node: 'OFFICE-PC3' });
+  expect(net.rpcCalls().filter(call => call.url === `${local}/api/rpc` && call.method === 'connector.setEnabled')).toHaveLength(0);
+});
+
+it('fans out agent.list across online nodes with runtime attribution and routes agent.get / new connector.save for remote-only bots', async () => {
+  const net = network();
+  const macId = nodeIdOf('Mac-Studio');
+  const pc3Id = nodeIdOf('OFFICE-PC3');
+  const pc3Peers = [{ name: 'Mac-Studio', tunnel: tunnelA }, { name: 'OFFICE-PC3', tunnel: tunnelB }];
+  net.healthReply(local, publishing('Mac-Studio', pc3Peers));
+  net.healthReply(hosted, publishing('Mac-Studio', pc3Peers));
+  net.healthReply(tunnelA, health('Mac-Studio'));
+  net.healthReply(tunnelB, health('OFFICE-PC3'));
+
+  const makeBot = (overrides: Record<string, unknown>) => ({
+    id: 'shared-bot',
+    name: '巡检助手',
+    enabled: true,
+    notifications: true,
+    status: 'idle',
+    location: 'workspace',
+    primary: false,
+    pinned: false,
+    directory: '/ws/bots/shared-bot',
+    tools: ['message'],
+    queued: 0,
+    ...overrides,
+  });
+
+  const sharedIdle = makeBot({ id: 'shared-bot', name: '共享助手', primary: true, status: 'idle' });
+  const sharedRunningOnPc3 = makeBot({
+    id: 'shared-bot',
+    name: '共享助手',
+    primary: true,
+    status: 'running',
+    lastWakeAt: '2026-12-27T11:30:00.000Z',
+  });
+  const pc3OnlyBot = makeBot({
+    id: 'pc3-wecom-bot',
+    name: 'PC3 企微助手',
+    location: 'device',
+    directory: '/pc3/bots/pc3-wecom-bot',
+  });
+
+  net.rpc(local, {
+    'agent.list': () => ({ bots: [sharedIdle] }),
+  });
+  net.rpc(tunnelB, {
+    'agent.list': () => ({ bots: [sharedRunningOnPc3, pc3OnlyBot] }),
+    'agent.get': params => ({ bot: pc3OnlyBot, config: '{}', identity: 'PC3 bot', memory: [] }),
+    'connector.save': params => ({
+      connector: {
+        id: 'wecom-created',
+        platform: params.platform,
+        botId: params.botId,
+        members: params.members,
+        enabled: true,
+        credentialsConfigured: { botId: true, secret: true },
+        status: 'connecting',
+      },
+    }),
+  });
+
+  const transport = await setup({ net });
+  const listed = await transport.invoke<{ bots: Array<Record<string, unknown>> }>('agent.list');
+  expect(listed.bots.map(bot => bot.id)).toEqual(['shared-bot', 'pc3-wecom-bot']);
+
+  // Shared workspace bot prefers active running runtime on OFFICE-PC3 while listing both online nodes.
+  expect(listed.bots[0]).toMatchObject({
+    id: 'shared-bot',
+    status: 'running',
+    nodeKey: pc3Id,
+    nodeName: 'OFFICE-PC3',
+    runtimeNodes: [
+      { nodeKey: pc3Id, nodeName: 'OFFICE-PC3', status: 'running', isSelf: false },
+      { nodeKey: macId, nodeName: 'Mac-Studio', status: 'idle', isSelf: true },
+    ],
+  });
+
+  // Device-local bot on OFFICE-PC3 surfaces with its host node attribution.
+  expect(listed.bots[1]).toMatchObject({
+    id: 'pc3-wecom-bot',
+    nodeKey: pc3Id,
+    nodeName: 'OFFICE-PC3',
+    runtimeNodes: [
+      { nodeKey: pc3Id, nodeName: 'OFFICE-PC3', status: 'idle', isSelf: false },
+    ],
+  });
+
+  // agent.get for the PC3-only bot routes to OFFICE-PC3.
+  const detail = await transport.invoke<{ bot: { id: string; nodeKey?: string; nodeName?: string } }>('agent.get', { id: 'pc3-wecom-bot' });
+  expect(detail.bot).toMatchObject({ id: 'pc3-wecom-bot', nodeKey: pc3Id, nodeName: 'OFFICE-PC3' });
+  expect(net.rpcCalls().find(call => call.method === 'agent.get')?.url).toBe(`${tunnelB}/api/rpc`);
+
+  // Creating a new connector for the PC3-only bot without explicit nodeKey routes to its host node OFFICE-PC3.
+  const created = await transport.invoke<{ connector: { id: string; nodeKey?: string; nodeName?: string } }>('connector.save', {
+    platform: 'wecom',
+    botId: 'pc3-wecom-bot',
+    members: [],
+    credentials: { botId: 'bot-1', secret: 'sec-1234567890' },
+  });
+  expect(created.connector).toMatchObject({ id: 'wecom-created', nodeKey: pc3Id, nodeName: 'OFFICE-PC3' });
+  expect(net.rpcCalls().find(call => call.method === 'connector.save')?.url).toBe(`${tunnelB}/api/rpc`);
 });

@@ -1,19 +1,21 @@
 import type { ReactNode } from 'react';
 import { cn } from 'cn';
-import { ArrowLeft, FileText, Images, Maximize2, MessageSquareText, Minimize2, Activity, Scale, GitCompareArrows, SquareTerminal, X, type LucideIcon } from 'lucide-react';
+import { ArrowLeft, Bot, CalendarClock, FileText, History, Images, Maximize2, MessageSquareText, Minimize2, Activity, Plug, Scale, GitCompareArrows, SquareTerminal, X, type LucideIcon } from 'lucide-react';
 import { Button } from '../../components/ui/button';
+import { platformLabel } from '../../lib/connector-labels';
 import { backSidePanel, closeSidePanel, toggleSidePanelFullscreen, type DetailEntry } from '../../lib/side-panel';
+import { normalizeRichCard } from '../../pages/channels/RichCard';
 
 export function detailPresentation(entry: DetailEntry): { label: string; title: string; icon: LucideIcon } {
   if (entry.channelPanel) {
     const panel = entry.channelPanel;
     if (panel.view === 'thread') return { label: 'Thread', title: '频道 Thread', icon: MessageSquareText };
-    const card = panel.card;
+    const card = normalizeRichCard(panel.card);
     switch (card.kind) {
       case 'evidence': return { label: `证据 · ${card.ticketKey}`, title: card.summary || '交付证据', icon: Images };
       case 'decision': return { label: '决策', title: card.prompt, icon: Scale };
       case 'live-run': return { label: '运行记录', title: card.summary, icon: Activity };
-      case 'diff-tbd': return { label: `Diff · ${card.ticketKey}`, title: card.summary, icon: GitCompareArrows };
+      case 'diff': return { label: `Diff · ${card.ticketKey}`, title: card.summary || `单据变更 · ${card.ticketKey}`, icon: GitCompareArrows };
       case 'ticket': return { label: card.ticketKey, title: card.title, icon: FileText };
     }
   }
@@ -28,6 +30,18 @@ export function detailPresentation(entry: DetailEntry): { label: string; title: 
     case 'ticket-evidence-detail': return { label: `证据 · ${target.ticketKey}`, title: '验收条目详情', icon: Images };
     case 'thread': return { label: 'Thread', title: '讨论串', icon: MessageSquareText };
     case 'evidence': return { label: `证据 · ${target.card.ticketKey}`, title: target.card.summary || '验收证据', icon: Images };
+    case 'bot-profile': return { label: '机器人资料', title: '机器人资料', icon: Bot };
+    case 'bot-connectors': return { label: '外部连接', title: '外部连接', icon: Plug };
+    case 'bot-connector-editor': {
+      const text = target.connector ? `编辑 ${platformLabel(target.connector.platform)} 连接` : '添加外部连接';
+      return { label: text, title: text, icon: Plug };
+    }
+    case 'bot-routines': return { label: '例行任务', title: '例行任务', icon: CalendarClock };
+    case 'bot-routine-detail': {
+      const text = target.routineTitle || '例行任务详情';
+      return { label: text, title: text, icon: CalendarClock };
+    }
+    case 'bot-routine-history': return { label: '运行历史', title: '运行历史', icon: History };
   }
 }
 

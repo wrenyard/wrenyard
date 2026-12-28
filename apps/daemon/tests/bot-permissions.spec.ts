@@ -1,3 +1,4 @@
+import { toolRequest } from './bot-tool-transport.ts'
 import { createJsonlPersistence } from '@wrenyard/session-jsonl'
 import { BOT_PERMISSIONS, type BotPermission } from '@wrenyard/protocol/agent'
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
@@ -5,7 +6,8 @@ import { hostname, tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { expect, it, vi } from 'vitest'
 import { normalizeWrenyardServiceConfig } from '../lib/config/normalize.mts'
-import { PiRuntimeService, piArgs, type PiLaunchSpec } from '../lib/daemon/execution/pi-runtime-service.mts'
+import { AgentExecutor, type AgentRunSpec } from '../lib/daemon/execution/index.mts'
+import { buildPiArgs } from '../lib/daemon/execution/drivers/pi/pi-args.mts'
 import { createBotDirectory, validateConfig } from '../lib/daemon/services/bot-agents/config.mts'
 import { createBotAgentKernel } from '../lib/daemon/services/bot-agents/kernel.mts'
 import { agentToolSpecs, createAgentToolRunner, type AgentToolContext } from '../lib/daemon/services/bot-agents/tools.mts'
@@ -21,7 +23,7 @@ import { registerWorkspaceDocHandlers } from '../lib/server/handlers/workspace-d
 import { RpcRouter } from '../lib/server/rpc-router.mts'
 import { fixedBudget } from './resource-fixtures.ts'
 
-const baselineTools = ['memory', 'routine', 'ticket_list', 'ticket_create', 'channel_post_card', 'workspace_doc_create', 'workspace_doc_read']
+const baselineTools = ['memory', 'routine', 'ticket_list', 'ticket_create', 'workspace_files_list', 'read', 'edit', 'write']
 
 it.each([
   ['agent', { op: 'start', task: 'Check the export' }],
@@ -62,7 +64,7 @@ async function startKernel(onTestFinished: (fn: () => Promise<void>) => void) {
   await mkdir(projectDir, { recursive: true })
   await writeFile(join(projectDir, 'reports.wyproj'), JSON.stringify({ name: 'reports', description: 'Reports project', hosts: { [hostname()]: root } }))
   const readConfig = () => normalizeWrenyardServiceConfig({ envName: 'Fixture' }, { configDir: root })
-  const runtime = new PiRuntimeService({ readConfig })
+  const runtime = new AgentExecutor({ readConfig })
   const channels = new ChannelStore({ workspaceRoot: root, stateRoot })
   const rpc = new RpcRouter()
   const persistence = createJsonlPersistence({ workspaceRoot: root, stateRoot })
@@ -120,43 +122,49 @@ it('migrates permission aliases on save and preserves primary, triggers and othe
 
 it('applies agent changes during a private turn while retired switches never block writes', async ({ onTestFinished }) => {
   const { kernel, rpc, runtime, update } = await startKernel(onTestFinished)
-  let recordLaunch!: (spec: PiLaunchSpec) => void
-  const launched = new Promise<PiLaunchSpec>(resolve => { recordLaunch = resolve })
+  let recordLaunch!: (spec: AgentRunSpec) => void
+  const launched = new Promise<AgentRunSpec>(resolve => { recordLaunch = resolve })
   let finish!: () => void
   const completed = new Promise<void>(resolve => { finish = resolve })
-  vi.spyOn(runtime, 'launch').mockImplementation(async spec => {
-    if (spec.owner?.kind === 'bot-wake') recordLaunch(spec)
-    return { runId: spec.runId, pid: 0, model: 'fixture/bot', subscribe: () => () => {}, kill: async () => { finish() },
-      wait: async () => {
+  vi.spyOn(runtime, 'run').mockImplementation(async spec => {
+    if (spec.meta.owner?.kind === 'bot-wake') recordLaunch(spec)
+    return { runId: spec.meta.runId, pid: 0, model: 'fixture/bot', subscribe: () => () => {}, cancel: async () => { finish() },
+      result: (async () => {
         await completed
-        return { exitCode: 0, model: 'fixture/bot', reasoningEffort: 'default', outputStarted: false, timedOut: false, cancelled: false }
-      } }
+        return { status: 'completed' as const, finalText: '', exitCode: 0, model: 'fixture/bot', reasoningEffort: 'default', outputStarted: false, timedOut: false, cancelled: false }
+      })() }
   })
   kernel.wake('helper', 'Create a ticket')
   try {
     const spec = await launched
-    const argv = piArgs({ ...spec, model: 'fixture/bot', reasoningEffort: 'default' })
+    const argv = buildPiArgs({ spec, candidate: { model: 'fixture/bot', reasoningEffort: 'default' }, prompt: spec.prompt, systemPrompt: spec.systemPrompt, sessionDir: spec.session?.storageDir })
+    const toolNames = [...(spec.tools?.builtinTools ?? []), ...(spec.tools?.customTools?.map(t => t.name) ?? [])]
     expect(argv).toEqual(expect.arrayContaining(['--no-extensions', '--no-mcp', '--no-context-files', '--no-skills']))
-    expect(spec.bot?.tools).toContain('ticket_create')
-    expect(spec.bot?.system).not.toContain('Ticket management is disabled')
-    expect(spec.bot?.tools).not.toContain('message')
-    expect(await readFile(spec.bot!.extension, 'utf8')).toContain('pi.setActiveTools(["load_tools","instruction"])')
-    for (const name of ['bash', 'edit', 'write', 'agent.permissions.update']) expect(spec.bot?.tools).not.toContain(name)
+    expect(toolNames).toContain('ticket_create')
+    expect(spec.systemPrompt).not.toContain('Ticket management is disabled')
+    expect(toolNames).not.toContain('message')
+    expect(spec.tools!.initialActiveTools).toEqual(['load_tools', 'instruction'])
+    expect(spec.tools!.dynamicToolLoader).toBe('load_tools')
+    for (const name of ['bash', 'ls', 'find', 'grep', 'workspace_doc_list', 'workspace_doc_read', 'workspace_doc_create', 'workspace_doc_update', 'agent.permissions.update']) expect(toolNames).not.toContain(name)
+    expect(toolNames).toEqual(expect.arrayContaining(['workspace_files_list', 'read', 'edit', 'write']))
     let nextCall = 0
-    const call = (name: string, args: Record<string, unknown>) => fetch(spec.env!.WRENYARD_BOT_TOOL_URL!, {
+    const call = (name: string, args: Record<string, unknown>) => toolRequest(spec.env!.WRENYARD_BOT_TOOL_URL!, {
       method: 'POST', headers: { authorization: spec.env!.WRENYARD_BOT_TOOL_TOKEN! },
       body: JSON.stringify({ id: `call-${++nextCall}`, name, arguments: JSON.stringify(args) }),
+    })
+    const guard = (tool: 'read' | 'edit' | 'write', input: Record<string, unknown>) => toolRequest(spec.env!.WRENYARD_BOT_TOOL_URL!, {
+      method: 'POST', headers: { authorization: spec.env!.WRENYARD_BOT_TOOL_TOKEN! },
+      body: JSON.stringify({ guard: tool, input }),
     })
     expect((await call('load_tools', { groups: ['ticket_read', 'ticket_write', 'docs_read', 'docs_write', 'memory', 'routine', 'agent'] })).status).toBe(200)
     expect((await call('ticket_create', { title: 'Allowed ticket', type: 'task', status: 'backlog' })).status).toBe(200)
     const before = await rpc.invoke('ticket.list', {})
     expect(before).toMatchObject([{ title: 'Allowed ticket' }])
-    const created = await call('workspace_doc_create', { project: 'reports', kind: 'spec', name: 'export-format', content: 'Export uses CSV.' })
-    expect(created.status).toBe(200)
-    const doc = await created.json() as { name: string }
-    const read = await call('workspace_doc_read', { project: 'reports', kind: 'spec', name: doc.name })
-    expect(read.status).toBe(200)
-    expect(await read.text()).toContain('Export uses CSV.')
+    expect((await call('workspace_doc_create', { project: 'reports', kind: 'spec', name: 'export-format', content: 'Export uses CSV.' })).status).toBe(400)
+    expect((await call('workspace_doc_read', { project: 'reports', kind: 'spec', name: 'export-format' })).status).toBe(400)
+    expect(await (await call('workspace_files_list', { kind: 'project' })).json()).toEqual({ files: ['projects/reports/reports.wyproj'] })
+    expect(await (await guard('write', { path: 'docs/specs/2026-01-01/export-format.md', content: '---\nprojects: [reports]\n---\nExport uses CSV.' })).json())
+      .toEqual({ allowed: true, path: 'docs/specs/2026-01-01/export-format.md' })
     expect((await call('memory', { op: 'save', name: 'format', description: 'Export format', type: 'project', content: 'Use CSV.' })).status).toBe(200)
     const memory = await call('memory', { op: 'read', name: 'format' })
     expect(memory.status).toBe(200)

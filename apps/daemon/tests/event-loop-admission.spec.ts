@@ -9,7 +9,7 @@ import { ResourceBudgetManager } from '../lib/core/resources/budget-manager.mts'
 import { EVENT_LOOP_WINDOW_MS, type EventLoopWindow } from '../lib/core/resources/event-loop-admission.mts'
 import { CiExecution } from '../lib/core/router/ci.mts'
 import { TicketBoard } from '../lib/core/ticket/store.mts'
-import { PiRuntimeService } from '../lib/daemon/execution/pi-runtime-service.mts'
+import { AgentExecutor } from "../lib/daemon/execution/index.mts"
 import { startEventLoopDelayMonitor } from '../lib/server/event-loop-monitor.mts'
 import { fixedMachine } from './resource-fixtures.ts'
 
@@ -206,16 +206,21 @@ describe('event-loop admission', () => {
     vi.stubEnv('WRENYARD_STATE_HOME', join(root, 'state'))
     const children = processFixture()
     const { budget, window, setDisk } = resourceFixture()
-    const runtime = new PiRuntimeService({ budget, resolveExecutable: async () => 'fixture-pi',
+    const runtime = new AgentExecutor({ budget, resolveExecutable: async () => 'fixture-pi',
       readConfig: () => ({ models: { default: { model: 'fixture/model', reasoningEffort: 'low' } } }) })
     await budget.sample()
     const running = budget.tryAcquire('pi-worker', worker)!
-    let started: ReturnType<PiRuntimeService['launch']> | undefined
+    let started: ReturnType<AgentExecutor['run']> | undefined
     try {
       window(210)
       window(210)
-      started = runtime.launch({ runId: 'worker', workspace: root, cwd: root, prompt: 'Record output', role: 'worker',
-        lease: 'pi-worker', resultFilePath: join(root, 'result.json') })
+      started = runtime.run({
+        modelChain: ['fixture/model'],
+        cwd: root,
+        prompt: 'Record output',
+        concurrency: { pool: 'compute', processWork: 'worker', budgetClass: 'worker' },
+        meta: { runId: 'worker', workspace: root, resultFilePath: join(root, 'result.json') },
+      })
       void started.catch(() => { /* Cleanup also awaits a launch interrupted by shutdown. */ })
       await expect.poll(() => budget.snapshot().pools['pi-worker']).toMatchObject({ queued: 1, active: 1 })
       expect(children).toHaveLength(0)
@@ -234,7 +239,7 @@ describe('event-loop admission', () => {
       window(10)
       expect(children).toHaveLength(1)
       children[0].finish()
-      await run.wait()
+      await run.result
       expect(budget.snapshot().pools['pi-worker'].active).toBe(0)
     } finally {
       for (const child of children) if (child.exitCode === null) child.finish()

@@ -121,6 +121,7 @@ export function TicketSubtitle({ ticket, api, generation }: { ticket: Ticket; ap
   const tone = paused ? 'muted' : statusTone(ticket.status);
   const canTransition = planning && !ticket.upstream_paused && ticketStatusDestinations(ticket.type, ticket.status).length > 0;
   const status = <SubtitleBadge data-property="status" className={cn('font-medium',
+    canTransition && 'transition-[filter,background-color] group-hover/status:brightness-95 group-aria-expanded/status:brightness-95',
     tone === 'active' || tone === 'success' ? 'border-success/20 bg-success/10 text-success'
       : tone === 'warning' ? 'border-warning/20 bg-warning/10 text-warning'
       : tone === 'danger' ? 'border-destructive/20 bg-destructive/10 text-destructive'
@@ -139,7 +140,9 @@ export function TicketSubtitle({ ticket, api, generation }: { ticket: Ticket; ap
         ariaLabel={`取代 ${ticket.supersedes}，打开被取代的 Story`} onClick={() => pushSidePanel({ view: 'ticket', ticketKey: ticket.supersedes!, generation })} />}
       {ticket.type === 'story' && ticket.superseded_by?.map(key => <RelationBadge key={key} property="superseded-by" label="已被 " target={`${key} 取代`}
         ariaLabel={`已被 ${key} 取代，打开新 Story`} onClick={() => pushSidePanel({ view: 'ticket', ticketKey: key, generation })} />)}
-      {planning && (ticket.progress?.total ?? 0) > 0 && <span data-property="progress"><IntentProgressBar node={ticket} /></span>}
+      {planning && (ticket.progress?.total ?? 0) > 0 && <SubtitleBadge data-property="progress">
+        <IntentProgressBar node={ticket} className="text-[11.5px] leading-none" />
+      </SubtitleBadge>}
       <SubtitleBadge data-property="priority">
         <PriorityIcon priority={ticket.priority} className={ticket.priority === 'urgent' || ticket.priority === 'highest' ? 'bg-destructive/10 text-destructive' : undefined} />
         {PRIORITY_LABELS[ticket.priority]}

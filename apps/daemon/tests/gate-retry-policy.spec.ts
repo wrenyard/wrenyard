@@ -19,8 +19,6 @@ function sampleTicket(overrides: Partial<TicketView> = {}, metaOverrides: Partia
     candidate_commit: COMMIT,
     commit: null,
     merged_branch: null,
-    remote_ref: null,
-    pushed: false,
     merged_at: null,
     attempts: 1,
     acceptance_evidence: [],
@@ -51,7 +49,7 @@ function sampleTicket(overrides: Partial<TicketView> = {}, metaOverrides: Partia
     history: [{ id: FAILURE_ID, timestamp: '2026-01-01T00:00:00Z', actor: 'router', action: 'updated', field: 'last_failure', summary: 'integration_ci_failed' }],
     created_at: '2026-01-01T00:00:00Z',
     updated_at: '2026-01-01T00:00:00Z',
-    delivery_target: { branch: 'main', isDefault: true, push: false },
+    delivery_target: { branch: 'main', isDefault: true },
     children: [],
     spec_summary: { pending: 0, passed: 0, failed: 0, skipped: 0, total: 0 },
     ...overrides,
@@ -159,17 +157,6 @@ describe('Gate retry eligibility policy (L1)', () => {
       mutate: () => ({ ticket: sampleTicket(), retryOverride: { intent: 'different-intent' }, hasProjectCi: true, hasWorktreeGit: true }),
       expected: 'stale_gate_failure',
     },
-    {
-      label: 'unmatched pending instruction',
-      mutate: () => ({
-        ticket: sampleTicket({}, {
-          pending_instruction: { id: 'inst-1', kind: 'rework', text: 'Rerun', at: '2026-01-01T00:00:00Z', intent_hash: 'h', candidate_commit: COMMIT },
-        }),
-        hasProjectCi: true,
-        hasWorktreeGit: true,
-      }),
-      expected: 'worker_unavailable',
-    },
   ])('rejects invalid retry state ($label) with $expected', ({ mutate, expected }) => {
     const { ticket, retryOverride, hasProjectCi, hasWorktreeGit } = mutate() as {
       ticket: TicketView
@@ -179,14 +166,6 @@ describe('Gate retry eligibility policy (L1)', () => {
     }
     const retry = { id: 'retry-1', failureId: FAILURE_ID, commit: COMMIT, intent: reviewIntentHash(ticket), ...retryOverride }
     expect(specRetryRejection({ ticket, todo: sampleTodo(), retry, hasProjectCi, hasWorktreeGit })).toMatchObject({ code: expected })
-  })
-
-  it('allows a matching pending rework instruction when allowInstructionId is supplied', () => {
-    const ticket = sampleTicket({}, {
-      pending_instruction: { id: 'inst-1', kind: 'rework', text: 'Rerun CI', at: '2026-01-01T00:00:00Z', intent_hash: 'h', candidate_commit: COMMIT },
-    })
-    const retry = { id: 'retry-1', failureId: FAILURE_ID, commit: COMMIT, intent: reviewIntentHash(ticket) }
-    expect(specRetryRejection({ ticket, todo: sampleTodo(), retry, hasProjectCi: true, hasWorktreeGit: true, allowInstructionId: 'inst-1' })).toBeUndefined()
   })
 })
 
@@ -239,8 +218,7 @@ describe('Ticket Bot verificationOnly routing (L1)', () => {
       label: 'human rework instruction on integration_ci_failed',
       ticket: sampleTicket(),
       triggers: [],
-      humanChat: false,
-      instruction: { kind: 'rework' as const },
+      humanChat: true,
       verification: 'spec_tests' as const,
       expected: { useSpecRetry: true, failureId: FAILURE_ID },
     },
@@ -281,7 +259,7 @@ describe('Ticket Bot verificationOnly routing (L1)', () => {
       verification: 'spec_tests' as const,
       expected: { useSpecRetry: false },
     },
-  ])('routes $label', ({ ticket, triggers, humanChat, instruction, verification, expected }) => {
-    expect(resolveSpecRetryRequest({ ticket, triggers, humanChat, instruction, verification })).toEqual(expected)
+  ])('routes $label', ({ ticket, triggers, humanChat, verification, expected }) => {
+    expect(resolveSpecRetryRequest({ ticket, triggers, humanChat, verification })).toEqual(expected)
   })
 })

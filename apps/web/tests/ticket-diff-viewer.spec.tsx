@@ -75,9 +75,9 @@ let detail: Detail;
 function detailOf(fields: Partial<Detail> = {}): Detail {
   return { key, type: 'task', title: 'Review the ledger changes', status: 'in_progress', project: 'demo', env: 'local', priority: 'medium',
     parent: null, story_key: null, assignee: null, reporter: 'local', labels: [], blocks: [], blocked_by: [], blocked_reason: null, resolution: null,
-    description: 'Read the changes.', spec_paths: [], spec_tests: [], e2e: [], attachments: [], comments: [], history: [], sessions: [],
+    description: 'Read the changes.', spec_paths: [], spec_tests: [], ac: [], attachments: [], comments: [], history: [], sessions: [],
     meta: { todo_id: '1234abcd', worktree_id: '1234abcd', branch: 'wrenyard/1234abcd', candidate_commit: null, commit: null, merged_branch: null, attempts: 1 },
-    delivery_target: { branch: 'rsi', push: false, isDefault: true }, comment_count: 0,
+    delivery_target: { branch: 'rsi', isDefault: true }, comment_count: 0,
     spec_summary: { pending: 0, passed: 0, failed: 0, skipped: 0, total: 0 }, created_at: at, updated_at: at, children: [],
     ci: { passed: 0, total: 0, items: [] }, files: [], ...fields } as Detail;
 }

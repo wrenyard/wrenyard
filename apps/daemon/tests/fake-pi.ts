@@ -14,6 +14,7 @@ import { join } from 'node:path'
  * - `slow-output/*`   assistant text, a grandchild, then never exits
  * - `scripted/*`      the records of each line appended to `FAKE_PI_SCRIPT`, until a line says `exit`
  *
+ * `--list-models` uses `FAKE_PI_LIST_MODELS` (`oauth` by default, `magpie`, `all` or `empty`).
  * Every invocation appends its argv to `FAKE_PI_ARGV_LOG`; `hang` and
  * `slow-output` write the grandchild pid to `FAKE_PI_CHILD_PID`. With
  * `FAKE_PI_SESSIONS` set, it also keeps, like pi, a `version: 3` session file
@@ -28,7 +29,25 @@ const SCRIPT = [
   "const { join } = require('node:path')",
   'const argv = process.argv.slice(2)',
   "if (process.env.FAKE_PI_ARGV_LOG) appendFileSync(process.env.FAKE_PI_ARGV_LOG, JSON.stringify(argv) + '\\n')",
-  "const model = argv[argv.indexOf('--model') + 1] || ''",
+  "if (process.env.FAKE_PI_TRACE) appendFileSync(process.env.FAKE_PI_TRACE, JSON.stringify({ argv, agentDir: process.env.PI_CODING_AGENT_DIR, gatewayToken: Object.hasOwn(process.env, 'WRENYARD_GATEWAY_TOKEN') }) + '\\n')",
+  "if (argv[0] === '--version') { console.log('1.0.0'); process.exit(0) }",
+  "if (argv[0] === '--list-models') {",
+  '  const mode = process.env.FAKE_PI_LIST_MODELS',
+  "  if (mode === 'empty') console.log('No models available. Please log in.')",
+  '  else {',
+  "    console.log('provider  model  context  max-out  thinking  images')",
+  "    if (mode === 'magpie' || mode === 'all') {",
+  "      console.log('magpie  group/worker  200K  32K  yes  yes')",
+  "      console.log('magpie  group/reviewer  128K  16K  yes  no')",
+  '    }',
+  "    if (mode !== 'magpie') {",
+  "      console.log('openai-codex  gpt-6.2-sol  200K  32K  yes  yes')",
+  "      console.log('google-ai-ultra  gemini-pro  1M  64K  yes  yes')",
+  '    }',
+  '  }',
+  '  process.exit(0)',
+  '}',
+  "const model = argv.includes('--model') ? argv[argv.indexOf('--model') + 1] : 'pi-default'",
   "const scenario = model.split('/')[0]",
   "const resume = argv.includes('--session') ? argv[argv.indexOf('--session') + 1] : undefined",
   "const sessionId = resume || 'pi-session-' + scenario + '-' + process.pid",
@@ -69,7 +88,7 @@ const SCRIPT = [
   '}',
   "emit({ type: 'session', id: sessionId, version: 3, cwd: process.cwd(), scope: process.env.WRENYARD_SCOPE })",
   "emit({ type: 'agent_start' })",
-  "if (scenario === 'ok') {",
+  "if (['ok', 'pi-default', 'openai-codex', 'google-ai-ultra', 'magpie', 'group'].includes(scenario)) {",
   "  emit({ type: 'message_update', message: text('hel') })",
   "  emit({ type: 'message_end', message: { ...text('hello from ' + model), stopReason: 'stop' } })",
   "  emit({ type: 'agent_end', messages: [] })",

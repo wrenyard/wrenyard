@@ -6,7 +6,7 @@ import { join } from 'node:path'
 import { beforeEach, expect, it, vi } from 'vitest'
 import type { TicketDiffResult } from '@wrenyard/protocol/workspace'
 import { normalizeWrenyardServiceConfig } from '../lib/config/normalize.mts'
-import { PiRuntimeService } from '../lib/daemon/execution/pi-runtime-service.mts'
+import { AgentExecutor } from "../lib/daemon/execution/index.mts"
 import { TicketRouterService } from '../lib/daemon/services/ticket-router-service.mts'
 import { registerTicketHandlers } from '../lib/server/handlers/ticket.mts'
 import { RpcRouter } from '../lib/server/rpc-router.mts'
@@ -33,7 +33,7 @@ beforeEach(async ({ onTestFinished }) => {
   vi.stubEnv('WRENYARD_STATE_HOME', join(root, 'state'))
   const config = () => normalizeWrenyardServiceConfig({ workspace: { root: workspace } }, { configDir: workspace })
   const budget = await fixedBudget()
-  const runtime = new PiRuntimeService({ readConfig: config })
+  const runtime = new AgentExecutor({ readConfig: config })
   service = new TicketRouterService(workspace, config, budget, runtime, undefined, undefined, undefined, () => {})
   rpc = new RpcRouter()
   registerTicketHandlers(rpc, service, runtime, config)

@@ -127,8 +127,12 @@ it('shows pending edits and receipts, then keeps a successful status when anothe
   const status = () => document.querySelector<HTMLButtonElement>(`button[aria-label^="状态 ${story.key}"]`)!;
   await click(status());
   await wait(() => expect(button('开始进行')).toBeTruthy());
+  const start = Promise.withResolvers<void>();
+  writeHooks.set('ticket.start', start.promise);
   await click(button('开始进行')!);
   await wait(() => expect(rows().textContent).toContain('in_progress'));
+  await act(async () => { start.resolve(); });
+  await wait(() => expect(queryClient.isMutating()).toBe(1));
   await act(async () => { refused.reject(new Error('Title change refused')); });
   await wait(() => {
     expect(rows().textContent).toContain('Existing story in_progress');
@@ -163,25 +167,31 @@ it('keeps the owning receipt when only an old Git copy responds and accepts a la
   const replica = await rpc.invoke('ticket.list', { scope: 'workspace' });
   readHooks.set('ticket.list', () => replica);
   let removed = false;
-  const peer = network.device(second, 'Peer', (method, params) => {
+  const closing = Promise.withResolvers<void>();
+  const peer = network.device(second, 'Peer', async (method, params) => {
+    if (method === 'ticket.close') await closing.promise;
     if (method === 'project.catalog') return [];
     if (removed && method === 'ticket.list') return [];
     return rpc.invoke(method, params);
   });
   await transport.refresh();
   expect(await shell.ticket.list()).toMatchObject([{ key: task.key, status: 'todo' }]);
-  await shell.ticket.transition({ key: task.key, to: 'in_progress' });
-  expect(network.calls.filter(call => call.method === 'ticket.transition').map(call => call.base)).toEqual([second]);
+  const close = shell.ticket.close({ key: task.key, reason: 'Scope changed' });
+  await wait(() => expect(transport.pendingPatch(task.key)).toMatchObject({ status: 'cancelled' }));
+  closing.resolve();
+  await close;
+  expect(network.calls.filter(call => call.method === 'ticket.close').map(call => call.base)).toEqual([second]);
   peer.online = false;
   await transport.refresh();
   await transport.refresh();
-  expect(await shell.ticket.list()).toMatchObject([{ key: task.key, status: 'in_progress' }]);
+  expect(await shell.ticket.list()).toMatchObject([{ key: task.key, status: 'cancelled' }]);
   expect(await shell.ticket.list({ status: ['todo'] })).toEqual([]);
 
   peer.online = true;
   await transport.refresh();
-  expect(await shell.ticket.list()).toMatchObject([{ key: task.key, status: 'in_progress' }]);
-  await rpc.invoke('ticket.transition', { key: task.key, to: 'todo' });
+  expect(await shell.ticket.list()).toMatchObject([{ key: task.key, status: 'cancelled' }]);
+  await shell.ticket.reopen({ key: task.key });
+  expect(network.calls.filter(call => call.method === 'ticket.reopen').map(call => call.base)).toEqual([second]);
   expect(await shell.ticket.list()).toMatchObject([{ key: task.key, status: 'todo' }]);
   removed = true;
   expect(await shell.ticket.list()).toEqual([]);

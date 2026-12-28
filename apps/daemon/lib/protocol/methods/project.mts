@@ -124,8 +124,8 @@ export const projectEntrySchema = {
     worktreePool: { type: 'integer', minimum: 1, maximum: 16 },
     gitRemote: { type: 'string' },
     defaultBranch: { type: 'string' },
-    automation: { type: 'object', required: ['ci'], additionalProperties: false, properties: {
-      ci: { type: 'array', items: { type: 'object', required: ['command'], additionalProperties: false, properties: {
+    delivery: { type: 'object', required: ['checks'], additionalProperties: false, properties: {
+      checks: { type: 'array', items: { type: 'object', required: ['command'], additionalProperties: false, properties: {
         command: { type: 'string', pattern: '\\S' }, name: { type: 'string', pattern: '\\S' },
       } } },
     } },
@@ -151,11 +151,10 @@ export const projectDeliverySettingsResultSchema = {
   type: 'array',
   items: {
     type: 'object',
-    required: ['name', 'defaultBranch', 'autoPush'],
+    required: ['name', 'defaultBranch'],
     properties: {
       name: { type: 'string', minLength: 1 },
       defaultBranch: { type: 'string', minLength: 1 },
-      autoPush: { type: 'boolean' },
     },
     additionalProperties: false,
   },

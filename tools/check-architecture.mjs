@@ -11,6 +11,7 @@ import ts from 'typescript';
 import { isolationViolation } from './architecture-isolation.mjs';
 import { daemonBlockingErrors, findDaemonBlockingCalls } from './daemon-runtime-blocking.mjs';
 import { daemonBlockingExceptions } from './daemon-runtime-blocking-exceptions.mjs';
+import { executionBoundaryErrors } from './execution-boundary.mjs';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
@@ -27,6 +28,7 @@ const TIERS = {
   '@wrenyard/ai': 2,
   '@wrenyard/control': 2,
   '@wrenyard/client-pi': 2,
+  '@wrenyard/client-acp': 2,
   '@wrenyard/mesh': 2,
 
   '@wrenyard/daemon': 4,
@@ -306,6 +308,7 @@ for (const p of pkgs) {
 
 const daemonBlockingCalls = findDaemonBlockingCalls(sourceFiles, resolveRuntimeImport);
 errors.push(...daemonBlockingErrors(daemonBlockingCalls, daemonBlockingExceptions));
+errors.push(...executionBoundaryErrors(sourceFiles, resolveRuntimeImport));
 
 if (errors.length > 0) {
   console.error('check-architecture: FAIL');

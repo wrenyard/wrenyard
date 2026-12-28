@@ -1,10 +1,8 @@
 import { createHash } from 'node:crypto'
 import { join } from 'node:path'
-import { launchForAnswer } from '../../execution/pi-answer.mts'
-import { PiRuntimeError } from '../../execution/pi-runtime-service.mts'
-import { sessionRefused } from '../../execution/session-repair.mts'
-import { redactDiagnosticText } from '../../execution/redaction.mts'
-import { ownerAlive } from '../../execution/run-registry.mts'
+import { resolveRoleLaunchChain } from '../../../config/endpoint.mts'
+import type { WrenyardServiceConfig } from '../../../config/types.mts'
+import { AgentExecutorError, isSessionRefusedError, ownerAlive, redactDiagnosticText } from '../../execution/index.mts'
 import { MAX_RELAY_HOPS } from './group.mts'
 import {
   parseRemoteStartParams,
@@ -24,7 +22,7 @@ import {
   type RemoteTaskHandlers,
   type TaskStatus,
 } from './remote-agent-tasks.mts'
-import { readRunFile, savedTurn, type SavedResult, type WakeRuntime } from './wake-runs.mts'
+import { readRunFile, type SavedResult, type WakeRuntime } from './wake-runs.mts'
 import { readExternalMeta, type ExternalWakeMeta } from './connectors/types.mts'
 
 export const AGENT_TASK_RULES = 'Complete this self-contained investigation in one run. Do not ask follow-up questions. You may read files and run local diagnostic commands. Do not modify repositories, tickets or messages. Report your findings with file names and line numbers when applicable. Say what you could not verify.'
@@ -32,12 +30,42 @@ const CONCLUSION_LIMIT = 16_000
 const MAX_SETTLED_REMOTE_RECORDS = 500
 type TaskResult = { status: Exclude<TaskStatus, 'queued' | 'running'>; conclusion: string }
 
+export interface PrivateEscalationContext {
+  /** Author of the originating private report or escalation (for example, `ticket-bot:KEY`). */
+  author?: string
+  /** Target address for follow-up discussion (for example, `#KEY`). */
+  replyTarget?: string
+  /** Originating private message or escalation text, bounded for persistence. */
+  text: string
+  /** Delegated task description, attached when waking the Bot with the task result. */
+  task?: string
+}
+
+export function readPrivateEscalationContext(value: unknown): PrivateEscalationContext | undefined {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return undefined
+  const record = value as Record<string, unknown>
+  if (typeof record.text !== 'string' || record.text.trim() === '') return undefined
+  if (record.author !== undefined && typeof record.author !== 'string') return undefined
+  if (record.replyTarget !== undefined && typeof record.replyTarget !== 'string') return undefined
+  if (record.task !== undefined && typeof record.task !== 'string') return undefined
+  return {
+    text: record.text,
+    ...(record.author !== undefined && record.author !== '' && { author: record.author }),
+    ...(record.replyTarget !== undefined && record.replyTarget !== '' && { replyTarget: record.replyTarget }),
+    ...(record.task !== undefined && record.task !== '' && { task: record.task }),
+  }
+}
+
 interface TaskOrigin {
   botId: string
   routineId?: string
   channel?: { channelId: string; threadRootId?: string }
   group?: boolean
   hops?: number
+  /** True when the task was launched from a project Bot's private escalation turn. */
+  privateEscalation?: boolean
+  /** Originating private report context and reply target carried to the result wake. */
+  privateContext?: PrivateEscalationContext
   /** What the task works for; its result wake belongs to the same tickets and topic. */
   subjects?: string[]
   /** The external conversation the task started from, so its conclusion wakes the Bot there again. */
@@ -93,6 +121,8 @@ export function readAgentTask(value: unknown): AgentTask | undefined {
       (task.deadlineAt === undefined || (typeof task.deadlineAt === 'number' && Number.isFinite(task.deadlineAt))) &&
       (!task.channel || (typeof task.channel.channelId === 'string' &&
         (task.channel.threadRootId === undefined || typeof task.channel.threadRootId === 'string'))) &&
+      (task.privateEscalation === undefined || typeof task.privateEscalation === 'boolean') &&
+      (task.privateContext === undefined || readPrivateEscalationContext(task.privateContext) !== undefined) &&
       (task.subjects === undefined || Array.isArray(task.subjects)) &&
       (task.external === undefined || readExternalMeta(task.external) !== undefined) &&
       (task.conclusion === undefined || typeof task.conclusion === 'string')) return task
@@ -117,6 +147,7 @@ export function taskPending(task: Pick<AgentTask, 'status'>): boolean {
 
 function sameConversation(task: AgentTask, origin: TaskOrigin): boolean {
   return task.botId === origin.botId && task.routineId === origin.routineId && !!task.group === !!origin.group &&
+    !!task.privateEscalation === !!origin.privateEscalation &&
     task.channel?.channelId === origin.channel?.channelId && task.channel?.threadRootId === origin.channel?.threadRootId
 }
 
@@ -167,6 +198,7 @@ export function createAgentTasks(options: {
   nodeId: string
   envName: () => string
   piRuntime: WakeRuntime
+  readConfig?: () => Partial<Pick<WrenyardServiceConfig, 'models'>>
   timeoutMs(): number
   acceptsRemoteTasks(): boolean
   records: Record<string, AgentTask>
@@ -195,11 +227,11 @@ export function createAgentTasks(options: {
   // Keep the run ID stable for cancellation and ownership checks. Each launch has its own result file.
   async function runPiTask(task: AgentTask | RemoteAgentTask, runId: string, dir: string, signal: AbortSignal): Promise<TaskResult | undefined> {
     const cwd = task.cwd ?? workspaceRoot
-    const sessionDirectory = join(dir, 'pi')
     const resultPath = (count: number) => join(dir, count ? `result-r${count}.json` : 'result.json')
+    const eventsPath = (count: number) => join(dir, count ? `events-r${count}.jsonl` : 'events.jsonl')
     let count = task.resumeCount ?? 0
     let remaining = task.remainingMs ?? ('timeoutMs' in task ? task.timeoutMs : options.timeoutMs())
-    let sessionId = task.piSessionId
+    let sessionHandle = task.piSessionId
     if (task.status === 'running') {
       let record = await piRuntime.runRecord(workspaceRoot, runId)
       if (record?.state === 'starting' || record?.state === 'running') {
@@ -214,40 +246,53 @@ export function createAgentTasks(options: {
         const raw = await readRunFile(record.result_file)
         let saved: SavedResult | undefined
         try { saved = raw ? JSON.parse(raw) : undefined } catch {
-          options.log(`Invalid result for Bot task ${runId}, checking the Pi session`)
+          options.log(`Invalid result for Bot task ${runId}, checking the saved session`)
         }
-        sessionId = record.session.id ?? saved?.pi_session_id ?? sessionId
+        sessionHandle = record.session.id ?? saved?.session_handle ?? saved?.pi_session_id ?? sessionHandle
         if (saved?.timed_out) return timedOut()
-        const rejected = record.repair_mode && saved && !saved.cancelled && !saved.output_started && sessionRefused(saved.error)
+        const rejected = record.repair_mode && saved && !saved.cancelled && !saved.output_started && isSessionRefusedError(saved.error)
         const settled = paused(saved?.cancel_reason) || rejected ? undefined : saved
         if (settled?.cancelled) return cancelled()
         if (settled && (settled.error || settled.exit_code !== 0)) {
           return failed(settled.error ?? `后台任务进程退出，退出码为 ${settled.exit_code}。`)
         }
-        let turn: Awaited<ReturnType<typeof savedTurn>> | undefined
-        try { turn = await savedTurn(cwd, { dir: sessionDirectory, id: sessionId }, record.started_at) } catch (error) {
+        let turn: Awaited<ReturnType<WakeRuntime['inspectSessionTurn']>> | undefined
+        try {
+          turn = await piRuntime.inspectSessionTurn({
+            cwd,
+            sessionHandle,
+            storageDir: dir,
+            since: record.started_at,
+            eventsLog: record.events_log ?? eventsPath(count),
+          })
+        } catch (error) {
           options.log(`Could not read Bot task session ${runId}: ${String(error)}`)
         }
-        if (turn?.finished) return completed(turn.answer)
+        if (turn?.completed) return completed(turn.finalText)
         if (settled) return completed('')
-        if (rejected) sessionId = undefined
-        // Pi can write the session header before its session event reaches the registry.
-        else if (!sessionId) recoverFromDirectory = true
-        // A hard stop has no end time. Charge through the last message Pi actually stored.
-        const end = saved?.finished_at ? Date.parse(saved.finished_at) : turn?.lastMessageAt
+        if (rejected) sessionHandle = undefined
+        else if (!sessionHandle) recoverFromDirectory = true
+        // A hard stop has no end time. Charge through the last message actually stored.
+        const end = saved?.finished_at ? Date.parse(saved.finished_at) : turn?.lastActivityAt
         const elapsed = (end ?? NaN) - Date.parse(saved?.started_at ?? record.started_at)
         if (Number.isFinite(elapsed)) remaining -= Math.max(0, elapsed)
       }
       if (remaining <= 0) return timedOut()
       // The counter selects a result file. Only elapsed time limits an investigation.
       count++
-      if (sessionId || recoverFromDirectory) {
+      if (sessionHandle || recoverFromDirectory) {
         try {
-          const repaired = await piRuntime.repairSession(workspaceRoot, runId, cwd, { id: sessionId, dir: sessionDirectory })
-          sessionId = repaired ? sessionId ?? repaired.sessionId : undefined
+          const repaired = await piRuntime.prepareResume({
+            workspace: workspaceRoot,
+            runId,
+            cwd,
+            sessionHandle,
+            storageDir: dir,
+          })
+          sessionHandle = repaired ? sessionHandle ?? repaired.sessionHandle : undefined
         } catch (error) {
           options.log(`Could not repair Bot task ${runId}: ${String(error)}`)
-          sessionId = undefined
+          sessionHandle = undefined
         }
       }
     }
@@ -256,43 +301,77 @@ export function createAgentTasks(options: {
       task.status = 'running'
       task.resumeCount = count
       task.remainingMs = remaining
-      task.piSessionId = sessionId
+      task.piSessionId = sessionHandle
       await persist()
       if (stopped || draining || signal.aborted) return
       const deadline = AbortSignal.timeout(remaining)
       const started = now()
       try {
-        const { handle, answerText } = await launchForAnswer(piRuntime, {
-          runId, owner: { kind: 'bot-task', ref: runId }, workspace: workspaceRoot,
-          cwd, role: 'bots', work: 'bot', prompt: task.task, timeoutMs: remaining,
-          systemPrompt: sessionId ? `${AGENT_TASK_RULES}\nWrenyard restarted during this investigation. Continue from the saved progress and report only the final findings.` : AGENT_TASK_RULES,
-          sessionDirectory, resumeSessionId: sessionId, repairMode: sessionId ? 'session' : undefined,
-          resultFilePath: resultPath(count),
-        }, AbortSignal.any([signal, deadline]), id => {
-          if (task.piSessionId === id) return
-          task.piSessionId = id
-          void persist().catch(error => options.log(`Could not checkpoint Bot task ${runId}: ${String(error)}`))
+        const modelChain = resolveRoleLaunchChain(options.readConfig?.() ?? {}, 'bots')
+        const handle = await piRuntime.run({
+          modelChain,
+          cwd,
+          prompt: task.task,
+          systemPrompt: sessionHandle
+            ? `${AGENT_TASK_RULES}\nWrenyard restarted during this investigation. Continue from the saved progress and report only the final findings.`
+            : AGENT_TASK_RULES,
+          tools: {
+            disableDefaultExtensions: true,
+            disableMcp: true,
+            disableContextFiles: true,
+            disableSkills: true,
+            isolateToolEnv: true,
+          },
+          ...(sessionHandle ? { sessionHandle } : {}),
+          session: {
+            ...(sessionHandle ? { handle: sessionHandle } : {}),
+            storageDir: dir,
+            repairMode: sessionHandle ? 'session' : undefined,
+          },
+          timeoutMs: remaining,
+          concurrency: {
+            pool: 'interactive',
+            processWork: 'bot',
+            budgetClass: 'bot',
+          },
+          retention: 'keep',
+          meta: {
+            runId,
+            workspace: workspaceRoot,
+            owner: { kind: 'bot-task', ref: runId },
+            eventsLog: eventsPath(count),
+            resultFilePath: resultPath(count),
+          },
+        }, {
+          signal: AbortSignal.any([signal, deadline]),
+          onEvent(event) {
+            if ((event.type === 'run.started' || event.type === 'run.ended') && event.sessionHandle) {
+              if (task.piSessionId === event.sessionHandle) return
+              task.piSessionId = event.sessionHandle
+              void persist().catch(error => options.log(`Could not checkpoint Bot task ${runId}: ${String(error)}`))
+            }
+          },
         })
-        if (signal.aborted) await handle.kill(stopped || draining ? 'shutdown' : 'user')
-        const result = await handle.wait()
-        task.piSessionId = result.piSessionId ?? task.piSessionId
-        if (result.timedOut) return timedOut()
-        if (paused(result.cancelReason)) return
-        if (result.cancelled) return cancelled()
+        if (signal.aborted) await handle.cancel(stopped || draining ? 'shutdown' : 'user')
+        const outcome = await handle.result
+        task.piSessionId = outcome.sessionHandle ?? task.piSessionId
+        if (outcome.timedOut) return timedOut()
+        if (paused(outcome.cancelReason)) return
+        if (outcome.cancelled) return cancelled()
         // Only a refusal to open the repaired session permits a fresh start. Provider errors are final.
-        if (sessionId && !result.outputStarted && sessionRefused(result.error)) {
+        if (sessionHandle && !outcome.outputStarted && isSessionRefusedError(outcome.error)) {
           remaining -= Math.max(0, now() - started)
           if (remaining <= 0) return timedOut()
-          sessionId = undefined
+          sessionHandle = undefined
           count++
           continue
         }
-        if (result.error || result.exitCode !== 0) return failed(result.error ?? `后台任务进程退出，退出码为 ${result.exitCode}。`)
-        return completed(answerText())
+        if (outcome.error || outcome.exitCode !== 0) return failed(outcome.error ?? `后台任务进程退出，退出码为 ${outcome.exitCode}。`)
+        return completed(outcome.finalText)
       } catch (error) {
         if (deadline.aborted) return timedOut()
         if (signal.aborted) return
-        if (error instanceof PiRuntimeError && ['pi_runtime_closed', 'pi_run_interrupted', 'pi_run_active'].includes(error.code)) return
+        if (error instanceof AgentExecutorError && ['runtime_closed', 'run_interrupted', 'run_active'].includes(error.code)) return
         return failed(error instanceof Error ? error.message : String(error))
       }
     }
@@ -505,9 +584,11 @@ export function createAgentTasks(options: {
           if (!cwd) throw new Error(`Project ${project} has no local checkout.`)
           if (stopped) throw new Error('The background task service is stopping.')
           if (Object.hasOwn(records, id)) return { taskId: id, nodeId: records[id].nodeId }
-          const { botId, channel, group, hops, subjects, external } = origin
+          const { botId, channel, group, hops, subjects, external, privateEscalation, privateContext } = origin
           const record: AgentTask = {
             id, wakeId, nodeId, task, cwd, project, botId, group, hops, subjects, routineId: origin.routineId, status: 'queued',
+            ...(privateEscalation && { privateEscalation: true }),
+            ...(privateContext && { privateContext }),
             ...(external && { external }),
             channel: channel && { channelId: channel.channelId, threadRootId: channel.threadRootId },
           }
@@ -545,7 +626,7 @@ export function createAgentTasks(options: {
         if (stopped) throw new Error('The background task service is stopping.')
         if (Object.hasOwn(records, id)) return { taskId: id, nodeId: records[id].nodeId }
         const remoteTimeoutMs = response.timeoutMs ?? options.timeoutMs()
-        const { botId, channel, group, hops, subjects, external } = origin
+        const { botId, channel, group, hops, subjects, external, privateEscalation, privateContext } = origin
         const record: AgentTask = {
           id,
           wakeId,
@@ -559,6 +640,8 @@ export function createAgentTasks(options: {
           group,
           hops,
           subjects,
+          ...(privateEscalation && { privateEscalation: true }),
+          ...(privateContext && { privateContext }),
           ...(external && { external }),
           status: 'running',
           channel: channel && { channelId: channel.channelId, threadRootId: channel.threadRootId },
@@ -597,6 +680,32 @@ export function createAgentTasks(options: {
       try { await persist() } finally { await Promise.allSettled([killed, remoteCancel]) }
       dispatch(task, false)
       return { cancelled: true }
+    },
+    async cancelForBot(botId: string) {
+      const owned = Object.values(records).filter(task => task.botId === botId)
+      if (owned.length === 0) return
+      const pending = owned.filter(task => taskPending(task))
+      const waits: Promise<unknown>[] = []
+      for (const task of pending) {
+        task.status = 'cancelled'
+        task.conclusion = cancelled().conclusion
+        task.delivered = true
+        const live = active.get(task.id)
+        live?.abort.abort()
+        if (live) waits.push(live.done)
+        if (task.remote && options.mesh) {
+          waits.push(options.mesh.calls.call(task.nodeId, REMOTE_TASK_METHODS.cancel, { taskId: task.id }).catch(() => undefined))
+        } else if (!task.remote) {
+          waits.push(piRuntime.cancel(task.id, 'user').catch(() => undefined))
+        }
+      }
+      for (const task of owned) {
+        task.delivered = true
+        delete records[task.id]
+      }
+      await Promise.allSettled(waits)
+      await Promise.allSettled(owned.filter(task => !task.remote).map(task => piRuntime.acknowledge(workspaceRoot, task.id)))
+      await persist()
     },
     dispatchPending() {
       ready = true

@@ -4,6 +4,8 @@ import type {
   RoutineCreateResult,
   RoutineDeleteParams,
   RoutineDeleteResult,
+  RoutineHistoryParams,
+  RoutineHistoryResult,
   RoutineListParams,
   RoutineListResult,
   RoutineRunParams,
@@ -18,4 +20,5 @@ export interface RoutineMethods {
   'routine.update': RpcMethod<RoutineUpdateParams, RoutineUpdateResult>
   'routine.run': RpcMethod<RoutineRunParams, RoutineRunResult>
   'routine.delete': RpcMethod<RoutineDeleteParams, RoutineDeleteResult>
+  'routine.history': RpcMethod<RoutineHistoryParams, RoutineHistoryResult>
 }

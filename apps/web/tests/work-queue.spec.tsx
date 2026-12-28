@@ -1,6 +1,7 @@
 // @vitest-environment happy-dom
 // @vitest-environment-options {"url":"https://127.0.0.1:1/work"}
 // Source: three-column workbench spec §§3.2, 4, 6.3 and 10; work queue recent completion spec.
+import { recordMerge } from '../../../tests/spec/_ticket-delivery.ts';
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -232,7 +233,7 @@ it('puts each execution ticket in one group and reserves attention for blocked w
     board.create({ title: 'Higher priority', priority: 'high', blocked_by: [failed.key] });
     const done = board.create({ title: 'Delivered report' });
     board.move(done.key, 'in_progress', 'local');
-    board.move(done.key, 'done', 'local');
+    recordMerge(board, done.key);
     return failed.key;
   });
   const cancelled = await api.ticket.create({ title: 'Cancelled report', project: 'reports' });
@@ -307,11 +308,11 @@ it('ST-5 moves an idle ticket to attention on the clock alone and opens its chan
   vi.useFakeTimers({ toFake: ['Date', 'setInterval', 'clearInterval'], now: base });
   await channels.reconcileProjectChannels(['reports']);
   const channel = (await channels.getChannelByRootProject('reports'))!;
-  const { key } = await api.ticket.create({ title: 'Export totals', project: 'reports' });
+  const { id: threadRootId } = await channels.postMessage({ channelId: channel.id, authorKind: 'bot', authorId: channel.ownerBotId, text: 'Export discussion' });
+  const { key } = await api.ticket.create({ title: 'Export totals', project: 'reports', sourceChannelId: channel.id, sourceThreadId: threadRootId });
   await api.ticket.transition({ key, to: 'in_progress' });
   const local = await api.ticket.create({ title: 'Local cleanup' });
   await api.ticket.transition({ key: local.key, to: 'in_progress' });
-  const threadRootId = await channels.ticketMessageThread(channel.id, await api.ticket.get({ key }));
   await channels.replyInThread({ channelId: channel.id, threadRootId, authorKind: 'bot', authorId: channel.ownerBotId, text: 'Totals look right to me.' });
   await mount();
   expect(titles('工作中')).toEqual(['Export totals', 'Local cleanup']);
@@ -438,7 +439,7 @@ it('lists only tickets completed in the last 24 hours, most recent completion fi
   const complete = async (title: string) => {
     const { key } = await api.ticket.create({ title });
     await api.ticket.transition({ key, to: 'in_progress' });
-    await api.ticket.transition({ key, to: 'done' });
+    TicketBoard.run(dir, false, board => recordMerge(board, key));
     return key;
   };
   vi.setSystemTime(base - 25 * hour);
@@ -466,7 +467,7 @@ it('lists only tickets completed in the last 24 hours, most recent completion fi
   await click(rows('工作中')[0]);
   await wait(() => expect(title()).toBe('Running report'));
   vi.setSystemTime(base + hour);
-  await api.ticket.transition({ key: running.key, to: 'done' });
+  TicketBoard.run(dir, false, board => recordMerge(board, running.key));
   await act(() => cache.invalidateQueries({ queryKey: ticketListKey, exact: true }));
   await wait(() => expect(heading(recent).textContent).toBe('最近完成（3）'));
   expect(title()).toBe('Running report');
@@ -481,7 +482,7 @@ it('shows all recent completions under a static heading while active groups page
     for (let index = 1; index <= 30; index++) {
       const row = board.create({ title: `Delivered report ${index}`, project: 'reports', type: 'bug' });
       board.move(row.key, 'in_progress', 'local');
-      board.move(row.key, 'done', 'local');
+      recordMerge(board, row.key);
     }
     for (let index = 1; index <= 25; index++) board.create({ title: `Queued report ${index}` });
   });
@@ -647,7 +648,7 @@ it('opens the queue first on a phone, returns to it from detail, and keeps the c
 it('uses the phone activity screen and the system back stack to return to the ticket’s list', async () => {
   const task = await api.ticket.create({ title: 'Completed export' });
   await api.ticket.transition({ key: task.key, to: 'in_progress' });
-  await api.ticket.transition({ key: task.key, to: 'done' });
+  TicketBoard.run(dir, false, board => recordMerge(board, task.key));
   await mount('/projects?layout=compact', 'compact');
   expect(button('设置').classList).toContain('size-11');
   expect(button('搜索与跳转').classList).toContain('size-11');
@@ -697,4 +698,76 @@ it('resolves a standalone channel decision from the canvas without switching to 
   await mount(channelLink.getAttribute('href')!);
   await wait(() => expect(canvas()?.textContent).toContain('已决定：CSV'));
   expect(location.search).toBe(`?id=${channel.id}&thread=${message.id}&message=${message.id}`);
+});
+
+it('ST-1 shows clock icon, 等待磁盘空间 copy, and GB comparison tooltip for disk-waiting todo tickets in queued group', async () => {
+  const gib = 1024 ** 3;
+  const waitingDetail = { availableBytes: Math.round(3.2 * gib), requiredBytes: 6 * gib };
+  const baseTicket: TicketQueueRow = {
+    key: 'DEMO-4', title: 'Export totals', type: 'task', project: 'demo', status: 'todo',
+    env: 'alpha', labels: [], priority: 'high', activeSessions: 0, updated_at: new Date().toISOString(),
+    waitingReason: 'disk_space', waitingDetail,
+  };
+  const renderQueue = async (tickets: TicketQueueRow[], offline = false) => {
+    const devices = { settled: true, nodes: [{ name: 'alpha', online: !offline, isSelf: false }] };
+    await act(() => root.render(<QueryClientProvider client={cache}><WorkQueue work={groupWork(tickets, [], devices)}
+      tickets={tickets} generation={generation} devices={devices} api={api} /></QueryClientProvider>));
+    return rows('排队中')[0];
+  };
+
+  // Unfinished prerequisite takes precedence over disk wait.
+  const blockedRow = await renderQueue([
+    { ...baseTicket, blockedBy: ['DEMO-1'] },
+    { ...baseTicket, key: 'DEMO-1', status: 'in_progress', waitingReason: undefined, waitingDetail: undefined },
+  ]);
+  expect(blockedRow.firstElementChild?.getAttribute('aria-label')).toBe('等待 DEMO-1');
+  expect(blockedRow.textContent).not.toContain('等待磁盘空间');
+
+  // Once prerequisite is archived (or absent), queued row shows disk wait icon, short copy, and tooltip.
+  const waitingRow = await renderQueue([
+    { ...baseTicket, blockedBy: ['DEMO-1'] },
+    { ...baseTicket, key: 'DEMO-1', status: 'done', waitingReason: undefined, waitingDetail: undefined },
+  ]);
+  expectTicketLayout(waitingRow, 'regular');
+  const icon = waitingRow.firstElementChild!;
+  expect(icon.querySelector('.lucide-clock.text-muted-foreground')?.getAttribute('width')).toBe('17');
+  expect(icon.getAttribute('aria-label')).toBe('等待磁盘空间');
+  expect(waitingRow.textContent).toContain('等待磁盘空间');
+
+  const statusText = [...waitingRow.querySelectorAll('span')].find(node => node.textContent === '等待磁盘空间')!;
+  expect(statusText).toBeTruthy();
+
+  vi.useFakeTimers();
+  await act(async () => {
+    for (const type of ['pointerover', 'mouseenter', 'mousemove']) {
+      icon.dispatchEvent(new PointerEvent(type, { bubbles: true, pointerType: 'mouse' }));
+    }
+    await vi.advanceTimersByTimeAsync(1000);
+  });
+  expect(document.querySelector('[data-slot="tooltip-content"]')?.textContent).toBe('等待磁盘空间 · 可用 3.2 GB / 需预留 6.0 GB');
+  await act(async () => {
+    icon.dispatchEvent(new PointerEvent('pointerleave', { bubbles: true, pointerType: 'mouse' }));
+    icon.dispatchEvent(new MouseEvent('mouseleave', { bubbles: true }));
+    await vi.advanceTimersByTimeAsync(1000);
+  });
+
+  await act(async () => {
+    for (const type of ['pointerover', 'mouseenter', 'mousemove']) {
+      statusText.dispatchEvent(new PointerEvent(type, { bubbles: true, pointerType: 'mouse' }));
+    }
+    await vi.advanceTimersByTimeAsync(1000);
+  });
+  expect(document.querySelector('[data-slot="tooltip-content"]')?.textContent).toBe('可用 3.2 GB / 需预留 6.0 GB');
+  vi.useRealTimers();
+
+  // Offline device hides live disk wait state.
+  const offlineRow = await renderQueue([baseTicket], true);
+  expect(offlineRow.firstElementChild?.getAttribute('aria-label')).toBe('排队中');
+  expect(offlineRow.textContent).not.toContain('等待磁盘空间');
+
+  // Clearing waitingReason returns to ordinary queued circle icon.
+  const recoveredRow = await renderQueue([{ ...baseTicket, waitingReason: undefined, waitingDetail: undefined }]);
+  expect(recoveredRow.firstElementChild?.getAttribute('aria-label')).toBe('排队中');
+  expect(recoveredRow.querySelector('.lucide-circle')).toBeTruthy();
+  expect(recoveredRow.textContent).not.toContain('等待磁盘空间');
 });

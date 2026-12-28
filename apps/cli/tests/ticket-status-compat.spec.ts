@@ -20,6 +20,37 @@ beforeEach(() => {
 
 afterEach(() => { vi.restoreAllMocks() })
 
+it.each([
+  [['start'], 'ticket.start', {}],
+  [['deliver'], 'ticket.deliver', {}],
+  [['deliver', '--ignore-checks'], 'ticket.deliver', { ignore_checks: true }],
+  [['rework', '--text', 'Fix totals'], 'ticket.rework', { text: 'Fix totals' }],
+  [['close', '--status', 'cancelled', '--reason', 'Duplicate'], 'ticket.close', { status: 'cancelled', reason: 'Duplicate' }],
+  [['reopen', '--to', 'backlog'], 'ticket.reopen', { to: 'backlog' }],
+] as const)('maps %j to %s', async ([command, ...flags], method, params) => {
+  request.mockResolvedValueOnce(row)
+  expect(await handleTicket([command, row.key, ...flags, '--json'])).toBe(0)
+  expect(request).toHaveBeenCalledExactlyOnceWith(method, { key: row.key, ...params })
+})
+
+it('lists ticket attachments in text and JSON', async () => {
+  const result = { key: row.key, attachments: [{ id: 'ev:abc', kind: 'evidence', name: 'report.png', uri: 'state://evidence/APP-1/report.png' }] }
+  request.mockResolvedValueOnce(result).mockResolvedValueOnce(result)
+  expect(await handleTicket(['attachments', 'list', row.key])).toBe(0)
+  expect(request).toHaveBeenCalledExactlyOnceWith('ticket.attachments.list', { key: row.key })
+  expect(printed()).toContain('report.png')
+  expect(await handleTicket(['attachments', 'list', row.key, '--json'])).toBe(0)
+  expect(JSON.parse(vi.mocked(console.log).mock.lastCall![0])).toEqual(result)
+})
+
+it('rejects retired actions, manual AC marking and empty rework before IPC', async () => {
+  for (const args of [['deliver', row.key, '--retry'], ['deliver', row.key, '--commit', 'abc'], ['rework', row.key, '--text', '  '],
+    ['ac', 'mark', row.key], ['storyAc', 'mark', row.key], ['e2e', 'mark', row.key], ['instruct', row.key], ['retryDelivery', row.key]]) {
+    expect(await handleTicket(args)).toBe(1)
+  }
+  expect(request).not.toHaveBeenCalled()
+})
+
 it('lists tickets in progress for the retired in_review filter', async () => {
   expect(await handleTicket(['list', '--status', 'in_review'])).toBe(0)
   expect(request).toHaveBeenCalledWith('ticket.list', expect.objectContaining({ status: ['in_progress'] }))

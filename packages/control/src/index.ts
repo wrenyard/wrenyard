@@ -1,5 +1,5 @@
 import type { ProviderListResult, ProviderQuotaResult, ProviderSignInParams, ProviderSignInResult } from '@wrenyard/protocol/provider';
-import type { GatewayConnection as WrenyardGatewayConnection } from '@wrenyard/ai-protocol';
+import type { GatewayModelDirectory as WrenyardGatewayConnection } from '@wrenyard/ai-protocol';
 import type {
   GatewayHealthResult as WrenyardGatewayHealthResult,
   GatewaySettings as WrenyardGatewaySettings,
@@ -52,7 +52,7 @@ export interface WrenyardIpcRequestOptions {
 }
 
 export type {
-  GatewayConnection as WrenyardGatewayConnection,
+  GatewayModelDirectory as WrenyardGatewayConnection,
   GatewayModel as WrenyardGatewayModel,
   GatewayModelPricing as WrenyardGatewayModelPricing,
   GatewayProtocol as WrenyardGatewayProtocol,
@@ -164,17 +164,12 @@ export class WrenyardIpcClient {
     return this.ensureHandshake().then(() => this.sendRequest<TResult>(method, params, options));
   }
 
-  /** Resolve the daemon-local Model Gateway connection. Available over IPC only. */
+  /** Read the local Pi model directory over IPC. */
   gatewayConnection(options?: WrenyardIpcRequestOptions): Promise<WrenyardGatewayConnection> {
     return this.request<WrenyardGatewayConnection>('gateway.connection', {}, options);
   }
 
-  /**
-   * Read the persisted gateway access settings and the effective connection.
-   * Available over IPC only. The saved port choice is separate from the
-   * effective host/port/base URLs, and a persisted token is reported as a
-   * boolean rather than returned.
-   */
+  /** Read the configured worker model, if any, over IPC. */
   gatewaySettings(options?: WrenyardIpcRequestOptions): Promise<WrenyardGatewaySettings> {
     return this.request<WrenyardGatewaySettings>('gateway.settings', {}, options);
   }
@@ -184,12 +179,7 @@ export class WrenyardIpcClient {
     return this.request<WrenyardGatewayHealthResult>('gateway.health', {}, options);
   }
 
-  /**
-   * Persist a gateway port/token change through the daemon's local IPC channel.
-   * The running gateway is not rebound: the change applies at the next bind.
-   * Replacing the token requires `confirmTokenReplacement: true` and the result
-   * carries a warning that existing external clients must update credentials.
-   */
+  /** @deprecated The daemon rejects gateway changes. Configure providers in Pi. */
   gatewaySettingsSave(
     input: WrenyardGatewaySettingsSaveInput,
     options?: WrenyardIpcRequestOptions,

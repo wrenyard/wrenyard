@@ -1,5 +1,5 @@
 import { stripVTControlCharacters } from 'node:util'
-import { redactDiagnosticText, redactString } from '../../daemon/execution/redaction.mts'
+import { redactDiagnosticText, redactString } from '../../daemon/execution/index.mts'
 import { ProjectConfigError } from '../project/manager.mts'
 import { reviewIntentHash } from '../ticket/intent-tree.mts'
 import { portableTicketText } from '../ticket/portable-text.mts'
@@ -40,8 +40,7 @@ export function routerFailure(stage: string, error: unknown) {
 
 export function currentRouterRetry(todo: RuntimeTodoRecord, ticket: TicketView) {
   const retry = todo.router_retry
-  if (retry && retry.candidate_commit === ticket.meta?.candidate_commit && retry.review_hash === reviewIntentHash(ticket) &&
-      retry.instruction_id === ticket.meta.human_approval?.instruction_id) return retry
+  if (retry && retry.candidate_commit === ticket.meta?.candidate_commit && retry.review_hash === reviewIntentHash(ticket)) return retry
 }
 
 export function nextRouterRetry(todo: RuntimeTodoRecord, ticket: TicketView, stage: string, error: unknown, now: number) {
@@ -55,6 +54,6 @@ export function nextRouterRetry(todo: RuntimeTodoRecord, ticket: TicketView, sta
   const used = currentRouterRetry(todo, ticket)?.attempts ?? 0
   const delay = retryDelays[used]
   if (delay === undefined) return
-  return { candidate_commit: candidate, review_hash: reviewIntentHash(ticket), instruction_id: ticket.meta?.human_approval?.instruction_id,
+  return { candidate_commit: candidate, review_hash: reviewIntentHash(ticket),
     attempts: used + 1, retry_at: new Date(now + delay).toISOString() }
 }

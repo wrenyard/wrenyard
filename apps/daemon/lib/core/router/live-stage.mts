@@ -6,9 +6,9 @@ import { isAdvancing, nextStep, ownsAttempt } from './progression.mts'
 import { currentRouterRetry } from './router-failure.mts'
 
 const sessionStages: Partial<Record<TicketSessionKind, Pick<TicketLiveStage, 'kind' | 'label'>>> = {
-  'router-worker': { kind: 'worker', label: 'Worker 正在执行' },
-  worker: { kind: 'worker', label: 'Worker 正在执行' },
-  reviewer: { kind: 'reviewer', label: 'Reviewer 正在复核' },
+  'router-worker': { kind: 'worker', label: '执行员正在执行' },
+  worker: { kind: 'worker', label: '执行员正在执行' },
+  reviewer: { kind: 'reviewer', label: '评审员正在复核' },
   planner: { kind: 'planner', label: '规划员正在拆解任务' },
   'story-bot': { kind: 'ticket_bot', label: 'Story Bot 正在处理' },
 }
@@ -80,7 +80,7 @@ function leasedStage(ticket: TicketView, runtime: LiveRuntime): TicketLiveStage 
   if (!todo || !isLeased(ticket, runtime)) return
   if (todo.status === 'verifying') return { kind: 'acceptance', label: '正在验收', started_at: todo.updated_at,
     detail: ticket.delivery_target?.branch, inspect: { kind: 'discussion' } }
-  if (todo.worker.started_at && !todo.worker.finished_at && todo.worker.run_id) return { kind: 'worker', label: 'Worker 正在执行',
+  if (todo.worker.started_at && !todo.worker.finished_at && todo.worker.run_id) return { kind: 'worker', label: '执行员正在执行',
     started_at: todo.worker.started_at, inspect: { kind: 'session', sessionId: logicalSessionId(todo.worker.run_id) } }
 }
 
@@ -112,7 +112,7 @@ export function ticketLiveStage(ticket: TicketView, runtime: LiveRuntime): Ticke
     const rebase = todo.delivery_intent.step === 'rebasing'
     return { kind: rebase ? 'rebase' : 'merge', label: rebase ? '等待恢复变基' : '等待恢复交付', started_at, detail, inspect: discussion }
   }
-  if (action === 'instruction' || action === 'failure' || todo?.status === 'awaiting_bot') {
+  if (action === 'failure' || todo?.status === 'awaiting_bot') {
     return { kind: 'ticket_bot', label: '等待单据助手处理', started_at, detail: meta?.last_failure?.code, inspect: discussion }
   }
   const leased = isLeased(ticket, runtime)
@@ -131,7 +131,7 @@ const runPhases: Record<TicketLiveStage['kind'], TicketRunState['phase']> = {
 }
 
 /** Router steps that can wait for machine capacity or for an earlier delivery of the project. */
-const queueableActions: readonly string[] = ['dispatch', 'worker', 'reverify', 'review', 'delivery', 'cleanup', 'instruction']
+const queueableActions: readonly string[] = ['dispatch', 'worker', 'review', 'delivery', 'cleanup']
 
 export interface RunSignals {
   /** The project Bot handles the ticket, has a wake for it queued or waits for its background task. */

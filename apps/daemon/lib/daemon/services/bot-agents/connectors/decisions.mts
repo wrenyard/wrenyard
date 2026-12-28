@@ -7,13 +7,31 @@
  */
 
 import { randomInt } from 'node:crypto'
-import type { ChannelRecord, DecisionCardPayload } from '@wrenyard/protocol/channel'
+import type { ChannelRecord, DecisionCardPayload, RichCardPayload } from '@wrenyard/protocol/channel'
+import { richCardText, ticketDetailUrl } from '../ticket-cards.mts'
 import type { DecisionPushRecord, ExternalButton } from './types.mts'
 
 const REF_LENGTH = 10
 const REF_ALPHABET = 'abcdefghijklmnopqrstuvwxyz0123456789'
 /** `d:<ref>:<option index>`: a reference of 8 to 12 base36 characters and an index, far below the 64 bytes of a callback_data. */
 const CALLBACK_DATA = /^d:([a-z0-9]{8,12}):(\d{1,3})$/u
+/** Reserve room for HTML escaping and the in-place settled suffix within Telegram's 4096-char limit. */
+const DECISION_BODY_MAX_CHARS = 1800
+const DECISION_COMPANION_MAX_CHARS = 800
+
+function clipChars(text: string, max: number): string {
+  const chars = Array.from(text)
+  return chars.length <= max ? text : `${chars.slice(0, max - 1).join('')}…`
+}
+
+export interface DecisionPushTextOptions {
+  /** Accompanying message body context (e.g. from the unified `message` tool). */
+  bodyText?: string
+  /** Optional companion summary cards (`ticket`/`evidence`/`diff`) from the same message; `live-run` is ignored. */
+  companionCards?: readonly RichCardPayload[]
+  /** Optional external Web App base URL for detail links; omitted when unconfigured. */
+  webBaseUrl?: string
+}
 
 export const DECISION_PUSH_HEADING = '待拍板'
 export const DECISION_NO_PERMISSION = '你没有权限处理该决策'
@@ -38,13 +56,35 @@ export function newDecisionRef(): string {
   return ref
 }
 
-/** The plain text a member reads: the heading with the channel and the ticket, then the prompt and its summary. */
-export function decisionPushText(channel: ChannelRecord, card: DecisionCardPayload): string {
+/**
+ * The text a member reads: the heading with the channel and the ticket, optional body context and companion
+ * summary cards from the same message, then the decision prompt and summary (plus an optional Web detail link).
+ */
+export function decisionPushText(
+  channel: ChannelRecord,
+  card: DecisionCardPayload,
+  options?: DecisionPushTextOptions,
+): string {
+  const heading = [DECISION_PUSH_HEADING, `#${channel.name}`, card.ticketKey].filter(Boolean).join(' · ')
+  const prompt = card.prompt.trim()
+  const summary = card.summary?.trim()
+  const body = options?.bodyText?.trim()
+  const includeBody = body && body !== prompt ? clipChars(body, DECISION_BODY_MAX_CHARS) : undefined
+  const companions = (options?.companionCards ?? [])
+    .filter(item => item.kind === 'ticket' || item.kind === 'evidence' || item.kind === 'diff')
+    .map(item => clipChars(richCardText(item, false, { webBaseUrl: options?.webBaseUrl }), DECISION_COMPANION_MAX_CHARS))
+    .filter(Boolean)
+  const detailUrl = card.ticketKey && companions.length === 0 ? ticketDetailUrl(card.ticketKey, options?.webBaseUrl) : undefined
+
+  const questionBlock = [prompt, summary, detailUrl ? `查看详情: ${detailUrl}` : undefined].filter(Boolean).join('\n')
+  if (!includeBody && companions.length === 0) {
+    return [heading, questionBlock].filter(Boolean).join('\n')
+  }
   return [
-    [DECISION_PUSH_HEADING, `#${channel.name}`, card.ticketKey].filter(Boolean).join(' · '),
-    card.prompt.trim(),
-    card.summary?.trim(),
-  ].filter(Boolean).join('\n')
+    [heading, includeBody].filter(Boolean).join('\n'),
+    ...companions,
+    questionBlock,
+  ].filter(Boolean).join('\n\n')
 }
 
 /** One button per option, in order; each carries the reference and the index of its option. */

@@ -18,6 +18,7 @@
     "./provider": "./src/provider/index.ts",
     "./relay": "./src/relay.ts",
     "./mesh": "./src/mesh.ts",
+    "./pipeline": "./src/pipeline/index.ts",
     "./project": "./src/project/index.ts",
     "./routine": "./src/routine/index.ts",
     "./web-push": "./src/web-push.ts",

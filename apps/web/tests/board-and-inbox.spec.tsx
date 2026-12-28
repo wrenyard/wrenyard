@@ -1,6 +1,7 @@
 // @vitest-environment happy-dom
 // @vitest-environment-options {"url":"app://localhost/index.html"}
 // Source: Desktop V2 Spec 05, Jira board and review inbox.
+import { recordMerge } from '../../../tests/spec/_ticket-delivery.ts';
 import { mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from 'node:fs/promises';
 import { hostname, tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -15,7 +16,7 @@ import {
     ChannelStore,
     ChannelTicketBridge,
     PiRuntimeService, RpcRouter,
-    TicketBoard,
+    TicketBoard, recordTestDelivery,
     TicketRouterService,
     fixedBudget,
     getWrenyardEventBus,
@@ -27,7 +28,7 @@ import {
     resolveWebEvidence,
     reviewIntentHash
 } from '../../../tests/spec/_web-daemon';
-import { ticketArtifacts, ticketPreviewUrl } from '../src/ticket-evidence';
+import { attachmentEvidence, ticketPreviewUrl } from '../src/ticket-evidence';
 import { evidencePath } from '@wrenyard/paths/evidence';
 import { createWorkspaceBridge, type WorkspaceResult } from '../src/workspace-bridge';
 import { useWorkspace } from '../src/renderer/app/useWorkspace';
@@ -63,18 +64,6 @@ beforeEach(async ({ onTestFinished }) => {
   onTestFinished(() => vi.unstubAllEnvs());
   const model = join(dir, 'model.mjs');
   await writeFile(model, `#!${process.execPath}
-const prompt = process.argv.at(-1);
-const instruction = prompt.startsWith('[ticket-trigger-batch ') && JSON.parse(prompt.split('\\n')[1]).triggers.find(trigger => trigger.instruction)?.instruction;
-if (instruction) {
-  const { kind, text } = instruction;
-  const name = kind === 'approve' ? 'ticket_deliver' : kind === 'rework' ? 'ticket_rework' : undefined;
-  if (name) {
-    const response = await fetch(process.env.WRENYARD_BOT_TOOL_URL, { method: 'POST',
-      headers: { authorization: process.env.WRENYARD_BOT_TOOL_TOKEN },
-      body: JSON.stringify({ id: name, name, arguments: JSON.stringify(kind === 'rework' ? { brief: text } : {}) }) });
-    if (!response.ok) throw new Error(await response.text());
-  }
-}
 console.log(JSON.stringify({ type: 'message_end', message: { role: 'assistant', content: [{ type: 'text', text: 'Instruction received.' }], stopReason: 'stop' } }));
 console.log(JSON.stringify({ type: 'agent_end', messages: [] }));
 `, { mode: 0o755 });
@@ -217,8 +206,8 @@ describe('Ticket evidence', () => {
     const bytes = await renderTerminalPng(['Export completed']);
     await writeFile(first, await renderTerminalPng(['First draft']));
     await writeFile(last, bytes);
-    const { meta } = await ticket.deliver({ key, evidence: [first, last] });
-    const artifact = (await ticketArtifacts(await ticket.get({ key }), id => api.ticket.runtime.get({ id }))).at(-1)!;
+    const { meta } = await recordTestDelivery(dir, key, [first, last]);
+    const artifact = attachmentEvidence(await ticket.attachments.list({ key })).artifacts.at(-1)!;
     expect(artifact.sha256).toBe(meta!.acceptance_evidence[1].sha256);
     const src = ticketPreviewUrl(key, artifact);
     const preview = await resolveWebEvidence(src, () => dir);
@@ -227,7 +216,9 @@ describe('Ticket evidence', () => {
     expect(await resolveWebEvidence(src, () => '')).toBeNull();
     expect(preview?.isCurrent()).toBe(true);
     await ticket.reopen({ key });
-    expect(await resolveWebEvidence(src, () => dir)).toBeNull();
+    expect((await ticket.get({ key })).meta?.acceptance_evidence).toEqual([]);
+    // A merge comment still links to the original screenshot after reopening.
+    expect((await resolveWebEvidence(src, () => dir))?.mime).toBe('image/png');
     await symlink(first, join(folder, 'alias.png'));
     for (const uri of [`state://evidence/${key}/../first.png`, `state://evidence/${key}/alias.png`, 'file:///first.png']) {
       expect(await evidencePath(dir, key, uri)).toBeNull();
@@ -249,12 +240,14 @@ describe('Work queue decisions', () => {
     TicketBoard.run(dir, false, board => board.escalate(key, { reason: 'format', summary: 'Waiting for format selection' }));
     await service.channelBridge!.flush();
     expect(await attentionCards()).toContain('项目 Bot 正在处理');
-    expect(await attentionCards()).toContain('在频道中查看');
+    expect(await attentionCards()).not.toContain('在频道中查看');
+    expect((await api.channel.message.list({ channelId: channel.id })).messages).toEqual([]);
     const { message } = await api.channel.card.post({ channelId: channel.id,
       authorKind: 'bot', authorId: channel.ownerBotId, card: { kind: 'decision', decisionId: 'format', ticketKey: key,
         prompt: 'Select the export format', summary: 'CSV opens in spreadsheets, while JSON preserves nested fields.',
         options: [{ id: 'csv', label: 'CSV' }, { id: 'json', label: 'JSON' }] } });
     // Self-contained minimal decision card spec §3.1–4.
+    expect((await ticket.get({ key })).projectThreadRootId).toBe(message.id);
     const html = await attentionCards('compact');
     expect(html).not.toMatch(/Generate the export|Choose a format|尚无自动验收记录|Waiting for format selection|<dl|<table|line-clamp/);
     for (const text of ['Select the export format', 'CSV opens in spreadsheets, while JSON preserves nested fields.', 'CSV', 'JSON', '回复项目 Bot…']) expect(html).toContain(text);
@@ -266,8 +259,7 @@ describe('Work queue decisions', () => {
     const reloaded = new ChannelTicketBridge(dir, new ChannelStore({ workspaceRoot: dir, stateRoot: dir }), error => { throw error; });
     const stored = TicketBoard.run(dir, true, board => board.view(key));
     expect(needsReview(await reloaded.withDecision(stored))).toBe(false);
-    await ticket.reopen({ key });
-    await ticket.transition({ key, to: 'in_progress' });
+    await ticket.start({ key });
     TicketBoard.run(dir, false, board => board.escalate(key, { reason: 'format', summary: 'Confirm the revised format' }));
     await service.channelBridge!.flush();
     expect(await attentionCards()).toContain('项目 Bot 正在处理');
@@ -346,7 +338,7 @@ describe('Work queue decisions', () => {
     TicketBoard.run(dir, false, board => board.recordReview(key, candidate, reviewIntentHash(board.view(key)), verdict, []));
     await checkAttention(0, '');
     expect(await attentionCards('regular', afterGrace())).toContain('项目 Bot 正在处理');
-    TicketBoard.run(dir, false, board => board.instruct(key, { kind: 'approve' }, 'local'));
+    await ticket.rework({ key, text: 'Update export' });
     await checkAttention(0, '');
   });
 
@@ -364,12 +356,12 @@ describe('Work queue decisions', () => {
 
   // Source: Branch delivery spec A2, BDC_2a.
   it('leaves the default delivery target to the project even without a local checkout', async () => {
-    for (const [name, branch, auto_push] of [['demo', 'release/stable', true], ['preview', 'trunk', false]] as const) {
+    for (const [name, branch] of [['demo', 'release/stable'], ['preview', 'trunk']] as const) {
       const directory = join(dir, 'projects', name);
       await mkdir(directory, { recursive: true });
       const host = name === 'demo' ? `${hostname()}.unmapped.invalid` : hostname();
       await writeFile(join(directory, `${name}.fmproj`), JSON.stringify({ name, description: 'Test project', hosts: { [host]: dir },
-        git: { default_branch: branch, auto_push } }));
+        git: { default_branch: branch } }));
     }
     expect(await request('project.catalog', {})).toEqual([{ name: 'preview' }]);
     const invoke = vi.spyOn(rpc, 'invoke');
@@ -413,14 +405,14 @@ describe('Work queue decisions', () => {
     const panel = getSidePanelState();
     if (panel.view !== 'ticket') throw new Error('Expected the created ticket panel');
     expect(await ticket.get({ key: panel.ticketKey })).toMatchObject({ type: 'bug', project: 'demo',
-      delivery_target: { branch: 'release/stable', push: false, isDefault: true } });
+      delivery_target: { branch: 'release/stable', isDefault: true } });
     expect(await ticket.list()).toEqual([]);
   });
 
   // Source: Decision-first inbox spec §5.1 and the explicit human decision requirement.
   it('shows only the active Owner decision on an unmanaged review for each delivery target', async () => {
     const key = await reviewTicket('Select a delivery target', false, 'demo');
-    expect((await ticket.get({ key })).delivery_target).toEqual({ branch: 'main', push: false, isDefault: true });
+    expect((await ticket.get({ key })).delivery_target).toEqual({ branch: 'main', isDefault: true });
     await channels.reconcileProjectChannels(['demo']);
     const channel = (await channels.getChannelByRootProject('demo'))!;
     expect((await ticket.get({ key })).meta?.todo_id).toBeFalsy();
@@ -553,8 +545,7 @@ describe('Work queue decisions', () => {
     await writeFile(path, JSON.stringify(stored));
     expect((await ticket.get({ key })).needsHumanDecision).toBe(true);
     expect(await attentionCards('regular', afterGrace())).toContain('Verify the restored export');
-    const { instruction } = TicketBoard.run(dir, false, board => board.instruct(key, { kind: 'approve' }, 'local'));
-    expect(instruction).toMatchObject({ kind: 'approve', candidate_commit: candidate });
+    expect((await ticket.rework({ key, text: 'Update export' })).status).toBe('todo');
   });
 
   it('closes a settled channel question after its escalation metadata is removed', async () => {
@@ -640,7 +631,7 @@ describe('Work queue decisions', () => {
       expect((await ticket.get({ key })).needsHumanDecision).toBe(true);
       const html = await attentionCards('regular', afterGrace());
       expect(html).toContain('项目 Bot 正在处理');
-      expect(html).toContain('在频道中查看');
+      expect(html).not.toContain('在频道中查看');
       expect(html).not.toMatch(/批准交付|打回返工/);
     }
     await expectWaiting();
@@ -766,7 +757,7 @@ describe('Work queue decisions', () => {
     });
     await ticket.transition({ key: task.key, to: 'in_progress' });
     expect(await ticket.get({ key })).toMatchObject({ status: 'in_progress', syncState: undefined });
-    TicketBoard.run(dir, false, board => board.move(task.key, 'done', 'router'));
+    TicketBoard.run(dir, false, board => recordMerge(board, task.key));
     expect(await ticket.get({ key })).toMatchObject({ status: 'in_progress', syncState: undefined });
     expect(await attentionCards()).toBe('');
   });
@@ -781,7 +772,7 @@ describe('Work queue decisions', () => {
 
   it('keeps pending gates out of the inbox and rejects approval', async () => {
     const key = await reviewTicket('Check file format', true);
-    await expect(ticket.instruct({ key, kind: 'approve' })).rejects.toMatchObject({ data: { code: 'approval_unavailable' } });
+    await expect(ticket.deliver({ key })).rejects.toMatchObject({ data: { code: 'missing_worktree' } });
     expect(await attentionCards()).not.toContain('Check file format');
   });
 });

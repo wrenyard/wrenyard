@@ -31,6 +31,9 @@ export interface BotAlertActivity {
   severity: 'info' | 'warning' | 'critical'
   at: string
   ticketKey?: string
+  channelId?: string
+  messageId?: string
+  threadRootId?: string
   ticketType?: never
 }
 
@@ -38,7 +41,7 @@ export type ActivityItem = BotAlertActivity | {
   id: string
   kind: 'review' | 'done'
   ticketKey: string
-  ticketType: Exclude<TicketType, 'epic'>
+  ticketType: TicketType
   title: string
   at: string
   detail?: string

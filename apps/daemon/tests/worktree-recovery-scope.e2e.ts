@@ -73,7 +73,7 @@ function deliveredTicket(id: string, title = 'A delivered ledger item'): string 
   return TicketBoard.run(workspace, false, board => {
     const { key } = board.create({ title, project: 'app' })
     board.claim(key, { todo_id: id, worktree_id: id, branch: `wrenyard/${id}` })
-    return board.completeDelivery(key, {}, { commit, candidate: commit, mergedBranch: 'main', pushed: false, released: true, evidence: [] }).key
+    return board.completeDelivery(key, {}, { commit, candidate: commit, mergedBranch: 'main', released: true, evidence: [] }).key
   })
 }
 
@@ -183,7 +183,7 @@ describe('Worktree recovery scope', () => {
       const id = index.toString(16).padStart(8, '0')
       const { key } = board.create({ title: `Finished ledger item ${index}`, project: 'app' })
       board.claim(key, { todo_id: id, worktree_id: id, branch: `wrenyard/${id}` })
-      board.completeDelivery(key, { actor: 'router' }, { candidate: 'abcd1234', commit: 'abcd1234', pushed: false, released: true, evidence: [] })
+      board.completeDelivery(key, { actor: 'router' }, { candidate: 'abcd1234', commit: 'abcd1234', released: true, evidence: [] })
       return { id, key }
     }))
     // Every record still names a worktree path, and none of those directories exists.
@@ -245,22 +245,22 @@ describe('Closed ticket worktrees', () => {
 
     const closed = TicketBoard.run(workspace, false, board => {
       const previous = board.view(reopenedKey)
-      board.reopen(reopenedKey, 'in_progress', 'fixture')
+      expect(() => board.reopen(reopenedKey, 'todo', 'local')).toThrow('Complete worktree cleanup')
       return previous
     })
     renameSync(parked, checkout)
     await router.reclaimClosed(closed)
     await router.tick(options())
     await router.tick(options())
-    expect(remove.mock.calls.map(([, id]) => id)).toEqual([local.worktree_id])
+    expect(remove.mock.calls.map(([, id]) => id)).toEqual([reopened.worktree_id, local.worktree_id])
     expect(existsSync(local.path)).toBe(false)
     expect(git(checkout, 'rev-parse', local.branch)).toBe(head())
     expect(meta(localKey)).toMatchObject({ worktree_id: null })
     expect(meta(localKey)).not.toHaveProperty('close_cleanup_requested')
     expect(meta(foreignKey)).toMatchObject({ worktree_id: foreign.worktree_id, close_cleanup_requested: true })
-    expect(meta(reopenedKey)).toMatchObject({ worktree_id: reopened.worktree_id })
+    expect(TicketBoard.run(workspace, false, board => board.reopen(reopenedKey, 'todo', 'local'))).toMatchObject({ status: 'todo', meta: { worktree_id: null } })
     expect(existsSync(foreign.path)).toBe(true)
-    expect(existsSync(reopened.path)).toBe(true)
+    expect(existsSync(reopened.path)).toBe(false)
   })
 
   it('requires proof of a legacy local binding and preserves it while a lease is held', async () => {
@@ -292,7 +292,7 @@ function closeWithWorktree(id: string, env?: string): string {
   return TicketBoard.run(workspace, false, board => {
     const { key } = board.create({ title: `Close worktree ${id}`, project: 'app', env })
     board.update(key, { worktree_id: id }, 'fixture')
-    return board.move(key, 'done', 'fixture', undefined, 'wontfix', true).key
+    return board.move(key, 'cancelled', 'local', undefined, 'wontfix', true).key
   })
 }
 

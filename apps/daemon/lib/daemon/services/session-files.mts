@@ -6,7 +6,7 @@
 
 import { createHash } from 'node:crypto';
 import { mkdir, opendir, readFile, realpath, stat, writeFile } from 'node:fs/promises';
-import { ifSessionFile, serializeSessionWrite } from '../execution/session-io.mts';
+import { ifSessionFile, serializeSessionWrite } from '../execution/index.mts';
 import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import o200k_base from 'gpt-tokenizer/encoding/o200k_base';
 import { prepareImagePreview, readImageHeader } from '@wrenyard/paths/image';

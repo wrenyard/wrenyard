@@ -179,17 +179,17 @@ export function buildFactPack({ ticket, parent, children, specs, files, git, ...
     parent: section(parent ? relatedTicket(parent) : null),
     children: section([...children].sort((a, b) => a.key < b.key ? -1 : Number(a.key > b.key)).map(relatedTicket)),
     specs: section(specs.map(specContent)),
-    commits: section({ base: git.base, candidate: git.candidate, target: git.mergePreview.target, dispatchBase: git.dispatchBase,
+    commits: section({ base: git.base, target: git.mergePreview.target, dispatchBase: git.dispatchBase,
       ...bounded(git.commits?.map(({ sha, subject }) => `${sha} ${subject}`).join('\n') ?? 'Commit list unavailable.', limits.commits) }),
     diff: section(diffContent(git.stat, git.patch)),
     gates: section(gateContent(git, facts.tests, facts.acceptance)),
     worker: section(bounded(`${canonicalJson(worker)}\n${answer ?? 'Worker answer unavailable.'}`, limits.worker)),
     evidence: section(bounded(facts.evidence.map(canonicalJson).sort().join('\n'), limits.evidence)),
     files: section({
-      ...excerpt(files.map(file => canonicalJson({ id: file.id, kind: file.kind, name: file.name, mime: file.mime, bytes: file.bytes, e2e_id: file.e2e_id })).join('\n') || 'No files.', limits.files),
+      ...excerpt(files.map(file => canonicalJson({ id: file.id, kind: file.kind, name: file.name, mime: file.mime, bytes: file.bytes, ac_id: file.ac_id })).join('\n') || 'No files.', limits.files),
       uploads: files.flatMap(file => file.text === undefined || file.text === null ? [] : [{ id: file.id, ...excerpt(file.text, limits.spec) }]),
     }),
-    e2e: section(ticket.e2e ?? []),
+    ac: section(ticket.ac ?? []),
   } }
 }
 

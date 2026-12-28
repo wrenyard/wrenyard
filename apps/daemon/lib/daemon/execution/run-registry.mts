@@ -8,8 +8,8 @@ import { processGroupExists, recoverLegacyGroups, signalGroup, signalPid } from 
 import { persistFile, underRuntimeLock } from '../../core/ticket/persistence.mts'
 
 export interface RunOwner {
-  /** A Router coding `worker`, a read-only `reviewer`, a ticket working `session`, a `ticket-bot` turn, a durable channel Bot `bot-wake`, a channel Bot `bot-turn` that keeps no record of its own, or an `acceptance` command group. */
-  kind: 'worker' | 'ticket-bot' | 'bot-wake' | 'bot-turn' | 'bot-task' | 'reviewer' | 'planner' | 'session' | 'acceptance'
+  /** Opaque display and ownership tag supplied by the caller; execution never branches on `kind`. */
+  kind: string
   ref: string
 }
 
@@ -24,11 +24,15 @@ export interface RunRecord extends RunGroup {
   bash_groups?: (RunGroup & { tool_call_id: string })[]
   cwd: string
   session: { id?: string; dir?: string }
+  /** `acp` for a run the ACP driver executes; absent or `pi` for a pi process. */
+  driver?: 'pi' | 'acp'
   started_at: string
   state: 'starting' | 'running' | 'finished' | 'interrupted'
   /** Event copy of a run before transcripts read the session pi stores. Absent for every new record. */
   events_log?: string
   result_file: string
+  /** Command-group records with no resumable session or result file are removed on sweep. */
+  ephemeral?: boolean
   repair_mode?: 'session' | 'session-truncated'
   can_truncate?: boolean
 }
@@ -295,7 +299,9 @@ export class RunRegistry {
   private identity?: ProcessIdentity
   private sweeping?: Promise<void>
 
-  constructor(private readonly env: NodeJS.ProcessEnv = process.env) {}
+  constructor(private readonly env: NodeJS.ProcessEnv = process.env, identity?: ProcessIdentity) {
+    this.identity = identity
+  }
 
   read(workspace: string, id: string): Promise<RunRecord | undefined> {
     return this.readFile(this.path(workspace, id))
@@ -312,7 +318,7 @@ export class RunRegistry {
     }
   }
 
-  async start(workspace: string, input: Pick<RunRecord, 'run_id' | 'owner' | 'cwd' | 'session' | 'result_file' | 'repair_mode' | 'can_truncate' | 'managed_bash'>): Promise<RunRecord | undefined> {
+  async start(workspace: string, input: Pick<RunRecord, 'run_id' | 'owner' | 'cwd' | 'session' | 'result_file' | 'repair_mode' | 'can_truncate' | 'managed_bash'> & Pick<Partial<RunRecord>, 'driver' | 'events_log' | 'ephemeral'>): Promise<RunRecord | undefined> {
     return underRuntimeLock(runDirectory(workspace, this.env), async () => {
       const previous = await this.read(workspace, input.run_id)
       if (previous && (this.active(previous) || previous.bash_groups?.length)) {
@@ -326,10 +332,10 @@ export class RunRegistry {
     })
   }
 
-  /** Command groups have no pi events or result file. */
+  /** Command groups have no agent events or result file. */
   async startAcceptance(workspace: string, runId: string, ref: string, cwd: string): Promise<RunRecord> {
     const record = await this.start(workspace, { run_id: runId, owner: { kind: 'acceptance', ref }, cwd,
-      session: {}, result_file: '' })
+      session: {}, result_file: '', ephemeral: true })
     if (!record) throw new Error('The acceptance command is already running.')
     return record
   }
@@ -395,6 +401,11 @@ export class RunRegistry {
     const group = await this.group(child)
     if (!group) throw new Error(GROUP_IDENTITY_ERROR)
     await this.update(workspace, record, () => ({ ...group, state: 'running' }))
+  }
+
+  /** A run with no process to record (an in-process transport) is running all the same. */
+  async markRunning(workspace: string, record: RunRecord): Promise<void> {
+    await this.update(workspace, record, () => ({ state: 'running' }))
   }
 
   async attachBash(workspace: string, record: RunRecord, callId: string, child: ChildProcess): Promise<() => Promise<void>> {
@@ -465,8 +476,9 @@ export class RunRegistry {
           const alive = owners.get(key) ?? await ownerAlive(record)
           owners.set(key, alive)
           if (alive || !await this.killOrphans(record)) continue
-          if (record.owner.kind === 'acceptance') await rm(file, { force: true })
-          else {
+          if (record.ephemeral) {
+            await rm(file, { force: true })
+          } else {
             if (this.active(record)) record.state = 'interrupted'
             await persistFile(file, record)
           }

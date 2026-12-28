@@ -1,6 +1,6 @@
 import { canPlanTicket, isAwaitingDecision, TICKET_STATUS_LABELS } from '@wrenyard/protocol/common';
 import { hasInboxDecision, needsReview, type ChannelDecision } from '@wrenyard/protocol/channel';
-import { ticketIdleDeadline, ticketPhase, ticketQueueRow, type TicketQueueRow, type UpstreamPause } from '@wrenyard/protocol/workspace';
+import { ticketIdleDeadline, ticketPhase, ticketQueueRow, type TicketQueueRow, type TicketWaitingDetail, type UpstreamPause } from '@wrenyard/protocol/workspace';
 import type { WorkspaceResult } from '../../../workspace-bridge';
 import { NO_DEVICES, offlineOwner, type Devices, type OfflineOwner } from '../../lib/offline-owner';
 import { PRIORITY_RANK } from './PriorityIcon';
@@ -73,6 +73,18 @@ export function sessionSummary(sessions: readonly { kind: string; status: string
   return [`${sessions.length} 个 Session`, running > 0 && `${running} 运行中`, failed > 0 && `${failed} 失败`].filter(Boolean).join(' · ');
 }
 
+const GIB = 1024 ** 3;
+
+function formatDiskSpaceGb(bytes: number) {
+  const value = Number.isFinite(bytes) && bytes > 0 ? bytes / GIB : 0;
+  return `${value.toFixed(1)} GB`;
+}
+
+export function diskWaitDetail(detail: TicketWaitingDetail | undefined) {
+  if (!detail || !Number.isFinite(detail.availableBytes) || !Number.isFinite(detail.requiredBytes)) return undefined;
+  return `可用 ${formatDiskSpaceGb(detail.availableBytes)} / 需预留 ${formatDiskSpaceGb(detail.requiredBytes)}`;
+}
+
 export const pauseLabel = '任务暂停 · 等待上游恢复';
 
 export function pauseDetail(pause: UpstreamPause) {
@@ -90,7 +102,7 @@ export function workingAgents(ticket: TicketWork): RunningWork[] {
   const sessions = activePiSessionCount(ticket);
   if (sessions) return Array.from({ length: sessions }, () => 'pi');
   // A managed ticket in progress runs its gates, ticket Bot review or delivery without a Worker session.
-  return ticket.status === 'in_progress' && !isAwaitingDecision(ticket) && (ticket.meta?.todo_id || ticket.meta?.pending_instruction?.kind === 'approve') ? ['automation'] : [];
+  return ticket.status === 'in_progress' && !isAwaitingDecision(ticket) && ticket.meta?.todo_id ? ['automation'] : [];
 }
 
 /** The work shown for a ticket: what runs now, or the offline device in place of work the Web cannot see. */
@@ -168,6 +180,9 @@ export function workStatus(item: WorkTicket | ChannelDecision, now: number, offl
     return prerequisite && !isArchived(prerequisite);
   });
   if (blockers.length) return { kind: 'waiting' as const, blockers };
+  if (!offline && item.status === 'todo' && item.waitingReason === 'disk_space') {
+    return { kind: 'waiting_disk' as const, detail: item.waitingDetail };
+  }
   if (!offline && item.status !== 'todo') {
     const row = queueRow(item);
     const phase = ticketPhase({ ...row, decision: undefined }, now);

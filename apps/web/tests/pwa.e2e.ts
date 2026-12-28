@@ -50,7 +50,7 @@ async function verifyControls() {
     expect(html).not.toContain('开始执行');
     expect(html).not.toContain('算力告警');
     expect(html).not.toContain('<legend');
-    for (const label of ['出现决策卡、单据升级或需要我验收时提醒', '系统严重故障', '系统性能瓶颈', '单据完成或阻塞时提醒', '频道中 Bot 回复或汇报进展时提醒', '浏览器权限', 'Daemon 订阅', '最近投递', '发送测试通知']) expect(html).toContain(label);
+    for (const label of ['出现决策卡、单据升级或需要我验收时提醒', '系统严重故障', '成果与缺陷完成', '用户故事完成或独立缺陷修复时提醒', '系统性能瓶颈', '任务完成、故事下的缺陷修复、史诗完成或单据阻塞时提醒', '频道中 Bot 回复或汇报进展时提醒', '浏览器权限', 'Daemon 订阅', '最近投递', '发送测试通知']) expect(html).toContain(label);
   } finally { vi.unstubAllGlobals(); }
 }
 

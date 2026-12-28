@@ -1,11 +1,13 @@
 import { useSyncExternalStore } from 'react';
-import type { EvidenceCardPayload, RichCardPayload } from '@wrenyard/protocol/channel';
+import type { ConnectorRecord } from '@wrenyard/protocol/agent';
+import type { DiffCardPayload, EvidenceCardPayload, RichCardPayload } from '@wrenyard/protocol/channel';
 import type { DetailTab } from '../pages/tickets/workbench-state';
 
 export type ChannelPanelTarget =
   | { view: 'thread'; threadRootId: string; messageId?: string }
   | { view: 'evidence'; card: EvidenceCardPayload }
-  | { view: 'ticket'; card: Exclude<RichCardPayload, EvidenceCardPayload>; text?: string };
+  | { view: 'ticket-diff'; ticketKey: string; card: DiffCardPayload }
+  | { view: 'ticket'; card: Exclude<RichCardPayload, EvidenceCardPayload | DiffCardPayload>; text?: string };
 export type ChannelPanel = ChannelPanelTarget & { channelId: string; generation: number };
 
 export type SidePanelTarget = { generation: number } & (
@@ -20,6 +22,18 @@ export type SidePanelTarget = { generation: number } & (
   | { view: 'ticket-diff'; ticketKey: string; scope?: 'uncommitted' | 'commit'; commit?: string; file?: string }
   /** A folded thread record (a retired repair report) shown in full. */
   | { view: 'ticket-record'; ticketKey: string; messageId: string; name: string }
+  /** A bot's personal profile drawer (desktop right panel / mobile secondary page). */
+  | { view: 'bot-profile'; botId: string; botName?: string }
+  /** Device-local external connectors bound to a bot, pushed from bot-profile. */
+  | { view: 'bot-connectors'; botId: string; botName?: string }
+  /** Add/edit wizard for an external connector under a bot, pushed from bot-connectors. */
+  | { view: 'bot-connector-editor'; botId: string; botName?: string; connector?: ConnectorRecord; initialPlatform?: string }
+  /** Local routines owned by a bot, pushed from bot-profile. */
+  | { view: 'bot-routines'; botId: string; botName?: string }
+  /** Single routine detail page, pushed from bot-routines. */
+  | { view: 'bot-routine-detail'; botId: string; routineId: string; botName?: string; routineTitle?: string }
+  /** Single routine execution history page, pushed from bot-routine-detail. */
+  | { view: 'bot-routine-history'; botId: string; routineId: string; botName?: string; routineTitle?: string }
 );
 
 export type SidePanelViewId = SidePanelTarget['view'];
@@ -68,6 +82,7 @@ function detailId(entry: DetailEntryInput): string {
     const panel = entry.channelPanel;
     const scope = `${panel.generation}:${panel.channelId}`;
     if (panel.view === 'thread') return `thread:${scope}:${panel.threadRootId}`;
+    if (panel.view === 'ticket-diff') return `ticket-diff:${panel.generation}:${panel.ticketKey}`;
     // A ticket or evidence card is the same object as its board or workbench counterpart.
     if (panel.card.kind === 'ticket') return `ticket:${panel.generation}:${panel.card.ticketKey}`;
     return panel.card.kind === 'evidence' ? `card:${panel.generation}:${cardIdentity(panel.card)}` : `card:${scope}:${cardIdentity(panel.card)}`;
@@ -83,6 +98,12 @@ function detailId(entry: DetailEntryInput): string {
     case 'thread': return `thread:${target.generation}:${target.channelId}:${target.threadRootId}`;
     case 'evidence': return `card:${target.generation}:${cardIdentity(target.card)}`;
     case 'ticket-evidence-detail': return `ticket-evidence-detail:${target.generation}:${target.ticketKey}:${target.criterionId}`;
+    case 'bot-profile': return `bot-profile:${target.generation}:${target.botId}`;
+    case 'bot-connectors': return `bot-connectors:${target.generation}:${target.botId}`;
+    case 'bot-connector-editor': return `bot-connector-editor:${target.generation}:${target.botId}:${target.connector?.nodeKey ? `${target.connector.nodeKey}:` : ''}${target.connector?.id ?? target.initialPlatform ?? 'new'}`;
+    case 'bot-routines': return `bot-routines:${target.generation}:${target.botId}`;
+    case 'bot-routine-detail': return `bot-routine-detail:${target.generation}:${target.botId}:${target.routineId}`;
+    case 'bot-routine-history': return `bot-routine-history:${target.generation}:${target.botId}:${target.routineId}`;
   }
 }
 

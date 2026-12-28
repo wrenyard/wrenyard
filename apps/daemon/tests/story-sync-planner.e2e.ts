@@ -15,10 +15,12 @@ const pi = String.raw`
 const fs = require('node:fs')
 const path = require('node:path')
 const args = process.argv.slice(2)
+if (args[0] === '--list-models') process.exit(0)
 const arg = name => args.includes(name) ? args[args.indexOf(name)+1] : undefined
 const root = process.env.PLANNER_TEST
 const id = arg('--session') || require('node:crypto').randomUUID()
 const dir = arg('--session-dir')
+fs.mkdirSync(dir, { recursive: true })
 const file = path.join(dir, '2026-01-01T00-00-00-000Z_' + id + '.jsonl')
 const header = { type: 'session', version: 3, id, timestamp: new Date().toISOString(), cwd: process.cwd() }
 if (!arg('--session')) fs.writeFileSync(file, JSON.stringify(header) + '\n')
@@ -29,15 +31,16 @@ async function run() {
   const tools = new Map()
   register({ registerTool: tool => tools.set(tool.name,tool), on() {} })
   const call = async (name, input) => JSON.parse((await tools.get(name).execute(name, input)).content[0].text)
-  const { key, project } = facts.target
-  const spec = { project, kind: 'spec', name: 'export', content: '# 导出报表\n\n支持合计行。' }
+  const { key } = facts.target
   const assert = require('node:assert/strict')
-  await assert.rejects(call('workspace_doc_create', { ...spec, kind: 'report' }), /Only workspace Specs/)
-  await assert.rejects(call('workspace_doc_create', { ...spec, project: 'outside' }), /Only workspace Specs/)
+  const declared = arg('--tools').split(',')
+  assert.deepEqual(declared.filter(name => name.startsWith('workspace_doc_') || ['edit', 'write', 'bash'].includes(name)), [])
+  for (const name of ['read', 'grep', 'find', 'ls']) assert.ok(declared.includes(name), 'missing ' + name)
+  assert.deepEqual([...tools.keys()].filter(name => name.startsWith('workspace_doc_')), [])
   await assert.rejects(call('intent_sync_plan', { key, actor: 'local', summary: '确认' }), /Invalid planner arguments/)
-  const doc = await call('workspace_doc_create', spec)
-  await call('workspace_doc_update', { ...spec, name: doc.name, base_version: doc.version, content: '---\nprojects: [reports]\n---\n# 导出报表\n支持合计行和进度。\n' })
-  const specPath = 'docs/specs/' + doc.name.slice(0,10) + '/export.md'
+  const specPath = 'docs/specs/2026-01-01/export.md'
+  assert.equal(facts.specs[0].path, specPath)
+  assert.ok(fs.readFileSync(specPath, 'utf8').includes('支持合计行和进度'))
   const plan = { key, summary: '补齐导出能力。', tasks: [
     { title: '展示导出进度', blocked_by: ['a'], spec_paths: [specPath] }, { title: '生成报表合计', ref: 'a', spec_paths: [specPath] }] }
   await assert.rejects(call('intent_sync_plan', { ...plan, tasks: [{ title: '非法路径', spec_paths: ['../other.md'] }] }), /Invalid Spec/)
@@ -57,6 +60,9 @@ it.each([false, true])('CLI submits one dependent plan and Spec across a daemon 
   const project = join(workspace, 'projects', 'reports')
   await mkdir(project, { recursive: true })
   await writeFile(join(project, 'reports.wyproj'), JSON.stringify({ name: 'reports', description: 'Reports', hosts: { [hostname()]: root } }))
+  const specPath = 'docs/specs/2026-01-01/export.md'
+  await mkdir(join(workspace, 'docs', 'specs', '2026-01-01'), { recursive: true })
+  await writeFile(join(workspace, specPath), '---\nprojects: [reports]\n---\n# 导出报表\n支持合计行和进度。\n')
   await writeFile(config, JSON.stringify({ workspace: { root: workspace }, service: { ipc: { path: socket } }, router: { intervalMs: 3600000 },
     models: { default: { model: 'fixture/default' }, planner: { model: 'fixture/planner' } } }))
   await writeFile(join(root, 'pi'), `#!${process.execPath}\n${pi}`, { mode: 0o700 })
@@ -84,6 +90,7 @@ it.each([false, true])('CLI submits one dependent plan and Spec across a daemon 
     ['--import', 'tsx', join(import.meta.dirname, '../../cli/src/index.mts'), 'ticket', ...args, '--json'], { env })).stdout)
   await daemon(crash)
   const { key } = await cli('create', '--type', 'story', '--project', 'reports', '--title', '导出报表',
+    '--spec', specPath,
     '--user-value', '用户可以导出报表', '--ac', '已有报表数据::用户点击导出::生成带合计行的报表')
   const started = await cli('transition', key, 'in_progress')
   const sessionId = started.sessions?.find((ref: { kind?: string }) => ref.kind === 'planner')?.sessionId
@@ -101,7 +108,7 @@ it.each([false, true])('CLI submits one dependent plan and Spec across a daemon 
   const story = () => TicketBoard.readLatest(workspace, board => board.view(key))
   await expect.poll(async () => (await story()).comments.length, { timeout: 6000 }).toBe(1)
   const snapshot = await story()
-  expect(snapshot.sessions, log + await readFile(join(root, 'error'), 'utf8').catch(() => '')).toMatchObject([{ sessionId, status: 'completed', model: 'fixture/planner' }])
+  expect(snapshot.sessions, log + await readFile(join(root, 'error'), 'utf8').catch(() => '')).toMatchObject([{ sessionId, status: 'completed', model: 'pi:fixture/planner' }])
   const runs = await calls()
   expect(runs).toHaveLength(crash ? 2 : 1)
   expect(runs[0]).toMatchObject({ entry: 'ui', cwd: workspace })
@@ -111,6 +118,6 @@ it.each([false, true])('CLI submits one dependent plan and Spec across a daemon 
   expect(first).toMatchObject({ status: 'todo', blocks: [second.key] })
   expect(second).toMatchObject({ status: 'todo', blocked_by: [first.key] })
   expect(await readFile(join(workspace, first.spec_paths[0]), 'utf8')).toContain('支持合计行和进度')
-  expect(snapshot.comments[0]).toMatchObject({ body: `拆单完成 · 新建 2 个任务\n规格：${first.spec_paths[0]}（新建）`,
+  expect(snapshot.comments[0]).toMatchObject({ body: '拆单完成 · 新建 2 个任务',
     created_tasks: [first.key, second.key], covered_tasks: [] })
 }, 30000)

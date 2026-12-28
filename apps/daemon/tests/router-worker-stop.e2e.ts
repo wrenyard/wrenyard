@@ -7,7 +7,7 @@ import { normalizeWrenyardServiceConfig } from '../lib/config/normalize.mts'
 import { TicketRouter } from '../lib/core/router/engine.mts'
 import type { RouterOptions, RuntimeTodoRecord } from '../lib/core/router/types.mts'
 import { TicketBoard } from '../lib/core/ticket/store.mts'
-import { PiRuntimeService } from '../lib/daemon/execution/pi-runtime-service.mts'
+import { AgentExecutor } from "../lib/daemon/execution/index.mts"
 import { TicketSessionService } from '../lib/daemon/services/ticket-session-service.mts'
 import { installFakePi, processAlive, waitFor } from './fake-pi.ts'
 import { fixedBudget } from './resource-fixtures.ts'
@@ -18,7 +18,7 @@ import { fixedBudget } from './resource-fixtures.ts'
 let root: string
 let workspace: string
 let fakePi: string
-const runtimes: PiRuntimeService[] = []
+const runtimes: AgentExecutor[] = []
 
 const git = (cwd: string, ...args: string[]) => execFileSync('git', args, { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim()
 const readConfig = () => ({ models: { worker: { model: 'hang/worker', reasoningEffort: 'medium' as const } } })
@@ -46,13 +46,13 @@ afterEach(async () => {
   rmSync(root, { recursive: true, force: true })
 })
 
-function runtime(): PiRuntimeService {
-  const created = new PiRuntimeService({ readConfig, env: { ...process.env, PI_CODING_AGENT_DIR: join(root, 'pi-agent') }, resolveExecutable: async () => fakePi })
+function runtime(): AgentExecutor {
+  const created = new AgentExecutor({ readConfig, env: { ...process.env, PI_CODING_AGENT_DIR: join(root, 'pi-agent') }, resolveExecutable: async () => fakePi })
   runtimes.push(created)
   return created
 }
 
-async function createRouter(pi: PiRuntimeService): Promise<TicketRouter> {
+async function createRouter(pi: AgentExecutor): Promise<TicketRouter> {
   return new TicketRouter(workspace, await fixedBudget(), pi)
 }
 
@@ -64,7 +64,7 @@ function createTicket(title: string): { key: string; file: string } {
 }
 
 /** Dispatch one ticket and wait until its Worker opened its pi session. `unclaimed` is its ticket file from before. */
-async function startWorker(router: TicketRouter, pi: PiRuntimeService, title = 'Keep the Worker running') {
+async function startWorker(router: TicketRouter, pi: AgentExecutor, title = 'Keep the Worker running') {
   const { key, file } = createTicket(title)
   const unclaimed = readFileSync(file, 'utf8')
   expect((await router.tick(options())).picked_up).toEqual([key])

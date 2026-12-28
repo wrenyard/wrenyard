@@ -8,7 +8,7 @@ import { join } from 'node:path'
 import { setImmediate } from 'node:timers/promises'
 import { afterEach, beforeEach, describe, expect, it, type TestContext, vi } from 'vitest'
 import { normalizeWrenyardServiceConfig } from '../lib/config/normalize.mts'
-import { PiRuntimeService, type PiLaunchSpec } from '../lib/daemon/execution/pi-runtime-service.mts'
+import { AgentExecutor, type AgentRunSpec } from '../lib/daemon/execution/index.mts'
 import { createBotDirectory } from '../lib/daemon/services/bot-agents/config.mts'
 import { loadConnectorsConfig, writeConnectorsConfig } from '../lib/daemon/services/bot-agents/connectors/config.mts'
 import { createConnectorManager, type ConnectorManager } from '../lib/daemon/services/bot-agents/connectors/manager.mts'
@@ -43,10 +43,10 @@ interface Harness {
   kernel: BotAgentKernel
   connectors: ConnectorManager
   tickets: TicketRouterService
-  launches: PiLaunchSpec[]
+  launches: AgentRunSpec[]
   logs: string[]
   nowMs: { value: number }
-  setTurnHandler: (handler: (spec: PiLaunchSpec) => Promise<string | void>) => void
+  setTurnHandler: (handler: (spec: AgentRunSpec) => Promise<string | void>) => void
   failNextWake: () => void
   restart: () => Promise<void>
   idle: () => Promise<void>
@@ -77,28 +77,29 @@ async function createHarness({ onTestFinished, signal }: TestContext): Promise<H
   await createBotDirectory(join(workspaceBotsDir, 'chief'), { name: '工坊主管', body: '你是工坊主管。' }, false)
 
   const readConfig = () => normalizeWrenyardServiceConfig({ workspace: { root: workspaceRoot }, envName: 'Fixture' }, { configDir })
-  const runtime = new PiRuntimeService({ readConfig })
-  const launches: PiLaunchSpec[] = []
+  const runtime = new AgentExecutor({ readConfig })
+  const launches: AgentRunSpec[] = []
   const logs: string[] = []
   const nowMs = { value: Date.parse('2026-12-12T10:00:00.000Z') }
-  let turnHandler: (spec: PiLaunchSpec) => Promise<string | void> = async spec => `收到：${spec.prompt.slice(-30)}`
+  let turnHandler: (spec: AgentRunSpec) => Promise<string | void> = async spec => `收到：${spec.prompt.slice(-30)}`
 
-  vi.spyOn(runtime, 'launch').mockImplementation(async (spec, launchOptions) => {
+  vi.spyOn(runtime, 'run').mockImplementation(async (spec, launchOptions) => {
     launches.push(spec)
     const answer = (await turnHandler(spec)) ?? '已收到你的消息。'
     launchOptions?.onEvent?.({
-      type: 'record',
-      runId: spec.runId,
+      type: 'turn.finished',
+      runId: spec.meta.runId,
       attempt: 0,
-      record: { type: 'message_end', message: { role: 'assistant', content: [{ type: 'text', text: answer }] } },
+      ts: Date.now(),
+      finalText: answer,
     })
     return {
-      runId: spec.runId,
+      runId: spec.meta.runId,
       pid: 0,
       model: 'fixture/bot',
       subscribe: () => () => {},
-      kill: async () => {},
-      wait: async () => ({ exitCode: 0, model: 'fixture/bot', reasoningEffort: 'default', outputStarted: true, timedOut: false, cancelled: false }),
+      cancel: async () => {},
+      result: Promise.resolve({ status: 'completed' as const, finalText: answer, exitCode: 0, model: 'fixture/bot', reasoningEffort: 'default', outputStarted: true, timedOut: false, cancelled: false }),
     }
   })
 
@@ -199,7 +200,7 @@ async function createHarness({ onTestFinished, signal }: TestContext): Promise<H
   return harness
 }
 
-async function callBotTool(spec: PiLaunchSpec, id: string, name: string, args: Record<string, unknown>) {
+async function callBotTool(spec: AgentRunSpec, id: string, name: string, args: Record<string, unknown>) {
   return fetch(spec.env!.WRENYARD_BOT_TOOL_URL!, {
     method: 'POST',
     headers: { authorization: spec.env!.WRENYARD_BOT_TOOL_TOKEN! },
@@ -222,8 +223,9 @@ async function setConnector(harness: Harness, change: { botId?: string; members?
 }
 
 /** The task launches of the Bot background service, as the turn handler tells them from Bot turns. */
-const isTaskLaunch = (spec: PiLaunchSpec) => spec.owner?.kind === 'bot-task'
-const isTaskResult = (spec: PiLaunchSpec) => spec.prompt.includes('[wake:agent-task ')
+const isTaskLaunch = (spec: AgentRunSpec) => spec.meta.owner?.kind === 'bot-task'
+const isTaskResult = (spec: AgentRunSpec) => spec.prompt.includes('[wake:agent-task ')
+const specTools = (spec: AgentRunSpec) => [...(spec.tools?.builtinTools ?? []), ...(spec.tools?.customTools?.map(t => t.name) ?? [])]
 
 /** The external conversation of one chat, and the `[authorId, authorName]` pairs of its ledger. */
 async function externalFeed(harness: Harness, chatType: 'dm' | 'group', chatId?: string) {
@@ -304,7 +306,7 @@ describe('external connector contract', () => {
     const mock = harness.connectors.getMock('mock-main')!
     const origins: string[] = []
     harness.setTurnHandler(async spec => {
-      origins.push(spec.bot?.system.split('\n\n').at(-1) ?? '')
+      origins.push(spec.systemPrompt?.split('\n\n').at(-1) ?? '')
       return '主管已收到。'
     })
     await mock.emitMessage({ messageId: 'open-1', chatType: 'dm', chatId: 'dm-carol', senderId: 'ext-carol', senderName: 'Carol Chen', text: '主管好' })
@@ -419,7 +421,7 @@ describe('external connector contract', () => {
 
     const prompts: string[] = []
     harness.setTurnHandler(async spec => {
-      expect(spec.bot?.tools).not.toContain('message')
+      expect(specTools(spec)).not.toContain('message')
       prompts.push(spec.prompt)
       return `回复 ${prompts.length}`
     })
@@ -487,7 +489,8 @@ describe('external connector contract', () => {
       instruction: string
       memoryRead: string
       create: { status: number; key?: string }
-      doc: { status: number; name?: string }
+      doc: { status: number; allowed?: boolean; path?: string }
+      retiredDoc: number
       memorySave: number
       task: { status: number; taskId?: string }
       createAfterRevoke: string
@@ -496,33 +499,39 @@ describe('external connector contract', () => {
       if (isTaskLaunch(spec)) return 'Retry ceiling is 3 in settings.ts:12.'
       if (isTaskResult(spec)) return '调研结论已返回。'
       if (!spec.prompt.startsWith('External ')) {
-        dmSystem = spec.bot?.system ?? ''
-        dmTools = spec.bot?.tools ?? []
+        dmSystem = spec.systemPrompt ?? ''
+        dmTools = specTools(spec)
         return '私信参考回复'
       }
       const loads: Record<string, number> = {}
-      for (const group of ['ticket_read', 'ticket_write', 'docs_read', 'docs_write', 'card', 'agent', 'memory', 'routine', 'history']) {
+      for (const group of ['ticket_read', 'ticket_write', 'docs_read', 'docs_write', 'agent', 'memory', 'routine', 'history']) {
         loads[group] = (await callBotTool(spec, `load-${group}`, 'load_tools', { groups: [group] })).status
       }
       const instruction = await callBotTool(spec, 'instr', 'instruction', { name: 'brief' })
       const memoryRead = await callBotTool(spec, 'mem-read', 'memory', { op: 'read', name: 'style' })
       const create = await callBotTool(spec, 'create', 'ticket_create', { project: 'visible-proj', title: 'External ticket', type: 'task' })
-      const doc = await callBotTool(spec, 'doc', 'workspace_doc_create', { project: 'visible-proj', kind: 'spec', name: 'external-spec', content: '# Spec\nWritten from the external conversation.' })
+      const retiredDoc = await callBotTool(spec, 'doc-retired', 'workspace_doc_create', { project: 'visible-proj', kind: 'spec', name: 'external-spec', content: '# Spec' })
+      const docGuard = await fetch(spec.env!.WRENYARD_BOT_TOOL_URL!, {
+        method: 'POST', headers: { authorization: spec.env!.WRENYARD_BOT_TOOL_TOKEN! },
+        body: JSON.stringify({ guard: 'write', input: { path: 'docs/specs/2026-01-01/external-spec.md', content: '---\nprojects: [visible-proj]\n---\n# Spec\nWritten from the external conversation.' } }),
+      })
       const memorySave = await callBotTool(spec, 'mem-save', 'memory', { op: 'save', name: 'external-note', description: 'Saved from the external conversation', type: 'project', content: 'OWN_MEMORY_WRITE' })
       const task = await callBotTool(spec, 'agent', 'agent', { op: 'start', task: 'Check the export settings' })
       // The Bot's project scope is read again on every call.
       await harness.rpc.invoke('agent.permissions.update', { id: 'helper', projects: [] }, ipc)
       const createAfterRevoke = await callBotTool(spec, 'create-2', 'ticket_create', { project: 'visible-proj', title: 'Blocked after revoke', type: 'task' })
+      const docGuardBody = await docGuard.json() as { allowed: boolean; path?: string }
       observed = {
-        system: spec.bot?.system ?? '',
-        tools: spec.bot?.tools ?? [],
+        system: spec.systemPrompt ?? '',
+        tools: specTools(spec),
         prompt: spec.prompt,
         cwd: spec.cwd,
         loads,
         instruction: await instruction.text(),
         memoryRead: await memoryRead.text(),
         create: { status: create.status, ...(create.status === 200 ? { key: (JSON.parse(await create.text()) as { key: string }).key } : {}) },
-        doc: { status: doc.status, ...(doc.status === 200 ? { name: (JSON.parse(await doc.text()) as { name: string }).name } : {}) },
+        doc: { status: docGuard.status, allowed: docGuardBody.allowed, path: docGuardBody.path },
+        retiredDoc: retiredDoc.status,
         memorySave: memorySave.status,
         task: { status: task.status, ...(task.status === 200 ? { taskId: (JSON.parse(await task.text()) as { taskId: string }).taskId } : {}) },
         createAfterRevoke: await createAfterRevoke.text(),
@@ -537,13 +546,15 @@ describe('external connector contract', () => {
     await mock.emitMessage({ messageId: 'own-1', chatType: 'dm', chatId: 'dm-alice', senderId: 'ext-alice', text: '帮我建单、写文档、记一条记忆，并去查一下导出配置' })
     await harness.idle()
 
-    // External turns add reply attachments and ticket cards; the evidence viewer is already part of the DM tools.
-    expect(observed.tools).toEqual([...dmTools, 'reply_files', 'reply_tickets'])
+    // External turns share the exact unified tool surface (no retired reply_files/reply_tickets/channel_post_card/ask_question or workspace_doc_*).
+    expect(observed.tools).toEqual(dmTools)
     expect(dmTools).toContain('evidence_view')
-    expect(dmTools).not.toContain('reply_tickets')
-    expect(observed.tools).toEqual(expect.arrayContaining(['message', 'instruction', 'load_tools', 'reply_files', 'ticket_create', 'ticket_update', 'workspace_doc_create',
-      'memory', 'routine', 'agent', 'channel_post_card', 'workspace_vcs_commit']))
-    expect(dmTools).not.toContain('reply_files')
+    expect(observed.tools).toEqual(expect.arrayContaining(['message', 'instruction', 'load_tools', 'ticket_create', 'ticket_update', 'workspace_files_list',
+      'read', 'edit', 'write', 'memory', 'routine', 'agent', 'workspace_vcs_commit']))
+    for (const retired of ['reply_files', 'reply_tickets', 'channel_post_card', 'ask_question', 'workspace_doc_list', 'workspace_doc_read', 'workspace_doc_create', 'workspace_doc_update']) {
+      expect(observed.tools).not.toContain(retired)
+      expect(observed.system).not.toContain(retired)
+    }
     for (const [group, status] of Object.entries(observed.loads)) expect(status, group).toBe(200)
     expect(observed.cwd).toBe(harness.workspaceRoot)
 
@@ -554,7 +565,7 @@ describe('external connector contract', () => {
     expect(directory(dmSystem)).toContain(historyGroup)
     expect(directory(observed.system)).toBe(directory(dmSystem))
     const expected = parts(dmSystem)
-    expected.splice(expected.length - 2, 0, 'Use evidence_view with a verified ticket or channel attachment id when relevant. Channel attachments remain limited to this conversation and topic.')
+    expected.splice(expected.length - 2, 0, 'Use ticket_attachments_view for ticket media and evidence_view for channel attachments. Channel attachments remain limited to this conversation and topic.')
     expected.push('This conversation comes from "Alice" on mock, and your reply is sent back there.')
     expect(observed.system).toBe(expected.join('\n\n'))
     for (const section of [
@@ -586,15 +597,14 @@ describe('external connector contract', () => {
 
     // Writes land with the Bot's own authority: ticket, document, memory and a background task.
     expect(observed.create.status).toBe(200)
-    expect(observed.doc.status).toBe(200)
+    expect(observed.retiredDoc).toBe(400)
+    expect(observed.doc).toEqual({ status: 200, allowed: true, path: 'docs/specs/2026-01-01/external-spec.md' })
     expect(observed.memorySave).toBe(200)
     expect(observed.task.status).toBe(200)
     expect(observed.task.taskId).toMatch(/^task-/)
     const created = await harness.rpc.invoke('ticket.get', { key: observed.create.key }) as { project: string; status: string; sourceChannelId?: string; reporter?: string }
     expect(created).toMatchObject({ project: 'visible-proj', status: 'todo', reporter: 'bot:helper' })
     expect(created.sourceChannelId).toBeUndefined()
-    const doc = await harness.rpc.invoke('workspace.doc.read', { project: 'visible-proj', kind: 'spec', name: observed.doc.name }) as { content: string }
-    expect(doc.content).toContain('Written from the external conversation.')
     expect(await readFile(join(helperDir, 'memory', 'external-note.md'), 'utf8')).toContain('OWN_MEMORY_WRITE')
     expect(await readFile(join(helperDir, 'MEMORY.md'), 'utf8')).toContain('external-note')
 
@@ -644,8 +654,8 @@ describe('external connector contract', () => {
       const ownUpdate = await callBotTool(spec, 'update', 'ticket_update', { key: ownKey, title: 'Renamed from the external conversation' })
       const storyUpdate = await callBotTool(spec, 'story-update', 'ticket_update', { key: storyKey, title: 'Story renamed from the external conversation' })
       observed = {
-        system: spec.bot?.system ?? '',
-        tools: spec.bot?.tools ?? [],
+        system: spec.systemPrompt ?? '',
+        tools: specTools(spec),
         prompt: spec.prompt,
         create: createText,
         storyCreate: storyCreateText,
@@ -804,5 +814,62 @@ describe('external connector contract', () => {
     const logs = harness.logs.join('\n')
     expect(logs).toContain('connectors.json has invalid JSON')
     expect(logs).not.toContain(SECRET_CREDENTIAL)
+  })
+
+  it('ST-2: sends text, hydrated ticket/evidence/diff cards and attachments in one external message via unified message tool', async () => {
+    const created = await harness.rpc.invoke('ticket.create', {
+      title: 'External rich ticket',
+      description: '## Summary\n\nFirst paragraph for external card.\n\nMore detail.',
+      project: 'visible-proj',
+    }) as { key: string }
+    await writeFile(join(harness.workspaceRoot, 'summary.md'), '# Summary\n')
+    const toolResults: { status: number; body: string }[] = []
+    harness.setTurnHandler(async spec => {
+      const post = async (args: Record<string, unknown>, id: string) => {
+        const res = await callBotTool(spec, id, 'message', args)
+        return { status: res.status, body: await res.text() }
+      }
+      toolResults.push(await post({ text: '', cards: [{ kind: 'ticket', ticketKey: created.key }] }, 'empty'))
+      toolResults.push(await post({
+        text: 'Live run',
+        cards: [{ kind: 'live-run', runId: 'r1', actor: 'worker', model: 'm', status: 'running', summary: 'Working' }],
+      }, 'live'))
+      toolResults.push(await post({
+        text: '这是单据进展、证据、变更与说明附件。',
+        cards: [
+          { kind: 'ticket', ticketKey: created.key.toLowerCase() },
+          { kind: 'evidence', ticketKey: created.key },
+          { kind: 'diff', ticketKey: created.key, commitCount: 0, summary: 'Patch summary' },
+        ],
+        attachments: ['summary.md'],
+      }, 'rich'))
+      return '不应再发出第二条割裂消息。'
+    })
+
+    const mock = harness.connectors.getMock('mock-main')!
+    await mock.emitMessage({ messageId: 'rich-1', chatType: 'dm', chatId: 'dm-alice', senderId: 'ext-alice', text: '把最新进展发给我' })
+    await harness.idle()
+
+    expect(toolResults.map(r => r.status), JSON.stringify(toolResults)).toEqual([400, 400, 200])
+    expect(toolResults[1].body).toContain('live-run')
+    expect(mock.sent).toHaveLength(1)
+    expect(mock.sent[0]).toMatchObject({
+      text: '这是单据进展、证据、变更与说明附件。',
+      cards: [
+        { kind: 'ticket', ticketKey: created.key, title: 'External rich ticket', status: 'todo', project: 'visible-proj', summary: 'First paragraph for external card.', specSummary: { passed: 0, total: 0 } },
+        { kind: 'evidence', ticketKey: created.key, summary: 'External rich ticket', artifacts: [] },
+        { kind: 'diff', ticketKey: created.key, commitCount: 0, summary: 'Patch summary' },
+      ],
+      attachments: [{ name: 'summary.md', mime: 'text/markdown' }],
+    })
+    const external = (await harness.channels.listExternalChannels())[0]!
+    const ledger = (await harness.channels.listMessages({ channelId: external.id })).messages
+    expect(ledger).toHaveLength(2)
+    expect(ledger[1]).toMatchObject({
+      authorKind: 'bot',
+      text: '这是单据进展、证据、变更与说明附件。',
+      cards: mock.sent[0].cards,
+      attachments: [{ name: 'summary.md', mime: 'text/markdown' }],
+    })
   })
 })

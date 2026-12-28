@@ -4,7 +4,7 @@ import { hostname, tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { beforeEach, expect, it, vi } from 'vitest'
 import { normalizeWrenyardServiceConfig } from '../lib/config/normalize.mts'
-import { PiRuntimeService } from '../lib/daemon/execution/pi-runtime-service.mts'
+import { AgentExecutor } from "../lib/daemon/execution/index.mts"
 import { ChannelStore } from '../lib/daemon/services/channel-store.mts'
 import { ChannelTicketBridge } from '../lib/daemon/services/channel-ticket-bridge.mts'
 import { TicketRouterService } from '../lib/daemon/services/ticket-router-service.mts'
@@ -18,6 +18,12 @@ import { registerTicketHandlers } from '../lib/server/handlers/ticket.mts'
 import { RpcRouter } from '../lib/server/rpc-router.mts'
 import { fixedBudget } from './resource-fixtures.ts'
 import { ticketChannelKernel } from './ticket-pi-sandbox.ts'
+
+// Avoid host-wide process-table collisions with git commands spawned by sibling Vitest e2e workers.
+vi.mock('../lib/core/vcs/worktree-state.mts', async importOriginal => {
+  const original = await importOriginal<typeof import('../lib/core/vcs/worktree-state.mts')>()
+  return { ...original, checkGitLocks: (dir: string) => original.checkGitLocks(dir, false) }
+})
 
 // Unified Bot / Worker messaging and review architecture spec, section 4. A retained worktree with
 // uncommitted changes never blocks dispatch: the Router rebases it onto the target first, keeps every
@@ -53,11 +59,11 @@ if (prompt.startsWith('[ticket-trigger-batch ')) {
   // Later turns carry a fact pack delta; only the first one repeats the ticket section.
   const title = factPack.sections.ticket?.content.title
   if (failure) {
-    await tool('message', { to: '#sample', text: 'Gate failed: ' + failure.code })
+    await tool('message', { to: '@sample-bot', text: 'Gate failed: ' + failure.code })
   } else if (finished && workerRounds.used === 0 && title?.includes('Follow up once')) {
-    await tool('pi_session', { op: 'resume', prompt: 'Make the final follow-up change.' })
+    await tool('agent_session', { op: 'resume', prompt: 'Make the final follow-up change.' })
   } else if (finished) {
-    await tool('ticket_approve_done', { whatChanged: 'Recorded the committed work', whatVerified: 'The candidate passed its spec tests.', reason: 'Ready' })
+    await tool('ticket_deliver', { whatChanged: 'Recorded the committed work', whatVerified: 'The candidate passed its spec tests.', reason: 'Ready' })
   }
 } else if (!process.env.WRENYARD_BOT_TOOL_URL) {
   runWorker()
@@ -128,7 +134,7 @@ let initial: string
 let rpc: RpcRouter
 let channels: ChannelStore
 let service: TicketRouterService
-let runtime: PiRuntimeService
+let runtime: AgentExecutor
 let readConfig: () => ReturnType<typeof normalizeWrenyardServiceConfig>
 const git = (cwd: string, ...args: string[]) => execFileSync('git', args, { cwd, encoding: 'utf8', stdio: 'pipe' }).trim()
 const commit = (cwd: string, message: string, ...files: string[]) => {
@@ -188,7 +194,7 @@ beforeEach(async ({ onTestFinished }) => {
   const config = () => normalizeWrenyardServiceConfig({ workspace: { root: workspace },
     models: { default: { model: 'fixture/model', reasoningEffort: 'low' }, worker: { model: 'fixture/model', reasoningEffort: 'low' } } }, { configDir: workspace })
   readConfig = config
-  runtime = new PiRuntimeService({ readConfig: config, resolveExecutable: async () => executable })
+  runtime = new AgentExecutor({ readConfig: config, resolveExecutable: async () => executable })
   rpc = new RpcRouter()
   channels = new ChannelStore({ workspaceRoot: workspace, stateRoot: state })
   await channels.reconcileProjectChannels(['sample'])
@@ -320,7 +326,7 @@ it('aborts a rebase that conflicts, restores the worktree exactly and hands the 
   expect(run.system).toContain('Target commits not in this branch:')
   expect(run.system).toContain('feat: conflicting target change')
   expect(todo(key).base_sha).toBe(tree.head)
-  expect(await rebaseComments(key)).toEqual([`目标分支 main@${target.slice(0, 7)} 已前进 1 个提交，检测到 a.txt 冲突，工作区改动已原样保留，已交由本轮 Worker 合并处理`])
+  expect(await rebaseComments(key)).toEqual([`目标分支 main@${target.slice(0, 7)} 已前进 1 个提交，检测到 a.txt 冲突，工作区改动已原样保留，已交由本轮执行员合并处理`])
   // The Worker merged the target itself: the delivered commit carries both sides.
   expect(git(checkout, 'show', 'main:a.txt')).toBe('a.txt merged')
   expect(git(checkout, 'show', 'main:b.txt')).toBe('b-local')
@@ -351,7 +357,7 @@ it('aborts an interrupted rebase before resuming the same Worker session', async
   expect(status(path)).toEqual(staged)
   expect(git(path, 'show', ':a.txt')).toBe('partial')
 
-  // The scripted ticket Bot first reports the failure to the project channel, which parks the ticket for review;
+  // The scripted ticket Bot first reports the failure to the project owner, which parks the ticket for review;
   // the round is requested afterwards, as a Bot turn does.
   await expect.poll(async () => (await advance(key)).status, poll).toBe('in_progress')
   const failureId = failed.history.findLast(entry => entry.field === 'last_failure')!.id
@@ -364,7 +370,7 @@ it('aborts an interrupted rebase before resuming the same Worker session', async
   expect(existsSync(rebaseDir)).toBe(false)
   expect((await view(key)).comments.filter(comment => comment.author === 'router').map(comment => comment.body)).toEqual([
     `工作树停在变基中途，已中止该变基，分支回到变基前提交 ${head.slice(0, 7)}`,
-    `目标分支 main@${target.slice(0, 7)} 已前进 1 个提交，检测到 a.txt 冲突，工作区改动已原样保留，已交由本轮 Worker 合并处理`,
+    `目标分支 main@${target.slice(0, 7)} 已前进 1 个提交，检测到 a.txt 冲突，工作区改动已原样保留，已交由本轮执行员合并处理`,
   ])
 }, 30_000)
 
@@ -387,7 +393,7 @@ it('re-applies the preserved changes with conflict markers when only they disagr
   expect(run.system).toContain(`Auto-rebase before this run: rebased onto main@${target.slice(0, 7)} (1 new commit; 2 uncommitted paths preserved); ` +
     'the preserved changes carry conflict markers in a.txt')
   expect(await rebaseComments(key))
-    .toEqual([`已自动变基至 main@${target.slice(0, 7)}（同步 1 个新提交，保留 2 个未提交文件），a.txt 存在冲突标记，变更前副本已保留，待本轮 Worker 处理`])
+    .toEqual([`已自动变基至 main@${target.slice(0, 7)}（同步 1 个新提交，保留 2 个未提交文件），a.txt 存在冲突标记，变更前副本已保留，待本轮执行员处理`])
   expect(git(checkout, 'show', 'main:a.txt')).toBe('a.txt resolved')
   expect(git(checkout, 'show', 'main:notes.md')).toBe('notes')
 }, 30_000)

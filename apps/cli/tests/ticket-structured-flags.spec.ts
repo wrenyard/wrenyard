@@ -55,3 +55,29 @@ it('ST-7 sends only the Epic field supplied by a partial update', async () => {
   expect(params.epic_fields).not.toHaveProperty('in_scope')
   expect(params.epic_fields).not.toHaveProperty('out_of_scope')
 })
+
+it('sends execution AC items via --ac for Task/Bug create and update', async () => {
+  expect(await handleTicket(['create', '--title', '视觉校验', '--ac', '标题可读::文案无截断', '--ac', '次要视图', '--config', 'test-config.json'])).toBe(0)
+  expect(ticketRequest).toHaveBeenLastCalledWith('ticket.create', expect.objectContaining({
+    type: 'task',
+    ac: [{ title: '标题可读', description: '文案无截断' }, { title: '次要视图' }],
+  }))
+  expect(ticketRequest.mock.calls.at(-1)?.[1]).not.toHaveProperty('story_fields')
+
+  ticketRequest.mockImplementation((method: string) => Promise.resolve(method === 'ticket.get' ? { ...result, type: 'task' } : result))
+  expect(await handleTicket(['update', 'TKT-1', '--ac', '移动端布局::无裁切', '--config', 'test-config.json'])).toBe(0)
+  expect(ticketRequest).toHaveBeenLastCalledWith('ticket.update', expect.objectContaining({
+    key: 'TKT-1',
+    ac: [{ title: '移动端布局', description: '无裁切' }],
+  }))
+})
+
+it('routes --ac to story_fields.acceptance_criteria when updating a Story without --type', async () => {
+  ticketRequest.mockImplementation((method: string) => Promise.resolve(method === 'ticket.get' ? { ...result, type: 'story' } : result))
+  expect(await handleTicket(['update', 'TKT-1', '--ac', '前置::动作::结果', '--config', 'test-config.json'])).toBe(0)
+  expect(ticketRequest).toHaveBeenLastCalledWith('ticket.update', expect.objectContaining({
+    key: 'TKT-1',
+    story_fields: { acceptance_criteria: [{ given: '前置', when: '动作', then: '结果' }] },
+  }))
+  expect(ticketRequest.mock.calls.at(-1)?.[1].ac).toBeUndefined()
+})

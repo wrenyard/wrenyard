@@ -1,6 +1,6 @@
 {
   "name": "@wrenyard/web",
-  "version": "2.0.407",
+  "version": "2.0.534",
   "private": true,
   "description": "Wrenyard Web App and installable PWA.",
   "license": "MIT",
@@ -9,7 +9,7 @@
     "node": ">=22.19.0"
   },
   "scripts": {
-    "test": "vitest run --root ../.. apps/web/tests",
+    "test": "node ../../tools/test-package.mjs",
     "build:web": "vite build --config vite.web.config.ts",
     "dev": "vite build --config vite.web.config.ts --watch"
   },

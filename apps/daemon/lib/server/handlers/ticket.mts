@@ -1,7 +1,7 @@
 import { TicketError } from '../../core/ticket/types.mts'
 import type { SyncCaller, TicketChangesMethod, TicketRouterService } from '../../daemon/services/ticket-router-service.mts'
 import type { WrenyardServiceConfig } from '../../config/types.mts'
-import type { PiRuntimeService } from '../../daemon/execution/pi-runtime-service.mts'
+import type { AgentExecutor } from '../../daemon/execution/index.mts'
 import { TicketChatService } from '../../daemon/services/ticket-chat-service.mts'
 import type { BotAgentKernel } from '../../daemon/services/bot-agents/kernel.mts'
 import { TicketSessionService } from '../../daemon/services/ticket-session-service.mts'
@@ -13,7 +13,7 @@ import { resolveEnvName } from '../../config/env-name.mts'
 import { TicketChangesService } from '../../daemon/services/ticket-changes-service.mts'
 import { mapServiceError } from './project.mts'
 
-export function registerTicketHandlers(router: RpcRouter, service: TicketRouterService, runtime: PiRuntimeService,
+export function registerTicketHandlers(router: RpcRouter, service: TicketRouterService, runtime: AgentExecutor,
   readConfig: () => Pick<WrenyardServiceConfig, 'models' | 'router'> & { envName?: string }, deliverMessage?: BotAgentKernel['deliverMessage'],
   sessions = new TicketSessionService(service.workspace, service.engine.projects, runtime, readConfig)): void {
   const chat = new TicketChatService(service, runtime, sessions, deliverMessage)
@@ -23,13 +23,22 @@ export function registerTicketHandlers(router: RpcRouter, service: TicketRouterS
   service.ticketSessions = sessions
   service.engine.ticketBot = chat
   chat.observeChannelReplies()
-  sessions.planners.bind(router, service.channelBridge, service.isRegisteredBot)
+  sessions.planners.bind(router, service.isRegisteredBot)
   type Context = SyncCaller & { signal?: AbortSignal }
   function register<M extends TicketMethod | TicketSessionMethod>(method: M, action: (p: MethodParams<M>, context?: Context) => MethodResult<M> | Promise<MethodResult<M>>) {
     router.register(method, async (params: MethodParams<M>, _message, context) => {
       try {
         if (params.workspace !== undefined && !await service.matchesWorkspace(params.workspace)) throw new TicketError('workspace_mismatch', 'This daemon serves a different workspace.')
-        return await action(params, context as Context | undefined)
+        const caller = context as Context | undefined
+        if (['ticket.start', 'ticket.deliver', 'ticket.rework', 'ticket.close', 'ticket.reopen', 'ticket.transition'].includes(method) &&
+            'actor' in params && typeof params.actor === 'string' && params.actor.startsWith('bot:') && params.actor !== caller?.actor) {
+          throw new TicketError('forbidden_actor', 'Project Bot privileges require an authenticated caller.')
+        }
+        // An actor supplied in a browser or CLI payload cannot confer Bot privileges.
+        if (method === 'ticket.ac.mark' && (!caller?.actor || !('actor' in params) || caller.actor !== params.actor)) {
+          throw new TicketError('forbidden_actor', '仅允许已注册的验收 Agent 标记验收标准。')
+        }
+        return await action(params, caller)
       } catch (error) {
         throw mapServiceError(error, method.split('.')[0], 'invalid_argument')
       }

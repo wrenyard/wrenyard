@@ -1,15 +1,15 @@
 import { execFileSync } from 'node:child_process'
 import { createECDH, createHash, createDecipheriv, hkdfSync, randomBytes } from 'node:crypto'
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import * as fsPromises from 'node:fs/promises'
 import { createServer } from 'node:http'
 import { Agent, createServer as tlsServer } from 'node:https'
-import { tmpdir } from 'node:os'
+import { hostname, tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { getCACertificates, setDefaultCACertificates } from 'node:tls'
 import { importJWK, jwtVerify } from 'jose'
-import { afterEach, beforeEach, expect, vi } from 'vitest'
-import { notificationKindGroups, notificationKinds } from '@wrenyard/protocol/web-push'
+import { afterEach, beforeEach, expect, it, vi } from 'vitest'
+import { defaultNotificationKinds, notificationKindGroups, notificationKinds } from '@wrenyard/protocol/web-push'
 import { defineSpecSuite, example, feature, rule } from '../../../tests/spec/_suite.ts'
 import { pushTransport } from '../lib/server/web-push.mts'
 import { closeServer, listen } from '../../../tests/spec/_sandbox.ts'
@@ -113,7 +113,7 @@ async function verify_PUSH_1b() {
     await vi.waitFor(() => expect(requests.filter(item => item.path.endsWith('device'))).toHaveLength(1))
     expect(requests.filter(item => item.path.endsWith('device')).map(item => decrypt(item.bytes).kind)).toEqual(['ticket.escalated'])
     expect((await subscribe('POST', { keys, endpoint, filters: notificationKindGroups.tickets, filtersVersion: 7 })).status).toBe(204)
-    TicketBoard.run(root, false, board => board.completeDelivery(ticket.key, { actor: 'router' }, { candidate: 'abcd1234', commit: 'abcd1234', pushed: false, released: false, evidence: [] }))
+    TicketBoard.run(root, false, board => board.completeDelivery(ticket.key, { actor: 'router' }, { candidate: 'abcd1234', commit: 'abcd1234', released: false, evidence: [] }))
     await vi.waitFor(() => expect(requests.filter(item => item.path.endsWith('device'))).toHaveLength(2))
     expect((await subscribe('POST', { keys, endpoint, filters: notificationKinds })).status).toBe(204)
     // Human To-Do spec: a project channel reply reaches the device independently of decisions.
@@ -167,7 +167,7 @@ async function verify_PUSH_1b() {
       else if (message.kind === 'in_progress') expect(message).toMatchObject({ title: `${ticket.key} · 待验收`, body: 'Delivery',
         tag: `ticket:${ticket.key}`, url: `/tasks?ticket=${ticket.key}` })
       else if (message.kind === 'done') expect(message).toMatchObject({
-        title: `${ticket.key} · 已完成`, body: 'Delivery', tag: `ticket:${ticket.key}`, url: `/tasks?ticket=${ticket.key}` })
+        title: `任务已完成 · ${ticket.key}`, ticketType: 'task', body: 'Delivery', tag: `ticket:${ticket.key}`, url: `/tasks?ticket=${ticket.key}` })
       else expect(message).toMatchObject({ tag: `ticket:${ticket.key}`, url: `/board?ticket=${ticket.key}` })
     }
     await subscribe('POST', { endpoint, keys, filters: [] })
@@ -195,7 +195,122 @@ async function verify_PUSH_1b() {
   } finally { setDefaultCACertificates(previous); await closeServer(proxy) }
 }
 
-// PUSH_1b issues a TLS certificate with openssl in a child process; the other cases are in web-push.spec.ts.
+function deferred<T>() {
+  let resolve!: (value: T) => void
+  const promise = new Promise<T>(done => { resolve = done })
+  return { promise, resolve }
+}
+
+async function verify_PUSH_1a() {
+  const initial = await key()
+  expect(Buffer.from(initial, 'base64url')).toHaveLength(65)
+  expect(await (await fetch(`${server.status.url}/api/push/vapid-public-key`)).json()).toEqual({ publicKey: initial })
+  const invalidSubscriptions = [{ endpoint }, { keys, endpoint: 'https://localhost/private' }, { endpoint, keys: { ...keys, auth: '' } },
+    { endpoint, keys: { ...keys, auth: [keys.auth] } }, { endpoint, keys, filters: ['unknown'] }]
+  for (const invalid of invalidSubscriptions) {
+    expect((await subscribe('POST', invalid)).status).toBe(400)
+  }
+  expect(await pushStatus(endpoint)).toEqual({ registered: false })
+  expect(await (await pushRequest('test', 'POST', { endpoint })).json()).toEqual({ registered: false })
+  const file = join(root, 'web-push-subscriptions.json')
+  mkdirSync(file)
+  expect((await subscribe('POST', { endpoint, keys })).status).toBe(500)
+  expect(await pushStatus(endpoint)).toEqual({ registered: false })
+  expect(log).toHaveBeenCalledWith('warn', 'Web Push subscription write failed', expect.objectContaining({ host: 'fcm.googleapis.com' }))
+  rmSync(file, { recursive: true })
+  const apple = 'https://web.push.apple.com/device'
+  expect((await subscribe('POST', { endpoint: apple, keys: { auth: `${keys.auth}==`, p256dh: `${keys.p256dh}=` } })).status).toBe(204)
+  expect(devices()).toEqual([{ endpoint: apple, keys, filters: defaultNotificationKinds }])
+  expect((await subscribe('DELETE', { endpoint: apple })).status).toBe(204)
+  expect((await subscribe('POST', { endpoint, keys })).status).toBe(204)
+  // A v6 page can re-register its default filters after the daemon upgrades.
+  expect((await subscribe('POST', { endpoint, keys, filters: ['review', 'ticket.escalated', 'rsi_update.failed', 'done'] })).status).toBe(204)
+  expect(devices()).toEqual([{ endpoint, keys, filters: defaultNotificationKinds }])
+  // A subscriber from an older client can still save its other filters.
+  expect((await subscribe('POST', { endpoint, keys, filters: ['in_progress', 'resource.peak', 'done'] })).status).toBe(204)
+  expect(devices()).toEqual([{ endpoint, keys, filters: notificationKindGroups.tickets }])
+  await server.close()
+  server = await start()
+  expect(await key()).toBe(initial)
+  expect(await pushStatus(endpoint)).toEqual({ registered: true })
+  for (let i = 0; i < 2; i++) expect((await subscribe('DELETE', { endpoint })).status).toBe(204)
+  expect(devices()).toEqual([])
+}
+
+// Source: Multi-device environment management spec, F2 (ticket updates and notifications).
+it('refreshes visible remote execution tickets without sending their approval reminders', async () => {
+  for (const [name, host] of [['shared', hostname()], ['hidden', 'remote-device.invalid']]) {
+    const dir = join(root, 'projects', name)
+    mkdirSync(dir, { recursive: true })
+    writeFileSync(join(dir, `${name}.wyproj`), JSON.stringify({ name, description: 'Project fixture', hosts: { [host]: root, 'remote-execution-device': root } }))
+  }
+  const { local, remote, hidden } = TicketBoard.run(root, false, board => ({
+    local: board.create({ project: 'shared', title: 'Local task' }),
+    remote: board.create({ project: 'shared', title: 'Remote task', env: 'remote-execution-device' }),
+    hidden: board.create({ project: 'hidden', title: 'Hidden task' }),
+  }))
+  expect((await subscribe('POST', { endpoint, keys, filters: notificationKinds })).status).toBe(204)
+  const device = createHash('sha256').update(endpoint).digest('hex')
+  const stream = await fetch(`${server.status.url}/api/events?device=${device}`, { signal: AbortSignal.timeout(5000) })
+  const reader = stream.body!.getReader()
+  const decoder = new TextDecoder()
+  try {
+    TicketBoard.run(root, false, board => {
+      for (const [ticket, id] of [[remote, 'abcd1234'], [hidden, 'abcd1235']] as const) {
+        const commit = 'a'.repeat(40)
+        board.claim(ticket.key, { todo_id: id, worktree_id: id, branch: 'fixture/review' })
+        board.handoff(ticket.key, commit)
+        board.recordReview(ticket.key, commit, reviewIntentHash(board.view(ticket.key)), {
+          whatChanged: 'Updated export', whatVerified: 'Export spec', decisionNeeded: true, reason: 'Approve the export',
+        }, [])
+      }
+      board.move(local.key, 'in_progress', 'worker')
+    })
+    const events: { kind: string; data?: { key?: string } }[] = []
+    let pending = ''
+    while (!events.some(event => event.data?.key === local.key)) {
+      const { value, done } = await reader.read()
+      if (done) break
+      const frames = (pending + decoder.decode(value, { stream: true })).split('\n\n')
+      pending = frames.pop()!
+      for (const frame of frames) if (frame.startsWith('data: ')) events.push(JSON.parse(frame.slice(6)))
+    }
+    expect(events).toEqual([
+      { kind: 'workspace.changed' }, { kind: 'workspace.changed' },
+      expect.objectContaining({ kind: 'ticket.status_changed', data: expect.objectContaining({ key: local.key }) }),
+    ])
+    expect(await pushStatus(endpoint)).toEqual({ registered: true })
+  } finally { await reader.cancel() }
+})
+
+// Regression: closing the web server or push store must drain in-flight atomic renames before directory cleanup.
+it('waits for in-flight push store initialization before closing so directory cleanup cannot race rename', async () => {
+  expect(existsSync(join(root, 'web-push-vapid.json'))).toBe(false)
+  const paused = deferred<void>()
+  const release = deferred<void>()
+  vi.mocked(fsPromises.rename).mockImplementationOnce(async (from, to) => {
+    paused.resolve()
+    await release.promise
+    return realFsPromises.rename(from, to)
+  })
+  const request = fetch(`${server.status.url}/api/push/vapid-public-key`).catch(() => undefined)
+  let closed = false
+  let closing: Promise<void> | undefined
+  try {
+    await paused.promise
+    closing = server.close().then(() => { closed = true })
+    await new Promise<void>(resolve => setImmediate(resolve))
+    expect(closed).toBe(false)
+  } finally {
+    release.resolve()
+  }
+  await closing
+  await request
+  rmSync(root, { recursive: true, force: true })
+  expect(existsSync(root)).toBe(false)
+})
+
 defineSpecSuite({ name: 'Daemon Web Push', features: [feature('Device notifications', [
+  rule('subscriptions', 'Subscription state survives restart', [example('PUSH_1a', 'Persists VAPID keys and supports idempotent subscription CRUD')]),
   rule('delivery', 'Ticket events reach eligible devices', [example('PUSH_1b', 'Verifies transport, encrypted payloads, deep links and expired endpoint cleanup')]),
-])] }, { verify_PUSH_1b })
+])] }, { verify_PUSH_1a, verify_PUSH_1b })

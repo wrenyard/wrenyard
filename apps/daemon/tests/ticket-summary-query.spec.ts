@@ -1,4 +1,5 @@
 // Source: on-demand ticket loading spec, Web summary and delta protocol.
+import { recordMerge } from '../../../tests/spec/_ticket-delivery.ts'
 import type { WatchListener, WatchOptionsWithStringEncoding } from 'node:fs'
 import { mkdir, mkdtemp, rm, unlink, writeFile } from 'node:fs/promises'
 import { hostname, tmpdir } from 'node:os'
@@ -15,7 +16,7 @@ import { normalizeWrenyardServiceConfig } from '../lib/config/normalize.mts'
 import { TicketRouterService } from '../lib/daemon/services/ticket-router-service.mts'
 import { ChannelStore } from '../lib/daemon/services/channel-store.mts'
 import { ChannelTicketBridge } from '../lib/daemon/services/channel-ticket-bridge.mts'
-import { PiRuntimeService } from '../lib/daemon/execution/pi-runtime-service.mts'
+import { AgentExecutor } from "../lib/daemon/execution/index.mts"
 import { registerTicketHandlers } from '../lib/server/handlers/ticket.mts'
 import { registerChannelHandlers } from '../lib/server/handlers/channel.mts'
 import { RpcRouter } from '../lib/server/rpc-router.mts'
@@ -41,7 +42,7 @@ vi.mock('node:fs', async importOriginal => {
 
 let workspace: string
 let rpc: RpcRouter
-let runtime: PiRuntimeService
+let runtime: AgentExecutor
 let service: TicketRouterService
 let channels: ChannelStore
 const errors: unknown[] = []
@@ -56,7 +57,7 @@ beforeEach(async () => {
   const stateRoot = join(workspace, 'state')
   vi.stubEnv('WRENYARD_STATE_HOME', stateRoot)
   const readConfig = () => normalizeWrenyardServiceConfig({ workspace: { root: workspace }, envName: 'alpha' }, { configDir: workspace })
-  runtime = new PiRuntimeService({ readConfig })
+  runtime = new AgentExecutor({ readConfig })
   channels = new ChannelStore({ workspaceRoot: workspace, stateRoot, envName: () => 'alpha' })
   const bridge = new ChannelTicketBridge(workspace, channels, error => errors.push(error))
   service = new TicketRouterService(workspace, readConfig, await fixedBudget(), runtime, bridge)
@@ -153,12 +154,11 @@ it('includes the ticket Bot in summary deltas only while it is typing', async ()
   const idle = await call('ticket.summaries', {})
   let release!: () => void
   const reply = new Promise<void>(resolve => { release = resolve })
-  vi.spyOn(runtime, 'launch').mockImplementation(async (spec, options) => {
+  vi.spyOn(runtime, 'run').mockImplementation(async (spec, options) => {
     await reply
-    options?.onEvent?.({ type: 'record', runId: spec.runId, attempt: 0, record: { type: 'message_end',
-      message: { role: 'assistant', content: [{ type: 'text', text: 'Totals checked' }] } } })
-    return { runId: spec.runId, pid: 0, model: 'test/model', subscribe: () => () => {}, kill: async () => {}, wait: async () => ({
-      exitCode: 0, model: 'test/model', reasoningEffort: 'default', outputStarted: true, timedOut: false, cancelled: false,
+    options?.onEvent?.({ type: 'turn.finished', runId: spec.meta.runId, attempt: 0, ts: Date.now(), finalText: 'Totals checked' })
+    return { runId: spec.meta.runId, pid: 0, model: 'test/model', subscribe: () => () => {}, cancel: async () => {}, result: Promise.resolve({
+      status: 'completed' as const, finalText: 'Totals checked', exitCode: 0, model: 'test/model', reasoningEffort: 'default', outputStarted: true, timedOut: false, cancelled: false,
     }) }
   })
   const answer = call('ticket.chat.send', { key, message: 'Check the totals' })
@@ -266,7 +266,7 @@ it('maps project CI after ticket commands and bounds the live page to recent out
   const dir = join(workspace, 'projects', 'demo')
   await mkdir(dir, { recursive: true })
   await writeFile(join(dir, 'demo.wyproj'), JSON.stringify({ name: 'demo', description: 'CI fixture',
-    hosts: { [hostname()]: workspace }, git: { default_branch: 'main' }, automation: { ci: [{ command }] } }))
+    hosts: { [hostname()]: workspace }, git: { default_branch: 'main' }, delivery: { checks: [{ command }] } }))
   const { key } = await call('ticket.create', { title: 'Check baseline', project: 'demo', spec_tests: [
     { feature: 'Export', rule: 'Totals', example: 'Check sums', command: 'pnpm test', kind: 'example', status: 'pending' },
   ] })
@@ -295,7 +295,7 @@ it('reports the last entry into done as the completion time of a summary row', a
   const row = async (key: string) => (await call('ticket.summaries', { keys: [key] })).rows?.[0]
   vi.setSystemTime(new Date('2026-06-01T08:00:00Z'))
   await call('ticket.transition', { key: done.key, to: 'in_progress' })
-  await call('ticket.transition', { key: done.key, to: 'done' })
+  TicketBoard.run(workspace, false, board => recordMerge(board, done.key))
   expect(await row(done.key)).toMatchObject({ status: 'done', completed_at: '2026-06-01T08:00:00.000Z' })
   expect(await row(open.key)).not.toHaveProperty('completed_at')
   vi.setSystemTime(new Date('2026-06-01T09:00:00Z'))
@@ -303,6 +303,6 @@ it('reports the last entry into done as the completion time of a summary row', a
   expect(await row(done.key)).not.toHaveProperty('completed_at')
   vi.setSystemTime(new Date('2026-06-01T10:00:00Z'))
   await call('ticket.transition', { key: done.key, to: 'in_progress' })
-  await call('ticket.transition', { key: done.key, to: 'done' })
+  TicketBoard.run(workspace, false, board => recordMerge(board, done.key))
   expect(await row(done.key)).toMatchObject({ completed_at: '2026-06-01T10:00:00.000Z' })
 })

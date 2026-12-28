@@ -5,11 +5,11 @@ import { join } from 'node:path'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { ProjectManager } from '../lib/core/project/manager.mts'
 import { TicketBoard } from '../lib/core/ticket/store.mts'
-import type { PiLaunchSpec, PiRuntimeService } from '../lib/daemon/execution/pi-runtime-service.mts'
+import type { AgentExecutor, AgentRunSpec } from '../lib/daemon/execution/index.mts'
 import { upstreamPause } from '../lib/daemon/execution/upstream-pause.mts'
 import { PlannerSessions } from '../lib/daemon/services/planner-session.mts'
 
-// Source: upstream quota pause and auto-resume spec. A paused planner keeps its Pi session and remaining time budget.
+// Source: upstream quota pause and auto-resume spec. A paused planner keeps its session handle and remaining time budget.
 const start = Date.UTC(2026, 0, 1, 12)
 const minute = 60_000
 let root: string
@@ -36,27 +36,49 @@ function harness(failures = 1) {
   const story = () => TicketBoard.readLatest(root, board => board.view(key))
   const session = async () => (await story()).sessions!.find(ref => ref.sessionId === sessionId)!
   const result = join(root, 'result.json')
-  const launches: PiLaunchSpec[] = []
+  const launches: AgentRunSpec[] = []
   let done = Promise.resolve()
   const runtime = {
     runRecord: () => undefined,
-    repairSession: () => ({ notes: [], canTruncate: false }),
+    prepareResume: async () => ({ sessionHandle: 'pi-1', notes: [], canTruncate: false }),
     trackSettlement: (pending: Promise<void>) => { done = pending },
     cancel: () => {},
-    launch: async (spec: PiLaunchSpec) => {
+    run: async (spec: AgentRunSpec) => {
       launches.push(spec)
       const error = launches.length <= failures ? 'HTTP 503 overloaded' : undefined
       const pause = upstreamPause(error, spec.upstreamPauses)
       if (!error) await TicketBoard.mutateAsync(root, board => board.syncPlanned(key, 'Plan accepted', `planner:${key}`, [], sessionId))
       const exitCode = error ? 1 : 0
-      writeFileSync(spec.resultFilePath, JSON.stringify({ exit_code: exitCode, pi_session_id: 'pi-1', error,
-        upstream_paused: pause, finished_at: new Date().toISOString() }))
-      return { wait: async () => ({ exitCode, piSessionId: 'pi-1', error, upstreamPause: pause, timedOut: false, cancelled: false }) }
+      writeFileSync(spec.meta.resultFilePath!, JSON.stringify({
+        exit_code: exitCode,
+        session_handle: 'pi-1',
+        error,
+        upstream_paused: pause,
+        finished_at: new Date().toISOString(),
+      }))
+      return {
+        runId: spec.meta.runId,
+        model: 'fixture/planner',
+        cancel: async () => {},
+        subscribe: () => () => {},
+        result: Promise.resolve({
+          status: error ? 'failed' as const : 'completed' as const,
+          finalText: '',
+          exitCode,
+          sessionHandle: 'pi-1',
+          model: 'fixture/planner',
+          outputStarted: true,
+          error,
+          upstreamPause: pause,
+          timedOut: false,
+          cancelled: false,
+        }),
+      }
     },
   }
   function schedule() {
-    const planners = new PlannerSessions(root, new ProjectManager({ workspaceRoot: root }), runtime as unknown as PiRuntimeService,
-      () => ({ dir: root, runId: `planner-${sessionId}`, piDir: join(root, 'pi'), result }), hostname)
+    const planners = new PlannerSessions(root, new ProjectManager({ workspaceRoot: root }), runtime as unknown as AgentExecutor,
+      () => ({ dir: root, runId: `planner-${sessionId}`, result }), hostname)
     planners.bind({ invoke: async () => { throw new Error('Unexpected RPC') } })
     planners.schedule(key, sessionId)
     return planners
@@ -89,7 +111,7 @@ it('keeps both deadlines open across repeated waits longer than the entire Story
     await vi.advanceTimersByTimeAsync(1)
   }
   await settled()
-  expect(launches.map(run => run.resumeSessionId)).toEqual([undefined, 'pi-1', 'pi-1'])
+  expect(launches.map(run => run.sessionHandle)).toEqual([undefined, 'pi-1', 'pi-1'])
   expect(launches.map(run => run.timeoutMs)).toEqual([30_000, 30_000, 30_000])
   expect((await session()).status).toBe('completed')
   const done = await story()
@@ -100,9 +122,8 @@ it('keeps both deadlines open across repeated waits longer than the entire Story
 it.each(['result', 'checkpoint'])('recovers the %s after restart and extends the deadlines only once', async source => {
   const { key, sessionId, story, session, result, launches, schedule, waitForPause, settled } = harness(source === 'result' ? 0 : 1)
   if (source === 'result') {
-    // Pi wrote its result just before shutdown, before the board could record the pause.
     TicketBoard.run(root, false, board => board.updateSession(key, { sessionId, status: 'running' }, 'session'))
-    writeFileSync(result, JSON.stringify({ exit_code: 1, error: 'HTTP 503', pi_session_id: 'pi-1', finished_at: new Date().toISOString() }))
+    writeFileSync(result, JSON.stringify({ exit_code: 1, error: 'HTTP 503', session_handle: 'pi-1', finished_at: new Date().toISOString() }))
   } else {
     const first = schedule()
     await waitForPause(1)
@@ -111,7 +132,7 @@ it.each(['result', 'checkpoint'])('recovers the %s after restart and extends the
   vi.setSystemTime(start + minute)
   schedule()
   await settled()
-  expect(launches.at(-1)).toMatchObject({ resumeSessionId: 'pi-1', timeoutMs: 30_000, upstreamPauses: 1 })
+  expect(launches.at(-1)).toMatchObject({ sessionHandle: 'pi-1', timeoutMs: 30_000, upstreamPauses: 1 })
   const completed = await session()
   expect(completed.status).toBe('completed')
   expect(completed.planner!.pause).toBeUndefined()

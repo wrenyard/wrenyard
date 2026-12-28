@@ -83,14 +83,11 @@ export interface CoreRpcHandlerOptions {
   daemonActiveWork?: () => DaemonActiveWorkCounts | Promise<DaemonActiveWorkCounts>
   /** Workspace doc service for workspace.doc.* RPC methods. */
   workspaceDocService?: WorkspaceDocHandlerService
-  /** IPC-only model Gateway connection descriptor for local clients. */
+  /** IPC-only local Pi model directory. */
   gatewayConnection?: () => Promise<GatewayConnectionResult>
-  /** IPC-only read of the persisted + effective gateway access settings. */
+  /** IPC-only read of the configured worker model. */
   gatewaySettings?: () => Promise<GatewaySettingsResult>
-  /**
-   * IPC-only persistence of a validated gateway settings change. It only writes
-   * the config: it never rebinds, restarts or rotates the running gateway.
-   */
+  /** Compatibility handler for the retired gateway write method. */
   gatewaySettingsSave?: (params: GatewaySettingsSaveParams) => Promise<GatewaySettingsSaveResult>
   /** IPC-only passive gateway health snapshot from recent request traffic. */
   gatewayHealth?: () => Promise<GatewayHealthResult>

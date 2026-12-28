@@ -1,5 +1,5 @@
-import { acceptsVerdict, canPlanTicket, defaultTicketStatus, isAwaitingDecision, ticketStatusDestinations } from '@wrenyard/protocol/common'
-import { REOPEN_SOURCES, REOPEN_TARGETS, TicketError, type ReopenTarget, type Ticket, type TicketHistoryEntry, type TicketStatus, type TicketResolution, type TicketType } from './types.mts'
+import { canPlanTicket, defaultTicketStatus, isAwaitingDecision, ticketStatusDestinations } from '@wrenyard/protocol/common'
+import { REOPEN_SOURCES, TicketError, type ReopenTarget, type Ticket, type TicketHistoryEntry, type TicketStatus, type TicketResolution, type TicketType } from './types.mts'
 
 /** Epics and Stories are planned in backlog; a caller that asks for todo gets the same. */
 export function initialStatus(type: TicketType, status: TicketStatus = defaultTicketStatus(type)): TicketStatus {
@@ -23,7 +23,7 @@ export function entersReview(entry: TicketHistoryEntry): boolean {
   return entry.action === 'transition' && entry.to_status === 'in_review' || entry.field === 'awaiting_decision' && !!entry.to
 }
 
-export function transition(ticket: Ticket, to: TicketStatus, lookup: (key: string) => Ticket, resolution?: TicketResolution, reason?: string, close = false, delivering = false): void {
+export function transition(ticket: Ticket, to: TicketStatus, lookup: (key: string) => Ticket, resolution?: TicketResolution, reason?: string, delivering = false, completing?: ReadonlySet<string>, ignoreChecks = false): void {
   guardBacklog(ticket.type, to)
   const destinations = ticketStatusDestinations(ticket.type, ticket.status)
   if (ticket.type === 'story' && (ticket.status === to || !destinations.includes(to))) {
@@ -32,26 +32,25 @@ export function transition(ticket: Ticket, to: TicketStatus, lookup: (key: strin
   if (resolution && to !== 'done' && !(to === 'cancelled' && exceptionalClose(resolution))) {
     throw new TicketError('invalid_resolution', 'A resolution requires a transition to done.')
   }
-  const exceptional = exceptionalClose(resolution)
-  const managed = !canPlanTicket(ticket.type) && ticket.meta?.todo_id != null
   const awaiting = isAwaitingDecision(ticket)
-  // A managed ticket is delivered only through its delivery gate. One that awaits a decision can also close without delivery.
-  if (managed && to === 'done' && !(awaiting ? delivering || exceptional : ticket.status === 'in_progress' ? delivering : close && exceptional)) {
-    throw new TicketError('delivery_gate_unmet', 'Complete the managed ticket through its delivery gate.')
+  if (to === 'done' && !canPlanTicket(ticket.type) && !delivering) {
+    throw new TicketError('invalid_transition', 'Use ticket.deliver to complete execution work.')
   }
-  const legacyClose = !canPlanTicket(ticket.type) && close && exceptional && to === 'done' && ticket.status !== 'cancelled'
-  if (ticket.status === to || (!legacyClose && !destinations.includes(to))) {
+  // Confirmed planning branches can include paused or unstarted planning tickets.
+  const branchClose = completing?.has(ticket.key) && to === 'done' && (ticket.status === 'todo' || ticket.status === 'blocked')
+  if (ticket.status === to || (!branchClose && !destinations.includes(to))) {
     throw new TicketError('invalid_transition', `Cannot move ${ticket.key} from ${ticket.status} to ${to}. Allowed destinations: ${destinations.join(', ')}.`)
   }
-  if (to === 'done' && !(close && exceptional)) {
+  if (to === 'done') {
     const open = ticket.blocked_by.filter(key => {
+      if (completing?.has(key)) return false
       const status = lookup(key).status
       return status !== 'done' && status !== 'cancelled'
     })
     if (open.length) throw new TicketError('unresolved_blockers', `Resolve blocking tickets first: ${open.join(', ')}.`)
-    const failed = ticket.spec_tests.filter(item => item.status === 'failed')
+    const failed = ignoreChecks ? [] : ticket.spec_tests.filter(item => item.status === 'failed')
     if (failed.length) throw new TicketError('failed_spec_tests', `Resolve failed spec tests first: ${failed.map(item => item.id).join(', ')}.`)
-    if ((awaiting || (managed && delivering)) && ticket.spec_tests.some(item => item.status === 'pending')) {
+    if (!ignoreChecks && (awaiting || delivering) && ticket.spec_tests.some(item => item.status === 'pending')) {
       throw new TicketError('pending_spec_tests', 'Resolve pending spec tests before delivery.')
     }
   }
@@ -61,20 +60,16 @@ export function transition(ticket: Ticket, to: TicketStatus, lookup: (key: strin
   ticket.blocked_reason = to === 'blocked' ? reason ?? null : null
 }
 
-/**
- * Sends a reviewed, delivered, blocked or cancelled ticket back for rework. Unlike an ordinary
- * transition it bypasses the Kanban matrix and the delivery gates, and leaves the
- * delivery bindings (todo, worktree, branch) for the caller to keep.
- */
+/** Closed execution tickets start a new dispatch. Only Epics can resume planning. */
 export function reopen(ticket: Ticket, to: ReopenTarget): void {
   if (ticket.type === 'story') {
     throw new TicketError('invalid_transition', 'Story 流转为强制单向，已关闭的 Story 不可重新打开；如需变更需求，请新建 Story 并通过 supersedes 取代旧 Story。')
   }
   guardBacklog(ticket.type, to)
-  if (!(REOPEN_SOURCES as readonly TicketStatus[]).includes(ticket.status) && !isAwaitingDecision(ticket) && !(to !== ticket.status && acceptsVerdict(ticket))) {
+  if (!(REOPEN_SOURCES as readonly TicketStatus[]).includes(ticket.status)) {
     throw new TicketError('invalid_transition', `Cannot reopen ${ticket.key} from ${ticket.status}. Reopen a ticket from ${REOPEN_SOURCES.join(', ')}.`)
   }
-  const destinations = canPlanTicket(ticket.type) ? ticketStatusDestinations(ticket.type, ticket.status) : REOPEN_TARGETS
+  const destinations = ticket.type === 'epic' ? ticketStatusDestinations(ticket.type, ticket.status) : ['todo']
   if (!(destinations as readonly string[]).includes(to)) {
     throw new TicketError('invalid_transition', `Cannot reopen ${ticket.key} to ${to}. Choose one of ${destinations.join(', ')}.`)
   }

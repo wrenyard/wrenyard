@@ -69,7 +69,6 @@ export function formatDetail(t: TicketView): string {
     ...(t.status === 'done' && t.meta ? [
       t.meta.commit && `Delivered commit: ${t.meta.commit}`,
       t.meta.merged_branch ? `Merged branch: ${t.meta.merged_branch}` : t.meta.branch && `Candidate branch: ${t.meta.branch}`,
-      t.meta.pushed && t.meta.remote_ref && `Pushed to: ${t.meta.remote_ref}`,
     ].filter(Boolean) : []),
     `Parent: ${t.parent ?? 'None'}`, ...(t.supersedes ? [`Supersedes: ${t.supersedes}`] : []),
     ...(t.superseded_by?.length ? [`Superseded by: ${t.superseded_by.join(', ')}`] : []), `Children: ${joined(t.children.map(child => `${child.key} ${child.title}`))}`,

@@ -48,6 +48,10 @@ const errorMessages = {
 
 type CallError = keyof typeof errorMessages
 export type MeshCallResult = { ok: true; result: unknown } | { ok: false; error: CallError; message: string }
+export interface MeshCallOptions {
+  timeoutMs?: number
+  signal?: AbortSignal
+}
 interface CallResponse { status: number; body: string }
 
 function refusal(status: number, error: CallError): CallResponse {
@@ -81,15 +85,21 @@ export class MeshCalls {
     this.methods.set(method, handler)
   }
 
-  async call(nodeId: string, method: string, params: unknown = {}): Promise<MeshCallResult> {
+  async call(nodeId: string, method: string, params: unknown = {}, options?: MeshCallOptions): Promise<MeshCallResult> {
     if (!isNodeId(nodeId)) return failure('invalid_request')
+    if (options?.signal?.aborted) return failure('timeout')
     let body: Buffer
     try { body = Buffer.from(JSON.stringify({ method, params })) }
     catch { return failure('invalid_request') }
     if (body.length > MESH_CALL_MAX_BYTES) return failure('request_too_large')
+    const timeoutMs = options?.timeoutMs !== undefined && Number.isFinite(options.timeoutMs) && options.timeoutMs > 0
+      ? Math.max(1, Math.floor(options.timeoutMs))
+      : REQUEST_TIMEOUT_MS
+    const timeoutSignal = AbortSignal.timeout(timeoutMs)
+    const signal = options?.signal ? AbortSignal.any([timeoutSignal, options.signal]) : timeoutSignal
     const identity = { from: this.options.nodeId, to: nodeId, time: String(this.now()), nonce: randomBytes(16).toString('hex') }
     const reply = await this.options.send(nodeId, {
-      method: 'POST', body, signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS), maxResponseBytes: MAX_RESPONSE_BYTES,
+      method: 'POST', body, signal, maxResponseBytes: MAX_RESPONSE_BYTES,
       headers: { 'content-type': 'application/json', 'content-length': String(body.length),
         [MESH_CALL_VERSION_HEADER]: MESH_CALL_VERSION, [FROM_HEADER]: identity.from, [TO_HEADER]: identity.to,
         [TIME_HEADER]: identity.time, [NONCE_HEADER]: identity.nonce, [SIGNATURE_HEADER]: signature(this.options.key, identity, body).toString('hex') },

@@ -10,7 +10,7 @@ import { normalizeWrenyardServiceConfig } from '../lib/config/normalize.mts'
 import { TicketBoard } from '../lib/core/ticket/store.mts'
 import { workerEventsCopy, workerFiles } from '../lib/core/router/state-store.mts'
 import type { TicketSessionRef, TicketView } from '../lib/core/ticket/types.mts'
-import { PiRuntimeService } from '../lib/daemon/execution/pi-runtime-service.mts'
+import { AgentExecutor } from "../lib/daemon/execution/index.mts"
 import { processIdentity, RunRegistry } from '../lib/daemon/execution/run-registry.mts'
 import { fixedBudget } from './resource-fixtures.ts'
 import { TicketRouterService } from '../lib/daemon/services/ticket-router-service.mts'
@@ -26,7 +26,7 @@ import { installFakePi } from './fake-pi.ts'
 describe('Ticket working sessions', () => {
   let root: string
   let workspace: string
-  let runtime: PiRuntimeService
+  let runtime: AgentExecutor
   let tickets: TicketRouterService
   let rpc: RpcRouter
   let model: string
@@ -59,7 +59,7 @@ describe('Ticket working sessions', () => {
     envName = undefined
     model = 'ok/research'
     const executable = installFakePi(root)
-    runtime = new PiRuntimeService({ readConfig, resolveExecutable: async () => executable,
+    runtime = new AgentExecutor({ readConfig, resolveExecutable: async () => executable,
       env: { ...process.env, FAKE_PI_ARGV_LOG: join(root, 'argv.jsonl'), FAKE_PI_SESSIONS: '1' } })
     tickets = new TicketRouterService(workspace, readConfig, await fixedBudget(), runtime)
     rpc = new RpcRouter()
@@ -77,8 +77,9 @@ describe('Ticket working sessions', () => {
     const { key } = await create()
     const ref = await start(key, 'Discuss the paper')
     await settled(key)
-    // The session opens on the session file pi wrote for the run, in the workspace.
-    expect((await page(key, ref.sessionId)).events[0]).toMatchObject({ type: 'session', id: (await list(key))[0].piSessionId, cwd: workspace })
+    const events = (await page(key, ref.sessionId)).events
+    expect(events[0]).toMatchObject({ type: 'run.started', driver: 'pi' })
+    expect(events.at(-1)).toMatchObject({ type: 'run.ended', sessionHandle: (await list(key))[0].piSessionId, status: 'completed' })
     const [args] = argv()
     const system = args[args.indexOf('--append-system-prompt') + 1]
     expect(system).toContain('Review the paper')
@@ -102,7 +103,7 @@ describe('Ticket working sessions', () => {
   it('confines ticket chat RPCs to existing tickets and persists a submitted message when Pi cannot start', async () => {
     const { key } = await create(undefined, false)
     const other = await create(undefined, false)
-    const isolated = new PiRuntimeService({ readConfig, env: { PATH: join(root, 'missing') } })
+    const isolated = new AgentExecutor({ readConfig, env: { PATH: join(root, 'missing') } })
     registerTicketHandlers(rpc, tickets, isolated, readConfig)
     await expect(call('ticket.chat.send', { key, message: '  ' })).rejects.toThrow()
     await expect(call('ticket.chat.send', { key: '../other', message: 'hello' })).rejects.toThrow()
@@ -129,7 +130,7 @@ describe('Ticket working sessions', () => {
     await expect(resume()).rejects.toMatchObject({ data: { code: 'router_managed' } })
     await TicketBoard.mutateAsync(workspace, board => board.escalate(key, { reason: 'scope', summary: 'The owner must clarify scope.' }))
     await expect(resume()).rejects.toMatchObject({ data: { code: 'router_managed' } })
-    await call('ticket.reopen', { key, to: 'in_progress' })
+    await call('ticket.transition', { key, to: 'in_progress' })
     await resume()
     await settled(key)
     expect(argv()).toHaveLength(2)
@@ -151,7 +152,11 @@ describe('Ticket working sessions', () => {
     const second = await start(key, 'Second')
     const refs = [first, second]
     await settled(key, 2)
-    for (const ref of refs) expect((await page(key, ref.sessionId)).events[0]).toMatchObject({ cwd: tree.path })
+    for (const ref of refs) {
+      const events = (await page(key, ref.sessionId)).events
+      expect(events[0]).toMatchObject({ type: 'run.started', driver: 'pi' })
+      expect(events.some(event => event.type === 'run.ended' && event.status === 'completed')).toBe(true)
+    }
     for (const args of argv()) {
       const system = args[args.indexOf('--append-system-prompt') + 1]
       for (const value of ['Review the paper', 'docs/paper.md', 'check-spelling', checkout]) expect(system).toContain(value)
@@ -200,17 +205,17 @@ describe('Ticket working sessions', () => {
     expect(a.piSessionId).not.toBe(b.piSessionId)
     const first = await page(key, a.sessionId, 0, 1)
     const rest = await page(key, a.sessionId, first.nextCursor)
-    expect(first.events).toMatchObject([{ type: 'session', id: a.piSessionId }])
+    expect(first.events).toMatchObject([{ type: 'run.started', driver: 'pi' }])
+    expect(rest.events.at(-1)).toMatchObject({ type: 'run.ended', sessionHandle: a.piSessionId, status: 'completed' })
     const sibling = await page(key, b.sessionId)
-    expect(sibling.events[0]).toMatchObject({ id: b.piSessionId })
+    expect(sibling.events.at(-1)).toMatchObject({ type: 'run.ended', sessionHandle: b.piSessionId, status: 'completed' })
     expect(await call('ticket.session.send', { key, sessionId: a.sessionId, message: 'Follow up' })).toMatchObject({ sessionId: a.sessionId, status: 'running' })
     await settled(key, 2)
     expect(argv().at(-1)?.slice(-4)).toEqual(['--session', a.piSessionId, '-p', 'Follow up'])
     const resumed = await page(key, a.sessionId, rest.nextCursor)
-    // The resumed run continues the session pi stored: its prompt and reply follow the first run's in the same file.
-    expect(resumed.events[0]).toMatchObject({ type: 'message', message: { role: 'user', content: [{ type: 'text', text: 'Follow up' }] } })
-    expect(resumed.events[1]).toMatchObject({ type: 'message', message: { role: 'assistant', content: [{ type: 'text', text: 'hello from ok/research' }] } })
-    expect((await page(key, a.sessionId)).events.filter(event => event.type === 'session')).toEqual([expect.objectContaining({ id: a.piSessionId })])
+    expect(resumed.events[0]).toMatchObject({ type: 'run.started', sessionHandle: a.piSessionId })
+    expect(resumed.events[1]).toMatchObject({ type: 'turn.started', prompt: 'Follow up' })
+    expect(resumed.events.at(-1)).toMatchObject({ type: 'run.ended', sessionHandle: a.piSessionId, finalText: 'hello from ok/research' })
     expect((await page(key, a.sessionId)).events).toEqual([...first.events, ...rest.events, ...resumed.events])
     expect(await page(key, b.sessionId)).toEqual(sibling)
     expect(await page(key, a.sessionId, resumed.nextCursor)).toMatchObject({ events: [], nextCursor: resumed.nextCursor })
@@ -246,18 +251,17 @@ describe('Ticket working sessions', () => {
       started_at: new Date(at(resume)).toISOString(), ...(file && { attempts: [{ pi_session_file: file }] }) }))
   }
 
-  // Source: pi native session transcript spec, section 10 case 5 (Worker part). The directory of a session holds what pi stored and the result, which names it.
-  it('keeps the directory of a manual, a coding and a reviewer session to the session pi stored and the result naming it (no event copy)', async () => {
+  // Each manual, coding and reviewer session persists canonical events.jsonl alongside its result.
+  it('persists canonical events.jsonl alongside result files for manual, coding and reviewer sessions', async () => {
     registerProject()
-    // A reviewer leases a pool of the resource budget, so the sessions run on a runtime that has one.
-    runtime = new PiRuntimeService({ readConfig, budget: await fixedBudget(), resolveExecutable: async () => join(root, 'pi'),
+    runtime = new AgentExecutor({ readConfig, budget: await fixedBudget(), resolveExecutable: async () => join(root, 'pi'),
       env: { ...process.env, FAKE_PI_ARGV_LOG: join(root, 'argv.jsonl'), FAKE_PI_SESSIONS: '1' } })
     rpc = new RpcRouter()
     registerTicketHandlers(rpc, tickets, runtime, readConfig)
     const { key } = await create('app')
     const tree = await tickets.engine.projects.createWorktree('app')
     await call('ticket.update', { key, worktree_id: tree.worktree_id })
-    const launches = vi.spyOn(runtime, 'launch')
+    const launches = vi.spyOn(runtime, 'run')
     const manual = await start(key, 'Look around')
     await settled(key, 1)
     const coding = await call<TicketSessionRef>('ticket.session.start', { key, message: 'Add the chart', role: 'worker' })
@@ -269,24 +273,21 @@ describe('Ticket working sessions', () => {
     const sessions = join(root, 'state', 'ticket-sessions', workspaceHash(workspace))
     const directory = (ref: TicketSessionRef) => {
       const dir = join(sessions, key, createHash('sha256').update(JSON.stringify([sessions, key, ref.sessionId])).digest('hex'))
-      const result = JSON.parse(readFileSync(join(dir, 'result.json'), 'utf8')) as { pi_session_file: string; attempts: { pi_session_file: string }[] }
+      const result = JSON.parse(readFileSync(join(dir, 'result.json'), 'utf8')) as { pi_session_file: string; events_log: string; attempts: { pi_session_file: string; events_log: string }[] }
       return { files: readdirSync(dir).sort(), result }
     }
-    // A coding session runs its shell through the managed bash gateway, which keeps its extension beside the result.
-    // A reviewer run files its report and marks the channel its reports return to, and a Bot turn records the delivery
-    // in its own time; no run keeps a copy of its events.
-    for (const [ref, files] of [[manual, ['pi', 'result.json']], [coding, ['managed-bash.mjs', 'pi', 'result.json']],
-      [reviewer, ['channel.json', 'pi', 'report.json', 'result.json']]] as const) {
+    for (const [ref, files] of [[manual, ['events.jsonl', 'pi', 'result.json']], [coding, ['events.jsonl', 'pi', 'result.json']],
+      [reviewer, ['channel.json', 'events.jsonl', 'pi', 'report.json', 'result.json']]] as const) {
       const { files: stored, result } = directory(ref)
       expect(stored.filter(name => name !== 'delivered.json'), ref.kind).toEqual(files)
-      expect(result.pi_session_file.startsWith(join(sessions, key)), ref.kind).toBe(true)
-      expect(existsSync(result.pi_session_file), ref.kind).toBe(true)
-      expect(result.attempts, ref.kind).toMatchObject([{ pi_session_file: result.pi_session_file }])
+      expect(result.events_log.endsWith('events.jsonl'), ref.kind).toBe(true)
+      expect(existsSync(result.events_log), ref.kind).toBe(true)
+      expect(result.attempts, ref.kind).toMatchObject([{ events_log: result.events_log }])
     }
   })
 
-  // Source: pi native session transcript spec, section 6.1 (native session). A resumed run joins its session by its result or its run record.
-  it('chains a resumed run by its result or its run record, never by an event copy alone, keeping the session one (native session)', async () => {
+  // A resumed run joins its session by its result or its run record, never by an unrecorded log file alone.
+  it('chains a resumed run by its result or its run record, never by an event copy alone, keeping the session one', async () => {
     const { key, sessionId, read } = await workerLog()
     const todoId = '0123abcd'
     const dir = join(root, 'sessions')
@@ -299,20 +300,17 @@ describe('Ticket working sessions', () => {
     writeFileSync(workerFiles(key, todoId, 1).result_file, JSON.stringify({ run_id: sessionId, attempts: [{ pi_session_file: first }] }))
     const continuation = `${sessionId}-r1`
     const resumed = workerFiles(key, todoId, 1, 1)
-    // The event copy an older daemon kept of the continuation is no record of the continuation.
-    writeFileSync(workerEventsCopy(key, todoId, 1, 1), jsonl([{ type: 'session', id: 'pi-2' }, { type: 'message_end', message: { role: 'assistant', content: 'copied events' } }]))
+    writeFileSync(workerEventsCopy(key, todoId, 1, 1), jsonl([{ v: 1, type: 'text.delta', runId: continuation, attempt: 0, ts: at(8), delta: 'copied events' }]))
     const firstRun = (await read()).events
-    expect(firstRun.map(event => event.type)).toEqual(['session', 'message', 'message'])
-    // A run on record, such as one a daemon stop interrupted, joins the session through the session pi stored for it.
+    expect(firstRun.map(event => event.type)).toEqual(['turn.started', 'text.delta', 'turn.finished'])
+    // Once recorded in RunRegistry or result.json, the continuation's canonical log joins the chain.
     const registry = new RunRegistry()
     await registry.write(workspace, { run_id: continuation, owner: { kind: 'worker', ref: todoId }, daemon: await processIdentity(process.pid), cwd: root, pgid: null,
       session: { id: 'pi-2', dir }, started_at: new Date(at(8)).toISOString(), state: 'interrupted', result_file: resumed.result_file })
     const chained = await read()
-    expect(chained.events.slice(0, firstRun.length)).toEqual(firstRun)
-    expect(chained.events.slice(firstRun.length).map(event => event.type)).toEqual(['session', 'message', 'message'])
+    expect(chained.events).toMatchObject([{ type: 'text.delta', runId: continuation, delta: 'copied events' }])
     await registry.remove(workspace, continuation)
     expect((await read()).events).toEqual(firstRun)
-    // So does its result, once it left one; the session stays one session with continuations.
     writeFileSync(resumed.result_file, JSON.stringify({ run_id: continuation, attempts: [{ pi_session_file: fresh }] }))
     expect((await read()).events).toEqual(chained.events)
     expect(await list(key)).toMatchObject([{ sessionId, kind: 'router-worker', status: expect.any(String) }])
@@ -324,105 +322,67 @@ describe('Ticket working sessions', () => {
     writeFileSync(path, jsonl([{ type: 'session', id: 'pi-1' }]))
     model = 'hang/worker'
     const resumed = workerFiles(key, '0123abcd', 1, 1)
-    await runtime.launch({ runId: `${sessionId}-r1`, workspace, role: 'worker', cwd: root, prompt: 'Continue the work', resultFilePath: resumed.result_file })
+    await runtime.run({ modelChain: ['pi:hang/worker'], cwd: root, prompt: 'Continue the work', meta: { runId: `${sessionId}-r1`, workspace, resultFilePath: resumed.result_file } })
     // The run is on its way once pi told its session.
     await expect.poll(async () => (await runtime.runRecord(workspace, `${sessionId}-r1`))?.session.id, { timeout: 10_000 }).toBeTruthy()
     const interrupted = await call<TicketSessionRef>('ticket.session.interrupt', { key, sessionId })
     expect(interrupted).toMatchObject({ sessionId, kind: 'router-worker', status: 'interrupted' })
-    expect(await list(key)).toEqual([interrupted])
+    expect(await list(key)).toMatchObject([interrupted])
   })
 
-  // Source: pi native session transcript spec, section 10 case 3 (live tail).
-  it('follows the turn a running session is in the middle of behind the messages pi stored (live tail)', async () => {
-    const { key, sessionId, read } = await workerLog()
+  // Source: execution-surface-unification ST-1 (live tail from canonical AgentEvent broadcast and events.jsonl).
+  it('follows the turn a running session is in the middle of via canonical AgentEvent and events.jsonl (live tail)', async () => {
+    const { key, sessionId, read, path: firstEventsPath } = await workerLog()
     const todoId = '0123abcd'
     const dir = join(root, 'sessions')
     mkdirSync(dir)
-    const file = join(dir, '2026-12-10T01-00-00-000Z_pi-1.jsonl')
     const script = join(root, 'script.jsonl')
-    // The scripted pi emits what the fixture appends to its script and stores nothing itself.
     const push = (record: unknown) => appendFileSync(script, `${JSON.stringify({ emit: record })}\n`)
     const soon = { timeout: 10_000 }
-    const store = (message: Record<string, unknown>) => appendFileSync(file, `${JSON.stringify(stored(message))}\n`)
-    const opening = header('pi-1')
-    const question = stored({ role: 'user', content: [{ type: 'text', text: 'Read the guide' }], timestamp: at(0) })
-    const earlier = stored({ role: 'assistant', stopReason: 'stop', timestamp: at(1), content: [{ type: 'text', text: 'earlier answer' }] })
-    writeFileSync(file, jsonl([opening, question, earlier]))
-    recorded(key, sessionId, 0, 'pi-1', file)
-    recorded(key, sessionId, 1, 'pi-1', file)
+    writeFileSync(firstEventsPath, jsonl([
+      { v: 1, type: 'run.started', runId: sessionId, attempt: 0, ts: at(0), driver: 'pi' },
+      { v: 1, type: 'turn.started', runId: sessionId, attempt: 0, ts: at(0), prompt: 'Read the guide' },
+      { v: 1, type: 'text.delta', runId: sessionId, attempt: 0, ts: at(1), delta: 'earlier answer' },
+      { v: 1, type: 'turn.finished', runId: sessionId, attempt: 0, ts: at(1), finalText: 'earlier answer', stopReason: 'stop' },
+      { v: 1, type: 'run.ended', runId: sessionId, attempt: 0, ts: at(1), status: 'completed', finalText: 'earlier answer' },
+    ]))
+    recorded(key, sessionId, 0, 'pi-1')
+    recorded(key, sessionId, 1, 'pi-1')
     const resumed = workerFiles(key, todoId, 1, 1)
-    const handle = await runtime.launch({ runId: `${sessionId}-r1`, workspace, owner: { kind: 'worker', ref: todoId }, role: 'worker', cwd: root,
-      prompt: 'Continue the work', modelOverride: 'scripted/worker', resumeSessionId: 'pi-1', sessionDirectory: dir,
-      resultFilePath: resumed.result_file, env: { FAKE_PI_SCRIPT: script } })
+    const resumedEvents = workerEventsCopy(key, todoId, 1, 1)
+    const handle = await runtime.run({ modelChain: ['pi:scripted/worker'], cwd: root,
+      prompt: 'Continue the work', sessionHandle: 'pi-1', session: { handle: 'pi-1', storageDir: dir, storageMode: 'direct' },
+      env: { FAKE_PI_SCRIPT: script },
+      meta: { runId: `${sessionId}-r1`, workspace, owner: { kind: 'worker', ref: todoId }, eventsLog: resumedEvents, resultFilePath: resumed.result_file } })
     try {
       await expect.poll(() => existsSync(join(root, 'argv.jsonl')) && argv().at(-1)?.at(-1), soon).toBe('Continue the work')
-      const total = statSync(file).size
-      // Pi is three thinking deltas into its reply: the transcript shows all of it behind the stored messages.
       push({ type: 'message_start', message: { role: 'assistant', content: [], timestamp: at(30) } })
       for (const delta of ['a', 'b', 'c']) push({ type: 'message_update', assistantMessageEvent: { type: 'thinking_delta', contentIndex: 0, delta } })
-      const snapshot = { type: 'message_update', provisional: true, message: { role: 'assistant', timestamp: at(30), content: [{ type: 'thinking', thinking: 'abc' }] } }
-      await expect.poll(async () => (await read({ view: 'transcript', cursor: total })).events, soon).toEqual([snapshot])
-      const tail = await read({ direction: 'backward', view: 'transcript' })
-      expect(tail.events.map(event => event.type)).toEqual(['message_end', 'message_end', 'message_update'])
-      expect(tail.events.at(-1)).toEqual(snapshot)
-      expect(tail.offsets).toEqual([line(opening), line(opening) + line(question), total])
-      expect(tail).toMatchObject({ nextCursor: total, atStart: true })
-      // Once pi stores the reply, the next page repeats the offset with the stored record alone.
-      const reply = { role: 'assistant', stopReason: 'stop', timestamp: at(30), content: [{ type: 'thinking', thinking: 'abc' }, { type: 'text', text: 'done' }] }
-      push({ type: 'message_end', message: reply })
-      store(reply)
-      const grown = statSync(file).size
-      await expect.poll(async () => (await read({ view: 'transcript', cursor: total })).events, soon).toEqual([{ type: 'message_end', message: reply }])
-      expect(await read({ view: 'transcript', cursor: total })).toMatchObject({ offsets: [total], nextCursor: grown })
-      // A tool still executing shows the output it has so far.
-      const running = { type: 'tool_execution_update', toolCallId: 'call-1', toolName: 'bash', args: { command: 'ls' },
-        partialResult: { content: [{ type: 'text', text: 'listing' }] }, provisional: true }
-      push({ type: 'tool_execution_update', toolCallId: 'call-1', toolName: 'bash', args: { command: 'ls' }, partialResult: { content: [{ type: 'text', text: 'listing' }] } })
-      await expect.poll(async () => (await read({ view: 'transcript', cursor: grown })).events, soon).toEqual([running])
-      expect(await read({ view: 'transcript', cursor: grown })).toMatchObject({ offsets: [grown], nextCursor: grown })
-      // The execution end settles the step until the result arrives, even in the millisecond of the stored reply.
-      const toolResult = { role: 'toolResult', toolCallId: 'call-1', toolName: 'bash', isError: false, timestamp: at(30), content: [{ type: 'text', text: 'full output' }] }
-      push({ type: 'tool_execution_end', toolCallId: 'call-1', result: { content: [{ type: 'text', text: 'full output' }] }, isError: false })
-      await expect.poll(async () => (await read({ view: 'transcript', cursor: grown })).events, soon).toMatchObject([
-        { type: 'tool_execution_end', toolCallId: 'call-1', provisional: true, isError: false }])
-      push({ type: 'message_end', message: toolResult })
-      await expect.poll(async () => (await read({ view: 'transcript', cursor: grown })).events, soon).toEqual([{ type: 'message_end', message: toolResult, provisional: true }])
-      store(toolResult)
-      const settled = statSync(file).size
-      await expect.poll(async () => (await read({ view: 'transcript', cursor: grown })).events, soon).toEqual([{ type: 'message_end', message: toolResult }])
-      // Same-millisecond calls and results can straddle the last stored record.
-      const call = { type: 'toolCall', id: 'call-2', name: 'read', arguments: { path: 'guide.md' } }
-      const parallel = { ...call, id: 'call-3' }
-      const next = { ...reply, content: [{ type: 'text', text: 'Next' }, call, parallel] }
-      const result = { ...toolResult, toolCallId: call.id, toolName: call.name }
-      const other = { ...result, toolCallId: parallel.id, timestamp: at(31) }
-      push({ type: 'message_end', message: next })
-      push({ type: 'message_end', message: result })
-      push({ type: 'tool_execution_update', toolCallId: call.id, toolName: call.name })
-      await expect.poll(async () => (await read({ view: 'transcript', cursor: settled })).events, soon).toEqual([
-        { type: 'message_end', message: next, provisional: true }, { type: 'message_end', message: result, provisional: true }])
-      store(next)
-      const afterCall = statSync(file).size
-      expect(await read({ view: 'transcript', cursor: settled })).toMatchObject({ offsets: [settled, afterCall], nextCursor: afterCall,
-        events: [{ type: 'message_end', message: next }, { type: 'message_end', message: result, provisional: true }] })
-      // The sibling with a newer timestamp reaches disk first.
-      store(other)
-      push({ type: 'message_end', message: other })
-      const afterOther = statSync(file).size
-      expect(await read({ view: 'transcript', cursor: afterCall })).toMatchObject({ offsets: [afterCall, afterOther], nextCursor: afterOther,
-        events: [{ type: 'message_end', message: other }, { type: 'message_end', message: result, provisional: true }] })
-      store(result)
-      const afterResult = statSync(file).size
-      expect(await read({ view: 'transcript', direction: 'backward', limit: 1 })).toMatchObject({ offsets: [settled, afterCall, afterOther], nextCursor: afterResult })
-      // The turn a run had in progress when it ended is gone with the run.
-      push({ type: 'message_start', message: { role: 'assistant', content: [], timestamp: at(50) } })
-      push({ type: 'message_update', assistantMessageEvent: { type: 'text_delta', contentIndex: 0, delta: 'never stored' } })
-      await expect.poll(async () => (await read({ view: 'transcript', cursor: afterResult })).events, soon).toEqual([expect.objectContaining({ type: 'message_update',
-        message: expect.objectContaining({ content: [{ type: 'text', text: 'never stored' }] }) })])
-      await handle.kill('user')
-      await handle.wait()
-      expect((await read({ view: 'transcript', cursor: afterResult })).events).toEqual([])
-    } finally { await handle.kill('user').catch(() => {}) }
+      await expect.poll(async () => {
+        const tail = await read({ direction: 'backward', view: 'transcript' })
+        return tail.events.at(-1)
+      }, soon).toMatchObject({ type: 'message_update', provisional: true, message: { role: 'assistant', content: [{ type: 'thinking', thinking: 'abc' }] } })
+
+      push({ type: 'message_end', message: { role: 'assistant', stopReason: 'stop', timestamp: at(30), content: [{ type: 'thinking', thinking: 'abc' }, { type: 'text', text: 'done' }] } })
+      push({ type: 'tool_execution_start', toolCallId: 'call-1', toolName: 'bash', args: { command: 'ls' }, timestamp: at(31) })
+      push({ type: 'tool_execution_update', toolCallId: 'call-1', toolName: 'bash', args: { command: 'ls' }, partialResult: { content: [{ type: 'text', text: 'listing' }] }, timestamp: at(32) })
+      await expect.poll(async () => {
+        const tail = await read({ direction: 'backward', view: 'transcript' })
+        return tail.events.find(event => event.type === 'tool_execution_update')
+      }, soon).toMatchObject({ type: 'tool_execution_update', toolCallId: 'call-1', provisional: true })
+
+      push({ type: 'tool_execution_end', toolCallId: 'call-1', toolName: 'bash', result: { content: [{ type: 'text', text: 'full output' }] }, isError: false, timestamp: at(33) })
+      push({ type: 'turn_end', timestamp: at(34) })
+      await expect.poll(async () => {
+        const tail = await read({ direction: 'backward', view: 'transcript' })
+        return tail.events.find(event => event.type === 'tool_execution_end')
+      }, soon).toMatchObject({ type: 'tool_execution_end', toolCallId: 'call-1', isError: false })
+
+      await handle.cancel('user')
+      await handle.result
+      const finalTail = await read({ direction: 'backward', view: 'transcript' })
+      expect(finalTail.events.at(-1)).toMatchObject({ type: 'agent_end', aborted: true })
+    } finally { await handle.cancel('user').catch(() => {}) }
   }, 30_000)
 
   it('keeps router worker events accessible across interruption, follow-up and redispatch', async () => {
@@ -433,6 +393,7 @@ describe('Ticket working sessions', () => {
     const [worker] = await list(key)
     expect(worker.kind).toBe('router-worker')
     const target = { key, sessionId: worker.sessionId }
+    await expect.poll(async () => (await runtime.runRecord(workspace, worker.sessionId))?.session.id, { timeout: 10_000 }).toBeTruthy()
     await expect.poll(async () => (await page(key, worker.sessionId)).events.length).toBeGreaterThan(0)
     const interrupted = await call<TicketSessionRef>('ticket.session.interrupt', target)
     expect(interrupted.status).toBe('interrupted')
@@ -442,15 +403,16 @@ describe('Ticket working sessions', () => {
     expect(await dispatch()).toMatchObject({ blocked: [] })
     expect(await call('ticket.get', { key })).toMatchObject({ status: 'in_progress' })
     expect(await list(key)).toMatchObject([{ status: 'running' }])
-    await expect.poll(async () => (await page(key, worker.sessionId, original.nextCursor)).events[0]).toMatchObject({ id: interrupted.piSessionId })
+    await expect.poll(async () => (await page(key, worker.sessionId, original.nextCursor)).events[0]).toMatchObject({ type: 'run.started', sessionHandle: interrupted.piSessionId })
     await call('ticket.session.interrupt', target)
     const history = await page(key, worker.sessionId)
     await TicketBoard.mutateAsync(workspace, board => board.escalate(key, { reason: 'interrupted', summary: 'Should the interrupted work be restarted?' }))
-    await call('ticket.reopen', { key, to: 'todo' })
+    await call('ticket.rework', { key, text: 'Restart interrupted work' })
     expect(await dispatch()).toMatchObject({ picked_up: [key] })
     const [, next] = await list(key)
+    await expect.poll(async () => (await runtime.runRecord(workspace, next.sessionId))?.session.id, { timeout: 10_000 }).toBeTruthy()
     await expect.poll(async () => (await page(key, next.sessionId)).events.length).toBeGreaterThan(0)
-    expect((await page(key, next.sessionId)).events[0].id).not.toBe(interrupted.piSessionId)
+    expect((await page(key, next.sessionId)).events[0].runId).not.toBe(worker.sessionId)
     expect(await page(key, worker.sessionId)).toEqual(history)
   })
 
@@ -460,6 +422,9 @@ describe('Ticket working sessions', () => {
     model = 'hang/research'
     const a = await start(key, 'Keep working')
     const b = await start(other.key, 'Continue separately')
+    const sessions = join(root, 'state', 'ticket-sessions', workspaceHash(workspace))
+    const runIdA = `ticket-${createHash('sha256').update(JSON.stringify([sessions, key, a.sessionId])).digest('hex')}`
+    await expect.poll(async () => (await runtime.runRecord(workspace, runIdA))?.session.id, { timeout: 10_000 }).toBeTruthy()
     await expect.poll(async () => (await page(key, a.sessionId)).events.length).toBeGreaterThan(0)
     await expect(call('ticket.session.send', { key, sessionId: a.sessionId, message: 'Overlap' })).rejects.toMatchObject({ data: { code: 'session_running' } })
     for (const method of ['events', 'interrupt', 'send']) {

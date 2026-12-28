@@ -2,15 +2,15 @@ export type {
   ConfigRecord,
   ModelChoice,
   ModelSlotConfig,
-  WrenyardEndpointConfig,
   WrenyardModelsConfig,
   WrenyardServiceConfig,
+  AcpConfig,
 } from './types.mts'
 
 export {
   normalizeWrenyardServiceConfig,
-  normalizeWrenyardEndpointConfig,
   normalizeWrenyardModelsConfig,
+  normalizeAcpConfig,
   type NormalizeWrenyardConfigOptions,
 } from './normalize.mts'
 
@@ -19,7 +19,6 @@ export { resolveEnvName } from './env-name.mts'
 export {
   createDefaultWrenyardConfigData,
   mergeWrenyardConfigData,
-  type EndpointConfigData,
   type WrenyardConfigData,
   type ModelsConfigData,
   type ServiceConfigData,
@@ -52,7 +51,6 @@ export {
 } from './writer.mts'
 
 export {
-  effectiveEndpoint,
   MODEL_ROLE_SLOTS,
   resolveRoleLaunchModel,
   resolveRoleModel,

@@ -434,6 +434,178 @@ describe('diverged branches', () => {
     expect(readFileSync(join(local, 'scratch.txt'), 'utf8')).toBe('draft\n')
     expect(readFileSync(join(local, 'notes.txt'), 'utf8')).toBe('base\n')
   })
+
+  it('auto-heals concurrent ticket JSON conflicts (parent Epic linkage, comments, history, blocks) and completes rebase and push', async () => {
+    // Seed a shared Epic with two child tasks on both devices.
+    const epic = TicketBoard.run(local, false, board => board.create({ type: 'epic', title: 'Parent Epic', prefix: 'WY' }))
+    const childA = TicketBoard.run(local, false, board => board.create({ type: 'task', title: 'Child A', parent: epic.key }))
+    const childB = TicketBoard.run(local, false, board => board.create({ type: 'task', title: 'Child B', parent: epic.key }))
+    const blockerA = TicketBoard.run(local, false, board => board.create({ type: 'task', title: 'Blocker A' }))
+    const blockerB = TicketBoard.run(local, false, board => board.create({ type: 'task', title: 'Blocker B' }))
+    await sync.run()
+    expect(sync.status.result).toBe('synced')
+    git(peer, 'pull', '-q', '--ff-only')
+
+    // Device A (peer) starts childA (auto-transitioning Epic backlog -> in_progress), adds a comment and a block link, and pushes.
+    TicketBoard.run(peer, false, board => {
+      board.move(childA.key, 'in_progress', 'device-a')
+      board.comment(epic.key, 'Update from Mac', 'alice')
+      board.links(epic.key, { blocks: [blockerA.key] }, false, 'alice')
+    })
+    git(peer, 'add', '--', 'tickets/')
+    git(peer, 'commit', '-qm', 'chore(workspace): sync from Mac')
+    pushPeer()
+
+    // Before pulling, Device B (local) starts childB (also triggering Epic backlog -> in_progress), adds a comment and a block link.
+    TicketBoard.run(local, false, board => {
+      board.move(childB.key, 'in_progress', 'device-b')
+      board.comment(epic.key, 'Update from PC3', 'bob')
+      board.links(epic.key, { blocks: [blockerB.key] }, false, 'bob')
+    })
+    writeTree(local, { 'scratch.txt': 'keep local draft\n' })
+
+    await sync.run()
+    expect(sync.status.result).toBe('synced')
+    expect(head(remote)).toBe(head(local))
+    expect(existsSync(join(local, '.git', 'rebase-merge'))).toBe(false)
+    expect(stashes(local)).toBe('')
+    expect(readFileSync(join(local, 'scratch.txt'), 'utf8')).toBe('keep local draft\n')
+    expect(log).toHaveBeenCalledWith('info', expect.stringContaining('auto-merged conflicted ticket files'), expect.objectContaining({
+      paths: [`tickets/${epic.key}.json`],
+    }))
+
+    // Verify the merged Epic is valid and retains both devices' updates.
+    const mergedEpic = TicketBoard.run(local, true, board => board.view(epic.key))
+    expect(mergedEpic.status).toBe('in_progress')
+    expect(mergedEpic.blocks).toEqual([blockerA.key, blockerB.key])
+    expect(mergedEpic.comments.map(c => c.body)).toEqual(expect.arrayContaining(['Update from Mac', 'Update from PC3']))
+    expect(new Set(mergedEpic.comments.map(c => c.id)).size).toBe(2)
+    expect(new Set(mergedEpic.history.map(h => h.id)).size).toBe(mergedEpic.history.length)
+    expect(TicketBoard.run(local, true, board => board.view(childA.key)).status).toBe('in_progress')
+    expect(TicketBoard.run(local, true, board => board.view(childB.key)).status).toBe('in_progress')
+  })
+
+  it('auto-heals conflicting _board.json by keeping the higher sequence number and skips empty rebased commits', async () => {
+    const baseBoard = JSON.stringify({ version: 1, sequences: { WY: 10 }, project_prefixes: { wrenyard: 'WY' } }, null, 2) + '\n'
+    commitFile(local, 'tickets/_board.json', baseBoard)
+    git(local, 'push', 'origin', 'main')
+    git(peer, 'pull', '-q', '--ff-only')
+
+    // Peer advances WY to 15 and adds APP: 2; local advances WY to 12 and adds GOL: 3.
+    commitFile(peer, 'tickets/_board.json', JSON.stringify({
+      version: 1, sequences: { WY: 15, APP: 2 }, project_prefixes: { wrenyard: 'WY', app: 'APP' },
+    }, null, 2) + '\n')
+    pushPeer()
+    commitFile(local, 'tickets/_board.json', JSON.stringify({
+      version: 1, sequences: { WY: 12, GOL: 3 }, project_prefixes: { wrenyard: 'WY', gol: 'GOL' },
+    }, null, 2) + '\n')
+
+    await sync.run()
+    expect(sync.status.result).toBe('synced')
+    expect(head(remote)).toBe(head(local))
+    expect(JSON.parse(readFileSync(join(local, 'tickets', '_board.json'), 'utf8'))).toEqual({
+      version: 1,
+      sequences: { APP: 2, GOL: 3, WY: 15 },
+      project_prefixes: { wrenyard: 'WY', app: 'APP', gol: 'GOL' },
+    })
+
+    // Second round: remote subsumes local's _board.json completely (merged equals remote HEAD -> rebase --skip).
+    git(peer, 'pull', '-q', '--ff-only')
+    const upstream = commitFile(peer, 'tickets/_board.json', JSON.stringify({
+      version: 1, sequences: { APP: 2, GOL: 3, WY: 20 }, project_prefixes: { wrenyard: 'WY', app: 'APP', gol: 'GOL' },
+    }, null, 2) + '\n')
+    pushPeer()
+    commitFile(local, 'tickets/_board.json', JSON.stringify({
+      version: 1, sequences: { APP: 2, GOL: 3, WY: 18 }, project_prefixes: { wrenyard: 'WY', app: 'APP', gol: 'GOL' },
+    }, null, 2) + '\n')
+
+    await sync.run()
+    expect(sync.status.result).toBe('synced')
+    expect(head(local)).toBe(upstream)
+    expect(head(remote)).toBe(upstream)
+    expect(JSON.parse(readFileSync(join(local, 'tickets', '_board.json'), 'utf8')).sequences.WY).toBe(20)
+  })
+
+  it('auto-heals multiple consecutive local commits that each conflict on the same ticket JSON', async () => {
+    const ticket = TicketBoard.run(local, false, board => board.create({ type: 'task', title: 'Multi-commit ticket', prefix: 'WY' }))
+    await sync.run()
+    expect(sync.status.result).toBe('synced')
+    git(peer, 'pull', '-q', '--ff-only')
+
+    TicketBoard.run(peer, false, board => {
+      board.comment(ticket.key, 'Peer comment', 'alice')
+    })
+    git(peer, 'add', '--', 'tickets/')
+    git(peer, 'commit', '-qm', 'Peer update')
+    pushPeer()
+
+    TicketBoard.run(local, false, board => { board.comment(ticket.key, 'Local commit 1', 'bob') })
+    git(local, 'add', '--', 'tickets/')
+    git(local, 'commit', '-qm', 'Local update 1')
+    TicketBoard.run(local, false, board => { board.comment(ticket.key, 'Local commit 2', 'bob') })
+    git(local, 'add', '--', 'tickets/')
+    git(local, 'commit', '-qm', 'Local update 2')
+
+    await sync.run()
+    expect(sync.status.result).toBe('synced')
+    expect(head(remote)).toBe(head(local))
+    const merged = TicketBoard.run(local, true, board => board.view(ticket.key))
+    expect(merged.comments.map(c => c.body)).toEqual(expect.arrayContaining(['Peer comment', 'Local commit 1', 'Local commit 2']))
+  })
+
+  it('aborts and restores the branch when a rebase conflicts on both a ticket JSON and a non-ticket file', async () => {
+    const ticket = TicketBoard.run(local, false, board => board.create({ type: 'task', title: 'Mixed conflict', prefix: 'WY' }))
+    writeTree(local, { 'docs/plan.md': 'base plan\n' })
+    await sync.run()
+    expect(sync.status.result).toBe('synced')
+    git(peer, 'pull', '-q', '--ff-only')
+
+    TicketBoard.run(peer, false, board => { board.comment(ticket.key, 'Peer comment', 'alice') })
+    writeTree(peer, { 'docs/plan.md': 'peer plan\n' })
+    git(peer, 'add', '--', 'tickets/', 'docs/plan.md')
+    git(peer, 'commit', '-qm', 'Peer mixed edit')
+    const upstream = head(peer)
+    pushPeer()
+
+    TicketBoard.run(local, false, board => { board.comment(ticket.key, 'Local comment', 'bob') })
+    writeTree(local, { 'docs/plan.md': 'local plan\n' })
+    git(local, 'add', '--', 'tickets/', 'docs/plan.md')
+    git(local, 'commit', '-qm', 'Local mixed edit')
+    const before = head(local)
+
+    await sync.run()
+    expect(sync.status.result).toBe('conflict')
+    expect(head(local)).toBe(before)
+    expect(head(remote)).toBe(upstream)
+    expect(readFileSync(join(local, 'docs', 'plan.md'), 'utf8')).toBe('local plan\n')
+    expect(existsSync(join(local, '.git', 'rebase-merge'))).toBe(false)
+    expect(status(local)).toBe('')
+  })
+
+  it('aborts with conflict when a ticket file has a delete/modify conflict or invalid JSON', async () => {
+    const ticket = TicketBoard.run(local, false, board => board.create({ type: 'task', title: 'Delete conflict', prefix: 'WY' }))
+    await sync.run()
+    expect(sync.status.result).toBe('synced')
+    git(peer, 'pull', '-q', '--ff-only')
+
+    // Peer deletes the ticket while local modifies it.
+    rmSync(join(peer, 'tickets', `${ticket.key}.json`))
+    git(peer, 'add', '-A', '--', 'tickets/')
+    git(peer, 'commit', '-qm', 'Delete ticket on peer')
+    const upstream = head(peer)
+    pushPeer()
+
+    TicketBoard.run(local, false, board => { board.comment(ticket.key, 'Local comment', 'bob') })
+    git(local, 'add', '--', 'tickets/')
+    git(local, 'commit', '-qm', 'Modify deleted ticket locally')
+    const before = head(local)
+
+    await sync.run()
+    expect(sync.status.result).toBe('conflict')
+    expect(head(local)).toBe(before)
+    expect(head(remote)).toBe(upstream)
+    expect(existsSync(join(local, '.git', 'rebase-merge'))).toBe(false)
+  })
 })
 
 it('keeps the sync stash and reports failure when restoring local files conflicts', async () => {

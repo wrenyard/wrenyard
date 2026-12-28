@@ -22,7 +22,7 @@ export function ticketQueueRow(ticket: TicketSummary & QueueActivity): TicketQue
     projectChannelId, projectThreadRootId } = ticket
   const activeSessions = ticket.sessions?.filter(session => session.status === 'running' &&
     (session.kind === 'router-worker' || session.kind === 'worker' || session.kind === 'reviewer' || session.kind === 'planner')).length ?? 0
-  const automation = !activeSessions && status === 'in_progress' && !isAwaitingDecision(ticket) && (meta?.todo_id || meta?.pending_instruction?.kind === 'approve')
+  const automation = !activeSessions && status === 'in_progress' && !isAwaitingDecision(ticket) && meta?.todo_id
   const bot = ticket.sessions?.some(session => session.status === 'running' && session.kind === 'story-bot')
   const activeKind = ticket.activeKind ?? (bot ? 'bot' : activeSessions ? 'agent' : undefined)
   const reviewNeeded = inboxVisible !== false && (needsReview(ticket) || hasInboxDecision(ticket))
@@ -35,6 +35,8 @@ export function ticketQueueRow(ticket: TicketSummary & QueueActivity): TicketQue
     ...(ticket.activeStage && { activeStage: ticket.activeStage }),
     ...(automation && { automation: true }),
     ...(ticket.run_state && { run_state: ticket.run_state }),
+    ...(ticket.waitingReason && { waitingReason: ticket.waitingReason }),
+    ...(ticket.waitingDetail && { waitingDetail: ticket.waitingDetail }),
     ...(ticket.upstream_paused ? { upstream_paused: ticket.upstream_paused } : meta?.last_failure && {
       gateFailed: true, ...(MERGE_CONFLICT_CODES.includes(meta.last_failure.code) && { mergeConflict: true }) }),
     ...(reviewNeeded && { reviewNeeded: true }),

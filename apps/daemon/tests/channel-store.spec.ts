@@ -50,7 +50,7 @@ const CARDS: Record<RichCardPayload['kind'], RichCardPayload> = {
   evidence: { kind: 'evidence', ticketKey: 'WY-1', summary: 'Screens', artifacts: [{ uri: 'evidence://shot.png', mediaType: 'image' }, { uri: 'evidence://run.mp4', mediaType: 'video' }] },
   'live-run': { kind: 'live-run', runId: 'run-1', ticketKey: 'WY-1', actor: 'worker', model: 'example/model', fallbackUsed: true, status: 'running', summary: 'Editing' },
   decision: { kind: 'decision', decisionId: 'd-1', ticketKey: 'WY-1', prompt: 'Start?', options: [{ id: 'go', label: 'Go' }, { id: 'wait', label: 'Wait' }], resolvedOptionId: 'go' },
-  'diff-tbd': { kind: 'diff-tbd', ticketKey: 'WY-1', commitCount: 3, summary: 'Three commits pending review' },
+  diff: { kind: 'diff', ticketKey: 'WY-1', commitCount: 3, summary: 'Three commits pending review' },
 }
 
 // Source: Channel image uploads, persistence acceptance.
@@ -279,8 +279,33 @@ describe('rich cards', () => {
     const root = await store.postMessage({ channelId: channel.id, authorId: channel.ownerBotId, authorKind: 'bot', text: 'status?', cards: Object.values(CARDS) })
     await store.postCard({ channelId: channel.id, threadRootId: root.id, authorId: channel.ownerBotId, authorKind: 'bot', card: CARDS.decision })
     const thread = await reopen().listThread({ channelId: channel.id, threadRootId: root.id })
-    expect(thread.root.cards?.map(card => card.kind)).toEqual(['ticket', 'evidence', 'live-run', 'decision', 'diff-tbd'])
+    expect(thread.root.cards?.map(card => card.kind)).toEqual(['ticket', 'evidence', 'live-run', 'decision', 'diff'])
     expect(thread.replies.map(reply => reply.cards)).toEqual([[CARDS.decision]])
+  })
+
+  it('maps historical diff-tbd cards from channel logs to formal diff cards on read', async () => {
+    const channel = await projectChannel()
+    await store.postMessage({ channelId: channel.id, authorId: channel.ownerBotId, authorKind: 'bot', text: 'seed' })
+    const legacy = {
+      id: 'msg_legacy_diff',
+      channelId: channel.id,
+      authorId: channel.ownerBotId,
+      authorKind: 'bot',
+      text: 'Legacy diff summary',
+      cards: [{ kind: 'diff-tbd', ticketKey: 'WY-1', commitCount: 2, summary: 'Two commits pending review' }],
+      createdAt: '2026-12-20T00:00:00.000Z',
+    }
+    appendFileSync(join(store.dir, 'messages', `${channel.id}.jsonl`), `${JSON.stringify(legacy)}\n`, 'utf8')
+    const reopened = reopen()
+    const feed = await reopened.listMessages({ channelId: channel.id })
+    const restored = feed.messages.find(message => message.id === 'msg_legacy_diff')
+    expect(restored?.cards).toEqual([{ kind: 'diff', ticketKey: 'WY-1', commitCount: 2, summary: 'Two commits pending review' }])
+    const localRouter = new RpcRouter()
+    registerChannelHandlers(localRouter, reopened)
+    const rpcFeed = await localRouter.invoke('channel.message.list', { channelId: channel.id }) as { messages: ChannelMessage[] }
+    expect(rpcFeed.messages.find(message => message.id === 'msg_legacy_diff')?.cards).toEqual([{
+      kind: 'diff', ticketKey: 'WY-1', commitCount: 2, summary: 'Two commits pending review',
+    }])
   })
 
   it.each([
@@ -289,8 +314,8 @@ describe('rich cards', () => {
     ['an evidence artifact with an unknown media type', { ...CARDS.evidence, artifacts: [{ uri: 'evidence://a.pdf', mediaType: 'pdf' }] }],
     ['a live-run card with an unknown status', { ...CARDS['live-run'], status: 'paused' }],
     ['a decision card without options', { ...CARDS.decision, options: [] }],
-    ['a diff-tbd card with a negative commit count', { ...CARDS['diff-tbd'], commitCount: -1 }],
-    ['a card with an extra field', { ...CARDS['diff-tbd'], diff: '+++' }],
+    ['a diff card with a negative commit count', { ...CARDS.diff, commitCount: -1 }],
+    ['a card with an extra field', { ...CARDS.diff, diff: '+++' }],
   ])('refuses %s at the protocol boundary and in the store', async (_label, card) => {
     const channel = await store.createChannel({ name: 'general', ownerBotId: 'coordinator' })
     await expect(router.invoke('channel.card.post', { channelId: channel.id, ...user, card })).rejects.toThrow()

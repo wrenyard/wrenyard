@@ -17,6 +17,7 @@ import type { DaemonMethods } from './daemon/methods.ts'
 import type { EventMethods } from './event/methods.ts'
 import type { GatewayMethods } from './gateway/methods.ts'
 import type { ModelSettingsMethods } from './model-settings.ts'
+import type { PipelineMethods } from './pipeline/methods.ts'
 import type { ProviderMethods } from './provider/methods.ts'
 import type { ProjectMethods } from './project/methods.ts'
 import type { RoutineMethods } from './routine/methods.ts'
@@ -31,6 +32,7 @@ export interface ProtocolMethods
     EventMethods,
     GatewayMethods,
     ModelSettingsMethods,
+    PipelineMethods,
     ProviderMethods,
     ProjectMethods,
     RoutineMethods,
@@ -64,7 +66,9 @@ export * from './common/index.ts'
 export * from './daemon/index.ts'
 export * from './event/index.ts'
 export * from './gateway/index.ts'
+export * from './model-display.ts'
 export * from './model-settings.ts'
+export * from './pipeline/index.ts'
 export * from './provider/index.ts'
 export * from './project/index.ts'
 export * from './routine/index.ts'

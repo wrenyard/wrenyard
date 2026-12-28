@@ -130,8 +130,12 @@ export function WorkQueue({ work, tickets, channels = [], devices = NO_DEVICES, 
     const summary = 'activeSessions' in ticket;
     const blocked = ticket.status === 'blocked' && (summary ? ticket.blockedReason : ticket.blocked_reason || ticket.meta?.escalation?.summary);
     if (blocked) return blocked;
+    if (offline) return repairBadge(ticket);
+    if (typeof status === 'object' && status.kind === 'waiting_disk') {
+      return <WorkStatusText status={status} className="shrink-0" />;
+    }
     // The heading of the queue group already names these, and an offline device shows its last sync instead.
-    if (offline || ticket.status === 'todo' || status === 'working') return repairBadge(ticket);
+    if (ticket.status === 'todo' || status === 'working') return repairBadge(ticket);
     return <WorkStatusText status={status} className="truncate" title={ticket.upstream_paused && pauseDetail(ticket.upstream_paused)} />;
   }
 }

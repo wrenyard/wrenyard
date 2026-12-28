@@ -47,7 +47,10 @@ function Views({ layout, registered = [], workspacePath }: { layout: ShellLayout
   const tickets = useQuery({ queryKey: ['workspace', generation, 'tickets'], queryFn: () => api.ticket.list() });
   const target = useSidePanelState();
   return <LayoutProvider value={layout}>
-    <header ref={el => registerColumnHeaderSlot('projects', 'actions', el)} />
+    <header>
+      <div ref={el => registerColumnHeaderSlot('projects', 'subtitle', el)} />
+      <div ref={el => registerColumnHeaderSlot('projects', 'actions', el)} />
+    </header>
     <ColumnPageProvider page="projects"><main>{tickets.data && <BoardPage tickets={tickets.data} generation={generation} workspacePath={workspacePath} api={api} registered={registered} />}</main></ColumnPageProvider>
     <aside>{target.view === 'ticket' && !target.channelPanel && renderPanelContent(target, api, null)}</aside>
   </LayoutProvider>;
@@ -90,10 +93,10 @@ const toolbarCount = () => document.querySelector('header .tabular-nums')?.textC
 const button = (scope: ParentNode, name: string) => Array.from(scope.querySelectorAll('button')).find(el => (el.getAttribute('aria-label') ?? el.textContent) === name);
 const row = (title: string) => Array.from(board().querySelectorAll('li > div')).find(div => div.querySelector('button.text-left')?.textContent?.endsWith(title));
 const titleButton = (title: string) => row(title)!.querySelector<HTMLButtonElement>('button.text-left')!;
-const progress = (title: string) => row(title)!.querySelector<HTMLElement>('[role="progressbar"]')!;
+const ring = (title: string) => row(title)!.querySelector<HTMLElement>('[data-progress-ring]')!;
 const keyLink = (key: string) => button(board(), `打开 ${key}`)!;
-// The fixed progress and create columns at the right edge of a row.
-const columns = (title: string) => row(title)!.lastElementChild!.lastElementChild!.lastElementChild!;
+// The trailing progress ring column at the right edge of a row.
+const ringColumn = (title: string) => row(title)!.querySelector<HTMLElement>('[data-intent-ring-column]')!;
 // The type icon contributes its title to textContent, so match the key anywhere in the row.
 const detailRow = (key: string) => Array.from(panel().querySelectorAll<HTMLButtonElement>('li > button')).find(el => el.textContent?.includes(key))!;
 const chevron = (key: string) => button(board(), `折叠 ${key}`) ?? button(board(), `展开 ${key}`)!;
@@ -148,13 +151,13 @@ defineSpecSuite({ name: 'Intent tree row metadata', features: [feature('Intent t
     await mount();
     await wait(() => expect(row(csv.title)).toBeTruthy());
     for (const [ticket, count] of [[epic, 3], [csv, 2]] as const) {
-      const bar = progress(ticket.title);
-      expect(bar.getAttribute('aria-valuemax')).toBe(String(count));
-      expect(bar.getAttribute('aria-valuenow')).toBe('0');
-      expect(bar.parentElement?.textContent).toBe(`0/${count}`);
-      expect(bar.getAttribute('aria-valuetext')).toBe(`执行单已完成 0/${count}`);
+      expect(row(ticket.title)!.querySelector('[role="progressbar"]')).toBeNull();
+      const indicator = ring(ticket.title);
+      expect(indicator.getAttribute('data-ring-state')).toBe('backlog');
+      expect(indicator.getAttribute('aria-label')).toBe(`未启动 · 子单 0/${count}`);
+      expect(row(ticket.title)!.textContent).not.toContain(`0/${count}`);
     }
-    await click(progress(epic.title));
+    await click(ring(epic.title));
     expect(chevron(epic.key).getAttribute('aria-expanded')).toBe('true');
     expect(getSidePanelState().view).toBeNull();
   },
@@ -186,7 +189,7 @@ describe('Intent tree', () => {
       await change(type, value);
       await React.act(() => new Promise<void>(resolve => setTimeout(resolve, 0)));
       expect(type.value).toBe(value);
-      expect(dialog.textContent).not.toMatch(/初始状态|交付到|E2E 验收/);
+      expect(dialog.textContent).not.toMatch(/初始状态|交付到|E2E 验收|AC 验收/);
       if (value === 'story') {
         expect(dialog.querySelector('textarea[name="human_input"]')).toBeNull();
         await enter(dialog.querySelector<HTMLInputElement>('input[name="title"]')!, 'Export scope');
@@ -242,7 +245,7 @@ describe('Intent tree', () => {
     await click(button(followUp, '取消')!);
     expect(localStorage.getItem('wrenyard:create-recents')).toBeNull();
     expect(readCreateRecents(dir)).toEqual([{ project: 'demo', parent: story.key }]);
-    expect(bug.delivery_target).toEqual({ branch: 'main', push: false, isDefault: true });
+    expect(bug.delivery_target).toEqual({ branch: 'main', isDefault: true });
     expect(bug).not.toHaveProperty('deliver_to');
     await wait(() => expect(chevron(epic.key)).toBeTruthy());
     await click(keyLink(epic.key));
@@ -323,6 +326,49 @@ describe('Intent tree', () => {
     await wait(() => expect(row(nested.title)).toBeTruthy());
     expect(groupHeaders().map(el => el.getAttribute('aria-label'))).toEqual(['折叠 gol 项目', '折叠 wrenyard 项目', '折叠 无项目 项目']);
     expect(tree().textContent).not.toContain('empty');
+  });
+
+  it.each(['regular', 'compact'] as const)('renders unique project icons and uppercase project IDs in %s layout while keeping 无项目 and hierarchy intact', async layout => {
+    const { nested } = await seedProjects();
+    await api.ticket.create({ title: 'Agent routing', type: 'epic', project: 'saa' });
+    await mount(layout);
+    await wait(() => expect(row(nested.title)).toBeTruthy());
+
+    const headings = groupHeaders();
+    expect(headings.map(el => el.getAttribute('aria-label'))).toEqual([
+      '折叠 gol 项目',
+      '折叠 saa 项目',
+      '折叠 wrenyard 项目',
+      '折叠 无项目 项目',
+    ]);
+    expect(headings.map(el => el.querySelector('[data-project-title]')?.textContent)).toEqual([
+      'GOL',
+      'SAA',
+      'WRENYARD',
+      '无项目',
+    ]);
+    const iconNames = headings.map(el => el.querySelector('[data-project-icon]')?.getAttribute('data-project-icon'));
+    expect(iconNames).toEqual(['gamepad-2', 'compass', 'bird', 'folder-open']);
+    expect(new Set(iconNames).size).toBe(headings.length);
+
+    for (const heading of headings) {
+      const iconWrap = heading.querySelector<HTMLElement>('[data-project-icon]')!;
+      expect(iconWrap.getAttribute('aria-hidden')).toBe('true');
+      const svg = iconWrap.querySelector('svg')!;
+      expect(svg).toBeTruthy();
+      // Distinct from Epic (zap), Story (bookmark), and 未分类 (inbox) icons.
+      expect(svg.getAttribute('class')).not.toMatch(/\blucide-(?:zap|bookmark|inbox)\b/);
+    }
+    // Unassigned project uses a dashed container to differentiate from named projects.
+    expect(headings[3]!.querySelector('[data-project-icon]')!.classList).toContain('border-dashed');
+    expect(headings[0]!.querySelector('[data-project-icon]')!.classList).not.toContain('border-dashed');
+    // Counts stay aligned as the trailing element, and shortcuts keep the raw project ID.
+    expect(headings.map(el => el.lastElementChild?.textContent)).toEqual(['4', '1', '1', '1']);
+    if (layout === 'regular') {
+      expect(button(tree(), '在 wrenyard 下新建单据')).toBeTruthy();
+      expect(button(tree(), '在 gol 下新建单据')).toBeTruthy();
+      expect(button(tree(), '在 saa 下新建单据')).toBeTruthy();
+    }
   });
 
   // Source: intent tree project grouping specification (IPG_1c).
@@ -466,7 +512,7 @@ describe('Intent tree', () => {
     if (layout === 'compact') expect(tree().querySelector('[aria-label*="新建"]')).toBeNull();
     for (const [ticket, type] of [[epic, 'story'], [story, 'task']] as const) {
       const label = `在 ${ticket.key} 下新建子单`;
-      if (layout === 'regular') await checkShortcut(button(tree(), label)!, ticket.project!, type, ticket.key);
+      expect(button(tree(), label)).toBeUndefined();
       await click(titleButton(ticket.title));
       for (const scope of ['header', '[aria-label="相关单据"] summary']) {
         const trigger = button(panel().querySelector(scope)!, label)!;
@@ -480,32 +526,36 @@ describe('Intent tree', () => {
     }
   });
 
-  it('ends every regular row with aligned progress, status and create columns', async () => {
+  it('ends every regular row with a single rightmost progress ring and hover start button only for backlog stories', async () => {
     const { epic, csv, totals, billing, invoice } = await seed();
     await mount('regular');
     await wait(() => expect(row(csv.title)).toBeTruthy());
     const intents = [[epic, 3], [csv, 2], [totals, 0], [billing, 0], [invoice, 0]] as const;
     for (const [ticket, total] of intents) {
       const target = row(ticket.title)!;
-      const group = columns(ticket.title);
-      expect([...group.classList]).toEqual(expect.arrayContaining(['ml-auto', 'shrink-0', 'gap-1']));
-      expect(group.children).toHaveLength(3);
-      const [bar, status, create] = Array.from(group.children);
-      expect(status?.getAttribute('aria-label')).toBe(`状态 ${ticket.key}：未启动`);
-      expect(create.getAttribute('aria-label')).toBe(`在 ${ticket.key} 下新建子单`);
-      expect(create.classList).toContain('size-7');
-      // Every row keeps one fixed width per column, also when the column is empty.
-      expect(bar?.classList).toContain('w-24');
-      // Rows without execution tickets keep an empty progress column.
-      expect(Boolean(bar?.querySelector('[role="progressbar"]'))).toBe(total > 0);
-      expect(bar?.getAttribute('aria-hidden')).toBe(total ? null : 'true');
+      const trailing = ringColumn(ticket.title);
+      expect([...trailing.classList]).toEqual(expect.arrayContaining(['ml-auto', 'shrink-0']));
+      expect(trailing.children).toHaveLength(1);
+      expect(target.lastElementChild).toBe(trailing);
+      expect(trailing.querySelector('[data-progress-ring]')?.getAttribute('data-ring-state')).toBe('backlog');
+      expect(target.querySelector('[role="progressbar"]')).toBeNull();
+      expect(target.querySelector('[aria-label^="状态 "]')).toBeNull();
+      expect(button(target, `在 ${ticket.key} 下新建子单`)).toBeUndefined();
       expect(target.textContent?.includes('0/0')).toBe(false);
-      expect(target.textContent?.includes(`0/${total}`)).toBe(total > 0);
-      expect(target.querySelector('[aria-label^="状态 "]')).toBe(status);
+      expect(target.textContent?.includes(`0/${total}`)).toBe(false);
+      if (ticket.type === 'story') {
+        const start = button(target, `开工 ${ticket.key}`)!;
+        expect(start).toBeTruthy();
+        expect([...start.classList]).toEqual(expect.arrayContaining(['hidden', 'group-hover/row:inline-flex', 'group-focus-within/row:inline-flex']));
+        expect(keyLink(ticket.key).nextElementSibling).toBe(start);
+      } else {
+        expect(button(target, `开工 ${ticket.key}`)).toBeUndefined();
+        expect(target.querySelector('[data-start-button]')).toBeNull();
+      }
     }
   });
 
-  it('previews a hidden task and the todo queue from the progress bar without fetching details', async () => {
+  it('previews a hidden task and the todo queue from the progress ring without fetching details', async () => {
     const { epic, csv, header, verify, outline } = await seed();
     TicketBoard.run(dir, false, board => board.move(header.key, 'in_progress', 'local'));
     using stage = service.engine.state.enterStage(header.key, 'waiting_lock', 'Waiting');
@@ -515,7 +565,7 @@ describe('Intent tree', () => {
     await mount();
     const requests = vi.spyOn(rpc, 'invoke');
     const card = () => document.querySelector('[data-slot="hover-card-content"][data-open]')!;
-    const trigger = progress(csv.title).parentElement!;
+    const trigger = ring(csv.title);
     vi.useFakeTimers();
     await React.act(() => {
       trigger.dispatchEvent(new PointerEvent('pointerover', { bubbles: true, pointerType: 'mouse' }));
@@ -530,7 +580,7 @@ describe('Intent tree', () => {
     await React.act(() => { trigger.dispatchEvent(new MouseEvent('mouseleave', { relatedTarget: document.body })); });
     await React.act(async () => { await vi.advanceTimersByTimeAsync(500); });
     await click(chevron(epic.key));
-    await React.act(() => progress(epic.title).parentElement!.focus());
+    await React.act(() => ring(epic.title).focus());
     await React.act(async () => { await vi.advanceTimersByTimeAsync(200); });
     expect(card().textContent).toContain(outline.title);
     expect(card().textContent).toContain(header.title);
@@ -557,7 +607,7 @@ describe('Intent tree', () => {
     await mount();
     await wait(() => expect(row(story.title)).toBeTruthy());
     vi.useFakeTimers({ now });
-    await React.act(() => progress(story.title).parentElement!.focus());
+    await React.act(() => ring(story.title).focus());
     await React.act(async () => { await vi.advanceTimersByTimeAsync(200); });
     const read = (scope: ParentNode, key: string) => {
       const item = [...scope.querySelectorAll('button')].find(element => element.textContent?.includes(key))!;
@@ -568,7 +618,7 @@ describe('Intent tree', () => {
       [stalled, '等待处理', 'lucide-circle-pause'], [waiting, `等待 ${coding.key}`, 'lucide-clock']] as const;
     const card = document.querySelector('[data-slot="hover-card-content"][data-open]')!;
     const preview = expected.map(([ticket]) => read(card, ticket.key));
-    expect(card.textContent).not.toContain('进行中');
+    preview.forEach(item => expect(item.text).not.toContain('进行中'));
     preview.forEach((item, index) => {
       const [ticket, label, icon] = expected[index];
       expect(item).toMatchObject({ text: `${ticket.key}${ticket.title}${label}`, label });
@@ -600,7 +650,7 @@ describe('Intent tree', () => {
     await mount();
     await wait(() => expect(row(story.title)).toBeTruthy());
     vi.useFakeTimers();
-    await React.act(() => progress(story.title).parentElement!.focus());
+    await React.act(() => ring(story.title).focus());
     await React.act(async () => { await vi.advanceTimersByTimeAsync(200); });
     const card = document.querySelector('[data-slot="hover-card-content"][data-open]')!;
     const rows = [...card.querySelectorAll('button')];
@@ -675,25 +725,29 @@ describe('Intent tree', () => {
     await click(chevron(epic.key));
     const regularState = localStorage.getItem(storageKey);
 
-    await click(button(document, '显示已归档')!);
-    await wait(() => expect(button(document, '显示已归档')?.getAttribute('aria-pressed')).toBe('true'));
+    await click(button(document, '显示全部')!);
+    await wait(() => expect(button(document, '显示全部')?.getAttribute('aria-pressed')).toBe('true'));
     await click(chevron(epic.key));
     expect(localStorage.getItem(storageKey)).toBe(regularState);
-    await click(button(document, '显示已归档')!);
+    await click(button(document, '显示全部')!);
     await wait(() => expect(row(csv.title)).toBeTruthy());
   });
 
   // Source: title bar layout redesign (TLR_1, TLR_2).
-  it('collapses and expands every Epic from its title bar', async () => {
+  it('collapses and expands every Epic from its title bar with three equal-width action buttons', async () => {
     const { csv, totals, invoice, epic } = await seed();
     await mount();
     await wait(() => expect(row(csv.title)).toBeTruthy());
     const titlebar = document.querySelector('header')!;
     expect(titlebar.querySelector('input, select, [aria-label="筛选单据"]')).toBeNull();
+    const toolbar = titlebar.querySelector('[data-project-toolbar]')!;
+    expect([...toolbar.classList]).toEqual(expect.arrayContaining(['grid', 'grid-cols-3']));
+    expect(Array.from(toolbar.querySelectorAll('button'), el => el.getAttribute('aria-label')))
+      .toEqual(['显示全部', '全部收起', '新建单据']);
     const toggle = button(titlebar, '全部收起')!;
     expect(button(titlebar, '全部展开')).toBeUndefined();
     expect(toggle.querySelector('.lucide-chevrons-down-up')).not.toBeNull();
-    expect(toggle.classList).toContain('size-7');
+    expect(toggle.classList).toContain('h-7');
     await click(toggle);
     for (const title of [csv.title, totals.title, invoice.title]) expect(tree()!.textContent).not.toContain(title);
     expect(chevron(epic.key).getAttribute('aria-expanded')).toBe('false');
@@ -763,7 +817,7 @@ describe('Intent tree', () => {
     await wait(() => expect(row(leaf.title)).toBeTruthy());
     expect(row(leaf.title)!.closest('ul')!.parentElement!.firstElementChild).toBe(row(sub.title));
     for (const [ticket, total] of [[epic, 4], [csv, 3], [sub, 1], [leaf, 1]] as const) {
-      expect(progress(ticket.title).getAttribute('aria-valuemax')).toBe(String(total));
+      expect(ring(ticket.title).getAttribute('aria-label')).toContain(`子单 0/${total}`);
     }
     await click(chevron(sub.key));
     expect(row(leaf.title)).toBeUndefined();
@@ -775,7 +829,7 @@ describe('Intent tree', () => {
     expect(row(leaf.title)).toBeTruthy();
   });
 
-  it('removes manual planning controls while keeping status and child-ticket controls aligned', async () => {
+  it('removes manual planning controls and inline dropdowns while keeping hover start and rightmost progress rings', async () => {
     const { epic, csv, totals } = await seed();
     await mount();
     await wait(() => expect(row(csv.title)).toBeTruthy());
@@ -783,8 +837,11 @@ describe('Intent tree', () => {
       const current = row(item.title)!;
       expect(current.querySelector('[data-sync-state]')).toBeNull();
       expect(button(current, `同步 ${item.key}`)).toBeUndefined();
-      expect(current.querySelector('button[aria-label^="状态 "]')).toBeTruthy();
-      expect(button(current, `在 ${item.key} 下新建子单`)).toBeTruthy();
+      expect(current.querySelector('button[aria-label^="状态 "]')).toBeNull();
+      expect(button(current, `在 ${item.key} 下新建子单`)).toBeUndefined();
+      if (item.type === 'story') expect(button(current, `开工 ${item.key}`)).toBeTruthy();
+      else expect(button(current, `开工 ${item.key}`)).toBeUndefined();
+      expect(current.querySelector('[data-progress-ring]')).toBeTruthy();
     }
   });
 
@@ -800,5 +857,56 @@ describe('Intent tree', () => {
     await wait(() => expect(panel().querySelector('[data-session-id]')?.textContent).toContain('规划拆单'));
     expect(panel().textContent).not.toContain('同步中');
     expect(panel().querySelector('button[aria-label^="同步 "]')).toBeNull();
+  });
+
+  it('ST-2 shows clock icon, 等待磁盘空间 copy, and space comparison in Story and Epic progress ring previews', async () => {
+    const gib = 1024 ** 3;
+    const epic = await api.ticket.create({ title: 'Storage pipeline', type: 'epic', project: 'demo' });
+    const story = await api.ticket.create({ title: 'Export snapshots', type: 'story', parent: epic.key, project: 'demo' });
+    const diskTask = await api.ticket.create({ title: 'Build snapshot worktree', type: 'task', parent: story.key, project: 'demo' });
+    const queuedTask = await api.ticket.create({ title: 'Verify checksum', type: 'task', parent: story.key, project: 'demo' });
+    const waitingDetail = { availableBytes: Math.round(3.2 * gib), requiredBytes: 6 * gib };
+    const tickets = (await api.ticket.summaries({})).map(ticket =>
+      ticket.key === diskTask.key ? { ...ticket, waitingReason: 'disk_space' as const, waitingDetail } : ticket,
+    );
+    cache.setDefaultOptions({ queries: { staleTime: Infinity } });
+    cache.setQueryData(['workspace', generation, 'tickets'], tickets);
+    await mount();
+    await wait(() => expect(row(story.title)).toBeTruthy());
+
+    vi.useFakeTimers();
+    await React.act(() => ring(story.title).focus());
+    await React.act(async () => { await vi.advanceTimersByTimeAsync(200); });
+    const card = () => document.querySelector('[data-slot="hover-card-content"][data-open]')!;
+    const diskItem = [...card().querySelectorAll('button')].find(item => item.textContent?.includes(diskTask.key))!;
+    expect(diskItem).toBeTruthy();
+    const icon = diskItem.querySelector('[role="img"]')!;
+    expect(icon.getAttribute('aria-label')).toBe('等待磁盘空间');
+    expect(icon.querySelector('svg')?.getAttribute('class')?.split(' ')).toEqual(
+      expect.arrayContaining(['lucide-clock', 'text-muted-foreground']),
+    );
+    expect(diskItem.textContent).toContain('等待磁盘空间');
+    expect(diskItem.textContent).toContain('可用 3.2 GB / 需预留 6.0 GB');
+
+    const queuedItem = [...card().querySelectorAll('button')].find(item => item.textContent?.includes(queuedTask.key))!;
+    expect(queuedItem.textContent).toContain('排队中');
+    expect(queuedItem.textContent).not.toContain('等待磁盘空间');
+
+    // Hovering the icon inside the preview also shows the space comparison tooltip.
+    await React.act(async () => {
+      for (const type of ['pointerover', 'mouseenter', 'mousemove']) {
+        icon.dispatchEvent(new PointerEvent(type, { bubbles: true, pointerType: 'mouse' }));
+      }
+      await vi.advanceTimersByTimeAsync(1000);
+    });
+    expect(document.querySelector('[data-slot="tooltip-content"]')?.textContent).toBe('等待磁盘空间 · 可用 3.2 GB / 需预留 6.0 GB');
+
+    // Epic progress ring preview also surfaces the disk-waiting child task.
+    await React.act(() => ring(epic.title).focus());
+    await React.act(async () => { await vi.advanceTimersByTimeAsync(200); });
+    expect(card().textContent).toContain(diskTask.key);
+    expect(card().textContent).toContain('等待磁盘空间');
+    expect(card().textContent).toContain('可用 3.2 GB / 需预留 6.0 GB');
+    vi.useRealTimers();
   });
 });

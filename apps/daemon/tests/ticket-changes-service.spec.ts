@@ -10,7 +10,7 @@ import { WORKTREE_METADATA_DIR } from '../lib/core/storage/legacy-state.mts'
 import { TicketBoard } from '../lib/core/ticket/store.mts'
 import { CHANGE_LIMITS } from '../lib/core/vcs/change-set.mts'
 import { runGit, type GitRunResult } from '../lib/core/vcs/git.mts'
-import { PiRuntimeService } from '../lib/daemon/execution/pi-runtime-service.mts'
+import { AgentExecutor } from "../lib/daemon/execution/index.mts"
 import { TicketRouterService } from '../lib/daemon/services/ticket-router-service.mts'
 import { registerTicketHandlers } from '../lib/server/handlers/ticket.mts'
 import { RpcRouter } from '../lib/server/rpc-router.mts'
@@ -62,7 +62,7 @@ async function delivered(start: string | null = base) {
   await create()
   await rpc.invoke('ticket.transition', { key, to: 'in_progress' })
   await TicketBoard.mutateAsync(workspace, board => board.completeDelivery(key, {}, {
-    commit: head, candidate: head, base: start, mergedBranch: 'main', pushed: false, released: true, evidence: [],
+    commit: head, candidate: head, base: start, mergedBranch: 'main', released: true, evidence: [],
   }))
 }
 
@@ -87,7 +87,7 @@ beforeEach(async ({ onTestFinished }) => {
   vi.stubEnv('WRENYARD_STATE_HOME', state)
   const config = () => normalizeWrenyardServiceConfig({ workspace: { root: workspace } }, { configDir: workspace })
   const budget = await fixedBudget()
-  const runtime = new PiRuntimeService({ readConfig: config })
+  const runtime = new AgentExecutor({ readConfig: config })
   const service = new TicketRouterService(workspace, config, budget, runtime)
   rpc = new RpcRouter()
   registerTicketHandlers(rpc, service, runtime, config)
@@ -298,7 +298,7 @@ it('restricts both the summary and default diff of a legacy delivery to its last
 it('reads a retained branch and reports its removal even after a cache hit', async () => {
   await bound()
   await TicketBoard.mutateAsync(workspace, board => {
-    board.move(key, 'done', 'local', 'Closed', 'wontfix', true)
+    board.move(key, 'cancelled', 'local', 'Closed', 'wontfix', true)
     board.recordRetainedBranch(key, branch)
     board.releaseCompletedWorktree(key, id)
   })

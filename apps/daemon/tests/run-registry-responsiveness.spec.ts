@@ -8,7 +8,7 @@ import { setTimeout as delay } from 'node:timers/promises'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { signalChildGroup } from '../lib/core/resources/managed-bash/process-groups.mts'
 import { runCommand } from '../lib/core/router/acceptance.mts'
-import { PiRuntimeService } from '../lib/daemon/execution/pi-runtime-service.mts'
+import { AgentExecutor } from "../lib/daemon/execution/index.mts"
 import { closeWindowsProcessProbe, processIdentity, PROBE_TIMEOUT_MS, runDirectory, RunRegistry, type RunRecord } from '../lib/daemon/execution/run-registry.mts'
 import { registerCoreHandlers } from '../lib/server/handlers/core.mts'
 import { RpcRouter } from '../lib/server/rpc-router.mts'
@@ -154,7 +154,7 @@ function waitingChild() {
 
 function orphan(state: RunRecord['state'] = 'running'): RunRecord {
   return { run_id: 'orphan', owner: { kind: 'acceptance', ref: 'fixture' }, daemon: { pid: ownerPid, started_at: born },
-    cwd: root, session: {}, pgid: groupPid, group_started_at: born, started_at: new Date().toISOString(), state, result_file: '' }
+    cwd: root, session: {}, pgid: groupPid, group_started_at: born, started_at: new Date().toISOString(), state, result_file: '', ephemeral: true }
 }
 
 it.each(['before', 'during'] as const)('skips managed bash registration when the child exits %s the Windows identity probe', async timing => {
@@ -262,9 +262,9 @@ it('answers control requests during Pi identity and disk waits, then releases th
     }
     return actualRename(from, to)
   })
-  const runtime = new PiRuntimeService({ readConfig: () => ({ models: { default: { model: 'fixture/default', reasoningEffort: 'none' } } }),
+  const runtime = new AgentExecutor({ readConfig: () => ({ models: { default: { model: 'fixture/default', reasoningEffort: 'none' } } }),
     resolveExecutable: async () => 'C:\\Tools\\pi.exe' })
-  const launched = runtime.launch({ runId: 'pi-run', cwd: root, prompt: 'Run the fixture', resultFilePath: join(root, 'result.json') })
+  const launched = runtime.run({ modelChain: ['fixture/default'], cwd: root, prompt: 'Run the fixture', meta: { runId: 'pi-run', resultFilePath: join(root, 'result.json') } })
   const completeProbe = await probing.promise
   await ping()
   expect(child.stdin.writableEnded).toBe(false)
@@ -279,7 +279,7 @@ it('answers control requests during Pi identity and disk waits, then releases th
   await released
   expect(await runtime.runRecord(root, 'pi-run')).toMatchObject({ state: 'running', pgid: groupPid, group_started_at: born })
   exit(0)
-  await expect(handle.wait()).resolves.toMatchObject({ exitCode: 0, cancelled: false })
+  await expect(handle.result).resolves.toMatchObject({ exitCode: 0, cancelled: false })
   expect(await runtime.runRecord(root, 'pi-run')).toBeUndefined()
   await runtime.shutdown()
 })
@@ -294,11 +294,15 @@ it.each(['signal', 'cancel'] as const)('settles a Pi launch interrupted by %s du
     exit(1)
     complete(null, '', '')
   })
-  const runtime = new PiRuntimeService({ readConfig: () => ({ models: { default: { model: 'fixture/default', reasoningEffort: 'none' } } }),
+  const runtime = new AgentExecutor({ readConfig: () => ({ models: { default: { model: 'fixture/default', reasoningEffort: 'none' } } }),
     resolveExecutable: async () => 'C:\\Tools\\pi.exe' })
   const controller = new AbortController()
-  const result = expect(runtime.launch({ runId: 'cancelled', cwd: root, prompt: 'Run the fixture',
-    resultFilePath: join(root, 'result.json') }, { signal: controller.signal })).rejects.toMatchObject({ code: 'pi_run_interrupted' })
+  const result = expect(runtime.run({
+    modelChain: ['fixture/default'],
+    cwd: root,
+    prompt: 'Run the fixture',
+    meta: { runId: 'cancelled', resultFilePath: join(root, 'result.json') },
+  }, { signal: controller.signal })).rejects.toMatchObject({ code: 'run_interrupted' })
   const completeProbe = await probe.promise
   if (source === 'signal') controller.abort()
   const cancelled = source === 'cancel' ? runtime.cancel('cancelled', 'user') : undefined

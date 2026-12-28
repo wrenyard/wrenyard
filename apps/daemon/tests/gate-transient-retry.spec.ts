@@ -41,8 +41,6 @@ function sampleTicket(overrides: Partial<TicketView> = {}, metaOverrides: Partia
     candidate_commit: COMMIT_A,
     commit: null,
     merged_branch: null,
-    remote_ref: null,
-    pushed: false,
     merged_at: null,
     attempts: 1,
     acceptance_evidence: [],
@@ -74,7 +72,7 @@ function sampleTicket(overrides: Partial<TicketView> = {}, metaOverrides: Partia
     history: [{ id: FAILURE_ID, timestamp: '2026-01-01T00:00:00Z', actor: 'router', action: 'updated', field: 'last_failure', summary: 'integration_ci_failed' }],
     created_at: '2026-01-01T00:00:00Z',
     updated_at: '2026-01-01T00:00:00Z',
-    delivery_target: { branch: 'trunk', isDefault: true, push: false },
+    delivery_target: { branch: 'trunk', isDefault: true },
     children: [],
     spec_summary: { pending: 0, passed: 1, failed: 0, skipped: 0, total: 1 },
     ...overrides,
@@ -93,13 +91,9 @@ function sampleDeliveryIntent(): DeliveryIntent {
     target_before: TARGET_A,
     step: 'rebased',
     review_hash: 'hash-1',
-    push: false,
     worktree_id: TODO_ID,
     branch: `wrenyard/${TODO_ID}`,
-    input: {
-      todo_id: TODO_ID,
-      commit: COMMIT_A,
-    },
+    input: {},
   }
 }
 
@@ -131,8 +125,6 @@ function blocker(key: string, status: BlockerTicketSnapshot['status'], doneId = 
       candidate_commit: null,
       commit: status === 'done' ? commit : null,
       merged_branch: status === 'done' ? 'trunk' : null,
-      remote_ref: null,
-      pushed: false,
       merged_at: status === 'done' ? '2026-01-01T00:05:00Z' : null,
       attempts: 1,
       acceptance_evidence: [],

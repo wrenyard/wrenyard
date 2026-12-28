@@ -8,7 +8,7 @@ import type { ActivityReadState } from '@wrenyard/protocol/daemon'
 import { workspaceHash } from '@wrenyard/paths'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { normalizeWrenyardServiceConfig } from '../lib/config/normalize.mts'
-import { PiRuntimeService } from '../lib/daemon/execution/pi-runtime-service.mts'
+import { AgentExecutor } from "../lib/daemon/execution/index.mts"
 import { TicketRouterService } from '../lib/daemon/services/ticket-router-service.mts'
 import type { WrenyardEvent } from '../lib/events/event-types.mts'
 import { getWrenyardEventBus } from '../lib/events/event-bus.mts'
@@ -21,14 +21,14 @@ let root: string
 let workspace: string
 let stateRoot: string
 let budget: Awaited<ReturnType<typeof fixedBudget>>
-const opened: { service: TicketRouterService; runtime: PiRuntimeService; rpc: RpcRouter }[] = []
+const opened: { service: TicketRouterService; runtime: AgentExecutor; rpc: RpcRouter }[] = []
 
 const cursorFile = (ws = workspace) => join(stateRoot, 'activity', workspaceHash(ws), 'read-state.json')
 
 /** One daemon workspace binding, as the daemon opens it; every binding shares the device state root. */
 function open(ws: string) {
   const config = () => normalizeWrenyardServiceConfig({ envName: 'Studio', workspace: { root: ws } }, { configDir: ws })
-  const runtime = new PiRuntimeService({ readConfig: config })
+  const runtime = new AgentExecutor({ readConfig: config })
   const service = new TicketRouterService(ws, config, budget, runtime)
   const rpc = new RpcRouter()
   registerTicketHandlers(rpc, service, runtime, config)

@@ -1,9 +1,9 @@
-import { canRequestHumanDecision, isRequestedTicketReview, TICKET_BOT_AUTHOR_PREFIX } from '@wrenyard/protocol/channel'
-import { canPlanTicket, isAwaitingDecision } from '@wrenyard/protocol/common'
+import { canRequestHumanDecision, isRequestedTicketReview } from '@wrenyard/protocol/channel'
+import { canPlanTicket, isAwaitingDecision, isUnpassedAc } from '@wrenyard/protocol/common'
 import { resolveHostVisibleProjects } from '../../core/project/visibility.mts'
 import { isTicketNotificationVisible } from '../../core/ticket/visibility.mts'
-import type { ChannelCardActionParams, ChannelCardActionResult, ChannelMessage, ChannelRecord, RichCardPayload } from '@wrenyard/protocol/channel'
-import { acknowledgeChannelEvents, pendingChannelEvents, ticketCard, type ChannelTicketEvent } from '../../core/ticket/channel-events.mts'
+import type { ChannelCardActionParams, ChannelCardActionResult, ChannelRecord } from '@wrenyard/protocol/channel'
+import { acknowledgeChannelEvents, pendingChannelEvents, ticketCard } from '../../core/ticket/channel-events.mts'
 import { escalationEvent, type TicketCommentEvent, type TicketEventBus } from '../../core/ticket/event-bus.mts'
 import type { BotAgentKernel } from './bot-agents/kernel.mts'
 import type { TicketParams } from '../../protocol/methods/ticket.mts'
@@ -20,7 +20,7 @@ export class ChannelTicketBridge {
   constructor(private readonly workspace: string, private readonly channels: ChannelStore, private readonly onError: (error: unknown) => void, private readonly events?: TicketEventBus) {}
 
   reopen?: (params: TicketParams['ticket.reopen']) => TicketView | Promise<TicketView>
-  wakeEscalation?: (channel: ChannelRecord, message: ChannelMessage, event: ReturnType<typeof escalationEvent>) => Promise<boolean>
+  wakeEscalation?: BotAgentKernel['wakeEscalation']
 
   /** Wakes the owner in the discussion containing a durable channel message. */
   wakeOwner?: BotAgentKernel['wakeOwner']
@@ -57,19 +57,6 @@ export class ChannelTicketBridge {
     }
   }
 
-  /** Creates the discussion root that will be recorded on the board. */
-  postSync(channel: ChannelRecord, target: TicketView, stories: string[], reason?: string, messageId?: string) {
-    const label = target.type === 'epic' ? 'Epic' : 'Story'
-    return this.channels.postMessage({ channelId: channel.id, authorKind: 'system', authorId: 'system',
-      text: [`开始拆单 · ${label} ${target.key}「${target.title}」`, reason && `用户意见：${reason}`,
-        stories.length > 1 || target.type === 'epic' ? `涉及 Story：${stories.join('、') || '无'}` : undefined].filter(Boolean).join('\n') }, undefined, messageId)
-  }
-
-  postSyncSummary(thread: SyncThread, text: string, sessionId: string) {
-    return this.channels.replyInThread({ channelId: thread.channel_id, threadRootId: thread.thread_root_id,
-      authorKind: 'system', authorId: 'system', text }, undefined, `${sessionId}-summary`)
-  }
-
   /** Delivers a saved comment to the root project owner without affecting the write. */
   async dispatchComment(event: TicketCommentEvent): Promise<boolean> {
     const { ticket, commentId, body } = event
@@ -85,8 +72,8 @@ export class ChannelTicketBridge {
       if (!message) return true
       const prompt = [
         `用户在 ${ticket.key}「${ticket.title}」下发表评论 ${commentId}：${body || '附图'}`,
-        '请阅读该评论与单据现状后处置。返工意见请用 ticket_reopen 退回 todo，把返工要点写入 reason，保留原 description。',
-        '用 ticket_comment 在单据讨论里回答用户的问题或补充说明，用一句话说清结果。需要人拍板时，用 ask_question 提问并带上 ticketKey。',
+        '请阅读该评论与单据现状后处置。未关闭执行单用 ticket_rework 提交具体返工要求 text，已关闭执行单用 ticket_reopen 重开并填写 reason，保留原 description。',
+        '用 ticket_comment 在单据讨论里回答用户的问题或补充说明，用一句话说清结果。需要人拍板时，用 message 附带 decision 卡片（带上 ticketKey）向用户提问。',
       ].join('\n')
       if (!await this.wakeOwner?.(channel, message, prompt, { key, event })) {
         throw new TicketError('bot_unavailable', `频道 #${channel.name} 的负责人未能接收评论。`)
@@ -99,16 +86,34 @@ export class ChannelTicketBridge {
     }
   }
 
-  /** Wakes the root project owner to check the Story criteria of a completed execution ticket, without affecting the completion. */
+  readonly hasPendingDecision = async (project: string | null, key: string) => {
+    const channel = await this.projectChannel(project)
+    return !!channel && !!await this.channels.pendingDecision(channel, key)
+  }
+
+  /** Settle eligible Stories before asking the owner to check any remaining linked criteria. */
   async verifyStoryAc(task: TicketView): Promise<boolean> {
-    if (canPlanTicket(task.type) || task.status !== 'done' || task.resolution !== 'done' || !task.story_ac_ids?.length) return false
-    const criteria = task.story_ac_ids
-    const completion = task.history.findLast(entry => entry.action === 'transition' && entry.to_status === 'done' && entry.resolution === 'done')
-    if (!completion) return false
+    if (task.status !== 'done' || !task.parent) return false
     try {
-      const story = await TicketBoard.readLatest(this.workspace, board => (board.view(task.key).ancestors ?? [])
-        .map(key => board.view(key)).findLast(ticket => ticket.type === 'story'))
-      if (!story?.project || story.status !== 'in_progress' || !story.story_fields) return false
+      const story = await TicketBoard.mutateAsync(this.workspace, async board => {
+        const key = board.parentStory(task.key)
+        if (!key) return
+        await board.autoCloseStories(key, this.hasPendingDecision)
+        return board.view(key)
+      }, this.events)
+      if (story?.status === 'done') await this.flush()
+      if (!story?.project || story.status !== 'in_progress' || !story.story_fields || canPlanTicket(task.type) || task.resolution !== 'done') return false
+      const storyTasks = story.story_tasks ?? []
+      const criteria = story.story_fields.acceptance_criteria
+        .filter(item => {
+          if (!isUnpassedAc(item) || !task.story_ac_ids?.includes(item.id)) return false
+          const linked = storyTasks.filter(child => child.story_ac_ids?.includes(item.id) && child.status !== 'cancelled')
+          return linked.length > 0 && linked.every(child => child.status === 'done')
+        })
+        .map(item => item.id)
+      if (!criteria.length) return false
+      const completion = task.history.findLast(entry => entry.action === 'transition' && entry.to_status === 'done' && entry.resolution === 'done')
+      if (!completion) return false
       const channel = await this.projectChannel(story.project)
       if (!channel) return false
       return await this.wakeStoryAcVerification?.(channel, { storyKey: story.key, taskKey: task.key, completionId: completion.id, criteria,
@@ -144,42 +149,33 @@ export class ChannelTicketBridge {
   async ticketTopic(ticket: TicketView, syncThreads: readonly SyncThread[]): Promise<{ channelId: string; threadRootId: string } | undefined> {
     const channel = await this.channels.getChannelByRootProject(ticket.project)
     if (!channel) return
-    const threadRootId = await this.channels.reportedThread(channel.id, ticket) ??
-      await this.channels.existingThread(channel.id, [ticket.sourceChannelId === channel.id ? ticket.sourceThreadId : undefined,
-        ...syncThreads.filter(thread => thread.channel_id === channel.id).map(thread => thread.thread_root_id)])
+    const threadRootId = (await this.channels.pendingDecision(channel, ticket.key))?.threadRootId ??
+      await this.channels.existingTicketThread(channel.id, ticket) ??
+      await this.channels.existingThread(channel.id, syncThreads.filter(thread => thread.channel_id === channel.id).map(thread => thread.thread_root_id))
     return threadRootId ? { channelId: channel.id, threadRootId } : undefined
   }
 
   async withDecision<T extends TicketSummary | TicketView>(ticket: T): Promise<T> {
     if (ticket.status === 'done' || ticket.status === 'cancelled') return ticket
     const channel = await this.channels.getChannelByRootProject(ticket.project)
-    const knownThreadRootId = channel && (ticket.meta?.escalation?.threadRootId ??
-      (ticket.sync_thread?.channel_id === channel.id ? ticket.sync_thread.thread_root_id : undefined) ??
-      (ticket.sourceChannelId === channel.id ? ticket.sourceThreadId : undefined))
+    const decisionCard = channel && await this.channels.pendingDecision(channel, ticket.key)
+    const knownThreadRootId = channel && (decisionCard?.threadRootId ?? await this.channels.existingTicketThread(channel.id, ticket))
     const projected = ticket.project ? { ...ticket, projectChannelAvailable: Boolean(channel),
       ...(channel && { projectChannelId: channel.id }), ...(knownThreadRootId && { projectThreadRootId: knownThreadRootId }) } : ticket
-    const decisionCard = channel && await this.channels.pendingDecision(channel, ticket.key)
-    if (decisionCard) return { ...projected, needsHumanDecision: true, decisionCard,
-      projectChannelId: channel.id, projectThreadRootId: decisionCard.threadRootId }
+    if (decisionCard) return { ...projected, needsHumanDecision: true, decisionCard }
     if (!canRequestHumanDecision(ticket)) return projected
     if (ticket.meta?.review_summary?.channelMessageId) return projected
-    const topicProjection = async () => {
-      if (!channel) return projected
-      const threadRootId = knownThreadRootId ?? await this.channels.ticketMessageThread(channel.id, ticket as TicketView)
-      return { ...projected, projectChannelId: channel.id, projectThreadRootId: threadRootId }
-    }
+    const escalation = ticket.meta?.escalation
     if (isRequestedTicketReview(ticket)) {
-      const escalation = ticket.meta?.escalation
       if (channel && await this.channels.hasSettledDecision(channel, ticket.key, escalation?.escalatedAt ?? '')) {
         return { ...projected, needsHumanDecision: false }
       }
-      return { ...(await topicProjection()), needsHumanDecision: true }
+      return { ...projected, needsHumanDecision: true }
     }
-    const escalation = ticket.meta?.escalation
     if (escalation && escalation.reason !== 'review_requested' && !canPlanTicket(ticket.type) &&
       (isAwaitingDecision(ticket) || ticket.status === 'blocked')) {
       if (channel && await this.channels.hasSettledDecision(channel, ticket.key, escalation.escalatedAt)) return projected
-      return { ...(await topicProjection()), needsHumanDecision: true }
+      return { ...projected, needsHumanDecision: true }
     }
     return projected
   }
@@ -214,7 +210,7 @@ export class ChannelTicketBridge {
             ticket = await TicketBoard.mutateAsync(this.workspace, board => board.restoreReviewEscalation(review.key),
               this.events, undefined, undefined, true)
           }
-          if (ticket.project === review.project && ticket.meta?.escalation?.reason === 'review_requested') await this.postReview(channel, ticket)
+          if (ticket.project === review.project && ticket.meta?.escalation?.reason === 'review_requested') await this.wakeEscalation?.(channel, escalationEvent(ticket))
         } catch (error) {
           this.onError(error)
         }
@@ -227,59 +223,28 @@ export class ChannelTicketBridge {
     return this.pending
   }
 
-  private async postReview(channel: ChannelRecord, ticket: TicketView): Promise<boolean> {
-    const { threadRootId } = ticket.meta!.escalation!
-    const event = escalationEvent(ticket)
-    const { reason, summary, suggestedOptions } = event
-    const message = await this.channels.postCard({ channelId: channel.id, authorId: `${TICKET_BOT_AUTHOR_PREFIX}${ticket.key}`, authorKind: 'bot',
-      card: { ...ticketCard(ticket), escalation: { reason, summary, suggestedOptions } } }, undefined, threadRootId)
-    return await this.wakeEscalation?.(channel, message, event) ?? false
-  }
-
   private async postPending(): Promise<void> {
     const posted = new Set<string>()
     const failedTickets = new Set<string>()
     const projects = resolveHostVisibleProjects(this.workspace)
     const localEnv = this.channels.envName()
     for (const event of await pendingChannelEvents(this.workspace)) {
+      // Retire old status, evidence and proposal events even if the ticket no longer exists.
+      if (!event.escalation) {
+        posted.add(event.id)
+        continue
+      }
       if (failedTickets.has(event.ticket.ticketKey)) continue
       try {
-        const ticket = await TicketBoard.readLatest(this.workspace, board => board.view(event.ticket.ticketKey))
+        const ticket = await TicketBoard.readLatest(this.workspace, board => board.findView(event.ticket.ticketKey))
+        if (!ticket || ticket.meta?.escalation?.threadRootId !== event.id ||
+            (ticket.meta.escalation.reason === 'review_requested' && !isRequestedTicketReview(ticket))) {
+          posted.add(event.id)
+          continue
+        }
         if (!isTicketNotificationVisible(ticket, projects, localEnv)) continue
-        if (event.escalation?.reason === 'review_requested') {
-          if (ticket.meta?.escalation?.threadRootId !== event.id || !isRequestedTicketReview(ticket)) {
-            posted.add(event.id)
-            continue
-          }
-          const channel = await this.projectChannel(ticket.project)
-          if (channel && await this.postReview(channel, ticket)) posted.add(event.id)
-          continue
-        }
-        if (event.proposalCard || event.proposalResult) {
-          posted.add(event.id)
-          continue
-        }
-        // Older versions queued a review card for a Story.
-        if (event.ticket.status === 'in_review' && (event.ticket.ticketType ?? ticket.type) === 'story') {
-          posted.add(event.id)
-          continue
-        }
-        const root = event.escalation && await this.channels.getChannelByRootProject(event.ticket.project)
-        const channelId = event.escalation ? root?.id : event.channelId
-        if (!channelId) continue // Reconciliation may not have created the project channel yet.
-        const botReport = event.escalation
-        const message = await this.channels.postCard({
-          channelId, threadRootId: event.threadRootId,
-          authorId: botReport ? `${TICKET_BOT_AUTHOR_PREFIX}${event.ticket.ticketKey}` : 'system',
-          authorKind: botReport ? 'bot' : 'system',
-          card: event.escalation ? { ...event.ticket, escalation: event.escalation } : eventCard(event),
-          text: event.reason?.slice(0, CHANNEL_MESSAGE_TEXT_MAX_LENGTH),
-        }, undefined, event.id)
-        if (root) {
-          const current = await TicketBoard.readLatest(this.workspace, board => board.view(event.ticket.ticketKey))
-          if (current.meta?.escalation?.threadRootId === event.id && !await this.wakeEscalation?.(root, message, escalationEvent(current))) continue
-        }
-        posted.add(event.id)
+        const channel = await this.projectChannel(ticket.project)
+        if (channel && await this.wakeEscalation?.(channel, escalationEvent(ticket))) posted.add(event.id)
       } catch (error) {
         failedTickets.add(event.ticket.ticketKey)
         this.onError(error)
@@ -309,13 +274,5 @@ export class ChannelTicketBridge {
       if (ticket.status !== 'backlog') throw new TicketError('invalid_transition', 'Only a backlog ticket can be approved.')
       return { card: ticketCard(board.move(ticket.key, to, 'local')) }
     }, this.events, undefined, undefined, true)
-  }
-}
-
-function eventCard({ ticket, evidence, reason }: ChannelTicketEvent): RichCardPayload {
-  if (!evidence?.length) return ticket
-  return {
-    kind: 'evidence', ticketKey: ticket.ticketKey, summary: reason || `${ticket.title} (${ticket.status})`,
-    artifacts: evidence.map(({ uri, kind }) => ({ uri, mediaType: kind === 'screenshot' ? 'image' : 'video' })),
   }
 }

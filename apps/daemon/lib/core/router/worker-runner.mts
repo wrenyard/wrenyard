@@ -1,34 +1,46 @@
-import { hasUnpassedE2E } from '../ticket/e2e.mts'
-import { workerContext, workerDeliveryPolicy, workerMediaDir } from './worker-context.mts'
+import { readFile, writeFile } from 'node:fs/promises'
+import { dirname, join } from 'node:path'
+import { isReasoningEffort } from '@wrenyard/models'
+import {
+  readCanonicalRunFacts,
+  readLegacyEventLogPage,
+  RunRegistry,
+  savedUpstreamPause,
+  type AgentCancelReason,
+  type AgentExecutor,
+  type AgentModelSpec,
+  type AgentRunOptions,
+  type AgentRunSpec,
+  type RunRecord,
+} from '../../daemon/execution/index.mts'
 import { projectEnv } from '../project/env.mts'
 import { ensureWorkerTemp, workerTempEnv } from '../project/worker-temp.mts'
-import { writeWorkerEvidenceExtension } from './worker-evidence-extension.mts'
-import { repairWorktreeStatus, shortSha, worktreeConflictNotes, worktreeRebaseSummary, type WorktreeRebaseOutcome } from '../project/worktree-driver.mts'
-import { runGit } from '../vcs/git.mts'
-import { launchOfflineWorker } from './offline-worker.mts'
-import { createReadStream } from 'node:fs'
-import { readFile, writeFile } from 'node:fs/promises'
-import { readOptionalText } from '../workspace/file-io.mts'
-import { dirname, join } from 'node:path'
-import { createInterface } from 'node:readline'
-import { isReasoningEffort } from '@wrenyard/models'
-import { writeManagedBashExtension } from '../resources/managed-bash/extension.mts'
-import type { PiCancelReason, PiLaunchOptions, PiLaunchSpec, PiRuntimeService } from '../../daemon/execution/pi-runtime-service.mts'
-import { savedUpstreamPause } from '../../daemon/execution/upstream-pause.mts'
-import { RunRegistry, type RunRecord } from '../../daemon/execution/run-registry.mts'
-import { answerFromRecord, assistantText, piSessionMessages } from '../../daemon/execution/pi-answer.mts'
-import { workerRunSessionFiles } from '../../daemon/execution/pi-session-transcript.mts'
-import { TicketError, type Ticket } from '../ticket/types.mts'
+import {
+  repairWorktreeStatus,
+  shortSha,
+  worktreeConflictNotes,
+  worktreeRebaseSummary,
+  type WorktreeRebaseOutcome,
+} from '../project/worktree-driver.mts'
+import { cleanupWorktreeProcesses } from '../resources/worktree-processes.mts'
+import { hasUnpassedAC } from '../ticket/ac.mts'
 import { TicketBoard } from '../ticket/store.mts'
 import { ticketThreadBrief } from '../ticket/thread-brief.mts'
+import { TicketError, type Ticket } from '../ticket/types.mts'
+import { runGit } from '../vcs/git.mts'
+import { resolveWorkspaceSpecPath } from '../workspace/doc-paths.mts'
+import { readOptionalText } from '../workspace/file-io.mts'
+import { launchOfflineWorker } from './offline-worker.mts'
 import { pidIsAlive, workerEventsCopy, workerFiles } from './state-store.mts'
 import type { RuntimeTodoRecord } from './types.mts'
-import { resolveWorkspaceSpecPath } from '../workspace/doc-paths.mts'
-import { cleanupWorktreeProcesses } from '../resources/worktree-processes.mts'
+import { workerContext, workerDeliveryPolicy, workerMediaDir } from './worker-context.mts'
+import { createWorkerEvidenceTool, WORKER_EVIDENCE_TOOL_SPEC, type WorkerEvidenceConfig } from './worker-evidence-tool.mts'
 
 export function workerEvidenceDir(todo: RuntimeTodoRecord): string {
   return dirname(todo.worker.result_file)
 }
+
+const WORKER_BUILTIN_TOOLS = ['read', 'bash', 'edit', 'write', 'grep', 'find', 'ls'] as const
 
 const workerProtocol = [
   workerDeliveryPolicy, '',
@@ -49,7 +61,7 @@ async function workerPrompt(workspace: string, ticket: Ticket, taskContext: stri
     specs.length && ['## Spec paths', ...specs.map(spec => spec.path)].join('\n'),
     ticket.spec_tests.length && ['## Spec tests', ...ticket.spec_tests.map(test =>
       [test.id, test.feature, test.rule, test.rule_description, test.example, test.spec_path].filter(Boolean).join(' | '))].join('\n'),
-    ticket.e2e?.length && ['## E2E acceptance', ...ticket.e2e.map(item =>
+    ticket.ac?.length && ['## AC acceptance', ...ticket.ac.map(item =>
       [item.id, item.title, item.description].filter(Boolean).join(' | '))].join('\n'),
     acceptance && ['## Acceptance', `Mode: ${acceptance.mode}`,
       ...acceptance.expect_output.map(text => `Expected output: ${text}`)].filter(Boolean).join('\n'),
@@ -57,8 +69,10 @@ async function workerPrompt(workspace: string, ticket: Ticket, taskContext: stri
   ].filter(Boolean).join('\n\n')
 }
 
-/** How a paused worker continues: on its pi session, or in a fresh session over the same worktree. */
+/** How a paused worker continues: on its opaque session handle, or in a fresh session over the same worktree. */
 export interface WorkerResume {
+  readonly sessionHandle?: string
+  /** Legacy alias for `sessionHandle`. */
   readonly sessionId?: string
   readonly notes?: string[]
   readonly message?: string
@@ -82,7 +96,6 @@ export function rebaseNotice(rebase: WorktreeRebaseOutcome): string | undefined 
 }
 
 function resumePrompt(notes?: string[]): string {
-  // Pi print mode needs input even with --session. Tool receipts are already on the repaired branch.
   return ['Continue.', ...(notes ?? [])].join('\n')
 }
 
@@ -128,11 +141,9 @@ export async function worktreeLiveState(worktree: string, ticket: Ticket, todo: 
   const [branch, currentStatus, commits, incoming, rounds] = await Promise.all([
     git('branch', '--show-current'), repairWorktreeStatus(worktree),
     git('log', '--oneline', '--no-color', '-30', ...(target ? [`${target}..HEAD`] : [])),
-    // After a stopped rebase the target's own commits are still ahead of the branch.
     target && rebase?.status !== 'rebased' ? git('log', '--oneline', '--no-color', '-15', `HEAD..${target}`) : '',
     roundHistory(ticket, todo),
   ])
-  // The branch header repeats the Worktree line; only paths count.
   const status = (currentStatus ?? '(git status unavailable)').split('\n').filter(line => line && !line.startsWith('##')).join('\n')
   const paths = status ? status.split('\n').length : 0
   return [
@@ -156,10 +167,24 @@ export function workerRunId(todo: RuntimeTodoRecord): string {
   return `router-${todo.id}-${todo.attempt}${resume ? `-r${resume}` : ''}`
 }
 
-export async function startWorker(workspace: string, ticket: Ticket, todo: RuntimeTodoRecord, runtime?: PiRuntimeService, timeoutMs?: number, modelOverride?: string, resume?: WorkerResume, onEvent?: PiLaunchOptions['onEvent'],
-  rebase?: WorktreeRebaseOutcome, beforeSpawn?: PiLaunchOptions['beforeSpawn'], reservation?: PiLaunchOptions['reservation']): Promise<number> {
+export async function startWorker(
+  workspace: string,
+  ticket: Ticket,
+  todo: RuntimeTodoRecord,
+  executor?: AgentExecutor,
+  timeoutMs?: number,
+  modelOverride?: string,
+  resume?: WorkerResume,
+  onEvent?: AgentRunOptions['onEvent'],
+  rebase?: WorktreeRebaseOutcome,
+  beforeSpawn?: AgentRunOptions['beforeSpawn'],
+  reservation?: AgentRunOptions['reservation'],
+  modelChain?: readonly AgentModelSpec[],
+): Promise<number> {
   // Epics and Stories carry intent only. Coding workers run on tasks, subtasks and bugs.
-  if (ticket.type === 'epic' || ticket.type === 'story') throw new TicketError('invalid_execution_target', `${ticket.key} is a ${ticket.type}; only tasks, subtasks and bugs run workers.`)
+  if (ticket.type === 'epic' || ticket.type === 'story') {
+    throw new TicketError('invalid_execution_target', `${ticket.key} is a ${ticket.type}; only tasks, subtasks and bugs run workers.`)
+  }
   const worktree = todo.worktree_path
   if (!worktree) throw new TicketError('missing_worktree', 'Starting a Worker requires a worktree.')
   const dir = workerEvidenceDir(todo)
@@ -167,16 +192,16 @@ export async function startWorker(workspace: string, ticket: Ticket, todo: Runti
   const attachments = await TicketBoard.readLatest(workspace, board => board.attachmentSources(ticket.key))
   const tempDir = await ensureWorkerTemp(todo.worktree_id)
   const context = await workerContext(workspace, ticket, evidence, attachments, tempDir)
+  const resumeHandle = resume?.sessionHandle ?? resume?.sessionId
   const followUp = resume?.message
   const systemPrompt = [
     workerProtocol, context.systemPrompt,
-    Boolean(todo.worker_round) && (hasUnpassedE2E(ticket) || ticket.spec_tests.some(test => test.command?.trim())) && 'An unchanged implementation can keep its existing commit.',
-    !resume?.sessionId && await worktreeLiveState(worktree, ticket, todo, rebase),
-    resume && !resume.sessionId && !followUp && DEGRADED_NOTE,
+    Boolean(todo.worker_round) && (hasUnpassedAC(ticket) || ticket.spec_tests.some(test => test.command?.trim())) && 'An unchanged implementation can keep its existing commit.',
+    !resumeHandle && await worktreeLiveState(worktree, ticket, todo, rebase),
+    resume && !resumeHandle && !followUp && DEGRADED_NOTE,
   ].filter(Boolean).join('\n\n')
-  // A resumed session keeps its own history and only needs the rebase notice and this round's instructions.
-  const prompt = resume?.sessionId
-    ? [rebase && rebaseNotice(rebase), followUp || resumePrompt(resume.notes), followUp && context.taskContext].filter(Boolean).join('\n')
+  const prompt = resumeHandle
+    ? [rebase && rebaseNotice(rebase), followUp || resumePrompt(resume?.notes), followUp && context.taskContext].filter(Boolean).join('\n')
     : await workerPrompt(workspace, ticket, context.taskContext, followUp)
   const resumeIndex = todo.worker.resume_count ?? 0
   const promptPath = join(dir, resumeIndex ? `worker-prompt-r${resumeIndex}.md` : 'worker-prompt.md')
@@ -186,25 +211,73 @@ export async function startWorker(workspace: string, ticket: Ticket, todo: Runti
   if (!isReasoningEffort(effort)) throw new TicketError('invalid_argument', 'Unknown reasoning effort.')
   const runId = workerRunId(todo)
   todo.worker.run_id = runId
-  let managedBash: PiLaunchSpec['managedBash']
-  if (runtime?.managesBash) {
-    const extension = join(dir, 'managed-bash.mjs')
-    writeManagedBashExtension(extension)
-    managedBash = { extension, owner: { ticketKey: ticket.key, todoId: todo.id } }
+
+  const managedShell: NonNullable<AgentRunSpec['tools']>['managedShell'] = executor?.managesBash
+    ? { owner: { ticketKey: ticket.key, todoId: todo.id } }
+    : undefined
+  const evidenceConfig: WorkerEvidenceConfig = {
+    evidenceDir: evidence,
+    acIds: (ticket.ac ?? []).map(item => item.id),
+    worktree,
   }
-  const evidenceExtension = join(dir, 'evidence.mjs')
-  writeWorkerEvidenceExtension(evidenceExtension, evidence, (ticket.e2e ?? []).map(item => item.id), worktree)
-  const spec: PiLaunchSpec = { runId, workspace, priority: ticket.priority, owner: { kind: 'worker', ref: todo.id }, role: 'worker', cwd: worktree,
+
+  const resolvedModelChain: readonly AgentModelSpec[] = modelChain && modelChain.length > 0
+    ? modelChain
+    : [{ model: (executor ? modelOverride : undefined) ?? todo.worker.model, reasoningEffort: effort }]
+
+  const baseSpec: AgentRunSpec = {
+    modelChain: resolvedModelChain,
+    cwd: worktree,
     env: { ...await projectEnv(workspace, ticket.project, worktree), ...workerTempEnv(tempDir), ...context.env },
-    worktreePath: worktree, systemPrompt, prompt, workerPromptPath: resume?.sessionId ? undefined : promptPath, instructions: context.skills, upstreamPauses: todo.worker.upstream_pauses,
-    ...(managedBash ? { managedBash } : {}),
-    workerEvidence: { extension: evidenceExtension },
-    ...(resume?.sessionId ? { resumeSessionId: resume.sessionId, sessionDirectory: resume.sessionDir } : {}),
-    modelOverride: runtime ? modelOverride : todo.worker.model, reasoningEffortOverride: effort, timeoutMs: runtime ? timeoutMs : undefined,
-    resultFilePath: result_file }
-  if (runtime) return (await runtime.launch(spec, { onEvent, beforeSpawn, reservation })).pid
+    systemPrompt,
+    prompt,
+    promptFallbackFile: resumeHandle ? undefined : promptPath,
+    tools: {
+      builtinTools: WORKER_BUILTIN_TOOLS,
+      customTools: [executor ? createWorkerEvidenceTool(evidenceConfig) : WORKER_EVIDENCE_TOOL_SPEC],
+      skills: context.skills,
+      ...(managedShell ? { managedShell } : {}),
+      disableDefaultExtensions: true,
+      disableMcp: true,
+      isolateToolEnv: true,
+    },
+    ...(resumeHandle
+      ? {
+          sessionHandle: resumeHandle,
+          session: {
+            handle: resumeHandle,
+            ...(resume?.sessionDir ? { storageDir: resume.sessionDir, storageMode: 'direct' as const } : {}),
+          },
+        }
+      : {}),
+    ...(executor && timeoutMs !== undefined ? { timeoutMs } : {}),
+    concurrency: {
+      pool: 'compute',
+      priority: ticket.priority,
+      processWork: 'worker',
+      budgetClass: 'worker',
+    },
+    retention: 'keep',
+    upstreamPauses: todo.worker.upstream_pauses,
+    cleanupWorktreePath: worktree,
+    streamLive: true,
+    meta: {
+      runId,
+      workspace,
+      owner: { kind: 'worker', ref: todo.id },
+      priority: ticket.priority,
+      eventsLog: workerEventsCopy(ticket.key, todo.id, todo.attempt, resumeIndex),
+      resultFilePath: result_file,
+      labels: { todoId: todo.id, ticketKey: ticket.key },
+    },
+  }
+
+  if (executor) {
+    const handle = await executor.run(baseSpec, { onEvent, beforeSpawn, reservation })
+    return handle.pid ?? 0
+  }
   await beforeSpawn?.()
-  const worker = await launchOfflineWorker(spec)
+  const worker = await launchOfflineWorker(baseSpec, evidenceConfig)
   todo.worker.host_pid = worker.hostPid
   return worker.pid
 }
@@ -216,7 +289,7 @@ async function recordWorkerExit(todo: RuntimeTodoRecord) {
   try {
     const result = JSON.parse(await readFile(worker.result_file, 'utf8'))
     if (worker.run_id && result.run_id === worker.run_id) {
-      worker.pi_session_id = result.pi_session_id ?? undefined
+      worker.pi_session_id = result.session_handle ?? result.pi_session_id ?? undefined
       worker.interrupted = !!result.cancelled
       worker.model = result.model
       worker.reasoning_effort = result.reasoning_effort
@@ -240,7 +313,7 @@ export async function workerRunResult(todo: RuntimeTodoRecord): Promise<Record<s
   return todo.worker.run_id ? runResult(todo.worker.result_file, todo.worker.run_id) : undefined
 }
 
-/** Pause and clean shutdown both leave a pi session that a later run can continue. */
+/** Pause and clean shutdown both leave a resumable session handle. */
 export function isPauseResult(result: Record<string, unknown> | undefined): boolean {
   return !!savedUpstreamPause(result) || result?.cancelled === true && (result.cancel_reason === 'pause' || result.cancel_reason === 'shutdown')
 }
@@ -263,84 +336,97 @@ function attemptRuns(todo: RuntimeTodoRecord): { runId: string; resultFile: stri
   }))
 }
 
+function legacyAssistantText(record: Record<string, unknown>): string | undefined {
+  if (record.type !== 'message_end') return undefined
+  const message = record.message as { role?: unknown; content?: unknown } | undefined
+  if (!message || message.role !== 'assistant') return undefined
+  if (typeof message.content === 'string') return message.content
+  if (!Array.isArray(message.content)) return undefined
+  return message.content
+    .filter((block): block is { type: string; text: string } => Boolean(block && typeof block === 'object' && (block as { type?: unknown }).type === 'text' && typeof (block as { text?: unknown }).text === 'string'))
+    .map(block => block.text)
+    .join('')
+}
+
 /**
- * What the Worker of an attempt did, as the sessions pi stored for its runs say: one turn per assistant message,
- * one tool call per call block of theirs, and the last reply. An attempt pi stored no session for, such as one
- * from before transcripts read the session, is counted from the event copies its runs kept.
+ * Summarize what the Worker of an attempt did from canonical `events.jsonl` logs
+ * (with private read-only fallback for closed legacy runs through `canonical-log.mts`).
  */
 export async function workerFacts(todo: RuntimeTodoRecord) {
   const { worker } = todo
   const resumes = worker.resume_count ?? 0
   const runs = attemptRuns(todo)
-  const stored = []
-  for (const run of runs) stored.push(await workerRunSessionFiles(run, undefined, todo.worktree_path ?? undefined))
-  let answer: string | null = null
-  let turns = 0
-  const toolCalls = new Map<string, number>()
-  const countTool = (name: unknown) => {
-    const tool = typeof name === 'string' ? name : 'unknown'
-    toolCalls.set(tool, (toolCalls.get(tool) ?? 0) + 1)
-  }
-  if (stored.every((files): files is string[] => files !== undefined)) {
-    // Runs that resumed one session read it once.
-    for (const path of new Set(stored.flat())) {
-      for await (const message of piSessionMessages(path)) {
-        if (message.role !== 'assistant') continue
-        turns++
-        const text = assistantText(message)
-        if (text?.trim()) answer = text
-        for (const block of Array.isArray(message.content) ? message.content : []) if (block?.type === 'toolCall') countTool(block.name)
+  const paths = runs.map(run => run.eventsCopy)
+  const resultFiles = runs.map(run => run.resultFile)
+  const canonical = await readCanonicalRunFacts({ paths, resultFiles })
+
+  let turns = canonical.turns
+  let answer = canonical.answer
+  const toolCalls: Record<string, number> = { ...canonical.toolCalls }
+
+  // Fall back read-only for historical non-canonical `events.jsonl` logs that predate canonical AgentEvents.
+  if (canonical.source === 'empty' || (turns === 0 && Object.keys(toolCalls).length === 0 && !answer)) {
+    const legacy = await readLegacyEventLogPage({ paths, limit: 100_000 })
+    if (legacy.records.length > 0) {
+      const legacyCounts = new Map<string, number>()
+      let legacyTurns = 0
+      let legacyAnswer: string | null = null
+      for (const record of legacy.records) {
+        const text = legacyAssistantText(record)
+        if (text?.trim()) legacyAnswer = text
+        if (record.type === 'turn_start') legacyTurns++
+        if (record.type === 'tool_execution_start') {
+          const name = typeof record.toolName === 'string' ? record.toolName : 'unknown'
+          legacyCounts.set(name, (legacyCounts.get(name) ?? 0) + 1)
+        }
+      }
+      if (legacyTurns > 0 || legacyCounts.size > 0 || legacyAnswer) {
+        turns = legacyTurns
+        answer = legacyAnswer
+        for (const [k, v] of legacyCounts) toolCalls[k] = v
       }
     }
-  } else {
-    for (const path of runs.map(run => run.eventsCopy)) {
-      const lines = createInterface({ input: createReadStream(path), crlfDelay: Infinity })
-      try {
-        for await (const line of lines) {
-          let event: Record<string, unknown>
-          try { event = JSON.parse(line) } catch { continue }
-          if (!event || typeof event !== 'object') continue
-          const text = answerFromRecord(event)
-          if (text?.trim()) answer = text
-          if (event.type === 'turn_start') turns++
-          if (event.type === 'tool_execution_start') countTool(event.toolName)
-        }
-      } catch { /* Older runs may have lost their retained event copy. */ }
-      finally { lines.close() }
-    }
   }
+
   const result = await workerRunResult(todo)
   const elapsedMs = (worker.elapsed_ms ?? 0) + resultRunMs(result ?? { started_at: worker.started_at, finished_at: worker.finished_at })
-  return { attempt: todo.attempt, resumes, turns, exitCode: worker.exit_code, elapsedMs, toolCalls: Object.fromEntries(toolCalls), answer }
+  return { attempt: todo.attempt, resumes, turns, exitCode: worker.exit_code, elapsedMs, toolCalls, answer }
 }
 
 /**
- * How long a run worked that left no result, such as one a daemon stop cut off: the span of the messages pi
- * stored for it since it began. pi stores a message only once it is complete, so the one in progress at the stop
- * stays out of the span, which keeps the budget lenient.
+ * How long a run worked that left no result, measured from canonical event timestamps
+ * (or private read-only legacy fallback inside `canonical-log.mts`).
  */
-export async function interruptedRunMs(resultFile: string, record: RunRecord | undefined, worktree: string | undefined, startedAt: string | null): Promise<number> {
-  const files = await workerRunSessionFiles({ resultFile }, record, worktree)
-  if (!files) return 0
+export async function interruptedRunMs(
+  resultFile: string,
+  record: RunRecord | undefined,
+  _worktree: string | undefined,
+  startedAt: string | null,
+): Promise<number> {
+  const paths = record?.events_log ? [record.events_log] : []
+  const facts = await readCanonicalRunFacts({
+    paths,
+    resultFiles: [resultFile],
+    ...(record?.session.dir ? { legacyPiDir: record.session.dir } : {}),
+    ...(record?.session.id ? { legacySessionId: record.session.id } : {}),
+  })
+  if (facts.timestamps.length === 0) return 0
   const started = startedAt ? Date.parse(startedAt) : NaN
   const since = Number.isFinite(started) ? started : -Infinity
   let first: number | undefined
   let last: number | undefined
-  for (const path of files) {
-    for await (const message of piSessionMessages(path)) {
-      // The earlier runs of a resumed session share its file: only what pi stored since this run began is its work.
-      if (message.timestamp === undefined || message.timestamp < since) continue
-      first ??= message.timestamp
-      last = message.timestamp
-    }
+  for (const ts of facts.timestamps) {
+    if (ts < since) continue
+    first ??= ts
+    last = ts
   }
   return first !== undefined && last !== undefined ? Math.max(0, last - Math.max(first, since)) : 0
 }
 
 /** Stop a worker the Router no longer needs, such as one whose ticket left in progress or one that timed out. */
-export async function stopWorker(workspace: string, todo: RuntimeTodoRecord, runtime: PiRuntimeService | undefined, reason: PiCancelReason): Promise<void> {
-  if (todo.worker.run_id && runtime?.get(todo.worker.run_id)) {
-    await runtime.cancel(todo.worker.run_id, reason)
+export async function stopWorker(workspace: string, todo: RuntimeTodoRecord, executor: AgentExecutor | undefined, reason: AgentCancelReason): Promise<void> {
+  if (todo.worker.run_id && executor?.get(todo.worker.run_id)) {
+    await executor.cancel(todo.worker.run_id, reason)
     await recordWorkerExit(todo)
     return
   }
@@ -350,32 +436,29 @@ export async function stopWorker(workspace: string, todo: RuntimeTodoRecord, run
   if (todo.worktree_path) await cleanupWorktreeProcesses(todo.worktree_path)
 }
 
-export async function workerFinished(workspace: string, todo: RuntimeTodoRecord, timeoutMs: number, runtime?: PiRuntimeService): Promise<boolean> {
-  if (todo.worker.run_id && runtime?.get(todo.worker.run_id)) return false
+export async function workerFinished(workspace: string, todo: RuntimeTodoRecord, timeoutMs: number, executor?: AgentExecutor): Promise<boolean> {
+  if (todo.worker.run_id && executor?.get(todo.worker.run_id)) return false
   const { pid, started_at, result_file } = todo.worker
   const observed = await readOptionalText(result_file)
   if (observed === null && pid && pidIsAlive(pid)) {
-    // The budget covers the whole attempt, including runs before a pause.
     if (started_at && Date.now() - Date.parse(started_at) + (todo.worker.elapsed_ms ?? 0) >= timeoutMs) {
-      await stopWorker(workspace, todo, runtime, 'system')
+      await stopWorker(workspace, todo, executor, 'system')
       throw new TicketError('worker_timeout', 'Worker exceeded its time limit.')
     }
     return false
   }
   if (observed === null && todo.worker.host_pid && pidIsAlive(todo.worker.host_pid)) return false
-  // A detached host can publish its result between the file and process checks.
   const result = await recordWorkerExit(todo)
   const code = todo.worker.exit_code
-  if (!runtime && todo.worktree_path) await cleanupWorktreeProcesses(todo.worktree_path)
+  if (!executor && todo.worktree_path) await cleanupWorktreeProcesses(todo.worktree_path)
   if (code === null) {
     throw new TicketError('worker_crashed', result || observed !== null ? 'Worker result has no valid exit code.' : 'Worker exited without a result.')
   }
   if (todo.worker.run_id && result) {
     if (result.run_id !== todo.worker.run_id) throw new TicketError('worker_crashed', 'Worker result belongs to a different run.')
-    // The result may have appeared after the Router checked for a pause. Let its next tick checkpoint it.
     if (isPauseResult(result)) return false
     if (result.timed_out) throw new TicketError('worker_timeout', 'Worker exceeded its time limit.')
-    if (result.cancelled || result.error) throw new TicketError('worker_failed', 'Pi reported an interrupted or failed run.')
+    if (result.cancelled || result.error) throw new TicketError('worker_failed', 'Agent reported an interrupted or failed run.')
   }
   if (code !== 0) throw new TicketError('worker_failed', `Worker exited with code ${code}.`)
   return true

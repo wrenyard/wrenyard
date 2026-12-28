@@ -3,18 +3,19 @@
 import { existsSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { piLaunchCommand } from '@wrenyard/client-pi'
+import { listPiModels, piLaunchCommand } from '@wrenyard/client-pi'
 import { createJsonlPersistence } from '@wrenyard/session-jsonl'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import { resolveRoleLaunchChain } from '../lib/config/endpoint.mts'
 import type { WrenyardModelsConfig } from '../lib/config/types.mts'
 import { teardownDaemonResources } from '../lib/daemon/daemon.mts'
 import type { ResourceBudgetManager } from '../lib/core/resources/budget-manager.mts'
 import {
-    PiRuntimeService, type PiLaunchSpec,
-    type PiRuntimeEvent
-} from '../lib/daemon/execution/pi-runtime-service.mts'
-import { runTicketStage } from '../lib/daemon/execution/ticket-stage.mts'
-import { workerCompactionExtension } from '../lib/daemon/execution/worker-compaction.mts'
+  AgentExecutor, type AgentEvent, type AgentModelSpec, type AgentRunSpec,
+} from '../lib/daemon/execution/index.mts'
+import { findPiSession } from '../lib/daemon/execution/drivers/pi/session-repair.mts'
+import { runTicketStage } from '../lib/daemon/services/ticket-stage.mts'
+import { createPiModelDirectory } from '../lib/daemon/services/pi-model-directory.mts'
 import { SessionService } from '../lib/daemon/services/session-service.mts'
 import { fixedBudget } from './resource-fixtures.ts'
 import { installFakePi, processAlive, waitFor } from './fake-pi.ts'
@@ -25,7 +26,7 @@ let dir: string
 let fakePi: string
 let argvLog: string
 let grandchildPidFile: string
-const services: PiRuntimeService[] = []
+const services: AgentExecutor[] = []
 
 beforeEach(() => {
   dir = mkdtempSync(join(tmpdir(), 'pi-runtime-'))
@@ -43,25 +44,43 @@ afterEach(async () => {
 })
 
 /** A runtime on the fake pi. `sessions` makes the fake keep session files under an isolated agent directory, as pi does under the home directory. */
-function service(models: WrenyardModelsConfig, budget?: ResourceBudgetManager, sessions = false): PiRuntimeService {
-  const created = new PiRuntimeService({
+function service(models: WrenyardModelsConfig, budget?: ResourceBudgetManager, sessions = false): AgentExecutor {
+  const created = new AgentExecutor({
     readConfig: () => ({ models }),
     ...(budget ? { budget } : {}),
-    env: { ...process.env, FAKE_PI_ARGV_LOG: argvLog, FAKE_PI_CHILD_PID: grandchildPidFile, ...(sessions && { FAKE_PI_SESSIONS: '1', PI_CODING_AGENT_DIR: join(dir, 'pi-agent') }) },
+    env: { ...process.env, FAKE_PI_ARGV_LOG: argvLog, FAKE_PI_CHILD_PID: grandchildPidFile, PI_CODING_AGENT_DIR: join(dir, 'pi-agent'),
+      FAKE_PI_TRACE: join(dir, 'trace.jsonl'), ...(sessions && { FAKE_PI_SESSIONS: '1' }) },
     resolveExecutable: async () => fakePi,
   })
   services.push(created)
   return created
 }
 
-function spec(overrides: Partial<PiLaunchSpec> = {}): PiLaunchSpec {
+function spec(
+  overrides: Partial<Omit<AgentRunSpec, 'meta'>> & {
+    runId?: string
+    resultFilePath?: string
+    eventsLog?: string
+    workspace?: string
+    owner?: AgentRunSpec['meta']['owner']
+    meta?: Partial<AgentRunSpec['meta']>
+  } = {},
+  modelChain: readonly AgentModelSpec[] = [{ model: 'pi:ok/worker', reasoningEffort: 'medium' }],
+): AgentRunSpec {
+  const { runId, resultFilePath, eventsLog, workspace, owner, meta, ...rest } = overrides
   return {
-    runId: 'run-1',
-    role: 'worker',
+    modelChain,
     cwd: dir,
     prompt: 'Implement the ticket; keep $(this) and `that` literal',
-    resultFilePath: join(dir, 'run', 'result.json'),
-    ...overrides,
+    ...rest,
+    meta: {
+      runId: runId ?? 'run-1',
+      resultFilePath: resultFilePath ?? join(dir, 'run', 'result.json'),
+      ...(eventsLog ? { eventsLog } : {}),
+      ...(workspace ? { workspace } : {}),
+      ...(owner ? { owner } : {}),
+      ...meta,
+    },
   }
 }
 
@@ -79,116 +98,173 @@ function resultFile(path: string): Record<string, unknown> {
 }
 const grandchildPid = (): number => Number(readFileSync(grandchildPidFile, 'utf8'))
 
-/** The managed compaction extension every coding Worker loads. */
-const WORKER_COMPACTION_ARGS = ['--extension', expect.stringMatching(/result\.json\.compaction\.mjs$/)]
+describe('AgentExecutor Pi launch', () => {
+  it('uses the host Pi profile for official, custom and inherited models across outer-resolved chains', async () => {
+    const models: WrenyardModelsConfig = {
+      worker: { model: 'group/worker' },
+      reviewer: { model: 'magpie/group/reviewer' },
+      planner: { model: 'openai-codex/gpt-6.2-sol' },
+      bots: { model: 'magpie/group/worker' },
+    }
+    const runtime = service(models, await fixedBudget())
+    const roles = ['worker', 'reviewer', 'planner', 'bots', undefined] as const
+    const expected = ['group/worker', 'magpie/group/reviewer', 'openai-codex/gpt-6.2-sol', 'magpie/group/worker', 'pi-default']
+    for (const [index, role] of roles.entries()) {
+      const modelChain = resolveRoleLaunchChain({ models }, role ?? 'default')
+      const request = spec({
+        runId: `role-${index}`,
+        resultFilePath: join(dir, `role-${index}.json`),
+        ...(role === 'reviewer' && {
+          tools: { builtinTools: ['read', 'grep', 'find', 'ls'], disableDefaultExtensions: true, disableMcp: true, disableContextFiles: true },
+          concurrency: { pool: 'compute', processWork: 'reviewer', budgetClass: 'reviewer' },
+          owner: { kind: 'reviewer', ref: 'T-1' },
+        }),
+      }, modelChain)
+      expect(await (await runtime.run(request)).result).toMatchObject({ exitCode: 0, model: expected[index] })
+      expect(resultFile(request.meta.resultFilePath!).model).toBe(expected[index])
+      const argv = invocations()[index]
+      expect(argv).not.toContain('--provider')
+      if (role) expect(argv[argv.indexOf('--model') + 1]).toBe(expected[index])
+      else expect(argv).not.toContain('--model')
+    }
+    const traces = jsonl(join(dir, 'trace.jsonl'))
+    expect(traces).toHaveLength(roles.length)
+    for (const trace of traces) expect(trace).toMatchObject({ agentDir: join(dir, 'pi-agent'), gatewayToken: false })
+    expect(existsSync(join(dir, 'pi-agent', 'models.json'))).toBe(false)
+  })
 
-describe('PiRuntimeService launch', () => {
-  it('runs pi on the role model with the magpie provider, json mode and the prompt as one argument', async () => {
-    const runtime = service({ worker: { model: 'ok/worker', reasoningEffort: 'medium' }, default: { model: 'ok/default', reasoningEffort: 'high' } })
-    const handle = await runtime.launch(spec())
+  it('runs pi on the resolved model in json mode with the prompt as one argument', async () => {
+    const models: WrenyardModelsConfig = { worker: { model: 'ok/worker', reasoningEffort: 'medium' }, default: { model: 'ok/default', reasoningEffort: 'high' } }
+    const runtime = service(models)
+    const handle = await runtime.run(spec({}, resolveRoleLaunchChain({ models }, 'worker')))
     expect(handle.model).toBe('ok/worker')
     expect(handle.pid).toBeGreaterThan(0)
-    const result = await handle.wait()
-    expect(result).toMatchObject({ exitCode: 0, model: 'ok/worker', outputStarted: true, timedOut: false, cancelled: false })
-    expect(result.piSessionId).toMatch(/^pi-session-ok-/)
+    const result = await handle.result
+    expect(result).toMatchObject({ status: 'completed', finalText: 'hello from ok/worker', exitCode: 0, model: 'ok/worker', outputStarted: true, timedOut: false, cancelled: false })
+    expect(result.sessionHandle).toMatch(/^pi-session-ok-/)
     expect(invocations()).toEqual([[
-      ...WORKER_COMPACTION_ARGS,
-      '--provider', 'magpie', '--model', 'ok/worker', '--thinking', 'medium', '--mode', 'json',
+      '--model', 'ok/worker', '--thinking', 'medium', '--mode', 'json',
       '-p', 'Implement the ticket; keep $(this) and `that` literal',
     ]])
   })
 
   it('persists the pause from structured Pi status and reset fields without an HTTP error string', async () => {
-    const runtime = service({ worker: { model: 'scripted/worker', reasoningEffort: 'medium' } })
+    const models: WrenyardModelsConfig = { worker: { model: 'scripted/worker', reasoningEffort: 'medium' } }
+    const runtime = service(models)
     const script = join(dir, 'script.jsonl')
     const emit = { type: 'message_end', status_code: 429, message: { role: 'assistant', stopReason: 'error', resets_in: 90 } }
     writeFileSync(script, `${JSON.stringify({ emit })}\n{"exit":1}\n`)
-    const request = spec({ env: { FAKE_PI_SCRIPT: script }, upstreamPauses: 1 })
-    const { upstreamPause } = await (await runtime.launch(request)).wait()
+    const request = spec({ env: { FAKE_PI_SCRIPT: script }, upstreamPauses: 1 }, resolveRoleLaunchChain({ models }, 'worker'))
+    const { upstreamPause } = await (await runtime.run(request)).result
     expect(upstreamPause).toMatchObject({ pause_kind: 'upstream_quota', pause_detail: 'HTTP 429', count: 2 })
     expect(Date.parse(upstreamPause!.resume_after) - Date.parse(upstreamPause!.paused_at)).toBe(90_000)
-    expect(resultFile(request.resultFilePath).upstream_paused).toEqual(upstreamPause)
+    expect(resultFile(request.meta.resultFilePath!).upstream_paused).toEqual(upstreamPause)
   })
 
   it('passes a prompt that starts with a dash after the end of options', async () => {
-    const runtime = service({ worker: { model: 'ok/worker', reasoningEffort: 'none' } })
-    await (await runtime.launch(spec({ prompt: '--help me' }))).wait()
-    expect(invocations()[0]).toEqual([...WORKER_COMPACTION_ARGS, '--provider', 'magpie', '--model', 'ok/worker', '--thinking', 'off', '--mode', 'json', '-p', '--', '--help me'])
+    const models: WrenyardModelsConfig = { worker: { model: 'ok/worker', reasoningEffort: 'none' } }
+    const runtime = service(models)
+    await (await runtime.run(spec({ prompt: '--help me' }, resolveRoleLaunchChain({ models }, 'worker')))).result
+    expect(invocations()[0]).toEqual(['--model', 'ok/worker', '--thinking', 'off', '--mode', 'json', '-p', '--', '--help me'])
   })
 
-  it('pushes every record to the launch subscriber and to service subscribers in stream order', async () => {
-    const runtime = service({ worker: { model: 'ok/worker', reasoningEffort: 'high' } })
-    const perRun: PiRuntimeEvent[] = []
-    const global: PiRuntimeEvent[] = []
+  it('pushes every canonical AgentEvent to the run subscriber and to service subscribers in stream order', async () => {
+    const models: WrenyardModelsConfig = { worker: { model: 'ok/worker', reasoningEffort: 'high' } }
+    const runtime = service(models)
+    const perRun: AgentEvent[] = []
+    const global: AgentEvent[] = []
     runtime.subscribe(event => global.push(event))
-    const result = await (await runtime.launch(spec(), { onEvent: event => perRun.push(event) })).wait()
+    const result = await (await runtime.run(spec({}, resolveRoleLaunchChain({ models }, 'worker')), { onEvent: event => perRun.push(event) })).result
     expect(perRun.map(event => event.type)).toEqual([
-      'attempt.started', 'record', 'record', 'record', 'record', 'record', 'attempt.finished', 'finished',
+      'run.started', 'turn.started', 'text.delta', 'text.delta', 'turn.finished', 'run.ended',
     ])
-    expect(perRun.filter(event => event.type === 'record').map(event => event.type === 'record' && event.record.type))
-      .toEqual(['session', 'agent_start', 'message_update', 'message_end', 'agent_end'])
-    expect(perRun.at(-1)).toEqual({ type: 'finished', runId: 'run-1', result })
+    expect(perRun.at(-1)).toMatchObject({ type: 'run.ended', runId: 'run-1', status: 'completed', finalText: result.finalText })
     expect(global).toEqual(perRun)
   })
 
-  it('writes the final result file with model and session', async () => {
-    const runtime = service({ worker: { model: 'ok/worker', reasoningEffort: 'high' } })
-    const result = await (await runtime.launch(spec())).wait()
-    expect(resultFile(join(dir, 'run', 'result.json'))).toMatchObject({
-      run_id: 'run-1', role: 'worker', exit_code: 0, model: 'ok/worker',
-      pi_session_id: result.piSessionId, timed_out: false, cancelled: false, error: null,
+  it('writes the final result file with driver, model, and opaque session_handle (no role or pi_session_file)', async () => {
+    const models: WrenyardModelsConfig = { worker: { model: 'ok/worker', reasoningEffort: 'high' } }
+    const runtime = service(models)
+    const result = await (await runtime.run(spec({}, resolveRoleLaunchChain({ models }, 'worker')))).result
+    const stored = resultFile(join(dir, 'run', 'result.json'))
+    expect(stored).toMatchObject({
+      run_id: 'run-1', driver: 'pi', exit_code: 0, model: 'ok/worker',
+      session_handle: result.sessionHandle, timed_out: false, cancelled: false, error: null,
     })
+    expect(stored).not.toHaveProperty('role')
+    expect(stored).not.toHaveProperty('pi_session_file')
   })
 
   it('keeps a finished background task run readable after restart until its owner acknowledges it', async () => {
     const models: WrenyardModelsConfig = { bots: { model: 'ok/task', reasoningEffort: 'low' } }
     const runtime = service(models, undefined, true)
-    const launch = spec({ role: 'bots', owner: { kind: 'bot-task', ref: 'run-1' }, sessionDirectory: join(dir, 'task-session') })
-    const result = await (await runtime.launch(launch)).wait()
+    const launch = spec({
+      owner: { kind: 'bot-task', ref: 'run-1' },
+      workspace: dir,
+      retention: 'keep',
+      session: { storageDir: join(dir, 'task-session'), storageMode: 'direct' },
+    }, resolveRoleLaunchChain({ models }, 'bots'))
+    const result = await (await runtime.run(launch)).result
     await runtime.shutdown()
     const restarted = service(models)
-    expect(await restarted.runRecord(dir, launch.runId)).toMatchObject({ state: 'finished', session: { id: result.piSessionId }, result_file: launch.resultFilePath })
-    expect(resultFile(launch.resultFilePath)).toMatchObject({ exit_code: 0 })
-    await restarted.acknowledge(dir, launch.runId)
-    expect(await restarted.runRecord(dir, launch.runId)).toBeUndefined()
+    expect(await restarted.runRecord(dir, launch.meta.runId)).toMatchObject({ state: 'finished', session: { id: result.sessionHandle }, result_file: launch.meta.resultFilePath })
+    expect(resultFile(launch.meta.resultFilePath!)).toMatchObject({ exit_code: 0 })
+    await restarted.acknowledge(dir, launch.meta.runId)
+    expect(await restarted.runRecord(dir, launch.meta.runId)).toBeUndefined()
   })
 
-  it('resumes the given pi session and reports its id', async () => {
-    const runtime = service({ worker: { model: 'ok/worker', reasoningEffort: 'high' } })
-    const result = await (await runtime.launch(spec({ resumeSessionId: 'pi-session-existing' }))).wait()
+  it('resumes the given session handle and reports it back', async () => {
+    const models: WrenyardModelsConfig = { worker: { model: 'ok/worker', reasoningEffort: 'high' } }
+    const runtime = service(models)
+    const result = await (await runtime.run(spec({ sessionHandle: 'pi-session-existing' }, resolveRoleLaunchChain({ models }, 'worker')))).result
     expect(invocations()[0]).toEqual(expect.arrayContaining(['--session', 'pi-session-existing']))
-    expect(result.piSessionId).toBe('pi-session-existing')
+    expect(result.sessionHandle).toBe('pi-session-existing')
   })
 
-  it('reads the role slot from the live config on every launch', async () => {
+  it('uses the outer-resolved model chain on every launch when config changes', async () => {
     const models: WrenyardModelsConfig = { bots: { model: 'ok/bots-a', reasoningEffort: 'low' } }
     const runtime = service(models)
-    await (await runtime.launch(spec({ role: 'bots' }))).wait()
+    await (await runtime.run(spec({}, resolveRoleLaunchChain({ models }, 'bots')))).result
     models.bots = { model: 'ok/bots-b', reasoningEffort: 'low' }
-    await (await runtime.launch(spec({ role: 'bots', runId: 'run-2' }))).wait()
+    await (await runtime.run(spec({ runId: 'run-2' }, resolveRoleLaunchChain({ models }, 'bots')))).result
     expect(invocations().map(argv => argv[argv.indexOf('--model') + 1])).toEqual(['ok/bots-a', 'ok/bots-b'])
   })
 
   it('refuses a second live run with the same id', async () => {
-    const runtime = service({ worker: { model: 'hang/worker', reasoningEffort: 'high' } })
-    const handle = await runtime.launch(spec())
-    await expect(runtime.launch(spec())).rejects.toMatchObject({ code: 'pi_run_active' })
-    await handle.kill('user')
+    const models: WrenyardModelsConfig = { worker: { model: 'hang/worker', reasoningEffort: 'high' } }
+    const runtime = service(models)
+    const chain = resolveRoleLaunchChain({ models }, 'worker')
+    const handle = await runtime.run(spec({}, chain))
+    await expect(runtime.run(spec({}, chain))).rejects.toMatchObject({ code: 'run_active' })
+    await handle.cancel('user')
   })
 })
 
 // Source: Windows ticket bot launches failed with spawn ENAMETOOLONG when a long
 // prompt and system prompts exceeded the CreateProcess command line limit.
-describe('PiRuntimeService command line budget', () => {
+describe('AgentExecutor Pi command line budget', () => {
   const models: WrenyardModelsConfig = { default: { model: 'ok/default', reasoningEffort: 'high' } }
+  const defaultChain = () => resolveRoleLaunchChain({ models }, 'default')
 
   /** Text of exactly `length` UTF-16 units carrying quotes, backslashes and non-ASCII characters. */
   function text(label: string, length: number): string {
     return `${label} "quotes" \\ backslash 中文\n${'x'.repeat(length)}`.slice(0, length)
   }
 
-  function bot(system: string): NonNullable<PiLaunchSpec['bot']> {
-    return { extension: join(dir, 'bot.mjs'), tools: ['message'], system, sessionDir: join(dir, 'bot-sessions') }
+  function botOverrides(system: string): Partial<AgentRunSpec> {
+    return {
+      systemPrompt: system,
+      systemPromptMode: 'replace',
+      tools: {
+        customTools: [{ name: 'message' }],
+        disableDefaultExtensions: true,
+        disableMcp: true,
+        disableContextFiles: true,
+        disableSkills: true,
+        isolateToolEnv: true,
+      },
+      session: { storageDir: join(dir, 'bot-sessions'), storageMode: 'direct', continueLatest: true },
+    }
   }
 
   function readArgumentFile(argv: string[], flag: string, prefix = '') {
@@ -209,16 +285,16 @@ describe('PiRuntimeService command line budget', () => {
 
   it.each([
     ['-p', '@', (value: string) => ({ prompt: value })],
-    ['--append-system-prompt', '', (value: string) => ({ systemPrompt: value })],
-    ['--system-prompt', '', (value: string) => ({ role: 'bots' as const, bot: bot(value) })],
+    ['--append-system-prompt', '', (value: string) => ({ systemPrompt: value, systemPromptMode: 'append' as const })],
+    ['--system-prompt', '', (value: string) => botOverrides(value)],
   ] as const)('passes an overlong %s value through a private file and removes it on completion', async (flag, prefix, overrides) => {
     const runtime = service(models)
     const value = text(flag, 40_000)
     let file: ReturnType<typeof readArgumentFile> | undefined
-    const handle = await runtime.launch(spec(overrides(value)), { onEvent(event) {
-      if (event.type === 'record' && event.record.type === 'session') file = readArgumentFile(invocations()[0]!, flag, prefix)
+    const handle = await runtime.run(spec(overrides(value), defaultChain()), { onEvent(event) {
+      if (event.type === 'turn.started') file = readArgumentFile(invocations()[0]!, flag, prefix)
     } })
-    expect(await handle.wait()).toMatchObject({ exitCode: 0 })
+    expect(await handle.result).toMatchObject({ exitCode: 0 })
     expect(file?.content).toBe(value)
     if (process.platform !== 'win32') expect(file?.mode).toBe(0o600)
     expect(windowsLineLength(invocations()[0]!)).toBeLessThanOrEqual(30_000)
@@ -227,22 +303,20 @@ describe('PiRuntimeService command line budget', () => {
 
   it('moves text into a file when individually short arguments exceed the budget after Windows quoting', async () => {
     const runtime = service(models)
-    const prompt = text('Request: ', 9_000)
-    const systemPrompt = text(`Policy: ${'\\"'.repeat(2_500)}`, 11_000)
-    const system = text('Bot: ', 9_000)
-    const handle = await runtime.launch(spec({ role: 'bots', prompt, systemPrompt, bot: bot(system), modelOverride: 'hang/bot' }))
+    const prompt = text('Request: ', 14_000)
+    const systemPrompt = text(`Policy: ${'\\"'.repeat(3_500)}`, 15_000)
+    const handle = await runtime.run(spec({ ...botOverrides(systemPrompt), prompt }, [{ model: 'pi:hang/bot', reasoningEffort: 'high' }]))
     expect(await waitFor(() => existsSync(grandchildPidFile))).toBe(true)
     const [argv] = invocations()
-    const file = readArgumentFile(argv!, '--append-system-prompt')
-    const inline = argv!.map((arg, i) => i === argv!.indexOf('--append-system-prompt') + 1 ? systemPrompt : arg)
+    const file = readArgumentFile(argv!, '--system-prompt')
+    const inline = argv!.map((arg, i) => i === argv!.indexOf('--system-prompt') + 1 ? systemPrompt : arg)
     expect(inline.join(' ').length).toBeLessThan(30_000)
     expect(windowsLineLength(inline)).toBeGreaterThan(32_767)
     expect(file.content).toBe(systemPrompt)
     expect(argv!.at(-1)).toBe(prompt)
-    expect(argv![argv!.indexOf('--system-prompt') + 1]).toBe(system)
     expect(windowsLineLength(argv!)).toBeLessThanOrEqual(30_000)
-    await handle.kill('user')
-    expect(await handle.wait()).toMatchObject({ cancelled: true })
+    await handle.cancel('user')
+    expect(await handle.result).toMatchObject({ cancelled: true })
     expect(existsSync(file.path)).toBe(false)
   })
 
@@ -251,13 +325,25 @@ describe('PiRuntimeService command line budget', () => {
     const prompt = text('[ticket-trigger-batch run-1]\nFacts: ', 40_000)
     let file: ReturnType<typeof readArgumentFile> | undefined
     runtime.subscribe(event => {
-      if (event.type === 'record' && event.record.type === 'session') file = readArgumentFile(invocations()[0]!, '-p', '@')
+      if (event.type === 'turn.started') file = readArgumentFile(invocations()[0]!, '-p', '@')
     })
     const runDir = join(dir, 'run')
-    const options = bot('Review the ticket')
-    const stage = await runTicketStage(runtime, { runId: 'run-1', role: 'bots', cwd: dir, workspace: dir,
-      owner: { kind: 'ticket-bot', ref: 'sample' }, bot: options }, runDir,
-      { dir: options.sessionDir, seeded: false }, () => prompt, () => { throw new Error('Unexpected session rotation') }, new AbortController().signal)
+    const storageDir = join(dir, 'bot-sessions')
+    const stage = await runTicketStage(runtime, {
+      modelChain: defaultChain(),
+      cwd: dir,
+      systemPrompt: 'Review the ticket',
+      systemPromptMode: 'replace',
+      tools: {
+        customTools: [{ name: 'message' }],
+        disableDefaultExtensions: true,
+        disableMcp: true,
+        disableContextFiles: true,
+        disableSkills: true,
+        isolateToolEnv: true,
+      },
+      meta: { runId: 'run-1', workspace: dir, owner: { kind: 'ticket-bot', ref: 'sample' } },
+    }, runDir, { dir: storageDir, seeded: false }, () => prompt, () => { throw new Error('Unexpected session rotation') }, new AbortController().signal)
     expect(stage).toMatchObject({ answer: 'hello from ok/default', injected: true, error: undefined })
     expect(file?.content).toBe(prompt)
     const [argv] = invocations()
@@ -272,43 +358,45 @@ describe('PiRuntimeService command line budget', () => {
     writeFileSync(promptFile, 'existing context')
     const prompt = text('Request: ', 40_000)
     let attached: string[] | undefined
-    const handle = await runtime.launch(spec({ promptFile, prompt }), { onEvent(event) {
-      if (event.type === 'record' && event.record.type === 'session') {
+    const handle = await runtime.run(spec({ promptFile, prompt }, defaultChain()), { onEvent(event) {
+      if (event.type === 'turn.started') {
         attached = invocations()[0]!.filter(arg => arg.startsWith('@')).map(arg => readFileSync(arg.slice(1), 'utf8'))
       }
     } })
-    expect(await handle.wait()).toMatchObject({ exitCode: 0 })
+    expect(await handle.result).toMatchObject({ exitCode: 0 })
     expect(attached).toEqual(['existing context', prompt])
     expect(readFileSync(promptFile, 'utf8')).toBe('existing context')
   })
 
   it('removes generated files when the operating system refuses to spawn Pi', async () => {
     const runtime = service(models)
-    await expect(runtime.launch(spec({ cwd: join(dir, 'missing-cwd'), workspace: dir,
-      prompt: text('Request: ', 40_000), systemPrompt: text('Policy: ', 40_000) }))).rejects.toMatchObject({ code: 'pi_spawn_failed', cause: { code: 'ENOENT' } })
+    await expect(runtime.run(spec({ cwd: join(dir, 'missing-cwd'), workspace: dir,
+      prompt: text('Request: ', 40_000), systemPrompt: text('Policy: ', 40_000) }, defaultChain()))).rejects.toMatchObject({ code: 'spawn_failed', cause: { code: 'ENOENT' } })
     expect(invocations()).toEqual([])
     expect(readdirSync(join(dir, 'run'))).toEqual([])
   })
 })
 
-describe('PiRuntimeService timeout', () => {
+describe('AgentExecutor Pi timeout', () => {
   it('kills the whole process group with SIGKILL when the time limit expires', async () => {
-    const runtime = service({ worker: { model: 'hang/worker', reasoningEffort: 'high' }, default: { model: 'ok/default', reasoningEffort: 'high' } })
+    const models: WrenyardModelsConfig = { worker: { model: 'hang/worker', reasoningEffort: 'high' }, default: { model: 'ok/default', reasoningEffort: 'high' } }
+    const runtime = service(models)
     // The limit outlasts the fake pi's Node startup, so the grandchild exists when it fires.
-    const handle = await runtime.launch(spec({ timeoutMs: 2_000 }))
+    const handle = await runtime.run(spec({ timeoutMs: 2_000 }, resolveRoleLaunchChain({ models }, 'worker')))
     expect(await waitFor(() => existsSync(grandchildPidFile))).toBe(true)
-    expect(processAlive(handle.pid)).toBe(true)
-    const leader = handle.pid
-    const result = await handle.wait()
+    expect(processAlive(handle.pid!)).toBe(true)
+    const leader = handle.pid!
+    const result = await handle.result
     expect(result).toMatchObject({ signal: 'SIGKILL', timedOut: true, exitCode: 137 })
     expect(processAlive(leader)).toBe(false)
     expect(await waitFor(() => !processAlive(grandchildPid()))).toBe(true)
     expect(await waitFor(() => !processAlive(-leader))).toBe(true)
   }, 15_000)
 
-  it('stops a run at its timeout on the role model', async () => {
-    const runtime = service({ worker: { model: 'hang/worker', reasoningEffort: 'high' }, default: { model: 'ok/default', reasoningEffort: 'high' } })
-    const result = await (await runtime.launch(spec({ timeoutMs: 2_000 }))).wait()
+  it('stops a run at its timeout on the selected model', async () => {
+    const models: WrenyardModelsConfig = { worker: { model: 'hang/worker', reasoningEffort: 'high' }, default: { model: 'ok/default', reasoningEffort: 'high' } }
+    const runtime = service(models)
+    const result = await (await runtime.run(spec({ timeoutMs: 2_000 }, resolveRoleLaunchChain({ models }, 'worker')))).result
     expect(result).toMatchObject({ model: 'hang/worker', timedOut: true })
     expect(invocations()).toHaveLength(1)
     expect(resultFile(join(dir, 'run', 'result.json'))).toMatchObject({ timed_out: true, signal: 'SIGKILL' })
@@ -316,46 +404,51 @@ describe('PiRuntimeService timeout', () => {
 })
 
 // Model slot settings without a fallback (user decision 2026-12-12): a launch runs on one model and never retries on another.
-describe('PiRuntimeService single model per role', () => {
-  it('fails the run when the role model fails before any output, without a second attempt on models.default', async () => {
-    const runtime = service({ worker: { model: 'fail-early/worker', reasoningEffort: 'medium' }, default: { model: 'ok/default', reasoningEffort: 'high' } })
-    const events: PiRuntimeEvent[] = []
-    const handle = await runtime.launch(spec(), { onEvent: event => events.push(event) })
-    const result = await handle.wait()
+describe('AgentExecutor Pi single model per chain', () => {
+  it('fails the run when the selected model fails before any output, without a second attempt on models.default', async () => {
+    const models: WrenyardModelsConfig = { worker: { model: 'fail-early/worker', reasoningEffort: 'medium' }, default: { model: 'ok/default', reasoningEffort: 'high' } }
+    const runtime = service(models)
+    const events: AgentEvent[] = []
+    const handle = await runtime.run(spec({}, resolveRoleLaunchChain({ models }, 'worker')), { onEvent: event => events.push(event) })
+    const result = await handle.result
     expect(result).toMatchObject({ exitCode: 1, model: 'fail-early/worker', outputStarted: false, error: 'invalid request for fail-early/worker' })
-    expect(events.map(event => event.type)).not.toContain('fallback')
     expect(invocations().map(argv => argv[argv.indexOf('--model') + 1])).toEqual(['fail-early/worker'])
   })
 
-  it('records the failed attempt with the session pi stored for it', async () => {
-    const runtime = service({ worker: { model: 'fail-early/worker', reasoningEffort: 'medium' } }, undefined, true)
-    await (await runtime.launch(spec())).wait()
+  it('records the failed attempt with opaque session_handle without exposing pi_session_file', async () => {
+    const models: WrenyardModelsConfig = { worker: { model: 'fail-early/worker', reasoningEffort: 'medium' } }
+    const runtime = service(models, undefined, true)
+    await (await runtime.run(spec({}, resolveRoleLaunchChain({ models }, 'worker')))).result
     const stored = resultFile(join(dir, 'run', 'result.json'))
-    expect(stored).toMatchObject({ exit_code: 1, model: 'fail-early/worker', error: 'invalid request for fail-early/worker' })
+    expect(stored).toMatchObject({ driver: 'pi', exit_code: 1, model: 'fail-early/worker', error: 'invalid request for fail-early/worker' })
     expect(stored).not.toHaveProperty('fallback_model')
     expect(stored).not.toHaveProperty('fallback_used')
+    expect(stored).not.toHaveProperty('pi_session_file')
+    expect(stored).not.toHaveProperty('role')
     expect(stored.attempts).toMatchObject([
       { model: 'fail-early/worker', exit_code: 1, output_started: false, error: 'invalid request for fail-early/worker' },
     ])
-    const [attempt] = stored.attempts as { pi_session_file: string }[]
-    expect(attempt.pi_session_file).toMatch(/_pi-session-fail-early-\d+\.jsonl$/)
-    expect(stored.pi_session_file).toBe(attempt.pi_session_file)
+    const [attempt] = stored.attempts as { session_handle: string }[]
+    expect(attempt.session_handle).toMatch(/^pi-session-fail-early-\d+$/)
+    expect(stored.session_handle).toBe(attempt.session_handle)
     expect(readdirSync(join(dir, 'run'))).toEqual(['result.json'])
   })
 
   it('fails the run once the model has produced output', async () => {
-    const runtime = service({ worker: { model: 'fail-late/worker', reasoningEffort: 'high' }, default: { model: 'ok/default', reasoningEffort: 'high' } })
-    const result = await (await runtime.launch(spec())).wait()
+    const models: WrenyardModelsConfig = { worker: { model: 'fail-late/worker', reasoningEffort: 'high' }, default: { model: 'ok/default', reasoningEffort: 'high' } }
+    const runtime = service(models)
+    const result = await (await runtime.run(spec({}, resolveRoleLaunchChain({ models }, 'worker')))).result
     expect(result).toMatchObject({ exitCode: 1, model: 'fail-late/worker', outputStarted: true, error: 'stream interrupted' })
     expect(invocations()).toHaveLength(1)
   })
 
   it('reports a user abort before any output as cancelled', async () => {
-    const runtime = service({ worker: { model: 'hang/worker', reasoningEffort: 'high' }, default: { model: 'ok/default', reasoningEffort: 'high' } })
-    const handle = await runtime.launch(spec())
+    const models: WrenyardModelsConfig = { worker: { model: 'hang/worker', reasoningEffort: 'high' }, default: { model: 'ok/default', reasoningEffort: 'high' } }
+    const runtime = service(models)
+    const handle = await runtime.run(spec({}, resolveRoleLaunchChain({ models }, 'worker')))
     expect(await waitFor(() => existsSync(grandchildPidFile))).toBe(true)
-    await handle.kill('user')
-    const result = await handle.wait()
+    await handle.cancel('user')
+    const result = await handle.result
     expect(result).toMatchObject({ cancelled: true, cancelReason: 'user', outputStarted: false, signal: 'SIGKILL' })
     expect(invocations()).toHaveLength(1)
     expect(await waitFor(() => !processAlive(grandchildPid()))).toBe(true)
@@ -364,22 +457,23 @@ describe('PiRuntimeService single model per role', () => {
 
 describe('daemon shutdown', () => {
   it('kills every live pi process group and settles each run as a shutdown cancellation', async () => {
-    const runtime = service({ worker: { model: 'hang/worker', reasoningEffort: 'high' }, default: { model: 'ok/default', reasoningEffort: 'high' } })
-    const first = await runtime.launch(spec())
+    const models: WrenyardModelsConfig = { worker: { model: 'hang/worker', reasoningEffort: 'high' }, default: { model: 'ok/default', reasoningEffort: 'high' } }
+    const runtime = service(models)
+    const first = await runtime.run(spec({}, resolveRoleLaunchChain({ models }, 'worker')))
     expect(await waitFor(() => existsSync(grandchildPidFile))).toBe(true)
     const firstGrandchild = grandchildPid()
     rmSync(grandchildPidFile)
-    const second = await runtime.launch(spec({ runId: 'run-2', modelOverride: 'slow-output/chosen', resultFilePath: join(dir, 'run-2', 'result.json') }))
+    const second = await runtime.run(spec({ runId: 'run-2', resultFilePath: join(dir, 'run-2', 'result.json') }, [{ model: 'pi:slow-output/chosen', reasoningEffort: 'high' }]))
     expect(await waitFor(() => existsSync(grandchildPidFile))).toBe(true)
     const secondGrandchild = grandchildPid()
     expect(runtime.activeCount).toBe(2)
 
     await teardownDaemonResources({ piRuntime: runtime })
 
-    expect(await first.wait()).toMatchObject({ cancelled: true, cancelReason: 'shutdown', signal: 'SIGKILL' })
-    expect(await second.wait()).toMatchObject({ cancelled: true, cancelReason: 'shutdown', outputStarted: true })
+    expect(await first.result).toMatchObject({ cancelled: true, cancelReason: 'shutdown', signal: 'SIGKILL' })
+    expect(await second.result).toMatchObject({ cancelled: true, cancelReason: 'shutdown', outputStarted: true })
     expect(runtime.activeCount).toBe(0)
-    for (const pid of [first.pid, second.pid, firstGrandchild, secondGrandchild]) {
+    for (const pid of [first.pid!, second.pid!, firstGrandchild, secondGrandchild]) {
       expect(await waitFor(() => !processAlive(pid))).toBe(true)
     }
     expect(resultFile(join(dir, 'run-2', 'result.json'))).toMatchObject({ cancelled: true, cancel_reason: 'shutdown' })
@@ -387,96 +481,142 @@ describe('daemon shutdown', () => {
   })
 })
 
-// Managed context compaction threshold across every Pi session role.
-describe('Pi session compaction threshold', () => {
-  /** The managed compaction extension a launch loaded, read while its pi is still alive. */
-  async function extensionOf(runtime: PiRuntimeService, overrides: Partial<PiLaunchSpec> = {}): Promise<{ path: string; source: string }> {
-    // A hanging pi keeps the run alive, so the extension file can be read before it is cleaned up.
-    const handle = await runtime.launch(spec({ modelOverride: 'hang/worker', ...overrides }))
-    await waitFor(() => invocations().length > 0 && existsSync(invocations().at(-1)![1]!))
-    const path = invocations().at(-1)![1]!
-    const source = readFileSync(path, 'utf8')
-    await runtime.cancel(handle.runId, 'user')
-    await handle.wait()
-    return { path, source }
-  }
-
-  it('starts every coding Worker with the managed compaction extension', async () => {
-    const runtime = service({ worker: { model: 'ok/worker', reasoningEffort: 'high' } })
-    const { path, source } = await extensionOf(runtime)
-    expect(path).toMatch(/result\.json\.compaction\.mjs$/)
-    expect(source).toBe(workerCompactionExtension())
-    expect(invocations()[0]!.slice(0, 2)).toEqual(WORKER_COMPACTION_ARGS)
-  })
-
-  it('loads the compaction extension for non-worker launches too', async () => {
-    const models: WrenyardModelsConfig = { worker: { model: 'ok/worker', reasoningEffort: 'high' }, default: { model: 'ok/default', reasoningEffort: 'high' } }
-    // An interactive session without a role.
-    await (await service(models).launch(spec({ role: undefined }))).wait()
-    // A read-only reviewer.
+describe('Pi session context compaction', () => {
+  it('does not inject a managed compaction extension for any Pi session configuration', async () => {
+    const models: WrenyardModelsConfig = {
+      worker: { model: 'ok/worker', reasoningEffort: 'high' },
+      reviewer: { model: 'ok/reviewer', reasoningEffort: 'high' },
+      planner: { model: 'ok/planner', reasoningEffort: 'high' },
+      bots: { model: 'ok/bots', reasoningEffort: 'high' },
+      default: { model: 'ok/default', reasoningEffort: 'high' },
+    }
     const budget = await fixedBudget()
-    await (await service(models, budget).launch(spec({ role: 'reviewer', readOnly: true, owner: { kind: 'reviewer', ref: 'T-1' } }))).wait()
-    expect(invocations()).toHaveLength(2)
-    for (const argv of invocations()) expect(argv.slice(0, 2)).toEqual(WORKER_COMPACTION_ARGS)
+    const runtime = service(models, budget)
+    const launches: { runId: string; slot: 'worker' | 'reviewer' | 'planner' | 'bots' | 'default'; owner?: AgentRunSpec['meta']['owner'] }[] = [
+      { runId: 'run-worker', slot: 'worker' },
+      { runId: 'run-reviewer', slot: 'reviewer', owner: { kind: 'reviewer', ref: 'T-1' } },
+      { runId: 'run-planner', slot: 'planner', owner: { kind: 'planner', ref: 'S-1' } },
+      { runId: 'run-bots', slot: 'bots' },
+      { runId: 'run-interactive', slot: 'default' },
+    ]
+    for (const item of launches) {
+      await (await runtime.run(spec({ runId: item.runId, owner: item.owner }, resolveRoleLaunchChain({ models }, item.slot)))).result
+    }
+    expect(invocations()).toHaveLength(launches.length)
+    for (const argv of invocations()) {
+      expect(argv.some(arg => arg.includes('compaction'))).toBe(false)
+    }
     expect(existsSync(join(dir, 'run', 'result.json.compaction.mjs'))).toBe(false)
-  })
-
-  it('removes the compaction extension once the run settles', async () => {
-    const runtime = service({ worker: { model: 'ok/worker', reasoningEffort: 'high' } })
-    const { path } = await extensionOf(runtime)
-    await waitFor(() => !existsSync(path))
-    expect(existsSync(path)).toBe(false)
-    expect(existsSync(join(dir, 'run', 'result.json'))).toBe(true)
   })
 })
 
 // Source: Wrenyard V2 pi native session transcript spec, section 10 case 5 (Bot part).
 describe('runs without an event copy', () => {
-  const bot = (): NonNullable<PiLaunchSpec['bot']> => ({ extension: join(dir, 'bot.mjs'), tools: ['message'], system: 'Review the ticket', sessionDir: join(dir, 'bot-sessions') })
+  const botSpec = (storageDir = join(dir, 'bot-sessions')): Partial<AgentRunSpec> => ({
+    systemPrompt: 'Review the ticket',
+    systemPromptMode: 'replace',
+    tools: {
+      customTools: [{ name: 'message' }],
+      disableDefaultExtensions: true,
+      disableMcp: true,
+      disableContextFiles: true,
+      disableSkills: true,
+      isolateToolEnv: true,
+    },
+    session: { storageDir, storageMode: 'direct', continueLatest: true },
+  })
 
-  it('writes only the result file while pushing every record of the run, and names the session pi stored for it (no event copy)', async () => {
-    const runtime = service({ worker: { model: 'ok/worker', reasoningEffort: 'medium' } }, undefined, true)
-    const types: unknown[] = []
-    const result = await (await runtime.launch({ runId: 'run-1', role: 'worker', owner: { kind: 'worker', ref: 'APP-1' }, cwd: dir, prompt: 'Implement the ticket',
-      resultFilePath: join(dir, 'run', 'result.json') }, { onEvent: event => { if (event.type === 'record') types.push(event.record.type) } })).wait()
-    expect(result).toMatchObject({ exitCode: 0, model: 'ok/worker' })
-    expect(types).toEqual(['session', 'agent_start', 'message_update', 'message_end', 'agent_end'])
+  it('writes only the result file while pushing canonical events, and keeps Pi session files private', async () => {
+    const models: WrenyardModelsConfig = { worker: { model: 'ok/worker', reasoningEffort: 'medium' } }
+    const runtime = service(models, undefined, true)
+    const types: string[] = []
+    const result = await (await runtime.run({
+      modelChain: resolveRoleLaunchChain({ models }, 'worker'),
+      cwd: dir,
+      prompt: 'Implement the ticket',
+      retention: 'keep',
+      meta: { runId: 'run-1', workspace: dir, owner: { kind: 'worker', ref: 'APP-1' }, resultFilePath: join(dir, 'run', 'result.json') },
+    }, { onEvent: event => { types.push(event.type) } })).result
+    expect(result).toMatchObject({ status: 'completed', finalText: 'hello from ok/worker', exitCode: 0, model: 'ok/worker' })
+    expect(types).toEqual(['run.started', 'turn.started', 'text.delta', 'text.delta', 'turn.finished', 'run.ended'])
     expect(readdirSync(join(dir, 'run'))).toEqual(['result.json'])
     const stored = resultFile(join(dir, 'run', 'result.json'))
-    const [attempt] = stored.attempts as { pi_session_file: string }[]
+    expect(stored).not.toHaveProperty('pi_session_file')
+    expect(stored).not.toHaveProperty('role')
+    expect(stored.session_handle).toBe(result.sessionHandle)
+    const privateFile = (await findPiSession(dir, { id: result.sessionHandle }, { ...process.env, PI_CODING_AGENT_DIR: join(dir, 'pi-agent') }))!
     const roles = (path: string) => jsonl(path).flatMap(record => record.type === 'message' ? [(record.message as { role: string }).role] : [])
-    expect(stored.pi_session_file).toBe(attempt.pi_session_file)
-    expect(roles(attempt.pi_session_file)).toEqual(['user', 'assistant'])
+    expect(roles(privateFile)).toEqual(['user', 'assistant'])
     expect(await runtime.runRecord(dir, 'run-1')).toMatchObject({ state: 'finished', result_file: join(dir, 'run', 'result.json') })
     expect(await runtime.runRecord(dir, 'run-1')).not.toHaveProperty('events_log')
   })
 
+  it('persists canonical AgentEvents to events.jsonl when eventsLog is provided on a Pi run', async () => {
+    const models: WrenyardModelsConfig = { worker: { model: 'think/worker', reasoningEffort: 'medium' } }
+    const runtime = service(models)
+    const eventsLog = join(dir, 'run', 'events.jsonl')
+    const emitted: string[] = []
+    const result = await (await runtime.run({
+      modelChain: resolveRoleLaunchChain({ models }, 'worker'),
+      cwd: dir,
+      prompt: 'Implement the ticket',
+      meta: {
+        runId: 'run-canonical-pi',
+        owner: { kind: 'worker', ref: 'APP-1' },
+        eventsLog,
+        resultFilePath: join(dir, 'run', 'result.json'),
+      },
+    }, { onEvent: event => emitted.push(event.type) })).result
+    expect(result).toMatchObject({ exitCode: 0, model: 'think/worker' })
+    const persisted = jsonl(eventsLog)
+    expect(persisted.map(event => event.type)).toEqual(emitted)
+    expect(persisted[0]).toMatchObject({ type: 'run.started', runId: 'run-canonical-pi', driver: 'pi', model: 'think/worker' })
+    expect(persisted.some(event => event.type === 'thinking.delta')).toBe(true)
+    expect(persisted.some(event => event.type === 'text.delta')).toBe(true)
+    expect(persisted.at(-1)).toMatchObject({ type: 'run.ended', status: 'completed', finalText: 'hello from think/worker' })
+  })
+
   it('keeps a ticket Bot turn with several thinking deltas free of event copies (no event copy)', async () => {
-    const runtime = service({ bots: { model: 'think/ticket', reasoningEffort: 'low' } })
+    const models: WrenyardModelsConfig = { bots: { model: 'think/ticket', reasoningEffort: 'low' } }
+    const runtime = service(models)
     const runDir = join(dir, 'turn')
-    const options = bot()
-    const stage = await runTicketStage(runtime, { runId: 'turn-1', role: 'bots', cwd: dir, workspace: dir, owner: { kind: 'ticket-bot', ref: 'APP-1' }, bot: options },
-      runDir, { dir: options.sessionDir, seeded: false }, () => '[ticket-trigger-batch turn-1]\nReview the ticket',
+    const storageDir = join(dir, 'bot-sessions')
+    const stage = await runTicketStage(runtime, {
+      modelChain: resolveRoleLaunchChain({ models }, 'bots'),
+      cwd: dir,
+      systemPrompt: 'Review the ticket',
+      systemPromptMode: 'replace',
+      tools: {
+        customTools: [{ name: 'message' }],
+        disableDefaultExtensions: true,
+        disableMcp: true,
+        disableContextFiles: true,
+        disableSkills: true,
+        isolateToolEnv: true,
+      },
+      meta: { runId: 'turn-1', workspace: dir, owner: { kind: 'ticket-bot', ref: 'APP-1' } },
+    }, runDir, { dir: storageDir, seeded: false }, () => '[ticket-trigger-batch turn-1]\nReview the ticket',
       () => { throw new Error('Unexpected session rotation') }, new AbortController().signal)
     expect(stage).toMatchObject({ answer: 'hello from think/ticket', error: undefined })
     expect(readdirSync(runDir)).toEqual(['result.json'])
   })
 
   it('keeps an interactive session turn free of event copies (no event copy)', async () => {
-    const models: WrenyardModelsConfig = { default: { model: 'ok/default', reasoningEffort: 'high' } }
+    const models: WrenyardModelsConfig = { default: { model: 'group/worker', reasoningEffort: 'high' } }
     const runtime = service(models)
+    const env = { ...process.env, WRENYARD_PI_BIN: fakePi, PI_CODING_AGENT_DIR: join(dir, 'pi-agent'), FAKE_PI_LIST_MODELS: 'all' }
+    const directory = createPiModelDirectory(() => listPiModels({ env }))
     const stateRoot = join(dir, 'state')
     const sessions = new SessionService({ workspaceRoot: dir, stateRoot, runtime, persistence: createJsonlPersistence({ workspaceRoot: dir, stateRoot }),
       snapshot: async () => ({ takenAt: '', deviceName: 'fixture', agents: '', memoryIndex: '', builtinTasks: [], projects: [] }),
-      gateway: async () => ({ openaiChatBaseUrl: '', openaiResponsesBaseUrl: '', anthropicBaseUrl: '', token: 'fixture',
-        models: [{ id: 'default', publicId: 'ok/default', provider: 'ok', protocols: ['openai_chat'], displayName: 'Fixture' }] }),
-      readConfig: () => ({ models }) })
+      directory, readConfig: () => ({ models }) })
     const { sessionId } = await sessions.createSession()
-    await sessions.send(sessionId, { text: 'Say hello', model: { provider: 'ok', model: 'default' } })
+    await sessions.send(sessionId, { text: 'Say hello', model: { auto: true } })
     await expect.poll(() => sessions.readLedger(sessionId).some(event => event.type === 'reply.sent')).toBe(true)
     await expect.poll(() => sessions.hasRunningTurns()).toBe(false)
-    expect(sessions.readLedger(sessionId).find(event => event.type === 'reply.sent')).toMatchObject({ text: 'hello from ok/default' })
-    expect(readdirSync(join(stateRoot, 'sessions', sessionId))).toEqual(['agent', 'turn-1.json'])
+    expect(sessions.readLedger(sessionId).find(event => event.type === 'reply.sent')).toMatchObject({ text: 'hello from group/worker' })
+    expect(readdirSync(join(stateRoot, 'sessions', sessionId))).toEqual(['turn-1.json'])
+    expect(jsonl(join(dir, 'trace.jsonl'))).toMatchObject([{ agentDir: env.PI_CODING_AGENT_DIR, gatewayToken: false }])
     await sessions.close()
   })
 })

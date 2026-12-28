@@ -2,18 +2,18 @@ import { Check, ChevronRight } from 'lucide-react';
 import { shell } from '../../lib/desktop';
 import { CreateTicketButton } from './CreateTicketButton';
 
-export function Onboarding({ generation, workspaceReady, endpointReady, projects, onWorkspace, onModels }: {
-  generation: number; workspaceReady: boolean; endpointReady: boolean; projects: readonly string[];
+export function Onboarding({ generation, workspaceReady, piReady, projects, onWorkspace, onModels }: {
+  generation: number; workspaceReady: boolean; piReady: boolean; projects: readonly string[];
   onWorkspace: () => void; onModels: () => void;
 }) {
   const steps = [
     { title: '选择或初始化工作区', done: workspaceReady, open: onWorkspace },
-    { title: '连接模型端点', done: endpointReady, open: onModels },
+    { title: '连接本机 Pi 模型', done: piReady, open: onModels },
     { title: '添加第一个 Git 项目', done: projects.length > 0 },
   ];
   const completed = steps.filter(step => step.done).length;
   if (completed === steps.length) return <div className="m-auto flex flex-col items-center gap-3 px-4 py-10 text-sm">
-    <p className="text-muted-foreground">工作区、模型端点和项目已就绪</p>
+    <p className="text-muted-foreground">工作区、本机 Pi 模型和项目已就绪</p>
     <CreateTicketButton api={shell} generation={generation} defaultType="task" projects={projects}
       defaultProject={projects.length === 1 ? projects[0] : undefined} label="创建你的第一张任务单" />
   </div>;

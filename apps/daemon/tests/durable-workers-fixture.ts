@@ -9,6 +9,7 @@ const fs = require('node:fs')
 const path = require('node:path')
 const { execFileSync, spawn } = require('node:child_process')
 const argv = process.argv.slice(2)
+if (argv[0] === '--list-models') process.exit(0)
 const arg = name => argv.includes(name) ? argv[argv.indexOf(name) + 1] : undefined
 const emit = record => console.log(JSON.stringify(record))
 const root = process.env.TEST_ROOT
@@ -62,7 +63,11 @@ async function review() {
     emit({ type: 'message_end', message: text('assistant', 'Gate failure received') })
     return
   }
-  const name = failed ? 'pi_session' : 'ticket_approve_done'
+  if (!failed && (process.env.TEST_GATE_FAILURE_CRASH || process.env.TEST_GATE === 'integration')) {
+    fs.writeFileSync(path.join(root, 'review-ready'), '')
+    return
+  }
+  const name = failed ? 'agent_session' : 'ticket_deliver'
   const parameters = failed ? { op: 'resume', prompt: 'Continue on the existing session.' }
     : { whatChanged: 'Recorded work', whatVerified: 'Passed gates', reason: 'Verified candidate' }
   await post({ id: name, name, arguments: JSON.stringify(parameters) })

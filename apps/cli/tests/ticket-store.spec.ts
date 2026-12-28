@@ -34,6 +34,22 @@ describe('Ticket board schema V2', () => {
     expect(write(board => board.update(task.key, { env: 'boreal.LOCAL' }, 'local')).env).toBe('Boreal')
   })
 
+  it('rejects remote targets and never redirects stored ones to a local branch', async () => {
+    const input = { title: 'Check the target', project: 'demo' }
+    const { key, delivery_target } = write(board => board.create(input))
+    expect(delivery_target).toEqual({ branch: 'main', isDefault: true })
+    for (const deliver_to of ['origin/main', 'refs/remotes/origin/main']) {
+      expect(code(() => write(board => board.create({ ...input, deliver_to })))).toBe('unsupported_delivery_target')
+      expect(code(() => write(board => board.update(key, { deliver_to }, 'local')))).toBe('unsupported_delivery_target')
+    }
+    const path = join(root, 'tickets', `${key}.json`)
+    const stored = JSON.parse(readFileSync(path, 'utf8'))
+    writeFileSync(path, JSON.stringify({ ...stored, deliver_to: 'origin/main' }))
+    expect(read(board => board.view(key)).delivery_target).toBeNull()
+    await expect(TicketBoard.read(root, board => board.deliverySnapshot(key))).rejects.toMatchObject({ code: 'unsupported_delivery_target' })
+    expect(write(board => board.update(key, { deliver_to: null }, 'local')).delivery_target).toEqual(delivery_target)
+  })
+
   it('loads ticket files written before schema V2 with an empty session list', () => {
     const dir = join(root, 'tickets')
     mkdirSync(dir)
@@ -105,7 +121,7 @@ describe('Ticket board schema V2', () => {
       board.handoff('DEMO-1', 'abcdef1')
       board.handOffFailure('DEMO-1', 'Request human review')
     })
-    const reopened = write(board => board.reopen('DEMO-1', 'todo', 'carbon', 'Acceptance failed'))
+    const reopened = write(board => board.queueRework('DEMO-1', 'Acceptance failed', 'carbon'))
     expect(reopened).toMatchObject({ status: 'todo', resolution: null, blocked_reason: null })
     expect(reopened.meta).toMatchObject({ todo_id: 'a1b2c3d4', worktree_id: 'a1b2c3d4', branch: 'wrenyard/a1b2c3d4', candidate_commit: null, attempts: 1 })
     expect(code(() => write(board => board.update('DEMO-1', { worktree_id: null }, 'local')))).toBe('worktree_managed')
@@ -152,15 +168,17 @@ describe('Ticket board schema V2', () => {
     write(board => board.create({ title: 'Successor', project: 'demo' }))
     claim('DEMO-1', 'a1b2c3d4')
     write(board => board.handoff('DEMO-1', 'abcdef1'))
-    const delivered = write(board => board.completeDelivery('DEMO-1', {}, { candidate: 'abcdef1', commit: 'abcdef1', mergedBranch: 'main', pushed: false, released: false, evidence: [] }))
+    const delivered = write(board => board.completeDelivery('DEMO-1', {}, { candidate: 'abcdef1', commit: 'abcdef1', mergedBranch: 'main', released: false, evidence: [] }))
+    expect(delivered.meta).not.toHaveProperty('pushed')
+    expect(delivered.meta).not.toHaveProperty('remote_ref')
     expect(delivered.meta).toMatchObject({ worktree_id: 'a1b2c3d4', merged_branch: 'main' })
     write(board => board.update('DEMO-2', { worktree_id: 'a1b2c3d4' }, 'local'))
     expect(code(() => write(board => board.reopen('DEMO-1', 'in_progress', 'local')))).toBe('worktree_already_claimed')
     expect(read(board => board.view('DEMO-1'))).toMatchObject({ status: 'done', resolution: 'done' })
     write(board => board.update('DEMO-2', { worktree_id: null }, 'local'))
-    const back = write(board => board.reopen('DEMO-1', 'in_progress', 'local'))
-    expect(back.meta).toMatchObject({ worktree_id: 'a1b2c3d4', commit: null, merged_branch: null, merged_at: null })
-    expect(back.history.at(-1)).toMatchObject({ from_status: 'done', to_status: 'in_progress', from: { commit: 'abcdef1', merged_branch: 'main' } })
+    const back = write(board => board.reopen('DEMO-1', 'todo', 'local'))
+    expect(back.meta).toMatchObject({ worktree_id: null, commit: null, merged_branch: null, merged_at: null })
+    expect(back.history.at(-1)).toMatchObject({ from_status: 'done', to_status: 'todo', from: { commit: 'abcdef1', merged_branch: 'main' } })
   })
 
   it('persists session references and channel bridge fields across board runs', () => {

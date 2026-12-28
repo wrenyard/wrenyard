@@ -43,6 +43,7 @@ export function readWorkspaceRoute(url: URL, sourcePage?: ShellPage) {
     id: url.searchParams.get('id') ?? undefined,
     thread: url.searchParams.get('thread') ?? undefined,
     message: url.searchParams.get('message') ?? undefined,
+    draft: url.searchParams.get('draft') ?? undefined,
   };
 }
 

@@ -28,7 +28,7 @@ let now: number
 beforeEach(() => {
   root = mkdtempSync(join(tmpdir(), 'wy-mesh-call-'))
   vi.stubEnv('WRENYARD_WEB_PORT', '0')
-  vi.stubEnv('WRENYARD_STATE_HOME', root)
+  vi.stubEnv('WRENYARD_STATE_HOME', root); vi.stubEnv('WRENYARD_CONFIG_HOME', join(root, 'config'))
   now = Date.now()
 })
 
@@ -214,5 +214,20 @@ describe('Authenticated device calls', () => {
     expect(logs).toContain(`mesh call: from=${ids.a} method=inspect result=call_failed`)
     for (const value of [token, deriveMeshKey(token, 'call').toString('hex'), headers['x-wrenyard-mesh-call-signature'],
       boundaryHeaders['x-wrenyard-mesh-call-signature'], content, body.toString()]) expect(logs).not.toContain(value)
+  })
+
+  it('aborts early with timeout when a per-call timeoutMs is provided', async () => {
+    const a = await startNode('a', { gateway: true })
+    const b = await startNode('b', { seed: true })
+    await vi.waitFor(() => expect(a.mesh.gateway?.online(b.nodeId)).toBe(true))
+    b.mesh.calls.register('slow', () => new Promise((resolve) => {
+      const timer = setTimeout(() => resolve('late'), 5_000)
+      timer.unref?.()
+    }))
+    const started = performance.now()
+    const reply = await a.mesh.calls.call(b.nodeId, 'slow', {}, { timeoutMs: 80 })
+    const elapsed = performance.now() - started
+    expect(reply).toMatchObject({ ok: false, error: 'timeout' })
+    expect(elapsed).toBeLessThan(1_000)
   })
 })

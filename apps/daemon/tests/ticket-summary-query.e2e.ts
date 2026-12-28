@@ -11,7 +11,7 @@ import { normalizeWrenyardServiceConfig } from '../lib/config/normalize.mts'
 import { TicketRouterService } from '../lib/daemon/services/ticket-router-service.mts'
 import { ChannelStore } from '../lib/daemon/services/channel-store.mts'
 import { ChannelTicketBridge } from '../lib/daemon/services/channel-ticket-bridge.mts'
-import { PiRuntimeService } from '../lib/daemon/execution/pi-runtime-service.mts'
+import { AgentExecutor } from "../lib/daemon/execution/index.mts"
 import { registerTicketHandlers } from '../lib/server/handlers/ticket.mts'
 import { registerChannelHandlers } from '../lib/server/handlers/channel.mts'
 import { RpcRouter } from '../lib/server/rpc-router.mts'
@@ -20,7 +20,7 @@ import { fixedBudget } from './resource-fixtures.ts'
 
 let workspace: string
 let rpc: RpcRouter
-let runtime: PiRuntimeService
+let runtime: AgentExecutor
 let service: TicketRouterService
 let channels: ChannelStore
 const errors: unknown[] = []
@@ -32,7 +32,7 @@ beforeEach(async () => {
   const stateRoot = join(workspace, 'state')
   vi.stubEnv('WRENYARD_STATE_HOME', stateRoot)
   const readConfig = () => normalizeWrenyardServiceConfig({ workspace: { root: workspace }, envName: 'alpha' }, { configDir: workspace })
-  runtime = new PiRuntimeService({ readConfig })
+  runtime = new AgentExecutor({ readConfig })
   channels = new ChannelStore({ workspaceRoot: workspace, stateRoot, envName: () => 'alpha' })
   const bridge = new ChannelTicketBridge(workspace, channels, error => errors.push(error))
   service = new TicketRouterService(workspace, readConfig, await fixedBudget(), runtime, bridge)

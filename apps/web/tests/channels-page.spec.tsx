@@ -35,7 +35,7 @@ import { LayoutProvider } from '../src/renderer/lib/layout';
 import { ChannelTimeline } from '../src/renderer/pages/channels/ChannelTimeline';
 import { lightboxState, setLightboxState } from '../src/renderer/components/lightbox-store';
 import { CardSummary, cardActions, cardTarget } from '../src/renderer/pages/channels/RichCard';
-import { closeSidePanel, openChannelPanel, useSidePanelState } from '../src/renderer/lib/side-panel';
+import { closeSidePanel, getSidePanelState, openChannelPanel, useSidePanelState } from '../src/renderer/lib/side-panel';
 
 const roster = [{ id: 'owner', name: '设计师' }, { id: 'guest', name: 'Reviewer' }];
 const decision = { kind: 'decision', decisionId: 'layout', prompt: 'Choose a layout', options: [{ id: 'grid', label: 'Grid' }, { id: 'list', label: 'List' }] } as const;
@@ -44,7 +44,7 @@ const cards = [
   { kind: 'evidence', ticketKey: 'TKT-1', summary: 'Export recording', artifacts: [{ uri: 'state://evidence/example.mp4', mediaType: 'video' }] },
   { kind: 'live-run', runId: 'run', actor: 'owner', model: 'example/model', status: 'running', summary: 'Rendering export' },
   decision,
-  { kind: 'diff-tbd', ticketKey: 'TKT-1', commitCount: 3, summary: 'Export changes' },
+  { kind: 'diff', ticketKey: 'TKT-1', commitCount: 3, summary: 'Export changes' },
 ] as const satisfies readonly RichCardPayload[];
 
 function DrawerState() {
@@ -138,7 +138,7 @@ describe('Channel timeline and drawer', () => {
     expect(main).toContain('查看 Thread · 1 条回复');
     expect(main).not.toContain('Thread reply only');
     expect(main.match(/data-card-kind="([\w-]+)"/g)).toEqual(cards.map(card => `data-card-kind="${card.kind}"`));
-    for (const label of ['Design export', '1 个附件', 'example/model', 'Choose a layout', 'Grid', 'Diff (TBD)', '3 次提交']) expect(main).toContain(label);
+    for (const label of ['Design export', '1 个附件', 'Pi · Model', 'Choose a layout', 'Grid', 'Diff', '3 次提交']) expect(main).toContain(label);
     expect(main).toMatch(/测试 <span class="font-mono tabular-nums">1\/2<\/span>/);
     expect(main).not.toMatch(/批准开干|打回返工/);
     const thread = await renderConversation(message.id);
@@ -530,8 +530,11 @@ describe('Channel timeline and drawer', () => {
     const scope = { channelId: channel.id, generation: 2 };
     for (const card of cards) {
       openChannelPanel({ ...cardTarget(card), ...scope });
-      expect(renderToStaticMarkup(<DrawerState />)).toContain(`${card.kind === 'evidence' ? 'evidence' : 'ticket'} ${card.kind}`);
+      const expectedView = card.kind === 'evidence' ? 'evidence' : card.kind === 'diff' ? 'ticket-diff' : 'ticket';
+      expect(renderToStaticMarkup(<DrawerState />)).toContain(`${expectedView} ${card.kind}`);
     }
+    openChannelPanel({ ...cardTarget({ kind: 'diff-tbd', ticketKey: 'TKT-1', commitCount: 2, summary: 'Legacy diff' }), ...scope });
+    expect(renderToStaticMarkup(<DrawerState />)).toContain('ticket-diff diff');
     openChannelPanel({ ...scope, view: 'thread', threadRootId: 'root' });
     expect(renderToStaticMarkup(<DrawerState />)).toContain('thread root');
     closeSidePanel();
@@ -580,7 +583,9 @@ describe('Channel timeline and drawer', () => {
     expect(card.querySelector('p')?.textContent).toBe(summary);
     expect(card.querySelector('table, details, .truncate, [class*="line-clamp"], [aria-label="验收证据"], img')).toBeNull();
     expect(card.textContent).not.toContain('待拍板');
-    expect(container.textContent).not.toContain(text);
+    // Rich Message layer: prose renders together with the inline decision card, outside the card itself.
+    expect(container.querySelector('.channel-message-text')?.textContent).toContain(text);
+    expect(card.textContent).not.toContain(text);
     const options = [...card.querySelectorAll('button')];
     expect(options.map(button => button.textContent)).toEqual(['Grid', 'List']);
     if (layout === 'compact') {
@@ -647,10 +652,10 @@ describe('Channel timeline and drawer', () => {
     root = createRoot(container);
     await cache.fetchQuery(conversationQuery(api, 1, channel.id));
     await React.act(() => root!.render(<QueryClientProvider client={cache}><LayoutProvider value="compact">
-      <ChannelConversation api={api} ticketRuntime={workspaceApi.ticket.runtime} generation={1} channel={channel} members={roster} ticketsByKey={new Map([[ticket.key, ticket]])} />
+      <ChannelConversation api={api} ticketApi={workspaceApi.ticket} generation={1} channel={channel} members={roster} ticketsByKey={new Map([[ticket.key, ticket]])} />
     </LayoutProvider></QueryClientProvider>));
     await React.act(async () => {
-      await expect.poll(() => cache.getQueryState(['workspace', 1, 'ticket-evidence', key, todoId, candidate])?.status).toBe('success');
+      await expect.poll(() => cache.getQueryState(['workspace', 1, 'ticket-evidence-record', key])?.status).toBe('success');
     });
     const review = container.querySelector('[data-card-kind="decision"]')!;
     const src = `/api/evidence/${key}/${artifact.sha256}`;
@@ -679,5 +684,126 @@ describe('Channel timeline and drawer', () => {
     const markup = renderToStaticMarkup(<CardSummary card={{ ...cards[0], escalation: { reason: 'review', summary, suggestedOptions: ['Publish'] } }} />);
     expect(markup).toMatch(/class="[^"]*truncate[^"]*">Review is needed/);
     expect(markup).not.toMatch(/测试 1\/2|<button|Publish/);
+  });
+
+  // Returning from a Thread after unmount/remount or browser scroll reset must preserve scrollTop.
+  it('restores saved channel scrollTop after unmounting into a Thread and returning to the channel', async () => {
+    const posted = await postHistory(60);
+    const target = posted[35]!;
+    await postChannelMessage(api, channel.id, 'Thread reply', target.id);
+    const workspace = { generation: 1, channels: { data: { channels: [channel] } }, bots: { data: { bots: roster } }, tickets: {} } as unknown as Workspace;
+    const container = document.body.appendChild(document.createElement('div'));
+    vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+    root = createRoot(container);
+    await cache.fetchQuery(conversationQuery(api, 1, channel.id));
+    await cache.fetchQuery(conversationQuery(api, 1, channel.id, target.id));
+
+    function SwappedView() {
+      const { channelPanel } = useSidePanelState();
+      if (channelPanel?.view === 'thread') {
+        return <ChannelDrawer api={workspaceApi} workspace={workspace} panel={channelPanel} />;
+      }
+      return <ChannelConversation api={api} generation={1} channel={channel} members={roster} ticketsByKey={new Map()} />;
+    }
+
+    await React.act(() => root!.render(<QueryClientProvider client={cache}><SwappedView /></QueryClientProvider>));
+    const initialScroller = container.querySelector<HTMLElement>('[data-page-scroller]')!;
+    Object.defineProperty(initialScroller, 'clientHeight', { value: 400, configurable: true });
+    Object.defineProperty(initialScroller, 'scrollHeight', { value: 2400, configurable: true });
+
+    // Scroll to a middle position (not top, not bottom), then open the Thread.
+    await React.act(() => {
+      initialScroller.scrollTop = 760;
+      initialScroller.dispatchEvent(new Event('scroll', { bubbles: true }));
+    });
+    const openThreadButton = [...container.querySelectorAll<HTMLButtonElement>('button')].find(btn => btn.textContent?.includes('查看 Thread'))!;
+    await React.act(() => openThreadButton.click());
+    expect(container.textContent).toContain('Thread reply');
+    expect(initialScroller.isConnected).toBe(false);
+
+    // Return to the main channel (brand-new scroller element mounted) and verify scrollTop is restored.
+    await React.act(() => closeSidePanel());
+    const returnedScroller = container.querySelector<HTMLElement>('[data-page-scroller]')!;
+    expect(returnedScroller).not.toBe(initialScroller);
+    expect(returnedScroller.scrollTop).toBe(760);
+
+    // Also verify scrolling all the way to the top (scrollTop = 0, atEnd = false) stays at 0 on return rather than jumping to bottom.
+    Object.defineProperty(returnedScroller, 'clientHeight', { value: 400, configurable: true });
+    Object.defineProperty(returnedScroller, 'scrollHeight', { value: 2400, configurable: true });
+    await React.act(() => {
+      returnedScroller.scrollTop = 0;
+      returnedScroller.dispatchEvent(new Event('scroll', { bubbles: true }));
+    });
+    const reopen = [...container.querySelectorAll<HTMLButtonElement>('button')].find(btn => btn.textContent?.includes('查看 Thread'))!;
+    await React.act(() => reopen.click());
+    await React.act(() => closeSidePanel());
+    const topReturnedScroller = container.querySelector<HTMLElement>('[data-page-scroller]')!;
+    expect(topReturnedScroller.scrollTop).toBe(0);
+  });
+
+  it('WY-885 AC2: clicking a Bot avatar in channel feed or thread opens bot-profile while user and ticket-bot avatars stay non-interactive', async () => {
+    const { message: userMsg } = await postChannelMessage(api, channel.id, '请各位看下进展');
+    await api.message.post({ channelId: channel.id, authorId: 'owner', authorKind: 'bot', text: '设计师已收到' });
+    await api.message.post({ channelId: channel.id, authorId: channel.ownerBotId, authorKind: 'bot', text: '项目频道机器人播报' });
+    await api.message.post({ channelId: channel.id, authorId: 'ticket-bot:TKT-1', authorKind: 'bot', text: '单据机器人状态' });
+    await api.thread.reply({ channelId: channel.id, threadRootId: userMsg.id, authorId: 'guest', authorKind: 'bot', text: 'Thread 中的 Reviewer 回复' });
+
+    const container = document.body.appendChild(document.createElement('div'));
+    vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+    root = createRoot(container);
+    await cache.fetchQuery(conversationQuery(api, 1, channel.id));
+    await React.act(() => root!.render(
+      <QueryClientProvider client={cache}>
+        <ChannelConversation api={api} generation={1} channel={channel} members={roster} ticketsByKey={new Map()} />
+      </QueryClientProvider>,
+    ));
+
+    // User and ticket-bot rows must not have clickable bot-profile avatar triggers.
+    const userRow = container.querySelector<HTMLElement>(`[data-message-id="${userMsg.id}"]`)!;
+    expect(userRow.querySelector('[data-bot-avatar-trigger]')).toBeNull();
+    expect(container.querySelector('[data-bot-avatar-trigger="ticket-bot:TKT-1"]')).toBeNull();
+
+    // Clicking regular bot avatar opens bot-profile with that botId and display name.
+    const ownerAvatarBtn = container.querySelector<HTMLButtonElement>('[data-bot-avatar-trigger="owner"]')!;
+    expect(ownerAvatarBtn).not.toBeNull();
+    await React.act(() => ownerAvatarBtn.click());
+    expect(getSidePanelState()).toMatchObject({
+      view: 'bot-profile',
+      botId: 'owner',
+      botName: '设计师',
+      generation: 1,
+    });
+
+    // Clicking built-in project channel bot avatar (#design) also opens bot-profile.
+    const projectBotAvatarBtn = container.querySelector<HTMLButtonElement>(`[data-bot-avatar-trigger="${channel.ownerBotId}"]`)!;
+    expect(projectBotAvatarBtn).not.toBeNull();
+    await React.act(() => projectBotAvatarBtn.click());
+    expect(getSidePanelState()).toMatchObject({
+      view: 'bot-profile',
+      botId: channel.ownerBotId,
+      botName: '#design',
+      generation: 1,
+    });
+
+    // Inside a Thread drawer, clicking a Bot avatar pushes bot-profile onto the side panel stack.
+    await React.act(() => {
+      openChannelPanel({ view: 'thread', channelId: channel.id, threadRootId: userMsg.id, generation: 1 });
+    });
+    await cache.fetchQuery(conversationQuery(api, 1, channel.id, userMsg.id));
+    await React.act(() => root!.render(
+      <QueryClientProvider client={cache}>
+        <ChannelConversation api={api} generation={1} channel={channel} threadRootId={userMsg.id} members={roster} ticketsByKey={new Map()} />
+      </QueryClientProvider>,
+    ));
+    const guestAvatarBtn = container.querySelector<HTMLButtonElement>('[data-bot-avatar-trigger="guest"]')!;
+    expect(guestAvatarBtn).not.toBeNull();
+    await React.act(() => guestAvatarBtn.click());
+    expect(getSidePanelState()).toMatchObject({
+      view: 'bot-profile',
+      botId: 'guest',
+      botName: 'Reviewer',
+      generation: 1,
+    });
+    expect(getSidePanelState().stack).toHaveLength(2);
   });
 });

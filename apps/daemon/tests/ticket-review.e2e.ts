@@ -2,7 +2,8 @@ import { execFileSync } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import { copyFile, mkdir, readFile, readdir, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
-import { afterAll, beforeAll, expect } from 'vitest'
+import { afterAll, beforeAll, expect, it } from 'vitest'
+import { commit, initRepo } from './worktree-git-fixture.ts'
 import { defineSpecSuite, example, feature, rule } from '../../../tests/spec/_suite.ts'
 import { Sandbox } from '../../../tests/spec/_sandbox.ts'
 import { initTicketSandbox, startTicketSandbox } from './ticket-pi-sandbox'
@@ -32,6 +33,36 @@ defineSpecSuite({ name: 'worker_context_evidence_and_bot_review', requireItemIds
     ]),
   ]),
 ] }, { verify_CTX_1a, verify_CTX_1b, verify_CTX_1c })
+
+it('delivers a verified preview, closes its Story and resolves private reports without another ticket Bot turn', async () => {
+  const project = 'previews'
+  const checkout = initRepo(box.root, project)
+  await copyFile(new URL('../../../docs/images/agents.png', import.meta.url), join(checkout, 'gallery.png'))
+  commit(checkout, 'feat: add gallery', 'gallery.png')
+  await call('project.register', { project, description: 'Previews', checkout_path: checkout, git_remote: checkout })
+  const story = await call('ticket.create', { project, type: 'story', title: 'Show a gallery preview',
+    story_fields: { user_value: 'View the gallery', acceptance_criteria: [{ given: 'A gallery', when: 'Opened', then: 'The preview appears' }] } })
+  await call('ticket.start', { key: story.key })
+  const inspect = async (key: string) => {
+    await call('router.tick', { project })
+    return call('ticket.get', { key })
+  }
+  await expect.poll(() => inspect(story.key), wait).toMatchObject({ status: 'done',
+    story_fields: { acceptance_criteria: [{ status: 'passed', checked_by: 'bot:previews-bot' }] } })
+  const [task] = (await inspect(story.key)).children
+  expect(await inspect(task.key)).toMatchObject({ status: 'done', ac: [{ status: 'passed', checked_by: 'ticket-bot' }],
+    meta: { review_summary: { whatVerified: 'Verified the preview.', decisionNeeded: false } } })
+  for (const [title, status] of [['Waive preview evidence', 'done'], ['Abandon preview', 'cancelled']]) {
+    const { key } = await call('ticket.create', { project, title, ac: [{ title: 'Gallery screenshot' }] })
+    await expect.poll(() => inspect(key), wait).toMatchObject({ status, meta: { worktree_id: null } })
+    const ticket = await inspect(key)
+    expect(ticket.history.findLast(entry => entry.to_status === status)?.actor).toBe('bot:previews-bot')
+    expect(ticket.ac?.[0].status).toBe(status === 'done' ? 'skipped' : 'pending')
+    const turns = await readFile(join(box.root, `${key}.turns`), 'utf8')
+    expect(turns.trim().split('\n')).toEqual([status === 'done' ? 'gate.failed' : 'worker.finished'])
+    expect(await readFile(join(checkout, 'preview.txt'), 'utf8')).toBe('Waive preview evidence')
+  }
+}, 45_000)
 
 async function visualReview() {
   const project = 'gallery'
@@ -91,28 +122,24 @@ async function verify_CTX_1c() {
   await call('router.tick', { project })
   const root = (await call('channel.list', {})).channels.find(channel => channel.rootProject === project)!
   const getTicket = () => call('ticket.get', { key })
-  const threadRootId = `ticket-message:${key}`
-  await expect.poll(getTicket, wait).toMatchObject({ status: 'in_progress',
-    meta: { pushed: false, review_summary: { decisionNeeded: true, channelMessageId: expect.stringMatching(/^msg-/) } } })
+  await expect.poll(getTicket, wait).toMatchObject({ status: 'in_progress', needsHumanDecision: true,
+    decisionCard: { channelId: root.id, card: { ticketKey: key, prompt: 'Is the gallery caption visible?' } },
+    meta: { review_summary: { decisionNeeded: true, channelMessageId: expect.stringMatching(/^msg-/) } } })
   const ticket = await getTicket()
   expect((await call('router.status', {})).slots.some(slot => slot.ticket_key === key)).toBe(false)
   expect(ticket.history.filter(entry => entry.field === 'review_summary')).toMatchObject([{ actor: 'ticket-bot' }])
   const feed = (await call('channel.message.list', { channelId: root.id })).messages
-  expect(feed.find(message => message.id === threadRootId)).toMatchObject({ cards: [{ ticketKey: key }] })
-  const thread = await call('channel.thread.list', { channelId: root.id, threadRootId })
+  const threadRootId = ticket.decisionCard!.messageId
+  expect(feed).toMatchObject([{ id: threadRootId, authorId: root.ownerBotId, cards: [{ kind: 'decision', ticketKey: key }] }])
+  expect((await call('channel.thread.list', { channelId: root.id, threadRootId })).replies).toEqual([])
   // Source: Concise Bot replies spec, sections 5.2–5.3.
   expect(ticket.comments.find(comment => comment.body.startsWith('**验收报告**'))).toMatchObject({
     body: '**验收报告**\n\nPrepare the gallery for visual sign-off\n\nReviewed the gallery preview.\n\nThe gallery needs visual approval.',
     evidence: [{ uri: ticket.meta!.acceptance_evidence[0].uri }],
   })
-  expect(thread.replies).toContainEqual(expect.objectContaining({ id: ticket.meta!.review_summary!.channelMessageId,
-    authorId: `ticket-bot:${key}`, text: 'The gallery needs visual approval.',
-    cards: expect.arrayContaining([
-      expect.objectContaining({ kind: 'ticket', ticketKey: key }), expect.objectContaining({ kind: 'evidence', ticketKey: key }),
-    ]) }))
-  expect((await messages()).filter(message => message.cards?.some(card => card.ticketKey === key))).toHaveLength(1)
+  expect(await messages()).toEqual([])
   const reply = 'Please check the caption contrast before delivery.'
-  await call('channel.thread.reply', { channelId: root.id, threadRootId, authorId: 'local', authorKind: 'user', text: reply })
+  await call('ticket.chat.send', { key, message: reply })
   await expect.poll(async () => (await call('ticket.chat.list', { key })).messages, wait).toContainEqual(expect.objectContaining({ authorKind: 'user', text: reply }))
   await expect.poll(async () => (await call('ticket.chat.list', { key })).messages, wait).toContainEqual(expect.objectContaining({ authorKind: 'bot', text: 'Received the ticket update.' }))
 }

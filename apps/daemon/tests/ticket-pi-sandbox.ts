@@ -1,7 +1,7 @@
 import { fileURLToPath } from 'node:url'
 import { join } from 'node:path'
 import type { WrenyardServiceConfig } from '../lib/config/types.mts'
-import type { PiRuntimeService } from '../lib/daemon/execution/pi-runtime-service.mts'
+import type { AgentExecutor } from "../lib/daemon/execution/index.mts"
 import { createBotAgentKernel } from '../lib/daemon/services/bot-agents/kernel.mts'
 import type { ChannelStore } from '../lib/daemon/services/channel-store.mts'
 import type { TicketRouterService } from '../lib/daemon/services/ticket-router-service.mts'
@@ -18,7 +18,7 @@ export function startTicketSandbox(box: Sandbox) {
   return box.start(['--import', 'tsx', fileURLToPath(new URL('./daemon-resource-fixture.mts', import.meta.url))])
 }
 
-export async function ticketChannelKernel(tickets: TicketRouterService, channels: ChannelStore, rpc: RpcRouter, runtime: PiRuntimeService,
+export async function ticketChannelKernel(tickets: TicketRouterService, channels: ChannelStore, rpc: RpcRouter, runtime: AgentExecutor,
   readConfig: () => WrenyardServiceConfig, stateRoot: string, root: string) {
   const workspaceRoot = tickets.workspace
   registerProjectHandlers(rpc, { workspaceRoot })

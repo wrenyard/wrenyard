@@ -152,21 +152,24 @@ const decisionCardSchema = {
   additionalProperties: false,
 } as const satisfies JsonSchema
 
-const diffTbdCardSchema = {
+const diffCardSchema = {
   type: 'object',
   required: ['kind', 'ticketKey', 'commitCount', 'summary'],
   properties: {
-    kind: { const: 'diff-tbd' },
+    kind: { const: 'diff' },
     ticketKey: nonEmpty,
     commitCount: count,
     summary: { type: 'string' },
+    filesChanged: count,
+    additions: count,
+    deletions: count,
   },
   additionalProperties: false,
 } as const satisfies JsonSchema
 
 export const richCardPayloadSchema = {
-  description: "One rich card, discriminated on kind: 'ticket', 'evidence', 'live-run', 'decision' or 'diff-tbd'.",
-  oneOf: [ticketCardSchema, evidenceCardSchema, liveRunCardSchema, decisionCardSchema, diffTbdCardSchema],
+  description: "One rich card, discriminated on kind: 'ticket', 'evidence', 'live-run', 'decision' or 'diff'.",
+  oneOf: [ticketCardSchema, evidenceCardSchema, liveRunCardSchema, decisionCardSchema, diffCardSchema],
 } as const satisfies JsonSchema
 
 // ─── Records ─────────────────────────────────────────────────────────

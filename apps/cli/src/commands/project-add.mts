@@ -24,6 +24,6 @@ export async function handleProjectAdd(args: string[]): Promise<number> {
     checkout_path: resolve(positionals[0] ?? '.'), project: values.name, default_branch: values.branch, ci: values.ci,
   }, { pool, allowSubdirectory: true })
   if (values.json) console.log(JSON.stringify(result))
-  else console.log(`Registered ${result.project} (${result.default_branch}) at ${result.file}\nCI: ${result.ci.join(', ') || 'none'}\nPrewarm: ${result.prewarm.join(', ') || 'none'}`)
+  else console.log(`Registered ${result.project} (${result.default_branch}) at ${result.file}\nDelivery checks: ${result.ci.join(', ') || 'none'}\nPrewarm: ${result.prewarm.join(', ') || 'none'}`)
   return 0
 }

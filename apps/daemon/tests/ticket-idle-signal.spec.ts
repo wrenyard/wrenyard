@@ -11,7 +11,7 @@ import { workerFiles } from '../lib/core/router/state-store.mts'
 import { reviewIntentHash } from '../lib/core/ticket/intent-tree.mts'
 import { TicketBoard } from '../lib/core/ticket/store.mts'
 import type { TicketView } from '../lib/core/ticket/types.mts'
-import { PiRuntimeService, type PiLaunchSpec } from '../lib/daemon/execution/pi-runtime-service.mts'
+import { AgentExecutor, type AgentRunSpec } from '../lib/daemon/execution/index.mts'
 import { createBotAgentKernel, type BotAgentKernel } from '../lib/daemon/services/bot-agents/kernel.mts'
 import { ChannelStore } from '../lib/daemon/services/channel-store.mts'
 import { ChannelTicketBridge } from '../lib/daemon/services/channel-ticket-bridge.mts'
@@ -26,8 +26,8 @@ const project = 'reports'
 const todoId = '1234abcd'
 const start = Date.parse('2026-12-23T10:00:00Z')
 let root: string, rpc: RpcRouter, kernel: BotAgentKernel, channels: ChannelStore, channel: ChannelRecord
-let bridge: ChannelTicketBridge, tickets: TicketRouterService, runtime: PiRuntimeService, budget: ResourceBudgetManager
-let respond: (spec: PiLaunchSpec) => Promise<string>
+let bridge: ChannelTicketBridge, tickets: TicketRouterService, runtime: AgentExecutor, budget: ResourceBudgetManager
+let respond: (spec: AgentRunSpec) => Promise<string>
 let changes: number
 let failures: string[]
 let stopObserving: () => void
@@ -40,14 +40,14 @@ beforeEach(async () => {
   await mkdir(join(root, 'projects', project), { recursive: true })
   await writeFile(join(root, 'projects', project, `${project}.wyproj`), JSON.stringify({ name: project, description: project, hosts: { [hostname()]: root, beta: root } }))
   const config = normalizeWrenyardServiceConfig({ workspace: { root }, models: { default: { model: 'bot-model' } } }, { configDir: root })
-  runtime = new PiRuntimeService({ readConfig: () => config })
+  runtime = new AgentExecutor({ readConfig: () => config })
   respond = async () => '已处理。'
-  vi.spyOn(runtime, 'launch').mockImplementation(async (spec, options) => {
+  vi.spyOn(runtime, 'run').mockImplementation(async (spec, options) => {
     const text = await respond(spec)
-    options?.onEvent?.({ type: 'record', runId: spec.runId, attempt: 0, record: { type: 'message_end', message: { role: 'assistant', content: [{ type: 'text', text }] } } })
+    options?.onEvent?.({ type: 'turn.finished', runId: spec.meta.runId, attempt: 0, ts: Date.now(), finalText: text })
     const model = 'bot-model'
-    return { runId: spec.runId, pid: 0, model, subscribe: () => () => {}, kill: async () => {},
-      wait: async () => ({ exitCode: 0, model, reasoningEffort: 'default', outputStarted: true, timedOut: false, cancelled: false }) }
+    return { runId: spec.meta.runId, pid: 0, model, subscribe: () => () => {}, cancel: async () => {},
+      result: Promise.resolve({ status: 'completed' as const, finalText: text, exitCode: 0, model, reasoningEffort: 'default', outputStarted: true, timedOut: false, cancelled: false }) }
   })
   failures = []
   rpc = new RpcRouter()
@@ -86,10 +86,10 @@ afterEach(async () => {
 const board = <T,>(action: (store: TicketBoard) => T) => TicketBoard.run(root, false, action)
 
 /** A managed ticket whose verified candidate waits for the project channel. */
-function awaitingTicket(env?: string): string {
+function awaitingTicket(env?: string, sourceThreadId?: string): string {
   const candidate = 'c'.repeat(40)
   return board(store => {
-    const { key } = store.create({ title: 'Export monthly totals', project, env })
+    const { key } = store.create({ title: 'Export monthly totals', project, env, ...(sourceThreadId && { sourceChannelId: channel.id, sourceThreadId }) })
     store.claim(key, { todo_id: todoId, worktree_id: todoId, branch: `wrenyard/${todoId}` })
     store.handoff(key, candidate)
     store.recordReview(key, candidate, reviewIntentHash(store.view(key)), {
@@ -131,7 +131,7 @@ function deferred() {
   return { promise, resolve }
 }
 
-async function callTool(spec: PiLaunchSpec, name: string, args: object) {
+async function callTool(spec: AgentRunSpec, name: string, args: object) {
   const response = await fetch(spec.env!.WRENYARD_BOT_TOOL_URL!, { method: 'POST', headers: { authorization: spec.env!.WRENYARD_BOT_TOOL_TOKEN! },
     body: JSON.stringify({ id: name, name, arguments: JSON.stringify(args) }) })
   if (!response.ok) throw new Error(await response.text())
@@ -142,8 +142,8 @@ it('ST-2 reports no idle time while the project Bot, a queued wake or a backgrou
   const started: string[] = []
   await kernel.updatePermission({ id: channel.ownerBotId, permission: 'agent', enabled: true })
   respond = async spec => {
-    if (spec.owner?.kind === 'ticket-bot') return '已收到。'
-    if (spec.owner?.kind === 'bot-task') { started.push('task'); return research.promise }
+    if (spec.meta.owner?.kind === 'ticket-bot') return '已收到。'
+    if (spec.meta.owner?.kind === 'bot-task') { started.push('task'); return research.promise }
     if (spec.prompt.includes('Task result')) return '任务结论已处理。'
     if (spec.prompt.includes('Please check the totals')) {
       started.push('follow-up')
@@ -154,10 +154,10 @@ it('ST-2 reports no idle time while the project Bot, a queued wake or a backgrou
     started.push('turn')
     return turn.promise
   }
-  const key = awaitingTicket()
+  const { id: threadRootId } = await channels.postMessage({ channelId: channel.id, authorKind: 'bot', authorId: channel.ownerBotId, text: 'Export discussion' })
+  const key = awaitingTicket(undefined, threadRootId)
   const { updated_at } = board(store => store.view(key))
   await bridge.flush()
-  const threadRootId = board(store => store.view(key)).meta!.escalation!.threadRootId
   const topic = { channelId: channel.id, threadRootId }
   await expect.poll(() => started).toEqual(['turn'])
   vi.setSystemTime(start + 300_000)

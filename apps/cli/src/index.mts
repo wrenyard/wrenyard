@@ -9,6 +9,7 @@ import { handleDaemonRun, handleDaemonService, handleDaemonStop } from './comman
 import { handleAgent } from './commands/agent.mts'
 import { handleDoctor } from './commands/doctor.mts'
 import { handleInit, INIT_USAGE } from './commands/init.mts'
+import { handlePipeline } from './commands/pipeline.mts'
 import { handleProject } from './commands/project.mts'
 import { PROJECT_ADD_USAGE } from './commands/project-add.mts'
 import { handleWorkspace } from './commands/workspace.mts'
@@ -62,6 +63,8 @@ export async function runWrenyardCli(argv = process.argv.slice(2)): Promise<numb
         return 1
       case 'agent':
         return await handleAgent(args.slice(1))
+      case 'pipeline':
+        return await handlePipeline(args.slice(1))
       case 'project':
         return await handleProject(args.slice(1))
       case 'workspace':
@@ -105,6 +108,11 @@ Usage:
   wrenyard storage [preview] [--category <id>] [--json] / wrenyard storage run --apply [--category <id>] [--json]
   wrenyard doctor [--config path] [--json]
   wrenyard agent send <bot-id> <text> [--config path] [--json]
+  wrenyard pipeline list [--project <project>] [--env <env>] [--config path] [--json]
+  wrenyard pipeline run <project>:<id> [--reason <text>] [--config path] [--json]
+  wrenyard pipeline logs <runId> [--offset <n>] [--limit <n>] [--tail <n>] [--config path] [--json]
+  wrenyard pipeline stop <runId> [--config path] [--json]
+  wrenyard pipeline toggle <project>:<id> <on|off> [--config path] [--json]
   wrenyard project list [--config path] [--json]
   wrenyard project describe <project> [--config path] [--json]
   wrenyard project status <project> [--config path] [--json]
@@ -129,7 +137,7 @@ Usage:
   wrenyard workspace doc update <project> <kind> <name> --file <f> --base <version> [--config path] [--json]
   wrenyard workspace doc edit <project> <kind> <name> --old <text> --new <text> [--base <version>] [--config path] [--json]
   wrenyard workspace doc delete <project> <kind> <name> --base <version> [--config path] [--json]
-  wrenyard ticket <create|list|tree|board|show|update|sync|comment|link|unlink|spec|session|transition|close|reopen|deliver|runtime> [--workspace dir] [--config path] [--json]
+  wrenyard ticket <create|list|tree|board|show|update|attachments|comment|link|unlink|spec|session|start|deliver|rework|close|reopen|runtime> [--workspace dir] [--config path] [--json]
   wrenyard ticket <command> --help
   wrenyard router <status|drain|resume|tick> [--workspace dir] [--config path] [--json]
   wrenyard router todo list [--project p] [--status status] [--workspace dir] [--config path] [--json]

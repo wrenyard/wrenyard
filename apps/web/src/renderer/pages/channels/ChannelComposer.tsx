@@ -1,5 +1,6 @@
 import { useEffect, useId, useRef, useState } from 'react';
 import { X } from 'lucide-react';
+import type { BotAvatarConfig } from '@wrenyard/protocol/agent';
 import { CHANNEL_ATTACHMENT_TYPES, MAX_CHANNEL_ATTACHMENT_BYTES, MAX_CHANNEL_VIDEO_BYTES, type ChannelRecord } from '@wrenyard/protocol/channel';
 import { useShellLayout, type ShellLayout } from '../../lib/layout';
 import { formatBytes } from '../../lib/format';
@@ -10,7 +11,7 @@ import { channelFileIcon, isChannelImage } from './ChannelTimeline';
 import { ComposerPicker, ComposerShell } from './ComposerShell';
 import { uploadAttachmentFiles, useTicketFiles, type FilePolicy } from '../tickets/TicketFilePicker';
 
-type Member = { id: string; name: string };
+export type ChannelMember = { id: string; name: string; avatar?: BotAvatarConfig; primary?: boolean };
 /** What a channel takes: the daemon's own types and size limits. */
 const channelFiles: FilePolicy = {
   types: CHANNEL_ATTACHMENT_TYPES, maxBytes: MAX_CHANNEL_ATTACHMENT_BYTES, videoMaxBytes: MAX_CHANNEL_VIDEO_BYTES,
@@ -19,9 +20,19 @@ const channelFiles: FilePolicy = {
 /** The file dialog filters by MIME type or extension; extensions name the types a browser cannot. */
 const channelFileAccept = `${CHANNEL_ATTACHMENT_TYPES.join(',')},.md,.markdown,.txt,.log,.pdf,.mp4,.webm,.json,.csv,.html,.htm,.svg,.zip`;
 
-export function channelMembers(channel: ChannelRecord, bots: readonly Member[]) {
-  const names = new Map(bots.map(bot => [bot.id, bot.name]));
-  return channel.memberBotIds.filter(id => !channel.rootProject || id !== channel.ownerBotId).map(id => ({ id, name: names.get(id) ?? id }));
+export function channelMembers(channel: ChannelRecord, bots: readonly ChannelMember[]): ChannelMember[] {
+  const byId = new Map(bots.map(bot => [bot.id, bot]));
+  return channel.memberBotIds
+    .filter(id => !channel.rootProject || id !== channel.ownerBotId)
+    .map(id => {
+      const bot = byId.get(id);
+      return {
+        id,
+        name: bot?.name ?? id,
+        ...(bot?.avatar === undefined ? {} : { avatar: bot.avatar }),
+        ...(bot?.primary === undefined ? {} : { primary: bot.primary }),
+      };
+    });
 }
 
 export function mentionAt(text: string, caret: number) {
@@ -30,7 +41,7 @@ export function mentionAt(text: string, caret: number) {
   const suffix = /^[\p{Script=Latin}\p{N}_-]*/u.exec(text.slice(caret))![0];
   return { start: match.index, end: caret + suffix.length, query: match[1].toLowerCase() };
 }
-export function matchingMembers(members: readonly Member[], query: string) {
+export function matchingMembers(members: readonly ChannelMember[], query: string) {
   return members.filter(({ id, name }) => id.toLowerCase().includes(query) || name.toLowerCase().includes(query));
 }
 export function insertMention(text: string, mention: NonNullable<ReturnType<typeof mentionAt>>, id: string) {
@@ -81,7 +92,7 @@ function PendingFile({ file, disabled, onRemove }: { file: File; disabled: boole
  * and Enter to send. The plus button takes images, videos and documents.
  */
 export function ChannelComposer({ members = [], label, placeholder, submitLabel = '发送', compact = false, disabledHint, upload, onSend }: {
-  members?: readonly Member[]; label: string; placeholder?: string; submitLabel?: string; compact?: boolean;
+  members?: readonly ChannelMember[]; label: string; placeholder?: string; submitLabel?: string; compact?: boolean;
   disabledHint?: string;
   upload: Parameters<typeof uploadAttachmentFiles>[1];
   onSend: (text: string, uploads?: string[]) => Promise<void>;
@@ -159,7 +170,7 @@ export function ChannelComposer({ members = [], label, placeholder, submitLabel 
         {matches.map((bot, i) => <li key={bot.id} role="option" id={`${listId}-${i}`} aria-selected={index === i}
           className="flex cursor-pointer items-center gap-2 rounded-lg px-2 py-1.5 text-sm aria-selected:bg-secondary-container aria-selected:text-on-secondary-container"
           onMouseDown={event => event.preventDefault()} onMouseEnter={() => setActive(i)} onClick={() => choose(bot.id)}>
-          <Avatar id={bot.id} name={bot.name} kind="bot" size="sm" />
+          <Avatar id={bot.id} name={bot.name} avatar={bot.avatar} primary={bot.primary} kind="bot" size="sm" />
           <span className="font-medium">{bot.name}</span> <span className="text-xs text-muted-foreground">@{bot.id}</span>
         </li>)}
       </ul>

@@ -1,27 +1,43 @@
 import { randomUUID } from 'node:crypto'
-import { mkdir, readdir, realpath, rm, writeFile } from 'node:fs/promises'
+import { realpath, rm } from 'node:fs/promises'
 import { join } from 'node:path'
-import { admitSessionModel, estimateTokens, resolveSupportedReasoningEffort } from '@wrenyard/ai'
-import type { WrenyardGatewayConnection } from '@wrenyard/control'
-import type { ContextInspection, ContextItem, LedgerEvent, LiveCall, SessionContextInspectParams, SessionFile, SessionSendParams, SessionSummary, TurnModel, WorkspaceSnapshot } from '@wrenyard/protocol/session'
+import { estimateTokens, resolveSupportedReasoningEffort } from '@wrenyard/ai'
+import { ROLE_DEFAULT_REASONING_EFFORT } from '@wrenyard/models'
+import type {
+  ContextInspection,
+  ContextItem,
+  LedgerEvent,
+  LiveCall,
+  SessionContextInspectParams,
+  SessionFile,
+  SessionSendParams,
+  SessionSummary,
+  TurnModel,
+  WorkspaceSnapshot,
+} from '@wrenyard/protocol/session'
 import { createSessionManager, type SessionDriverContext } from '@wrenyard/session'
 import type { JsonlSessionPersistence } from '@wrenyard/session-jsonl'
-import { findModelSlot } from '../../config/endpoint.mts'
-import type { WrenyardServiceConfig } from '../../config/types.mts'
-import { PiRuntimeError, type PiRuntimeEvent, type PiRuntimeService } from '../execution/pi-runtime-service.mts'
+import { resolveRoleModel } from '../../config/endpoint.mts'
+import { DEFAULT_PI_SESSION_TIMEOUT_MS, type WrenyardServiceConfig } from '../../config/types.mts'
+import {
+  AgentExecutorError,
+  type AgentEvent,
+  type AgentExecutor,
+} from '../execution/index.mts'
+import type { PiModelDirectory } from './pi-model-directory.mts'
 import { FileStore, isInside } from './session-files.mts'
 
-type SendInput = Omit<SessionSendParams, 'sessionId' | 'model'> & { model: TurnModel }
-type TurnInput = Omit<SendInput, 'attachments'> & { publicId: string; files: SessionFile[] }
+type SendInput = Omit<SessionSendParams, 'sessionId'>
+type TurnInput = Omit<SendInput, 'attachments' | 'model'> & { model: TurnModel; publicId: string; launchModel: string; files: SessionFile[] }
 type Turn = SessionDriverContext<LedgerEvent, TurnInput>
 interface SessionOptions {
   workspaceRoot: string
   stateRoot: string
   persistence: JsonlSessionPersistence
-  runtime: PiRuntimeService
+  runtime: AgentExecutor
   snapshot(): Promise<WorkspaceSnapshot>
-  gateway(): Promise<WrenyardGatewayConnection>
-  readConfig(): Pick<WrenyardServiceConfig, 'models'>
+  directory: PiModelDirectory
+  readConfig(): Pick<WrenyardServiceConfig, 'models' | 'router'>
 }
 
 function transcript(events: readonly LedgerEvent[]) {
@@ -54,24 +70,37 @@ export class SessionService {
   }
 
   async send(id: string, input: SendInput) {
-    const { models } = await this.options.gateway()
-    const route = admitSessionModel(models, input.model.provider, input.model.model)
-    const model = input.model.reasoningEffort === undefined
-      ? input.model
-      : { ...input.model, reasoningEffort: resolveSupportedReasoningEffort(route, input.model.reasoningEffort) }
+    const defaults = resolveRoleModel(this.options.readConfig(), 'default')
+    const selection = input.model
+    const launchModel = 'auto' in selection ? defaults.model : `${selection.provider}/${selection.model}`
+    const route = 'auto' in selection
+      ? await this.options.directory.lookup(launchModel)
+      : await this.options.directory.lookup(selection.model, selection.provider)
+    if (!route) {
+      if (!(await this.options.directory.read()).models.length) throw new Error('No local Pi models available. Run pi auth login.')
+      throw new Error(`Model ${launchModel} is unavailable in local Pi`)
+    }
+    const rawEffort = selection.reasoningEffort ?? defaults.reasoningEffort
+    const fallbackEffort = defaults.reasoningEffort !== 'default' ? defaults.reasoningEffort : ROLE_DEFAULT_REASONING_EFFORT.default
+    const requestedEffort = rawEffort === 'default' && route.reasoningEfforts?.length && !route.reasoningEfforts.includes('default')
+      ? fallbackEffort
+      : rawEffort
+    const model: TurnModel = {
+      ...('auto' in selection ? { provider: route.provider, model: route.id, autoSelected: true } : selection),
+      reasoningEffort: resolveSupportedReasoningEffort(route, requestedEffort),
+    }
     if (model.fast && !route.supportsFast) throw new Error(`Fast is not supported by ${route.publicId}`)
     await this.manager.ensureSession(id)
     return this.manager.withAdmission(id, async () => {
       const files = input.attachments?.length ? await this.files.importAttachments(id, input.attachments) : []
-      return this.manager.sendTurn(id, { text: input.text, model, sender: input.sender, files, publicId: route.publicId }, {
+      return this.manager.sendTurn(id, { text: input.text, model, sender: input.sender, files, launchModel, publicId: route.publicId }, {
         dedupKey: JSON.stringify([model, input.text, files.map(file => file.hash), input.sender]),
         buildStartDraft: turn => ({ type: 'turn.started', turn, id: `t${turn}`, text: input.text, model, sender: input.sender }),
       })
     })
   }
 
-  // Each conversation owns a Pi session directory. Serialize follow-ups so a
-  // later turn can continue the history after the current writer has closed.
+  // Serialize follow-ups so a later turn continues history after the current writer closes.
   private async queueTurn(ctx: Turn) {
     const previous = this.pending.get(ctx.sessionId)
     const work = (previous ?? Promise.resolve()).catch(() => {}).then(() => this.runTurn(ctx))
@@ -85,24 +114,13 @@ export class SessionService {
     if (input.files.length) await ctx.append({ type: 'files.attached', turn, parent: `t${turn}`, source: 'user', files: input.files })
     if (turn === 1 && input.text.trim()) await ctx.append({ type: 'session.titled', turn, text: input.text.trim().split('\n')[0].slice(0, 80) })
     const dir = join(this.options.stateRoot, 'sessions', sessionId)
-    const sessionDir = join(dir, 'pi')
-    // session.send uses the daemon's configured endpoint and its own Pi model registry.
-    const gateway = await this.options.gateway()
-    const profile = join(dir, 'agent')
-    await mkdir(profile, { recursive: true, mode: 0o700 })
-    await writeFile(join(profile, 'models.json'), JSON.stringify({ providers: { magpie: {
-      baseUrl: gateway.openaiChatBaseUrl, api: 'openai-completions', apiKey: 'WRENYARD_GATEWAY_TOKEN', authHeader: true,
-      models: gateway.models.map(model => ({ id: model.publicId, name: model.displayName, reasoning: true,
-        input: model.capabilities, contextWindow: model.contextWindow, maxTokens: model.maxOutputTokens })),
-    } } }), { mode: 0o600 })
-    const history = await readdir(sessionDir).catch(error => {
-      if (error.code === 'ENOENT') return [] as string[]
-      throw error
-    })
+    const inspected = turn > 1
+      ? await this.options.runtime.inspectSessionTurn({ cwd: this.options.workspaceRoot, storageDir: dir }).catch(() => undefined)
+      : undefined
     const events = ctx.read()
     const snapshot = events.find(event => event.type === 'session.created')?.snapshot
     const systemPrompt = snapshot ? `Session workspace snapshot:\n${JSON.stringify(snapshot)}` : undefined
-    const prior = !history.length && turn > 1 ? transcript(events.filter(event => (event.turn ?? 0) < turn)) : []
+    const prior = !inspected?.sessionHandle && turn > 1 ? transcript(events.filter(event => (event.turn ?? 0) < turn)) : []
     const prompt = [prior.length ? `Previous conversation:\n${JSON.stringify(prior)}` : '', input.text,
       ...input.files.map(file => `Attached file: ${JSON.stringify(file.path)}`)].filter(Boolean).join('\n\n')
     const runId = `${sessionId}-${turn}`
@@ -113,20 +131,12 @@ export class SessionService {
     let requestModel = input.publicId
     let succeeded = false
     const live = this.manager.liveHub
-    let answer = ''
-    const onEvent = (event: PiRuntimeEvent) => {
-      if (event.type !== 'record' || signal.aborted) return
-      const { record } = event
-      if (record.type === 'message_update') {
-        const delta = record.assistantMessageEvent as { type?: string; delta?: string } | undefined
-        if (typeof delta?.delta === 'string' && (delta.type === 'text_delta' || delta.type === 'thinking_delta')) {
-          live.append(sessionId, spanId, delta.type === 'text_delta' ? 'text' : 'reasoning', delta.delta)
-        }
-      }
-      const message = record.message as { role?: string; content?: unknown } | undefined
-      if (record.type === 'message_end' && message?.role === 'assistant') {
-        answer = typeof message.content === 'string' ? message.content : Array.isArray(message.content)
-          ? message.content.filter(block => block?.type === 'text').map(block => block.text).join('') : ''
+    const onEvent = (event: AgentEvent) => {
+      if (signal.aborted) return
+      if (event.type === 'text.delta' && event.delta) {
+        live.append(sessionId, spanId, 'text', event.delta)
+      } else if (event.type === 'thinking.delta' && event.delta) {
+        live.append(sessionId, spanId, 'reasoning', event.delta)
       }
     }
     const cancel = () => { void this.options.runtime.cancel(runId, 'user').catch(console.warn) }
@@ -134,20 +144,31 @@ export class SessionService {
     live.begin(sessionId, spanId)
     try {
       if (signal.aborted) return
-      const handle = await this.options.runtime.launch({ runId, cwd: this.options.workspaceRoot, prompt, systemPrompt, sessionDir,
-        env: { PI_CODING_AGENT_DIR: profile, WRENYARD_GATEWAY_TOKEN: gateway.token },
-        modelOverride: input.model.autoSelected && input.publicId === findModelSlot(this.options.readConfig(), 'default')?.primary.model ? undefined : input.publicId,
-        reasoningEffortOverride: input.model.reasoningEffort, resultFilePath: join(dir, `turn-${turn}.json`),
+      const timeoutMs = this.options.readConfig().router?.workerTimeoutMs ?? DEFAULT_PI_SESSION_TIMEOUT_MS
+      const handle = await this.options.runtime.run({
+        modelChain: [{ model: input.launchModel, reasoningEffort: input.model.reasoningEffort }],
+        cwd: this.options.workspaceRoot,
+        prompt,
+        ...(systemPrompt ? { systemPrompt } : {}),
+        session: { storageDir: dir, continueLatest: true },
+        timeoutMs,
+        retention: 'ephemeral',
+        meta: {
+          runId,
+          resultFilePath: join(dir, `turn-${turn}.json`),
+        },
       }, { onEvent, signal })
-      if (signal.aborted) await handle.kill('user')
-      const result = await handle.wait()
-      requestModel = result.model
+      if (signal.aborted) await handle.cancel('user')
+      const outcome = await handle.result
+      requestModel = outcome.model
       if (signal.aborted) return
-      if (result.error || result.exitCode || result.cancelled || result.timedOut) throw new Error(result.error ?? `Pi exited with code ${result.exitCode}`)
-      if (answer) await ctx.append({ type: 'reply.sent', turn, parent: spanId, kind: 'final', source: 'agent-text', text: answer })
+      if (outcome.error || outcome.exitCode || outcome.cancelled || outcome.timedOut) {
+        throw new Error(outcome.error ?? (outcome.timedOut ? 'Agent run timed out' : `Agent exited with code ${outcome.exitCode}`))
+      }
+      if (outcome.finalText) await ctx.append({ type: 'reply.sent', turn, parent: spanId, kind: 'final', source: 'agent-text', text: outcome.finalText })
       succeeded = true
     } catch (error) {
-      if (!signal.aborted || !(error instanceof PiRuntimeError) || error.code !== 'pi_run_interrupted') throw error
+      if (!signal.aborted || !(error instanceof AgentExecutorError) || error.code !== 'run_interrupted') throw error
     } finally {
       signal.removeEventListener('abort', cancel)
       live.end(sessionId, spanId)
@@ -194,7 +215,7 @@ export class SessionService {
     const snapshot = events.find(event => event.type === 'session.created')?.snapshot ?? await this.options.snapshot()
     const items: ContextItem[] = events.flatMap(event => event.type === 'turn.started' || event.type === 'reply.sent'
       ? [{ seq: event.seq, turn: event.turn ?? 0, kind: event.type === 'turn.started' ? 'user' : 'reply', label: event.text.slice(0, 80), tokens: estimateTokens(event.text) }] : [])
-    const model = (await this.options.gateway()).models.find(model => model.publicId === request.model)
+    const model = await this.options.directory.lookup(request.model)
     const layers = [{ id: 'wy-workspace' as const, tokens: estimateTokens(JSON.stringify(snapshot)) },
       { id: 'wy-ctx' as const, tokens: items.reduce((sum, item) => sum + item.tokens, 0) }]
     return { computedAtSeq: events.at(-1)?.seq ?? 0, estimator: 'o200k_base', model: { publicId: request.model,

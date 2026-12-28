@@ -1,17 +1,17 @@
 import type { UpstreamPause } from '@wrenyard/protocol/workspace'
 import { existsSync } from 'node:fs'
 import { mkdir } from 'node:fs/promises'
-import { appendSessionRecord, readSessionJournal, serializeSessionWrite } from '../execution/session-io.mts'
+import { appendSessionRecord, readSessionJournal, serializeSessionWrite } from '../execution/index.mts'
 
-export { readSessionJournal as readChannelJournal } from '../execution/session-io.mts'
+export { readSessionJournal as readChannelJournal } from '../execution/index.mts'
 import { join } from 'node:path'
 import { persistAsync, readJson, readJsonIfPresent } from '../../core/ticket/persistence.mts'
 import { FileMutationQueue } from '../../core/workspace/file-io.mts'
 import type { SectionHashes } from '../../core/router/ticket-fact-pack.mts'
-import type { IntegrationFailure, TicketFailure, TicketInstruction } from '../../core/ticket/types.mts'
+import type { IntegrationFailure, TicketFailure } from '../../core/ticket/types.mts'
 import type { TicketChatMessage } from '../../protocol/methods/ticket-session.mts'
 import type { MessageTrigger } from './bot-agents/message-trigger.mts'
-import type { ReviewerReport } from '../execution/ticket-reviewer.mts'
+import type { ReviewerReport } from './ticket-reviewer.mts'
 import type { VerifiedTicketCandidate as Candidate } from '../../core/router/engine.mts'
 
 export type TicketTrigger = { id: string } & (
@@ -19,7 +19,7 @@ export type TicketTrigger = { id: string } & (
   | { kind: 'worker.finished'; candidate: Candidate }
   | { kind: 'session.finished'; sessionId: string; status: 'completed' | 'failed' | 'interrupted' }
   | { kind: 'reviewer.reported'; sessionId?: string; candidate?: Candidate; report: ReviewerReport }
-  | { kind: 'human.message'; message: TicketChatMessage; instruction?: TicketInstruction }
+  | { kind: 'human.message'; message: TicketChatMessage }
   | { kind: 'ticket.message'; message: TicketChatMessage; failureId?: string }
   | { kind: 'ticket.reopened' | 'ticket.updated'; changes: Record<string, unknown> }
 )
@@ -35,7 +35,6 @@ export interface TicketBotTurn {
   paused?: UpstreamPause
   /** The turn closed its journal and run. It stays bound until the next scan decides whether another turn is due. */
   finished?: true
-  instruction?: { id: string; answer: string }
 }
 
 /** The ledger of a verified candidate the ticket Bot has not advanced. Runtime state of this device: it never reaches the ticket or Git. */
@@ -62,7 +61,7 @@ export interface TicketBotBinding {
   rounds: { worker: number; reviewer: number }
   turn?: TicketBotTurn
   /** Delegated sessions still owed a result turn, including across a daemon restart. */
-  waiting?: { sessionId: string; turn: string; instruction?: string }[]
+  waiting?: { sessionId: string; turn: string }[]
   stalled?: StalledCandidate
   unresolved?: { id: string; checkAt: number; wakes: number }
 }
@@ -139,7 +138,7 @@ export class TicketChannel {
     return serializeSessionWrite(this.journal, async () => {
       const { records, partialAt } = await readSessionJournal<TriggerRecord>(this.journal)
       if (records.some(record => 'trigger' in record && record.trigger.id === trigger.id)) return false
-      const reset = trigger.kind === 'human.message' && !trigger.instruction
+      const reset = trigger.kind === 'human.message'
       // Older journal entries were written after updating the budget and need no replay.
       await appendSessionRecord(this.journal, { trigger, ...(reset && { resetWorkerBudget: true }) }, partialAt)
       return true

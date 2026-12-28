@@ -8,6 +8,7 @@ import type { WorkspaceDocEntry, WorkspaceDocReadResult } from '@wrenyard/protoc
 import { createDocumentAuthority } from '../lib/daemon/services/document-authority.mts'
 import { WorkspaceDocService } from '../lib/daemon/services/workspace-doc-service.mts'
 import { registerCoreHandlers } from '../lib/server/handlers/core.mts'
+import { createPiModelDirectory } from '../lib/daemon/services/pi-model-directory.mts'
 import { registerModelSettingsHandlers } from '../lib/server/handlers/model-settings.mts'
 import { registerWorkspaceDocHandlers } from '../lib/server/handlers/workspace-doc.mts'
 import { RpcRouter } from '../lib/server/rpc-router.mts'
@@ -39,7 +40,7 @@ beforeEach(async () => {
   rpc = new RpcRouter()
   registerCoreHandlers(rpc, { startedAt: Date.now(), workspaceRoot: root, envName: 'test' })
   registerWorkspaceDocHandlers(rpc, new WorkspaceDocService(root, createDocumentAuthority({ workspaceRoot: root, stateRoot, persistence })))
-  registerModelSettingsHandlers(rpc, configPath)
+  registerModelSettingsHandlers(rpc, configPath, { directory: createPiModelDirectory(async () => ({ available: false, status: 'no_auth', models: [] })) })
 })
 
 afterEach(async () => {
@@ -199,5 +200,5 @@ it('answers the probe while waiting for the model config file', async () => {
     release.resolve()
     await read
   }
-  await expect(read).resolves.toMatchObject({ slots: { default: { model: 'sample/default' } } })
+  await expect(read).resolves.toMatchObject({ slots: { default: { model: 'pi:sample/default' } } })
 })

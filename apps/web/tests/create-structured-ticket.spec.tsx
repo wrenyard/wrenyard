@@ -23,7 +23,14 @@ describe('structured ticket creation', () => {
   let rpc: RpcRouter;
   let cache: QueryClient;
   const generation = 1;
-  const api = createWorkspaceBridge((method, params) => rpc.invoke(method, params ?? {}) as Promise<WorkspaceResult<typeof method>>);
+  const pendingRpc = new Set<Promise<unknown>>();
+  const api = createWorkspaceBridge((method, params) => {
+    const request = rpc.invoke(method, params ?? {}) as Promise<WorkspaceResult<typeof method>>;
+    const settled = request.then(() => undefined, () => undefined);
+    pendingRpc.add(settled);
+    void settled.then(() => pendingRpc.delete(settled));
+    return request;
+  });
 
   beforeEach(async () => {
     dir = await mkdtemp(join(tmpdir(), 'structured-ticket-ui-'));
@@ -43,6 +50,7 @@ describe('structured ticket creation', () => {
     await React.act(() => root.unmount());
     element.remove();
     cache.clear();
+    while (pendingRpc.size > 0) await Promise.allSettled([...pendingRpc]);
     await service.stop();
     await runtime.shutdown();
     vi.unstubAllGlobals();
@@ -76,6 +84,7 @@ describe('structured ticket creation', () => {
   }
 
   async function waitForTicket(type: 'epic' | 'story' | 'task') {
+    await vi.waitFor(() => expect(document.querySelector('[role="dialog"]')).toBeNull());
     await vi.waitFor(async () => expect(await api.ticket.list({ type: [type] })).toHaveLength(1));
     return (await api.ticket.list({ type: [type] }))[0];
   }

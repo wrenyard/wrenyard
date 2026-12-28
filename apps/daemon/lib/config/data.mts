@@ -12,13 +12,6 @@ export type WorkspaceConfigData = ConfigRecord & {
   root?: string
 }
 
-export type EndpointConfigData = ConfigRecord & {
-  /** Complete Chat Base URL. */
-  url?: string
-  /** Bearer credential for that endpoint. */
-  token?: string
-}
-
 /** The raw `models` block. A retired `channelBot` / `ticketBot` key stays in the file until the model settings are saved. */
 export type ModelsConfigData = ConfigRecord & Partial<Record<ModelConfigSlot | LegacyBotSlot, unknown>>
 
@@ -27,10 +20,8 @@ export type WrenyardConfigData = ConfigRecord & {
   web?: WebConfig
   update?: WrenyardServiceConfig['update']
   service?: ServiceConfigData
-  endpoint?: EndpointConfigData
   envName?: string
   models?: ModelsConfigData
-  bots?: { turnTimeoutMs?: number }
   botAlerts?: WrenyardServiceConfig['botAlerts']
   workspace?: WorkspaceConfigData
   workspaceSync?: WorkspaceSyncConfig

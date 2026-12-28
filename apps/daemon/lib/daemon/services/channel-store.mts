@@ -26,12 +26,13 @@ import { PendingUploads } from './ticket-uploads.mts'
 import { MAX_TICKET_ATTACHMENTS_PER_UPLOAD, userMessageBody } from '@wrenyard/protocol/common'
 import { readOrigin } from '../../protocol/methods/message-origin.mts'
 import { workspaceHash } from '@wrenyard/paths'
-import { proposalResultMessageId, ticketCard } from '../../core/ticket/channel-events.mts'
+import { proposalResultMessageId } from '../../core/ticket/channel-events.mts'
 import { TicketBoard } from '../../core/ticket/store.mts'
 import { resolveEnvName } from '../../config/env-name.mts'
+import { invalidProjectRoots } from '../../core/project/loader.mts'
 import { isProjectVisible, resolveHostVisibleProjects } from '../../core/project/visibility.mts'
 import { isTicketNotificationVisible } from '../../core/ticket/visibility.mts'
-import type { TicketView } from '../../core/ticket/types.mts'
+import type { TicketSummary, TicketView } from '../../core/ticket/types.mts'
 import { DECISION_OPTION_LABEL_MAX_LENGTH, DECISION_PROMPT_MAX_LENGTH, DECISION_STALE, DECISION_SUMMARY_MAX_LENGTH, TICKET_BOT_AUTHOR_PREFIX, channelMessageSummary, projectBotId, rootProjectOf } from '@wrenyard/protocol/channel'
 import { publishWrenyardEvent } from '../../events/event-bus.mts'
 import type {
@@ -97,6 +98,10 @@ const ORIGINAL_PROJECT_CHANNELS = new Map([
 
 const AUTHOR_KINDS: readonly ChannelAuthorKind[] = ['user', 'bot', 'system']
 /** Ids name files, so only path-safe ids are ever accepted from disk. */
+function privateFeedId(target: string): string {
+  return `private-${createHash('sha256').update(target).digest('hex').slice(0, 32)}`
+}
+
 const SAFE_ID = channelPathId
 const CREATE_FIELDS = new Set(['name', 'topic', 'ownerBotId', 'memberBotIds'])
 const UPDATE_FIELDS = new Set(['channelId', 'name', 'topic', 'ownerBotId', 'memberBotIds'])
@@ -279,7 +284,7 @@ export class ChannelStore {
       text: string
       uploads?: readonly ChannelUpload[]
       attachments?: readonly ChannelAttachment[]
-      cards?: readonly TicketCardPayload[]
+      cards?: readonly RichCardPayload[]
     },
     messageId: string,
   ): Promise<{ message: ChannelMessage; created: boolean }> {
@@ -396,6 +401,10 @@ export class ChannelStore {
     return [...(await this.#loadChannels()).values()].find(channel => channel.rootProject === root && this.#isVisible(channel))
   }
 
+  hasLocalProjectRoot(root: string): boolean {
+    return this.#localProjectRoots?.has(root) ?? false
+  }
+
   /** Return the roots of inactive bindings so their persisted bots can also be hidden. */
   reconcileProjectChannels(projects: Iterable<string> | null): Promise<ReadonlySet<string>> {
     return this.#exclusive(async () => {
@@ -471,7 +480,10 @@ export class ChannelStore {
   #isVisible(channel: ChannelRecord, projects = resolveHostVisibleProjects(this.#workspace)): boolean {
     if (channel.external) return true
     const root = channelProjectRoot(channel)
-    return root === undefined || (root.toLowerCase() !== 'workspace' && isProjectVisible(root, projects ?? this.#localProjectRoots ?? null))
+    if (root === undefined) return true
+    if (root.toLowerCase() === 'workspace') return false
+    return isProjectVisible(root, projects ?? this.#localProjectRoots ?? null) ||
+      (this.hasLocalProjectRoot(root) && invalidProjectRoots(this.#workspace).has(root))
   }
 
   #notificationMatcher(projects: ReadonlySet<string> | null, board: TicketBoard) {
@@ -576,9 +588,13 @@ export class ChannelStore {
     } finally { this.#uploads.consume(tokens) }
   }
 
+  async getPrivateMessage(target: string, id: string): Promise<ChannelMessage | undefined> {
+    return (await this.#loadFeed(privateFeedId(target))).byId.get(id)
+  }
+
   /** DMs and ticket conversations have their own histories. Keep their media references out of the channel directory. */
   async storePrivateMessage(target: string, id: string, authorId: string, text: string, paths: string[], scope?: MessageAttachmentScope, rootProject?: string | null): Promise<ChannelMessage> {
-    const channelId = `private-${createHash('sha256').update(target).digest('hex').slice(0, 32)}`
+    const channelId = privateFeedId(target)
     const visibility: PrivateChannelVisibility = target.startsWith('@')
       ? { kind: 'dm' }
       : { kind: 'ticket', rootProject: rootProject ? rootProjectOf(rootProject) ?? null : null }
@@ -635,23 +651,23 @@ export class ChannelStore {
     return this.#exclusive(() => this.#append(input.channelId, undefined, { ...input, text: input.text, cards: input.cards }, messageId, { suppressWake: true, attachments }))
   }
 
-  ticketMessageThread(channelId: string, ticket: TicketView, requested?: string): Promise<string> {
-    return this.#exclusive(async () => {
-      const feed = await this.#loadFeed(channelId)
-      if (requested) {
-        const root = resolveThreadRoot(feed, requested)
-        if (!root.cards?.some(card => card.ticketKey === ticket.key)) throw new ChannelStoreError('thread_root_not_found', 'Choose a thread about this ticket.')
-        return root.id
-      }
-      const existing = availableThread(feed, reportThreads(ticket))
-      if (existing) return existing
-      return (await this.#append(channelId, undefined, { authorId: 'system', authorKind: 'system', text: '', cards: [ticketCard(ticket)] }, ticketMessageId(ticket.key))).id
-    })
+  /** Persist a Bot alert as a channel message without waking listeners or emitting a duplicate channel.bot_message push. */
+  postAlertMessage(input: ChannelMessagePostParams & { threadRootId?: string }, messageId: string): Promise<ChannelMessage> {
+    return this.#exclusive(() => this.#append(input.channelId, undefined, { ...input, text: input.text, cards: input.cards }, messageId, { suppressWake: true, suppressNotify: true }))
   }
 
-  /** The thread a ticket already reported to, without creating one. */
-  reportedThread(channelId: string, ticket: TicketView): Promise<string | undefined> {
-    return this.existingThread(channelId, reportThreads(ticket))
+  /** Publish a Bot message with text, cards and stored attachments while still notifying decision and mention subscribers. */
+  postBotMessage(input: ChannelMessagePostParams & { threadRootId?: string }, hops: number | undefined, messageId: string, attachments?: ChannelAttachment[]): Promise<ChannelMessage> {
+    return this.#exclusive(() => this.#append(input.channelId, hops, { ...input, text: input.text, cards: input.cards }, messageId, { attachments }))
+  }
+
+  /** Only a root present in this feed can be opened. Older reports used the escalation id or a ticket card. */
+  existingTicketThread(channelId: string, ticket: TicketSummary | TicketView): Promise<string | undefined> {
+    return this.existingThread(channelId, [
+      ticket.sourceChannelId === channelId ? ticket.sourceThreadId : undefined,
+      ticket.sync_thread?.channel_id === channelId ? ticket.sync_thread.thread_root_id : undefined,
+      ticket.meta?.escalation?.threadRootId, `ticket-message:${ticket.key}`,
+    ])
   }
 
   /** The first of these threads that this device holds. */
@@ -882,7 +898,7 @@ export class ChannelStore {
     hops: number | undefined,
     input: { threadRootId?: unknown; authorId: unknown; authorKind: unknown; origin?: unknown; text: unknown; cards: unknown; uploads?: unknown },
     messageId?: string,
-    delivery?: { answer?: DecisionSettlement; ownerOnly?: boolean; suppressWake?: boolean; attachments?: ChannelAttachment[] },
+    delivery?: { answer?: DecisionSettlement; ownerOnly?: boolean; suppressWake?: boolean; suppressNotify?: boolean; attachments?: ChannelAttachment[] },
   ): Promise<ChannelMessage> {
     const channels = await this.#loadChannels()
     const channel = await this.getChannel(channelId)
@@ -946,7 +962,7 @@ export class ChannelStore {
     const replyTarget = channel.rootProject && !delivery?.suppressWake && !answersOwner ? ticketReplyTarget(feed, message) : undefined
     const ticketReplyTo = replyTarget && await TicketBoard.read(this.#workspace, board => !!board.findView(replyTarget))
       ? replyTarget : undefined
-    const notify = channel.rootProject && escalation?.reason !== 'review_requested' && (authorKind === 'bot' || escalation) &&
+    const notify = !delivery?.suppressNotify && channel.rootProject && escalation?.reason !== 'review_requested' && (authorKind === 'bot' || escalation) &&
       await TicketBoard.read(this.#workspace, board => this.#notificationMatcher(resolveHostVisibleProjects(this.#workspace), board)(feed, message))
     await this.#appendRecord(channel.id, feed, { ...message, ...(ticketReplyTo && { ticketReplyTo }), ...(settles.length > 0 && { settles }) })
     this.#uploads.consume(tokens)
@@ -967,7 +983,7 @@ export class ChannelStore {
         threadRootId: threadRootId ?? message.id, summary: channelMessageSummary(message),
         decision: decisions.some(card => !card.resolvedOptionId) },
     })
-    // The ticket bridge delivers escalation cards to the owner after the write.
+    // Historical ticket reports were delivered separately by the bridge.
     if (!delivery?.suppressWake && !(ticketBot && escalation)) for (const listener of this.#listeners) {
       listener(channel, message, hops ?? (authorKind === 'bot' ? 1 : 0), delivery?.ownerOnly || answersOwner)
     }
@@ -1276,9 +1292,21 @@ export function parseRichCard(value: unknown, label = 'card'): RichCardPayload {
         ...(resolvedOptionId === undefined ? {} : { resolvedOptionId }),
       }
     }
+    case 'diff':
     case 'diff-tbd': {
-      allow(['ticketKey', 'commitCount', 'summary'])
-      return { kind, ticketKey: str('ticketKey'), commitCount: count(value.commitCount, 'commitCount'), summary: requireCardText(value, 'summary', label) }
+      allow(['ticketKey', 'commitCount', 'summary', 'filesChanged', 'additions', 'deletions'])
+      const filesChanged = value.filesChanged === undefined ? undefined : count(value.filesChanged, 'filesChanged')
+      const additions = value.additions === undefined ? undefined : count(value.additions, 'additions')
+      const deletions = value.deletions === undefined ? undefined : count(value.deletions, 'deletions')
+      return {
+        kind: 'diff',
+        ticketKey: str('ticketKey'),
+        commitCount: count(value.commitCount, 'commitCount'),
+        summary: requireCardText(value, 'summary', label),
+        ...(filesChanged !== undefined && { filesChanged }),
+        ...(additions !== undefined && { additions }),
+        ...(deletions !== undefined && { deletions }),
+      }
     }
     default:
       throw cardError(label, `has unknown kind ${JSON.stringify(kind)}`)
@@ -1393,11 +1421,10 @@ function parseText(value: unknown): string {
   return value
 }
 
-/** Restore the same ticket snapshots from a queued wake or a pending delivery. */
-export function restoreReplyCards(value: unknown): TicketCardPayload[] {
+/** Restore rich cards from a queued wake or a pending external delivery. */
+export function restoreReplyCards(value: unknown): RichCardPayload[] {
   try {
-    const cards = parseCards(value)
-    return cards.every((card): card is TicketCardPayload => card.kind === 'ticket') ? cards : []
+    return parseCards(value)
   } catch {
     return []
   }
@@ -1426,12 +1453,6 @@ function parseLimit(value: unknown, maximum = CHANNEL_MESSAGE_LIST_MAX_LIMIT): n
     throw new ChannelStoreError('channel_field_invalid', `limit must be an integer from 1 to ${maximum}`)
   }
   return value
-}
-
-function ticketMessageId(key: string): string { return `ticket-message:${key}` }
-
-function reportThreads(ticket: TicketView): (string | undefined)[] {
-  return [ticket.meta?.escalation?.threadRootId, ticketMessageId(ticket.key)]
 }
 
 function availableThread(feed: ChannelFeed, threads: readonly (string | undefined)[]): string | undefined {

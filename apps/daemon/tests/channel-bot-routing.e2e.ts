@@ -9,7 +9,7 @@ import { createJsonlPersistence } from '@wrenyard/session-jsonl'
 import { normalizeWrenyardServiceConfig } from '../lib/config/normalize.mts'
 import { TicketEventBus } from '../lib/core/ticket/event-bus.mts'
 import type { ChannelRecord } from '@wrenyard/protocol/channel'
-import { PiRuntimeService, type PiLaunchSpec, type PiRuntimeListener } from '../lib/daemon/execution/pi-runtime-service.mts'
+import { AgentExecutor, type AgentEventListener, type AgentRunSpec } from '../lib/daemon/execution/index.mts'
 import { createBotDirectory } from '../lib/daemon/services/bot-agents/config.mts'
 import { createBotAgentKernel, type BotAgentKernel } from '../lib/daemon/services/bot-agents/kernel.mts'
 import { ChannelTicketBridge } from '../lib/daemon/services/channel-ticket-bridge.mts'
@@ -28,9 +28,9 @@ import { RpcRouter } from '../lib/server/rpc-router.mts'
 let root: string, rpc: RpcRouter, kernel: BotAgentKernel, channel: ChannelRecord, store: ChannelStore
 let tickets: TicketRouterService, bridge: ChannelTicketBridge
 let createKernel: () => BotAgentKernel
-let respond: (spec: PiLaunchSpec) => string | Promise<string>
+let respond: (spec: AgentRunSpec) => string | Promise<string>
 /** The event listener of the latest Pi launch, so a test can stream records into the real turn. */
-let emit: PiRuntimeListener | undefined
+let emit: AgentEventListener | undefined
 
 beforeEach(async () => {
   root = await mkdtemp(join(tmpdir(), 'channel-routing-'))
@@ -43,16 +43,17 @@ beforeEach(async () => {
   rpc = new RpcRouter()
   const config = normalizeWrenyardServiceConfig({ workspace: { root }, router: { intervalMs: 120_000 },
     models: { default: { model: 'bot-model' } } }, { configDir: root })
-  const runtime = new PiRuntimeService({ readConfig: () => config })
+  const runtime = new AgentExecutor({ readConfig: () => config })
   respond = () => 'Acknowledged'
-  vi.spyOn(runtime, 'launch').mockImplementation(async (spec, options) => {
-    expect(spec.role).toBe(spec.owner?.kind === 'planner' ? 'planner' : spec.readOnly ? 'reviewer' : 'bots')
+  vi.spyOn(runtime, 'run').mockImplementation(async (spec, options) => {
+    expect(spec).not.toHaveProperty('role')
+    expect(spec.modelChain.length).toBeGreaterThan(0)
     emit = options?.onEvent
     const reply = await respond(spec)
-    options?.onEvent?.({ type: 'record', runId: spec.runId, attempt: 0, record: { type: 'message_end', message: { role: 'assistant', content: [{ type: 'text', text: reply }] } } })
+    options?.onEvent?.({ type: 'turn.finished', runId: spec.meta.runId, attempt: 0, ts: Date.now(), finalText: reply })
     const model = 'bot-model'
-    return { runId: spec.runId, pid: 0, model, subscribe: () => () => {}, kill: async () => {},
-      wait: async () => ({ exitCode: 0, model, reasoningEffort: 'default', outputStarted: true, timedOut: false, cancelled: false }) }
+    return { runId: spec.meta.runId, pid: 0, model, subscribe: () => () => {}, cancel: async () => {},
+      result: Promise.resolve({ status: 'completed' as const, finalText: reply, exitCode: 0, model, reasoningEffort: 'default', outputStarted: true, timedOut: false, cancelled: false }) }
   })
   const persistence = createJsonlPersistence({ workspaceRoot, stateRoot })
   const docs = createDocumentAuthority({ workspaceRoot, stateRoot, persistence })
@@ -90,7 +91,7 @@ async function idle() {
   expect(kernel.list().map(bot => bot.error).filter(Boolean)).toEqual([])
 }
 
-it('SOB_1k posts the planner summary without waking the project owner until a follow-up', async () => {
+it('SOB_1k records the planner summary on the Story without echoing to the channel or waking the project owner until a follow-up', async () => {
   const projectDir = join(root, 'projects', 'reports')
   await mkdir(projectDir, { recursive: true })
   await writeFile(join(projectDir, 'reports.fmproj'), JSON.stringify({ name: 'reports', description: 'Reports project', hosts: { [hostname()]: root } }))
@@ -105,9 +106,10 @@ it('SOB_1k posts the planner summary without waking the project owner until a fo
   const turns: string[] = []
   respond = async spec => {
     turns.push(spec.prompt)
-    if (spec.role === 'planner') {
-      expect(spec.bot?.tools).toContain('intent_sync_plan')
-      expect(spec.bot?.tools).not.toContain('intent_sync_start')
+    if (spec.meta.owner?.kind === 'planner') {
+      const names = [...(spec.tools?.builtinTools ?? []), ...(spec.tools?.customTools?.map(t => t.name) ?? [])]
+      expect(names).toContain('intent_sync_plan')
+      expect(names).not.toContain('intent_sync_start')
       expect(spec.prompt).toContain(story.key)
       await expect(callTool(spec, 'intent_sync_plan', { key: story.key, summary: '' })).rejects.toThrow()
       await callTool(spec, 'intent_sync_plan', { key: story.key, summary: '实现已与描述一致。' })
@@ -116,23 +118,23 @@ it('SOB_1k posts the planner summary without waking the project owner until a fo
     return '收到，会调整。'
   }
   const started = await tickets.operations['ticket.transition']({ key: story.key, to: 'in_progress' })
-  const sync = { sessionId: started.sessions?.find(session => session.kind === 'planner')?.sessionId, channelId: started.sync_thread?.channel_id, threadRootId: started.sync_thread?.thread_root_id }
-  expect(sync).toMatchObject({ sessionId: expect.any(String), channelId: destination.id })
+  expect(started.sessions?.find(session => session.kind === 'planner')?.sessionId).toEqual(expect.any(String))
+  expect(started.sync_thread).toBeUndefined()
   await expect.poll(async () => (await tickets.operations['ticket.get']({ key: story.key })).comments.length).toBe(1)
   expect(turns).toHaveLength(1)
   const synced = await tickets.operations['ticket.get']({ key: story.key })
   expect(synced.status).toBe('in_progress')
   expect(synced.syncState).toBeUndefined()
   expect(synced.needsHumanDecision).toBeUndefined()
-  await expect.poll(() => rpc.invoke('channel.thread.list', { channelId: destination.id, threadRootId: sync.threadRootId }))
-    .toMatchObject({ replies: [{ authorKind: 'system', text: synced.comments[0].body }] })
+  expect(synced.sync_thread).toBeUndefined()
+  expect((await store.listMessages({ channelId: destination.id })).messages).toEqual([])
   await tickets.operations['ticket.botReply']({ key: story.key, text: '合计行放在最上面' })
   await idle()
   expect(turns).toHaveLength(2)
   expect(turns[1]).toContain('合计行放在最上面')
 }, 30_000)
 
-async function callTool(spec: PiLaunchSpec, name: string, args: object, acceptsImages = false) {
+async function callTool(spec: AgentRunSpec, name: string, args: object, acceptsImages = false) {
   const response = await fetch(spec.env!.WRENYARD_BOT_TOOL_URL, { method: 'POST', headers: { authorization: spec.env!.WRENYARD_BOT_TOOL_TOKEN },
     body: JSON.stringify({ id: crypto.randomUUID(), name, arguments: JSON.stringify(args), acceptsImages }) })
   const body = await response.text()

@@ -39,7 +39,7 @@ const FILE_RULES = new Map([
 ])
 const RETAINED_STATE = new Set([
   'daemon.lock', 'active-slot.json', 'slots', 'router', 'runs', 'worktrees', 'worker-tmp', 'evidence', 'ticket-chats',
-  'ticket-sessions', 'session', 'sessions', 'channels', 'bot-agents', 'logs', 'routines.json',
+  'ticket-sessions', 'session', 'sessions', 'channels', 'bot-agents', 'logs', 'routines.json', 'routines-history',
   'legacy-cleanup-v1.done',
 ])
 const MIXED_STATE = new Set(['runtime', 'clients', 'artifacts', 'todos'])

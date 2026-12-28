@@ -34,15 +34,28 @@ describe('MOB_1d channel directory, message actions and composer', () => {
       expect(html).not.toMatch(/Shift \+ Enter|Enter 发送|支持 Markdown|插入代码/);
     }
   });
-  it('groups channels and private conversations and marks the selected row', () => {
+  it('groups channels and bots, marks the selected row, and avoids horizontal dividers in the bot list', () => {
     const channels = ['design', 'general'].map(id => ({ id, name: id, createdAt: '', ownerBotId: 'bot', memberBotIds: ['bot'] }));
-    const html = render(<MobileChannelList channels={[{ ...channels[0]!, rootProject: 'design-tools' }, channels[1]!]} bots={[{ id: 'bot', name: 'Designer' }]} selectedId="design" onSelect={vi.fn()} />);
-    expect(html).toMatch(/<section aria-label="频道"[^]*design[^]*general[^]*<section aria-label="机器人私聊"[^]*Designer/);
+    const html = render(
+      <MobileChannelList
+        channels={[{ ...channels[0]!, rootProject: 'design-tools' }, channels[1]!]}
+        bots={[{ id: 'bot-internal-id', name: 'Designer', pinned: true }, { id: 'writer-id', name: 'Writer', pinned: false }]}
+        selectedId="design"
+        onSelect={vi.fn()}
+      />,
+    );
+    expect(html).toMatch(/<section aria-label="频道"[^]*design[^]*general[^]*<section aria-label="机器人"[^]*置顶[^]*Designer[^]*Writer/);
     expect(html).toContain('根项目 design-tools');
     expect(html).not.toContain('根项目 design-tools · 负责机器人');
-    const buttons = html.match(/<button\b[^]*?<\/button>/g)!;
-    expect(buttons).toHaveLength(3); expect(buttons.every(b => b.includes('min-h-11'))).toBe(true);
-    expect(buttons.filter(b => b.includes('aria-current="page"'))).toEqual([buttons[0]]);
+    expect(html).not.toContain('bot-internal-id');
+    expect(html).not.toContain('writer-id');
+    expect(html).toContain('新增机器人');
+    const botSection = html.match(/<section aria-label="机器人">[^]*?<\/section>/)?.[0] ?? '';
+    expect(botSection).not.toMatch(/<hr\b|border-t\b|border-b\b|divide-y\b/);
+    const channelButtons = (html.match(/<section aria-label="频道">[^]*?<\/section>/)?.[0] ?? '').match(/<button\b[^]*?<\/button>/g)!;
+    expect(channelButtons).toHaveLength(2);
+    expect(channelButtons.every(b => b.includes('min-h-11'))).toBe(true);
+    expect(channelButtons.filter(b => b.includes('aria-current="page"'))).toEqual([channelButtons[0]]);
   });
   it('shows a touch menu on mobile and the existing thread toolbar on desktop', () => {
     const timeline = <ChannelTimeline messages={[{ id: 'one', channelId: 'ch', authorId: 'owner', authorKind: 'bot', createdAt: '2026-01-01T00:00:00Z', text: 'Hello' }]}

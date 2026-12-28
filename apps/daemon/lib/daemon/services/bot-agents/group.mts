@@ -42,6 +42,11 @@ export interface GroupBot {
   enabled: boolean
 }
 
+/** A project owner can answer a request in place or address the whole channel. */
+export function projectChannelGuidance(root: string, threadRootId: string): string {
+  return `Follow up on this request in its thread by default. Use your final reply or message(to: "#${root}:${threadRootId}"). For a channel-wide announcement, summary or proactive reminder, you may use message(to: "#${root}").`
+}
+
 /**
  * What every bot is told about the group. Replies and questions land in the
  * shared transcript, and a peer is addressed with `@id` or `@name`.

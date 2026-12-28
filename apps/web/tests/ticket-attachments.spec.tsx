@@ -151,7 +151,9 @@ describe('Ticket screenshots in the workbench', () => {
     }));
     const shot = { kind: 'screenshot', sha256: digests[0], uri: `state://evidence/${key}/shot.png` };
     const video = { kind: 'video', sha256: 'f'.repeat(64), uri: `state://evidence/${key}/clip.mp4` };
-    cache.setQueryData(path, { ...ticket, files, meta: { acceptance_evidence: [video, shot, shot] } });
+    const artifacts = [video, shot, shot];
+    cache.setQueryData(path, { ...ticket, files, meta: { acceptance_evidence: artifacts } });
+    cache.setQueryData(['workspace', generation, 'ticket-evidence-record', key], { attachments: files, artifacts });
     const route = vi.spyOn(transport, 'mediaTarget').mockReturnValue({ offline: true });
     const pending = Promise.withResolvers<Response>();
     const fetch = vi.spyOn(transport, 'fetch').mockImplementation(async () => new Response('image')).mockReturnValueOnce(pending.promise);
@@ -162,13 +164,14 @@ describe('Ticket screenshots in the workbench', () => {
     await React.act(() => root.render(workbench(key)));
     const paths = () => fetch.mock.calls.map(([url]) => url);
     const urls = digests.map(digest => `/api/evidence/${key}/${digest}?w=320`);
-    expect(paths()).toEqual([`/api/evidence/${key}/${video.sha256}`, ...urls.slice(0, 4)]);
-    expect(fetch.mock.calls).toHaveLength(5);
+    expect(paths()).toEqual(urls.slice(0, 4));
+    expect(fetch.mock.calls).toHaveLength(4);
     await React.act(async () => element.querySelector<HTMLButtonElement>('[id$="-verification"]')!.click());
     await React.act(async () => pending.resolve(new Response('image')));
     expect(element.querySelector('img[alt="shot.png"]')?.getAttribute('src')).toMatch(/^blob:/);
     await React.act(async () => element.querySelector<HTMLButtonElement>('[id$="-attachments"]')!.click());
-    expect(paths()).toEqual([`/api/evidence/${key}/${video.sha256}`, ...urls.slice(0, 4), urls[4]]);
+    expect(paths()).toEqual([...urls.slice(0, 4), urls[4]]);
+    expect(paths()).not.toContain(`/api/evidence/${key}/${video.sha256}`);
   });
 
   it('opens an interactive HTML sandbox, resizes its viewport and shows the unmodified source', async () => {
@@ -264,7 +267,7 @@ describe('Ticket screenshots in the workbench', () => {
     await React.act(async () => {
       expect(enter(shortcut)).toBe(false);
       await expect.poll(() => api.ticket.list({ type: [type] })).toMatchObject([{
-        type, title: 'Export totals', status: parent ? 'todo' : 'backlog', parent: parent ?? null, human_input, e2e: [],
+        type, title: 'Export totals', status: parent ? 'todo' : 'backlog', parent: parent ?? null, human_input, ac: [],
       }]);
     });
   });

@@ -34,6 +34,7 @@ export interface TranscriptMessage {
   text: string;
   thoughts: TranscriptThought[];
   error: string;
+  interrupted?: boolean;
   steps: TraceStep[];
 }
 
@@ -102,6 +103,51 @@ function hasArguments(args: unknown): boolean {
   return typeof args === 'string' ? !!args.trim() : Object.keys(record(args) ?? {}).length > 0;
 }
 
+const TOOL_NAME_ALIASES: ReadonlyMap<string, string> = new Map([
+  ['evidence_view', 'evidence_view'],
+  ...['read', 'read_file', 'readfile', 'read_text_file', 'fs_read_text_file', 'filesystem_read', 'view', 'view_file', 'view_file_outline', 'view_code_item', 'cat', 'open_file', 'get_file', 'read_notebook']
+    .map(alias => [alias, 'read'] as const),
+  ...['write', 'write_file', 'writefile', 'write_text_file', 'write_to_file', 'fs_write', 'fs_write_text_file', 'filesystem_write', 'create_file', 'create', 'save_file']
+    .map(alias => [alias, 'write'] as const),
+  ...['edit', 'edit_file', 'editfile', 'multiedit', 'multi_edit', 'replace_file_content', 'multi_replace_file_content', 'str_replace', 'str_replace_editor', 'str_replace_based_edit_tool', 'apply_patch', 'applypatch', 'apply_diff', 'applydiff', 'patch', 'patch_file', 'insert_edit_into_file', 'inserteditintofile', 'notebookedit', 'notebook_edit', 'filesystem_edit']
+    .map(alias => [alias, 'edit'] as const),
+  ...['bash', 'shell', 'sh', 'exec', 'execute', 'run', 'run_command', 'runcommand', 'run_shell_command', 'shell_command', 'shellcommand', 'command', 'cmd', 'powershell', 'terminal', 'bash_tool', 'execute_command', 'executecommand', 'local_shell', 'localshell', 'run_in_terminal']
+    .map(alias => [alias, 'bash'] as const),
+  ...['grep', 'grep_search', 'grep_files', 'ripgrep', 'rg', 'search', 'search_files', 'codebase_search', 'codesearch', 'text_search', 'content_search', 'search_content', 'search_web', 'web_search', 'websearch']
+    .map(alias => [alias, 'grep'] as const),
+  ...['find', 'find_by_name', 'glob', 'glob_files', 'file_search', 'filesearch', 'find_files']
+    .map(alias => [alias, 'find'] as const),
+  ...['ls', 'list', 'list_dir', 'listdir', 'list_files', 'listfiles', 'list_directory', 'lsdir', 'directory_tree']
+    .map(alias => [alias, 'ls'] as const),
+]);
+
+function normalizeStepName(rawName: string): string {
+  const key = rawName.toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_+|_+$/g, '');
+  return TOOL_NAME_ALIASES.get(key) ?? rawName;
+}
+
+function pickField(fields: Event | undefined, keys: readonly string[]): string {
+  if (!fields) return '';
+  for (const key of keys) {
+    const value = fields[key];
+    if (typeof value === 'string' && value.trim()) return value;
+  }
+  return '';
+}
+
+function commandArg(fields: Event | undefined): string {
+  if (!fields) return '';
+  for (const key of ['command', 'CommandLine', 'commandLine', 'cmd', 'Command', 'script', 'commands']) {
+    const value = fields[key];
+    if (typeof value === 'string' && value.trim()) return value;
+    if (Array.isArray(value) && value.every(item => typeof item === 'string')) {
+      if (value.length === 3 && /^(?:.*[/\\])?(?:ba|z|da|a)?sh$/i.test(value[0]) && /^-[a-z]*c$/i.test(value[1])) return value[2];
+      return value.join(' ');
+    }
+  }
+  return '';
+}
+
 function commandSummary(command: string): string {
   const clean = command.trim().replace(/^(?:cd[ \t]+(?:"[^"]*"|'[^']*'|[^;&\n"']+?)[ \t]*(?:&&|;|\n)\s*)+/, '');
   if (/^git\s+status\b/.test(clean)) return '查看 git 状态';
@@ -116,14 +162,19 @@ function commandSummary(command: string): string {
 
 function summarize(name: string, args: unknown, input: string): string {
   const fields = record(args);
-  if (name === 'bash') return text(fields?.summary).trim() || commandSummary(text(fields?.command) || input);
+  if (name === 'bash') {
+    const summary = pickField(fields, ['summary', 'toolSummary', 'description', 'Description']).trim();
+    return summary || commandSummary(commandArg(fields) || input);
+  }
   if (name === 'read' || name === 'edit' || name === 'write' || name === 'evidence_view') {
-    const target = name === 'evidence_view' ? fields?.id ?? fields?.uri ?? fields?.path : fields?.path ?? fields?.file_path;
+    const target = name === 'evidence_view'
+      ? fields?.id ?? fields?.uri ?? fields?.path
+      : pickField(fields, ['path', 'file_path', 'filePath', 'FilePath', 'Path', 'AbsolutePath', 'TargetFile', 'target_file', 'TargetPath', 'filename', 'file']);
     return text(target).split(/[\\/]/).at(-1) ?? '';
   }
-  if (name === 'grep' || name === 'find') return text(fields?.pattern);
-  if (name === 'ls') return text(fields?.path);
-  for (const key of ['summary', 'command', 'path', 'pattern', 'url', 'query']) {
+  if (name === 'grep' || name === 'find') return pickField(fields, ['pattern', 'Pattern', 'query', 'Query', 'glob', 'regex', 'search_term']);
+  if (name === 'ls') return pickField(fields, ['path', 'Path', 'DirectoryPath', 'directory_path', 'dir', 'directory']);
+  for (const key of ['summary', 'toolSummary', 'command', 'CommandLine', 'path', 'Path', 'FilePath', 'pattern', 'Pattern', 'url', 'query', 'Query']) {
     const value = fields?.[key];
     if (typeof value === 'string' && value) return value;
   }
@@ -149,7 +200,8 @@ export function normalizeTranscript(events: readonly Event[], offsets?: readonly
 
   function tool(key: number, data: Event, phase: 'call' | 'update' | 'result', declaration?: TranscriptMessage) {
     const id = text(data.toolCallId ?? data.id);
-    const name = text(data.toolName ?? data.name);
+    const rawName = text(data.toolName ?? data.name);
+    const name = rawName ? normalizeStepName(rawName) : '';
     const resultFields = record(data.result ?? data.partialResult);
     const resultContent = toolContent(data);
     const output = content(resultContent, '');
@@ -175,10 +227,14 @@ export function normalizeTranscript(events: readonly Event[], offsets?: readonly
     }
     if (name) step.name = name;
     const args = data.args ?? data.arguments ?? data.input;
-    if ((declaration || !step.input || (step.name === 'bash' && text(record(args)?.summary).trim())) && hasArguments(args)) {
-      step.input = typeof args === 'string' ? args : JSON.stringify(args, null, 2);
-      step.summary = summarize(step.name, args, step.input);
-      if (step.name === 'read' || step.name === 'edit' || step.name === 'write') step.fileArgs = record(args);
+    const incomingFields = record(args);
+    const enrichedFileArgs = (step.name === 'read' || step.name === 'edit' || step.name === 'write')
+      && incomingFields && Object.keys(incomingFields).some(k => step!.fileArgs?.[k] === undefined);
+    if ((declaration || !step.input || enrichedFileArgs || (step.name === 'bash' && pickField(incomingFields, ['summary', 'toolSummary', 'description', 'Description']).trim())) && hasArguments(args)) {
+      const mergedArgs = enrichedFileArgs && step.fileArgs ? { ...step.fileArgs, ...incomingFields } : args;
+      step.input = typeof mergedArgs === 'string' ? mergedArgs : JSON.stringify(mergedArgs, null, 2);
+      step.summary = summarize(step.name, mergedArgs, step.input);
+      if (step.name === 'read' || step.name === 'edit' || step.name === 'write') step.fileArgs = record(mergedArgs);
     }
     if (phase === 'call') {
       step.startedAt ??= timestamp(data.timestamp);
@@ -248,7 +304,16 @@ export function normalizeTranscript(events: readonly Event[], offsets?: readonly
       if (phase === 'end' || lastFinal || item.steps.length) settledBefore = messages.length - 1;
     }
     if (phase === 'end') {
-      item.error = text(data.errorMessage) || (data.stopReason === 'aborted' ? '会话已中止' : data.stopReason === 'error' ? '会话出错' : '');
+      const errorMessage = text(data.errorMessage);
+      if (errorMessage.trim()) {
+        item.error = errorMessage;
+        delete item.interrupted;
+      } else if (data.stopReason === 'error') {
+        item.error = '会话出错';
+        delete item.interrupted;
+      } else if (data.stopReason === 'aborted' && !item.error) {
+        item.interrupted = true;
+      }
       active = undefined;
     }
   }
@@ -290,13 +355,22 @@ export function normalizeTranscript(events: readonly Event[], offsets?: readonly
       case 'tool_execution_start': tool(key, event, 'call'); break;
       case 'tool_execution_update': tool(key, event, 'update'); break;
       case 'tool_execution_end': tool(key, event, 'result'); break;
-      case 'error':
-        (assistant ?? message(key, 'assistant')).error = text(event.errorMessage) || text(event.message) || '会话出错';
+      case 'error': {
+        const target = assistant ?? message(key, 'assistant');
+        target.error = text(event.errorMessage) || text(event.message) || '会话出错';
+        delete target.interrupted;
         break;
+      }
       case 'agent_end':
       case 'agent_settled':
         settledBefore = messages.length;
-        if (event.aborted === true) (assistant ?? message(key, 'assistant')).error ||= '会话已中止';
+        if (event.aborted === true) {
+          const target = assistant ?? message(key, 'assistant');
+          if (!target.error) {
+            target.interrupted = true;
+            target.timestamp ??= timestamp(event.timestamp);
+          }
+        }
         break;
     }
   }
@@ -312,5 +386,5 @@ export function normalizeTranscript(events: readonly Event[], offsets?: readonly
       if (index < settledBefore && step.status === 'running') step.status = 'done';
     }
   }
-  return messages.filter(item => item.text.trim() || item.thoughts.some(thought => thought.text.trim() || thought.thinking) || item.error || item.steps.length);
+  return messages.filter(item => item.text.trim() || item.thoughts.some(thought => thought.text.trim() || thought.thinking) || item.error || item.interrupted || item.steps.length);
 }

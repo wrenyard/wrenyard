@@ -7,12 +7,15 @@ import { dirname, extname, join } from 'node:path'
 import { MAX_CHANNEL_ATTACHMENT_BYTES, MAX_CHANNEL_VIDEO_BYTES } from '@wrenyard/protocol/channel'
 import { TICKET_IMAGE_TYPES } from '@wrenyard/protocol/common'
 import {
+  CONNECTOR_TEST_TIMEOUT_MS,
   unreceivedAttachmentNote,
   ExternalRequestRefused,
-  type ConnectorFactory, type ExternalButton, type ExternalCallbackQuery, type ExternalChatType, type ExternalConnector, type ExternalConnectorHandlers, type ExternalConnectorStatusSnapshot,
+  type ConnectorFactory, type ConnectorTestOutcome, type ExternalButton, type ExternalCallbackQuery, type ExternalChatType, type ExternalConnector, type ExternalConnectorHandlers, type ExternalConnectorStatusSnapshot,
   type ExternalIncomingAttachment, type ExternalIncomingMessage, type ExternalOutgoingAttachment, type ExternalOutgoingMessage, type SendProgress,
 } from './types.mts'
-import { telegramTicketCard } from '../ticket-cards.mts'
+import { collectSecretStrings, sanitizeConnectorText } from './config.mts'
+import type { AgentEvent } from '../../../execution/contract.mts'
+import { telegramRichCard } from '../ticket-cards.mts'
 import { TELEGRAM_TEXT_MAX, telegramTextParts, type TelegramTextPart } from './telegram-markdown.mts'
 
 const TELEGRAM_API_BASE_URL = 'https://api.telegram.org'
@@ -543,27 +546,75 @@ class TelegramConnector implements ExternalConnector {
     return this.send({ deliveryId: randomUUID(), chatType: 'dm', chatId, text, sentTextParts }, onProgress)
   }
 
-  /** Send text, then one message per ticket card, then attachments; every acknowledged step is checkpointed. */
+  /** Send text and summary cards together in the same message (packing within 4096 chars), skipping live-run cards, then attachments; every acknowledged step is checkpointed. */
   async send(message: ExternalOutgoingMessage, onProgress?: SendProgress): Promise<void> {
     const signal = this.controller.signal
     // In a group the first part answers the message that started the turn.
     const replyTo = message.chatType === 'group' ? numericMessageId(message.replyToMessageId) : undefined
-    const parts = telegramTextParts(message.text)
-    const cards = message.cards ?? []
+    const textParts = telegramTextParts(message.text)
+    const startPart = message.sentTextParts ?? 0
+    const rawCards = message.cards ?? []
     const attachments = message.attachments ?? []
-    for (let index = message.sentTextParts ?? 0; index < parts.length; index++) {
-      await this.sendPart(message.chatId, parts[index], index === 0 ? replyTo : undefined, signal)
-      // Reparse the full Markdown on resume so a continuation retains its enclosing tags and link definitions.
-      if (index + 1 < parts.length) await onProgress?.(message.text, 0, 0, index + 1)
-      else if (index > 0 || cards.length || attachments.length) await onProgress?.('', 0, 0)
+    const webBaseUrl = this.context.webBaseUrl?.()
+
+    interface OutboundChunk {
+      part: TelegramTextPart
+      textPartsEnd: number
+      textDone: boolean
+      cardsAcked: number
     }
-    for (const [index, card] of cards.entries()) {
-      await this.sendPart(message.chatId, telegramTicketCard(card, TELEGRAM_TEXT_MAX), undefined, signal)
-      await onProgress?.('', 0, index + 1)
+
+    const chunks: OutboundChunk[] = []
+    for (let index = startPart; index < textParts.length; index++) {
+      chunks.push({
+        part: { ...textParts[index]! },
+        textPartsEnd: index + 1,
+        textDone: index + 1 >= textParts.length,
+        cardsAcked: 0,
+      })
     }
+
+    let cardsAcked = 0
+    for (const card of rawCards) {
+      cardsAcked += 1
+      const rendered = telegramRichCard(card, TELEGRAM_TEXT_MAX, { webBaseUrl })
+      if (!rendered) {
+        if (chunks.length > 0) chunks[chunks.length - 1]!.cardsAcked = cardsAcked
+        continue
+      }
+      const last = chunks.at(-1)
+      if (last && last.part.html.length + 2 + rendered.html.length <= TELEGRAM_TEXT_MAX) {
+        last.part.html += `\n\n${rendered.html}`
+        last.part.plain += `\n\n${rendered.plain}`
+        last.cardsAcked = cardsAcked
+      } else {
+        chunks.push({
+          part: { ...rendered },
+          textPartsEnd: textParts.length,
+          textDone: true,
+          cardsAcked,
+        })
+      }
+    }
+
+    for (const [index, chunk] of chunks.entries()) {
+      await this.sendPart(message.chatId, chunk.part, index === 0 && startPart === 0 ? replyTo : undefined, signal)
+      const hasMoreChunks = index + 1 < chunks.length
+      if (!chunk.textDone) {
+        // Reparse the full Markdown on resume so a continuation retains its enclosing tags and link definitions.
+        await onProgress?.(message.text, 0, chunk.cardsAcked, chunk.textPartsEnd)
+      } else if (hasMoreChunks || chunk.cardsAcked > 0 || attachments.length > 0 || startPart > 0 || index > 0) {
+        await onProgress?.('', 0, chunk.cardsAcked)
+      }
+    }
+
+    if (chunks.length === 0 && rawCards.length > 0 && attachments.length > 0) {
+      await onProgress?.('', 0, rawCards.length)
+    }
+
     for (const [index, file] of attachments.entries()) {
       await this.withRetry(() => this.sendAttachment(message.chatId, file, signal), signal)
-      await onProgress?.('', index + 1, cards.length)
+      await onProgress?.('', index + 1, rawCards.length)
     }
   }
 
@@ -677,17 +728,36 @@ class TelegramConnector implements ExternalConnector {
   }
 
   async typing(_chatType: ExternalChatType, chatId: string): Promise<void> {
+    if (!this.running) return
     await this.call('sendChatAction', { chat_id: chatTarget(chatId), action: 'typing' }, this.controller.signal)
   }
 
-  /** A plain-text message with one button per row; `<chat id>:<message id>` of it comes back. */
+  /** A message with one button per row (HTML when Markdown is present, falling back to plain text on HTTP 400); `<chat id>:<message id>` comes back. */
   async sendButtons(chatId: string, text: string, buttons: readonly ExternalButton[]): Promise<string> {
     const signal = this.controller.signal
-    const message = await this.withRetry(() => this.call<TelegramMessage>('sendMessage', {
-      chat_id: chatTarget(chatId),
-      text,
-      reply_markup: inlineKeyboard(buttons),
-    }, signal), signal)
+    const rendered = telegramTextParts(text)
+    const single = rendered.length === 1 ? rendered[0] : undefined
+    const markup = inlineKeyboard(buttons)
+    let message: TelegramMessage | undefined
+    if (single && single.html !== single.plain) {
+      try {
+        message = await this.withRetry(() => this.call<TelegramMessage>('sendMessage', {
+          chat_id: chatTarget(chatId),
+          text: single.html,
+          parse_mode: 'HTML',
+          reply_markup: markup,
+        }, signal), signal)
+      } catch (error) {
+        if (!(error instanceof TelegramApiError) || error.status !== 400) throw error
+      }
+    }
+    if (!message) {
+      message = await this.withRetry(() => this.call<TelegramMessage>('sendMessage', {
+        chat_id: chatTarget(chatId),
+        text: single ? single.plain : text,
+        reply_markup: markup,
+      }, signal), signal)
+    }
     if (typeof message?.message_id !== 'number') throw new Error('Telegram sent no message')
     return `${chatId}:${message.message_id}`
   }
@@ -702,11 +772,28 @@ class TelegramConnector implements ExternalConnector {
     const signal = this.controller.signal
     const platformId = numericMessageId(messageId)
     if (platformId === undefined) throw new Error('Telegram message id is invalid')
+    const rendered = telegramTextParts(text)
+    const single = rendered.length === 1 ? rendered[0] : undefined
+    const markup = buttons ? inlineKeyboard(buttons) : { inline_keyboard: [] }
+    if (single && single.html !== single.plain) {
+      try {
+        await this.withRetry(() => this.call('editMessageText', {
+          chat_id: chatTarget(chatId),
+          message_id: platformId,
+          text: single.html,
+          parse_mode: 'HTML',
+          reply_markup: markup,
+        }, signal), signal)
+        return
+      } catch (error) {
+        if (!(error instanceof TelegramApiError) || error.status !== 400) throw error
+      }
+    }
     await this.withRetry(() => this.call('editMessageText', {
       chat_id: chatTarget(chatId),
       message_id: platformId,
-      text,
-      reply_markup: buttons ? inlineKeyboard(buttons) : { inline_keyboard: [] },
+      text: single ? single.plain : text,
+      reply_markup: markup,
     }, signal), signal)
   }
 }
@@ -723,8 +810,157 @@ function validateTelegramApiBaseUrl(raw: string): string {
   return url
 }
 
+/**
+ * Map a canonical `AgentEvent` from any execution driver (Pi or ACP) to a
+ * Telegram `typing` lifecycle signal (`start` | `keepalive` | `stop`).
+ */
+export function telegramTypingSignalForAgentEvent(event: AgentEvent): 'start' | 'keepalive' | 'stop' | undefined {
+  switch (event.type) {
+    case 'run.started':
+      return 'start'
+    case 'turn.started':
+    case 'thinking.delta':
+    case 'text.delta':
+    case 'tool.started':
+    case 'tool.updated':
+    case 'tool.finished':
+    case 'turn.finished':
+      return 'keepalive'
+    case 'run.ended':
+      return 'stop'
+    default:
+      return undefined
+  }
+}
+
+/**
+ * POST to one Bot API method. The token is in the request path, so neither the URL nor the response
+ * body is ever reported: a refusal keeps its HTTP status and `retry_after` only.
+ */
+function telegramPost<T>(
+  baseUrl: string,
+  token: string,
+  method: string,
+  payload: Buffer,
+  contentType: string,
+  timeoutMs: number,
+  signal: AbortSignal,
+): Promise<T> {
+  const request = (baseUrl.startsWith('https:') ? httpsRequest : httpRequest)(`${baseUrl}/bot${token}/${method}`, {
+    method: 'POST',
+    headers: { 'content-type': contentType, 'content-length': String(payload.length) },
+    timeout: timeoutMs,
+  })
+  return new Promise<T>((resolve, reject) => {
+    let settled = false
+    const finish = (run: () => void): void => {
+      if (settled) return
+      settled = true
+      signal.removeEventListener('abort', abort)
+      run()
+    }
+    const abort = (): void => {
+      const reason = signal.reason instanceof Error ? signal.reason : new Error('Telegram request aborted')
+      request.destroy(reason)
+      finish(() => reject(reason))
+    }
+    request.on('error', error => finish(() => reject(error)))
+    request.on('timeout', () => request.destroy(new TelegramTimeoutError('Telegram request timed out')))
+    request.on('response', response => {
+      const chunks: Buffer[] = []
+      response.on('data', (chunk: Buffer) => chunks.push(chunk))
+      response.on('error', error => finish(() => reject(error)))
+      response.on('end', () => {
+        let parsed: { ok?: unknown; result?: T; parameters?: { retry_after?: unknown } } | undefined
+        try { parsed = JSON.parse(Buffer.concat(chunks).toString('utf8')) } catch { /* A non-JSON answer is reported by its status alone. */ }
+        const status = response.statusCode ?? 0
+        if (status < 200 || status >= 300 || parsed?.ok !== true) {
+          const retryAfter = parsed?.parameters?.retry_after
+          finish(() => reject(new TelegramApiError(method, status, typeof retryAfter === 'number' && Number.isFinite(retryAfter) ? retryAfter : undefined)))
+          return
+        }
+        finish(() => resolve(parsed!.result as T))
+      })
+    })
+    if (signal.aborted) abort()
+    else signal.addEventListener('abort', abort, { once: true })
+    request.end(payload)
+  })
+}
+
+/** Read-only Telegram connectivity probe calling `getMe` with a hard 10s cap. */
+export async function testTelegramConnector(
+  credentials: Record<string, unknown>,
+  options: { timeoutMs?: number; signal?: AbortSignal } = {},
+): Promise<ConnectorTestOutcome> {
+  const secrets = collectSecretStrings(credentials)
+  const token = typeof credentials.token === 'string' ? credentials.token.trim() : ''
+  if (!token) return { ok: false, message: '请配置 Telegram Bot Token' }
+  if (/[\s/?#\\]/u.test(token)) return { ok: false, message: 'Telegram Bot Token 格式无效' }
+
+  let baseUrl = TELEGRAM_API_BASE_URL
+  if (typeof credentials.apiBaseUrl === 'string' && credentials.apiBaseUrl.trim()) {
+    try {
+      baseUrl = validateTelegramApiBaseUrl(credentials.apiBaseUrl)
+    } catch (error) {
+      return { ok: false, message: sanitizeConnectorText(errorText(error), secrets) }
+    }
+  }
+
+  const effectiveTimeoutMs = Math.max(1, Math.min(options.timeoutMs ?? CONNECTOR_TEST_TIMEOUT_MS, CONNECTOR_TEST_TIMEOUT_MS))
+  const controller = new AbortController()
+  let timedOut = false
+  const onExternalAbort = (): void => { controller.abort(options.signal?.reason) }
+  if (options.signal) {
+    if (options.signal.aborted) return { ok: false, message: 'Telegram 连通性测试已取消' }
+    options.signal.addEventListener('abort', onExternalAbort, { once: true })
+  }
+  const timer = setTimeout(() => {
+    timedOut = true
+    controller.abort(new TelegramTimeoutError('Telegram request timed out'))
+  }, effectiveTimeoutMs)
+  timer.unref()
+
+  try {
+    const me = await telegramPost<TelegramUser>(
+      baseUrl, token, 'getMe', Buffer.from('{}'), 'application/json', effectiveTimeoutMs, controller.signal,
+    )
+    const username = typeof me?.username === 'string' ? me.username.trim().toLowerCase().replace(/^@+/u, '') : ''
+    const account = username ? `@${username}` : ''
+    return {
+      ok: true,
+      ...(account ? { account } : {}),
+      message: account ? `已连接到 ${account}` : 'Telegram 连接正常',
+    }
+  } catch (error) {
+    if (timedOut || (error instanceof Error && error.name === 'TimeoutError')) {
+      return { ok: false, message: 'Telegram 连接超时（10 秒内未响应）' }
+    }
+    if (options.signal?.aborted) {
+      return { ok: false, message: 'Telegram 连通性测试已取消' }
+    }
+    if (error instanceof TelegramApiError) {
+      if (error.status === 401) return { ok: false, message: 'Bot Token 无效，请检查后重试' }
+      if (error.status === 404) return { ok: false, message: 'Bot Token 无效或 Telegram API 地址不正确（HTTP 404）' }
+      if (error.status === 429) {
+        return { ok: false, message: `Telegram 限流，请 ${clampRetryAfter(error.retryAfterSeconds)}s 后重试` }
+      }
+      if (error.status >= 500) {
+        return { ok: false, message: `Telegram 服务暂不可用（HTTP ${error.status}）` }
+      }
+      return { ok: false, message: `Telegram 拒绝请求（HTTP ${error.status}）` }
+    }
+    const code = networkCode(error)
+    const raw = code ? `无法连接 Telegram 服务（${code}）` : (errorText(error) || 'Telegram 连通性测试失败')
+    return { ok: false, message: sanitizeConnectorText(raw, secrets) }
+  } finally {
+    clearTimeout(timer)
+    options.signal?.removeEventListener('abort', onExternalAbort)
+  }
+}
+
 export function createTelegramConnectorFactory(): ConnectorFactory {
-  return ({ id, credentials }, context) => new TelegramConnector(
+  const factory: ConnectorFactory = ({ id, credentials }, context) => new TelegramConnector(
     id,
     typeof credentials.token === 'string' ? credentials.token.trim() : '',
     typeof credentials.apiBaseUrl === 'string' && credentials.apiBaseUrl.trim()
@@ -732,4 +968,6 @@ export function createTelegramConnectorFactory(): ConnectorFactory {
       : TELEGRAM_API_BASE_URL,
     context,
   )
+  factory.test = (credentials, context) => testTelegramConnector(credentials, context)
+  return factory
 }

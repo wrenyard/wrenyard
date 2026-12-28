@@ -361,6 +361,7 @@ const fs = require('node:fs')
 const path = require('node:path')
 const { execFileSync } = require('node:child_process')
 const argv = process.argv.slice(2)
+if (argv[0] === '--list-models') process.exit(0)
 const resume = argv.includes('--session') ? argv[argv.indexOf('--session') + 1] : undefined
 const emit = record => console.log(JSON.stringify(record))
 const root = process.env.TEST_ROOT

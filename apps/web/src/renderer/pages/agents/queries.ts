@@ -1,27 +1,42 @@
-import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
+import { useMutation, useQuery, useQueryClient, type QueryClient } from '@tanstack/react-query';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type { BotActivity } from '@wrenyard/protocol/common';
 import type { RoutineSchedule } from '@wrenyard/protocol/routine';
 import type { LedgerEvent } from '@wrenyard/protocol/session';
 import { agentRequest } from '@/renderer/lib/desktop';
+import { listen } from '@/renderer/lib/window-events';
 import { settingsQuery } from '@/renderer/lib/queries';
 import type {
   AgentCreateParams,
+  AgentGetResult,
   AgentGroupEventsResult,
+  AgentListResult,
   AgentMemoryFile,
+  AgentSearchMessagesParams,
+  AgentSearchMessagesResult,
+  AgentUpdateParams,
   GroupMessage,
   RoutineCreateParams,
+  RoutineListResult,
   RoutineState,
   RoutineUpdateParams,
 } from '@/shell-contract';
-import { agentLedgerEvents } from '@wrenyard/protocol/agent';
+import {
+  agentLedgerEvents,
+  type AgentPermissionsListResult,
+  type AgentPermissionUpdateParams,
+} from '@wrenyard/protocol/agent';
 
 /** Cache keys for the agents projections; the mutations invalidate these. */
 export const agentKeys = {
   list: ['agents', 'list'] as const,
+  permissions: ['agents', 'permissions'] as const,
   config: (id: string) => ['agents', 'config', id] as const,
   memory: (id: string) => ['agents', 'memory', id] as const,
+  search: (id: string, query: string) => ['agents', 'search', id, query] as const,
   routines: ['agents', 'routines'] as const,
+  routineHistoryRoot: (id: string) => ['agents', 'routines', 'history', id] as const,
+  routineHistory: (id: string, limit?: number) => ['agents', 'routines', 'history', id, limit ?? 50] as const,
 };
 
 /** Polled bot list; the daemon kernel owns config loading and wake queues. */
@@ -31,6 +46,45 @@ export function useAgentsQuery(active = true) {
     queryFn: () => agentRequest('agent.list'),
     refetchInterval: 30_000,
     enabled: active,
+  });
+}
+
+/** Polled permissions & project-scope listing for all bots (including project channel bots). */
+export function useAgentPermissionsQuery(active = true) {
+  return useQuery({
+    queryKey: agentKeys.permissions,
+    queryFn: () => agentRequest('agent.permissions.list'),
+    refetchInterval: 5000,
+    enabled: active,
+  });
+}
+
+/** Update a bot's project scope or tool permission switch and sync the permissions cache. */
+export function useUpdateAgentPermissionMutation() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (params: AgentPermissionUpdateParams) => agentRequest('agent.permissions.update', params),
+    onSuccess: async ({ permissions }, update) => {
+      const { id } = update;
+      await queryClient.cancelQueries({ queryKey: agentKeys.permissions });
+      queryClient.setQueryData<AgentPermissionsListResult>(agentKeys.permissions, (current) =>
+        current
+          ? {
+              bots: current.bots.map((entry) =>
+                entry.bot.id === id
+                  ? {
+                      ...entry,
+                      permissions,
+                      projects: 'projects' in update ? update.projects : entry.projects,
+                    }
+                  : entry,
+              ),
+            }
+          : current,
+      );
+      void queryClient.invalidateQueries({ queryKey: agentKeys.config(id) });
+      void queryClient.invalidateQueries({ queryKey: agentKeys.list });
+    },
   });
 }
 
@@ -75,6 +129,23 @@ export function useRoutinesQuery() {
   });
 }
 
+/** Polled execution history of one routine; polls faster while a run is in flight. */
+export function useRoutineHistoryQuery(id: string | null, limit = 50) {
+  return useQuery({
+    queryKey: agentKeys.routineHistory(id ?? '', limit),
+    queryFn: async () => {
+      if (id === null) throw new Error('no routine selected');
+      return agentRequest('routine.history', { id, limit });
+    },
+    enabled: id !== null,
+    refetchInterval: (query) => {
+      const runs = query.state.data?.runs;
+      return runs?.some((run) => run.status === 'running') ? 2000 : 5000;
+    },
+    retry: false,
+  });
+}
+
 /** Invalidate the agent projections after a mutation so they refetch. */
 function useAgentInvalidator(): () => void {
   const queryClient = useQueryClient();
@@ -87,17 +158,117 @@ function useAgentInvalidator(): () => void {
  * error rather than a local guess.
  */
 export function useCreateAgentMutation() {
+  const queryClient = useQueryClient();
   const invalidate = useAgentInvalidator();
   return useMutation({
     mutationFn: (params: AgentCreateParams) => agentRequest('agent.create', params),
-    onSuccess: invalidate,
+    onSuccess: (result) => {
+      queryClient.setQueryData<AgentListResult>(agentKeys.list, (previous) => {
+        if (!previous) return { bots: [result.bot] };
+        const exists = previous.bots.some((bot) => bot.id === result.bot.id);
+        return {
+          ...previous,
+          bots: exists
+            ? previous.bots.map((bot) => (bot.id === result.bot.id ? result.bot : bot))
+            : [...previous.bots, result.bot],
+        };
+      });
+      invalidate();
+    },
   });
 }
 
-/** Wake one bot with the composer text; the queue count returns in the result. */
+/** Update mutable bot profile & settings (name, avatar, description, pinned, notifications) and refresh caches. */
+export function useUpdateAgentMutation() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (params: AgentUpdateParams) => agentRequest('agent.update', params),
+    onSuccess: (result) => {
+      const updated = result.bot;
+      queryClient.setQueryData<AgentListResult>(agentKeys.list, (previous) =>
+        previous
+          ? {
+              ...previous,
+              bots: previous.bots.map((bot) => (bot.id === updated.id ? updated : bot)),
+            }
+          : previous,
+      );
+      queryClient.setQueryData<AgentGetResult>(agentKeys.config(updated.id), (previous) =>
+        previous ? { ...previous, bot: updated } : previous,
+      );
+      queryClient.setQueryData<AgentPermissionsListResult>(agentKeys.permissions, (previous) =>
+        previous
+          ? {
+              ...previous,
+              bots: previous.bots.map((entry) =>
+                entry.bot.id === updated.id ? { ...entry, bot: updated } : entry,
+              ),
+            }
+          : previous,
+      );
+      void queryClient.invalidateQueries({ queryKey: agentKeys.list });
+      void queryClient.invalidateQueries({ queryKey: agentKeys.config(updated.id) });
+      void queryClient.invalidateQueries({ queryKey: agentKeys.permissions });
+    },
+  });
+}
+
+/** Delete a custom bot and evict its caches across bot list, profile, permissions, routines, and connectors. */
+export function useDeleteAgentMutation() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (id: string) => agentRequest('agent.delete', { id }),
+    onSuccess: (_result, id) => {
+      queryClient.setQueryData<AgentListResult>(agentKeys.list, (previous) =>
+        previous
+          ? {
+              ...previous,
+              bots: previous.bots.filter((bot) => bot.id !== id),
+            }
+          : previous,
+      );
+      queryClient.setQueryData<AgentPermissionsListResult>(agentKeys.permissions, (previous) =>
+        previous
+          ? {
+              ...previous,
+              bots: previous.bots.filter((entry) => entry.bot.id !== id),
+            }
+          : previous,
+      );
+      queryClient.removeQueries({ queryKey: agentKeys.config(id) });
+      queryClient.removeQueries({ queryKey: agentKeys.memory(id) });
+      clearAgentEventsCache(queryClient, id);
+      void queryClient.invalidateQueries({ queryKey: ['agents'] });
+      void queryClient.invalidateQueries({ queryKey: ['connectors'] });
+    },
+  });
+}
+
+/** Wake one bot with the composer text and optional cross-bot mention IDs; the queue count returns in the result. */
 export function useWakeMutation() {
   return useMutation({
-    mutationFn: ({ id, text }: { id: string; text: string }) => agentRequest('agent.wake', { id, text }),
+    mutationFn: ({ id, text, mentions }: { id: string; text: string; mentions?: string[] }) =>
+      agentRequest('agent.wake', { id, text, ...(mentions && mentions.length > 0 ? { mentions } : {}) }),
+  });
+}
+
+/** Search human-visible messages across a bot's private conversation ledger. */
+export function searchAgentMessages(params: AgentSearchMessagesParams): Promise<AgentSearchMessagesResult> {
+  return agentRequest('agent.searchMessages', params);
+}
+
+/** Cached query for searching a bot's private conversation messages. */
+export function useSearchAgentMessagesQuery(id: string | null, query: string, limit = 100) {
+  const trimmed = query.trim();
+  return useQuery({
+    queryKey: agentKeys.search(id ?? '', trimmed),
+    queryFn: () => {
+      if (id === null || trimmed === '') return Promise.resolve<AgentSearchMessagesResult>({ matches: [], total: 0 });
+      return searchAgentMessages({ id, query: trimmed, limit });
+    },
+    enabled: id !== null && trimmed !== '',
+    retry: false,
+    staleTime: 10_000,
   });
 }
 
@@ -631,30 +802,66 @@ export function useCreateRoutineMutation() {
   });
 }
 
-/** Pause or resume one routine. */
+/** Pause, resume, or update one routine and sync cached list immediately. */
 export function useUpdateRoutineMutation() {
+  const queryClient = useQueryClient();
   const invalidate = useAgentInvalidator();
   return useMutation({
     mutationFn: (params: RoutineUpdateParams) => agentRequest('routine.update', params),
-    onSuccess: invalidate,
+    onSuccess: (result) => {
+      queryClient.setQueryData<RoutineListResult>(agentKeys.routines, (previous) =>
+        previous
+          ? {
+              routines: previous.routines.map((entry) =>
+                entry.id === result.routine.id ? result.routine : entry,
+              ),
+            }
+          : previous,
+      );
+      invalidate();
+    },
   });
 }
 
-/** Fire one routine immediately. */
+/** Fire one routine immediately and refresh routine state and history. */
 export function useRunRoutineMutation() {
+  const queryClient = useQueryClient();
   const invalidate = useAgentInvalidator();
   return useMutation({
     mutationFn: (id: string) => agentRequest('routine.run', { id }),
-    onSuccess: invalidate,
+    onSuccess: (result, id) => {
+      queryClient.setQueryData<RoutineListResult>(agentKeys.routines, (previous) =>
+        previous
+          ? {
+              routines: previous.routines.map((entry) =>
+                entry.id === result.routine.id ? result.routine : entry,
+              ),
+            }
+          : previous,
+      );
+      void queryClient.invalidateQueries({ queryKey: agentKeys.routineHistoryRoot(id) });
+      invalidate();
+    },
   });
 }
 
-/** Delete one routine. */
+/** Delete one routine and remove it from cached list immediately. */
 export function useDeleteRoutineMutation() {
+  const queryClient = useQueryClient();
   const invalidate = useAgentInvalidator();
   return useMutation({
     mutationFn: (id: string) => agentRequest('routine.delete', { id }),
-    onSuccess: invalidate,
+    onSuccess: (_result, id) => {
+      queryClient.setQueryData<RoutineListResult>(agentKeys.routines, (previous) =>
+        previous
+          ? {
+              routines: previous.routines.filter((entry) => entry.id !== id),
+            }
+          : previous,
+      );
+      void queryClient.removeQueries({ queryKey: agentKeys.routineHistoryRoot(id) });
+      invalidate();
+    },
   });
 }
 
@@ -664,35 +871,193 @@ export interface AgentEventsFeed {
   refresh: () => void;
 }
 
+const EMPTY_AGENT_EVENTS: readonly LedgerEvent[] = [];
+const EMPTY_ACTIVE_RUNS: readonly BotActivity[] = [];
+
+/** Maximum number of bots whose private DM event streams are retained per QueryClient (LRU). */
+export const MAX_AGENT_EVENTS_CACHE_ENTRIES = 32;
+
+export interface AgentEventsCacheEntry {
+  events: readonly LedgerEvent[];
+  activeRuns: readonly BotActivity[];
+  afterSeq: number;
+  sessionId?: string;
+  generation: number;
+}
+
+const agentEventsByClient = new WeakMap<QueryClient, Map<string, AgentEventsCacheEntry>>();
+
+function agentEventsStore(client: QueryClient): Map<string, AgentEventsCacheEntry> {
+  let store = agentEventsByClient.get(client);
+  if (!store) {
+    store = new Map();
+    agentEventsByClient.set(client, store);
+  }
+  return store;
+}
+
+function isRealSessionSwitch(previous: string | undefined, next: string | undefined): boolean {
+  return previous !== undefined && next !== undefined && previous !== next;
+}
+
+function peekAgentEventsCache(
+  client: QueryClient,
+  id: string | null,
+  sessionId: string | undefined,
+  generation: number,
+): AgentEventsCacheEntry | undefined {
+  if (id === null) return undefined;
+  const entry = agentEventsByClient.get(client)?.get(id);
+  if (!entry) return undefined;
+  if (entry.generation !== generation) return undefined;
+  if (isRealSessionSwitch(entry.sessionId, sessionId)) return undefined;
+  return entry;
+}
+
+function writeAgentEventsCache(client: QueryClient, id: string, entry: AgentEventsCacheEntry): void {
+  const store = agentEventsStore(client);
+  store.delete(id);
+  store.set(id, entry);
+  while (store.size > MAX_AGENT_EVENTS_CACHE_ENTRIES) {
+    const oldestKey = store.keys().next().value;
+    if (oldestKey === undefined) break;
+    store.delete(oldestKey);
+  }
+}
+
+/** Clear cached DM event feeds for one bot or for the entire QueryClient when `id` is omitted. */
+export function clearAgentEventsCache(client: QueryClient, id?: string): void {
+  const store = agentEventsByClient.get(client);
+  if (!store) return;
+  if (id === undefined) store.clear();
+  else store.delete(id);
+}
+
+interface AgentEventsFeedState {
+  client: QueryClient;
+  id: string | null;
+  generation: number;
+  sessionId: string | undefined;
+  sessionEpoch: number;
+  events: readonly LedgerEvent[];
+  activeRuns: readonly BotActivity[];
+}
+
+function createInitialFeedState(
+  client: QueryClient,
+  id: string | null,
+  sessionId: string | undefined,
+  generation: number,
+  sessionEpoch = 0,
+): AgentEventsFeedState {
+  const cached = peekAgentEventsCache(client, id, sessionId, generation);
+  return {
+    client,
+    id,
+    generation,
+    sessionId: sessionId ?? cached?.sessionId,
+    sessionEpoch,
+    events: cached?.events ?? EMPTY_AGENT_EVENTS,
+    activeRuns: cached?.activeRuns ?? EMPTY_ACTIVE_RUNS,
+  };
+}
+
 /**
  * Accumulating poll of one bot's context ledger and live working activity:
  * polls every second while the bot is typing and every two seconds while idle
- * or failed. Resets when switching bots or when an existing session is replaced.
+ * or failed. Caches `{ events, activeRuns, afterSeq, sessionId }` per
+ * `QueryClient + botId` with an LRU cap so re-entering the same bot renders
+ * cached messages on the first frame and fetches only incremental events from
+ * the last `afterSeq`; resets only on a genuine `sessionId` rotation or
+ * workspace `generation` change.
  */
-export function useAgentEvents(id: string | null, sessionId?: string): AgentEventsFeed {
-  const [events, setEvents] = useState<readonly LedgerEvent[]>([]);
-  const [activeRuns, setActiveRuns] = useState<readonly BotActivity[]>([]);
-  const afterSeqRef = useRef(0);
-  const sessionRef = useRef<string | undefined>(sessionId);
+export function useAgentEvents(id: string | null, sessionId?: string, generation = 0): AgentEventsFeed {
+  const queryClient = useQueryClient();
+  const [state, setState] = useState<AgentEventsFeedState>(() =>
+    createInitialFeedState(queryClient, id, sessionId, generation),
+  );
+
+  // Synchronously reconcile cached or reset state before commit so remounts
+  // and in-place bot/session/generation switches never flash empty or stale data.
+  let current = state;
+  if (state.client !== queryClient || state.id !== id || state.generation !== generation) {
+    current = createInitialFeedState(queryClient, id, sessionId, generation, state.sessionEpoch);
+    setState(current);
+  } else if (isRealSessionSwitch(state.sessionId, sessionId)) {
+    current = {
+      client: queryClient,
+      id,
+      generation,
+      sessionId,
+      sessionEpoch: state.sessionEpoch + 1,
+      events: EMPTY_AGENT_EVENTS,
+      activeRuns: EMPTY_ACTIVE_RUNS,
+    };
+    setState(current);
+  } else if (state.sessionId === undefined && sessionId !== undefined) {
+    current = { ...state, sessionId };
+    setState(current);
+  }
+
+  const sessionIdRef = useRef<string | undefined>(current.sessionId);
   const refreshRef = useRef<() => void>(() => {});
 
+  // Keep sessionId ref and cached entry aligned when sessionId arrives after initial load
+  // without restarting the polling loop.
   useEffect(() => {
-    if (sessionRef.current !== undefined && sessionId !== undefined && sessionRef.current !== sessionId) {
-      setEvents([]);
-      afterSeqRef.current = 0;
+    sessionIdRef.current = current.sessionId;
+    if (id === null || current.sessionId === undefined) return;
+    const entry = agentEventsByClient.get(queryClient)?.get(id);
+    if (entry && entry.generation === generation && entry.sessionId === undefined) {
+      writeAgentEventsCache(queryClient, id, { ...entry, sessionId: current.sessionId });
     }
-    if (sessionId !== undefined) sessionRef.current = sessionId;
-  }, [sessionId]);
+  }, [queryClient, id, generation, current.sessionId]);
 
   useEffect(() => {
-    setEvents([]);
-    setActiveRuns([]);
-    afterSeqRef.current = 0;
-    sessionRef.current = sessionId;
     if (id === null) {
       refreshRef.current = () => {};
       return;
     }
+
+    const store = agentEventsStore(queryClient);
+    const existing = store.get(id);
+    const valid = existing
+      && existing.generation === generation
+      && !isRealSessionSwitch(existing.sessionId, sessionIdRef.current)
+      ? existing
+      : undefined;
+
+    if (existing && !valid) {
+      store.delete(id);
+    }
+
+    let currentEvents: readonly LedgerEvent[] = valid?.events ?? EMPTY_AGENT_EVENTS;
+    let currentRuns: readonly BotActivity[] = valid?.activeRuns ?? EMPTY_ACTIVE_RUNS;
+    let afterSeq = valid?.afterSeq ?? 0;
+
+    if (valid) {
+      const resolvedSessionId = sessionIdRef.current ?? valid.sessionId;
+      sessionIdRef.current = resolvedSessionId;
+      const touched: AgentEventsCacheEntry = resolvedSessionId !== valid.sessionId
+        ? { ...valid, sessionId: resolvedSessionId }
+        : valid;
+      writeAgentEventsCache(queryClient, id, touched);
+      setState((previous) => {
+        if (
+          previous.client !== queryClient
+          || previous.id !== id
+          || previous.generation !== generation
+          || previous.sessionEpoch !== current.sessionEpoch
+        ) {
+          return previous;
+        }
+        if (previous.events === currentEvents && previous.activeRuns === currentRuns) {
+          return previous;
+        }
+        return { ...previous, events: currentEvents, activeRuns: currentRuns };
+      });
+    }
+
     let cancelled = false;
     let inFlight = false;
     let pendingRefresh = false;
@@ -716,16 +1081,50 @@ export function useAgentEvents(id: string | null, sessionId?: string): AgentEven
       }
       inFlight = true;
       let typing = false;
+      let catchUp = false;
       try {
-        const page = await agentRequest('agent.events', { id, afterSeq: afterSeqRef.current });
+        const previousAfterSeq = afterSeq;
+        const page = await agentRequest('agent.events', { id, afterSeq: previousAfterSeq });
         if (cancelled) return;
-        const runs = page.activeRuns ?? [];
+        const runs = page.activeRuns ?? EMPTY_ACTIVE_RUNS;
+        const nextRuns = runs.length === 0 && currentRuns.length === 0 ? currentRuns : runs;
         typing = runs.some((run) => run.status !== 'failed');
-        setActiveRuns(runs);
-        if (page.events.length > 0) {
-          afterSeqRef.current = page.events[page.events.length - 1]!.seq;
-          setEvents((previous) => [...previous, ...agentLedgerEvents(page.events)]);
+        const normalized = page.events.length > 0 ? agentLedgerEvents(page.events) : EMPTY_AGENT_EVENTS;
+        const additions = previousAfterSeq > 0
+          ? normalized.filter((event) => event.seq > previousAfterSeq)
+          : normalized;
+        const nextEvents = additions.length > 0 ? [...currentEvents, ...additions] : currentEvents;
+        const nextSeq = Math.max(previousAfterSeq, page.lastSeq ?? 0, normalized.at(-1)?.seq ?? 0);
+        const eventsChanged = nextEvents !== currentEvents;
+        const runsChanged = nextRuns !== currentRuns;
+        currentEvents = nextEvents;
+        currentRuns = nextRuns;
+        afterSeq = nextSeq;
+        writeAgentEventsCache(queryClient, id, {
+          events: nextEvents,
+          activeRuns: nextRuns,
+          afterSeq: nextSeq,
+          sessionId: sessionIdRef.current,
+          generation,
+        });
+        if (eventsChanged || runsChanged) {
+          setState((previous) => {
+            if (
+              previous.client !== queryClient
+              || previous.id !== id
+              || previous.generation !== generation
+              || previous.sessionEpoch !== current.sessionEpoch
+            ) {
+              return previous;
+            }
+            if (previous.events === nextEvents && previous.activeRuns === nextRuns) {
+              return previous;
+            }
+            return { ...previous, events: nextEvents, activeRuns: nextRuns };
+          });
         }
+        // Catch up immediately when a full page returned or filtered events advanced the sequence watermark.
+        catchUp = nextSeq > previousAfterSeq && (page.events.length >= 500 || page.events.length === 0);
       } catch {
         // The bot may not have a context session yet; retry on the next tick.
       } finally {
@@ -735,23 +1134,29 @@ export function useAgentEvents(id: string | null, sessionId?: string): AgentEven
             pendingRefresh = false;
             void poll();
           } else {
-            schedule(typing ? 1000 : 2000);
+            schedule(catchUp ? 0 : typing ? 1000 : 2000);
           }
         }
       }
     };
 
     refreshRef.current = () => { void poll(); };
+    const stopListening = typeof window !== 'undefined'
+      ? listen<{ botId?: string }>('agent-events-changed', detail => {
+        if (!detail?.botId || detail.botId === id) void poll();
+      })
+      : undefined;
     void poll();
     return () => {
       cancelled = true;
+      stopListening?.();
       refreshRef.current = () => {};
       if (timer !== undefined) window.clearTimeout(timer);
     };
-  }, [id]);
+  }, [queryClient, id, generation, current.sessionEpoch]);
 
   const refresh = useCallback(() => { refreshRef.current(); }, []);
-  return { events, activeRuns, refresh };
+  return { events: current.events, activeRuns: current.activeRuns, refresh };
 }
 
 /** Chinese label and tone of every routine state. */

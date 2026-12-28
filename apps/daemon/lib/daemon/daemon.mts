@@ -1,8 +1,8 @@
 import { createHash, randomUUID } from 'node:crypto'
-import { publishWrenyardEvent } from '../events/event-bus.mts'
+import { getWrenyardEventBus, publishWrenyardEvent } from '../events/event-bus.mts'
 import { AdmissionAlerts } from '../core/resources/admission-controller.mts'
 import { resolveEnvName } from '../config/env-name.mts'
-import { effectiveEndpoint, findModelSlot, resolveRoleModel } from '../config/endpoint.mts'
+import { findModelSlot } from '../config/endpoint.mts'
 import { TicketRouterService } from './services/ticket-router-service.mts'
 import { TicketSessionService } from './services/ticket-session-service.mts'
 import { SelfUpdate } from './services/self-update.mts'
@@ -14,7 +14,7 @@ import { SystemResourceSampler, type MachineResources, type ResourceSampler } fr
 import { TicketBoard } from '../core/ticket/store.mts'
 import { TicketEventBus } from '../core/ticket/event-bus.mts'
 import { registerTicketHandlers } from '../server/handlers/ticket.mts'
-import { PiRuntimeService } from './execution/pi-runtime-service.mts'
+import { AgentExecutor } from './execution/index.mts'
 import { flushDaemonLog, writeDaemonLog } from './daemon-log.mts'
 import { existsSync } from 'node:fs'
 import { realpath, stat } from 'node:fs/promises'
@@ -34,6 +34,7 @@ import { registerCoreHandlers, readProcessIdentity, type CoreRpcHandlerOptions }
 import { createIpcServer, type IpcServer } from '../control/ipc-server.mts'
 import { registerSessionHandlers } from '../server/handlers/session.mts'
 import { registerRoutineHandlers } from '../server/handlers/routine.mts'
+import { registerPipelineHandlers } from '../server/handlers/pipeline.mts'
 import { registerAgentHandlers } from '../server/handlers/agent.mts'
 import { registerConnectorHandlers } from '../server/handlers/connector.mts'
 import { registerChannelHandlers } from '../server/handlers/channel.mts'
@@ -46,27 +47,32 @@ import { createWorkspaceMemory } from './services/workspace-memory.mts'
 import { SessionService } from './services/session-service.mts'
 import { createJsonlPersistence } from '@wrenyard/session-jsonl'
 import { resolveWrenyardIpcPath } from '@wrenyard/control'
-import { createEndpointDirectory } from './services/endpoint-connection.mts'
+import {
+  createPiModelDirectory,
+  MODEL_CATALOG_CACHE_FILE,
+  refreshModelDirectoryOnConfigChange,
+  type PiModelDirectory,
+} from './services/pi-model-directory.mts'
+import { discoverCatalogAcp } from './services/acp-discovery.mts'
 import { createScheduler, type Scheduler } from './services/scheduler.mts'
+import { PipelineService } from './services/pipelines/service.mts'
+import { registerPipelineMeshCalls } from './services/pipelines/mesh.mts'
 import { migrateDeviceBots } from './services/bot-agents/device-migration.mts'
 import { createBotAgentKernel, type BotAgentKernel } from './services/bot-agents/kernel.mts'
 import { createConnectorManager, type ConnectorManager } from './services/bot-agents/connectors/manager.mts'
 import { createTelegramConnectorFactory } from './services/bot-agents/connectors/telegram.mts'
 import { createWeComConnectorFactory } from './services/bot-agents/connectors/wecom.mts'
 import { registerRemoteAgentTaskCalls } from './services/bot-agents/remote-agent-tasks.mts'
-import { resolveSessionModel, type AgentModelRoute } from './services/session-model.mts'
+import { registerRemoteReadonlyToolCalls } from './services/bot-agents/remote-readonly-tools.mts'
 import { acquireInstanceLock, releaseInstanceLock } from './instance-lock.mts'
 import { watchServiceConfig, WrenyardConfigManager } from '../config/manager.mts'
 import { WorkspaceDocService } from './services/workspace-doc-service.mts'
 import { workspaceSnapshot } from './services/workspace-snapshot.mts'
 import { ChannelTicketBridge } from './services/channel-ticket-bridge.mts'
-import { watchProjectDefinitions } from './services/watch-project-definitions.mts'
-import { discoverProjectsAsync, invalidateProjectCache } from '../core/project/loader.mts'
-import { hostVisibleProjects } from '../core/project/visibility.mts'
-import { rootProjectOf } from '@wrenyard/protocol/channel'
+import { watchProjectDefinitions, reconcileProjectBindings } from './services/watch-project-definitions.mts'
 import { MIN_ADMISSION_DISK_GB } from '@wrenyard/protocol/workspace'
 import { ChannelStore } from './services/channel-store.mts'
-import { resolveWrenyardStateRoot } from '@wrenyard/paths'
+import { isTransientWrenyardRuntime, resolveWrenyardPipelinesDir, resolveWrenyardStateRoot } from '@wrenyard/paths'
 import { resolveWrenyardConfigRoot } from '@wrenyard/paths'
 import { mkdir, statfs } from 'node:fs/promises'
 
@@ -74,8 +80,10 @@ export interface RunningWrenyardDaemon {
   db: WrenyardDatabase
   ipcPath: string
   ipcServer: IpcServer
-  /** Unified pi execution for Bot turns, Router workers and Ticket sessions; close() kills its live process groups. */
-  piRuntime: PiRuntimeService
+  /** Unified domain-agnostic agent executor; close() stops all live process groups. */
+  piRuntime: AgentExecutor
+  /** Domain-agnostic alias for `piRuntime`. */
+  executor: AgentExecutor
   /**
    * Idle-only workspace hot switch. Rebinds every workspace-scoped service to the
    * requested root and persists workspace.root while this process, its instance
@@ -140,6 +148,8 @@ interface WrenyardDaemonResources {
   /** Daemon-owned scheduled-prompt service; stopped first on shutdown so it
    *  starts no new turns during drain. */
   scheduler: Scheduler
+  /** Daemon-owned local automation pipeline execution engine. */
+  pipelines: PipelineService
   stopWatchingProjects: () => Promise<void>
   /** Daemon-owned bot agent kernel; stopped with the scheduler so no bot turn
    *  starts during drain or a workspace switch. */
@@ -161,6 +171,18 @@ interface WrenyardDaemonResources {
 }
 
 interface LowDiskState { status: 'ok' | 'low' | 'unavailable'; availableBytes: number | null; minimumBytes: number; error: string | null }
+
+// The router is rebound in place on workspace switches. Task and pipeline handlers belong to the active workspace.
+export function registerDaemonMeshCalls(
+  calls: MeshRuntime['calls'],
+  rpc: RpcRouter,
+  tasks: () => BotAgentKernel['remoteTasks'],
+  pipelines?: () => PipelineService,
+): void {
+  registerRemoteAgentTaskCalls(calls, tasks)
+  registerRemoteReadonlyToolCalls(calls, rpc)
+  if (pipelines) registerPipelineMeshCalls(calls, pipelines)
+}
 
 export interface DaemonAdmissionOptions {
   isShuttingDown: () => boolean
@@ -214,15 +236,14 @@ interface WorkspaceScopedResources {
   stopWatchingProjects: () => Promise<void>
   session: SessionService
   scheduler: Scheduler
+  /** Local automation pipeline scheduling and execution service for this workspace. */
+  pipelines: PipelineService
   /** Bot agent kernel for this workspace; replaced whole on a hot switch. */
   botAgents: BotAgentKernel
   /** External platform connectors for this workspace on this device. */
   connectors: ConnectorManager
   /** The external Pi sessions of this workspace's tickets: coding Workers, read-only reviewers and working sessions. */
   ticketSessions: TicketSessionService
-  /** Resolve the concrete route a session.send Auto form runs on. */
-  resolveAutoModel: (sessionId: string) => Promise<AgentModelRoute>
-  /** Runs the task-output compile step for one existing run of this workspace. */
 }
 
 /**
@@ -250,6 +271,8 @@ export class WrenyardDaemon implements RunningWrenyardDaemon {
   private closePromise: Promise<void> | undefined
   /** Held outside resources so a shutdown requested during startup still stops it. */
   private scheduler: Scheduler | undefined
+  /** Pipeline service held outside resources so a shutdown requested during startup still stops scheduling. */
+  private pipelines: PipelineService | undefined
   /** Bot agent kernel held outside resources for the same reason as the scheduler. */
   private botAgents: BotAgentKernel | undefined
   private readonly lockPath: string
@@ -368,6 +391,27 @@ export class WrenyardDaemon implements RunningWrenyardDaemon {
       this.stopConfigRefresh = config?.close
       await config?.refresh()
       runtime = await bootstrapWrenyardDaemonRuntime(config?.read ?? (() => this.config), this.configPath, this.deps.resourceSampler)
+      const directory = runtime.directory
+      config?.setOnChange((next, previous) => {
+        refreshModelDirectoryOnConfigChange(
+          directory,
+          next,
+          previous,
+          {
+            onError: error => writeDaemonLog('warn', 'model directory probe failed', error),
+            onModelsConfigChanged: () => {
+              void publishWrenyardEvent({
+                id: randomUUID(),
+                kind: 'config.models.updated',
+                source: 'config-watcher',
+                severity: 'info',
+                refs: {},
+                occurredAt: new Date().toISOString(),
+              })
+            },
+          },
+        )
+      })
       await this.sampleLowDisk()
       this.lowDiskTimer = setInterval(() => { void this.sampleLowDisk() }, 30_000)
       this.lowDiskTimer.unref?.()
@@ -402,6 +446,7 @@ export class WrenyardDaemon implements RunningWrenyardDaemon {
         workspaceSwitch: (root) => this.switchWorkspace(root),
         workspacePinned: () => this.workspacePinSource !== undefined,
         onScheduler: (scheduler) => { this.scheduler = scheduler },
+        onPipelines: (pipelines) => { this.pipelines = pipelines },
         onBotAgents: (botAgents) => { this.botAgents = botAgents },
         lowDiskState: () => this.lowDiskState,
       })
@@ -446,6 +491,7 @@ export class WrenyardDaemon implements RunningWrenyardDaemon {
     void this.resources?.runtime.piRuntime.shutdown().catch(error => writeDaemonLog('warn', 'pi runtime shutdown failed', error))
     void this.resources?.ticketRouter.stop().catch(error => writeDaemonLog('warn', 'ticket router shutdown failed', error))
     this.scheduler?.stop()
+    this.pipelines?.stopScheduling()
     void this.botAgents?.stop()
     this.shutdownForce ||= force
     writeDaemonLog('info', `shutdown requested: reason=${JSON.stringify(reason)} force=${this.shutdownForce}`)
@@ -477,6 +523,7 @@ export class WrenyardDaemon implements RunningWrenyardDaemon {
       // over a schedule that is mid-fire.
       && !resources.ticketRouter.ticking
       && !resources.scheduler.ticking
+      && !resources.pipelines.hasActiveAttachedRuns()
       && resources.rpcRouter.activeWorkRequestCount === 0
       && !resources.botAgents.busy
       && resources.runtime.piRuntime.activeCount === 0
@@ -608,6 +655,11 @@ export class WrenyardDaemon implements RunningWrenyardDaemon {
     } catch (error) {
       writeDaemonLog('warn', 'session force cancellation failed', error)
     }
+    try {
+      await resources.pipelines.stop()
+    } catch (error) {
+      writeDaemonLog('warn', 'pipeline service forced shutdown failed', error)
+    }
   }
 
   /**
@@ -651,6 +703,7 @@ export class WrenyardDaemon implements RunningWrenyardDaemon {
           ticketRouter: resources.ticketRouter,
           session: resources.session,
           scheduler: resources.scheduler,
+          pipelines: resources.pipelines,
           stopWatchingProjects: resources.stopWatchingProjects,
           connectors: resources.connectors,
           botAgents: resources.botAgents,
@@ -693,7 +746,8 @@ export class WrenyardDaemon implements RunningWrenyardDaemon {
   get db(): WrenyardDatabase { return this.requireResources().runtime.db }
   get ipcPath(): string { return this.requireResources().ipcPath }
   get ipcServer(): IpcServer { return this.requireResources().ipcServer }
-  get piRuntime(): PiRuntimeService { return this.requireResources().runtime.piRuntime }
+  get piRuntime(): AgentExecutor { return this.requireResources().runtime.piRuntime }
+  get executor(): AgentExecutor { return this.requireResources().runtime.piRuntime }
 
   private requireResources(): WrenyardDaemonResources {
     if (!this.resources) throw new Error('Wrenyard daemon has not started')
@@ -757,6 +811,8 @@ async function createWrenyardDaemonResources(
     workspacePinned?: () => boolean
     /** Receives the scheduler as soon as it exists, before the IPC server. */
     onScheduler?: (scheduler: Scheduler) => void
+    /** Receives the pipeline service as soon as it exists, before the IPC server. */
+    onPipelines?: (pipelines: PipelineService) => void
     /** Receives the bot agent kernel as soon as it exists, before the IPC server. */
     onBotAgents?: (botAgents: BotAgentKernel) => void
   },
@@ -783,7 +839,7 @@ async function createWrenyardDaemonResources(
   })
   registerModelSettingsHandlers(rpcRouter, authoritativeConfigPath, {
     refresh: options.refreshConfig,
-    fetch: globalThis.fetch,
+    directory: runtime.directory,
   })
   const sessionStateRoot = resolveWrenyardStateRoot()
   // A device that configured the shared credential keeps a directory of the other devices. The health check
@@ -791,11 +847,10 @@ async function createWrenyardDaemonResources(
   // public address also becomes a gateway on the same web service: other devices connect to it, and it
   // forwards requests to them.
   const mesh = meshFor(config.nodes, { nodeId: options.nodeId, envName: () => resolveEnvName(runtime.readConfig()),
-    version: bundledSuiteVersion, stateRoot: sessionStateRoot, log: writeDaemonLog, web: config.web })
+    version: bundledSuiteVersion, stateRoot: sessionStateRoot, log: writeDaemonLog, web: config.web, transient: isTransientWrenyardRuntime() })
   const ipcPath = resolveWrenyardIpcPath(process.env, { config })
-  const gatewayConnectionSnapshot = () => runtime.connection(effectiveEndpoint(runtime.readConfig()))
   const retired = (): never => {
-    throw new ProtocolError({ code: INVALID_PARAMS.code, message: 'Capability retired. Supply and quota are managed by the external endpoint (Magpie).' }, { code: 'retired' })
+    throw new ProtocolError({ code: INVALID_PARAMS.code, message: 'Capability retired. Manage models and authentication in Pi.' }, { code: 'retired' })
   }
 
   const createBindings = async (workspaceRoot: string): Promise<WorkspaceScopedResources> => {
@@ -815,22 +870,25 @@ async function createWrenyardDaemonResources(
     const channelStore: ChannelStore = new ChannelStore({ stateRoot: sessionStateRoot, workspaceRoot,
       envName: () => resolveEnvName(runtime.readConfig()),
       botName: id => botAgents.list().find(bot => bot.id === id)?.name })
+    const pipelines = new PipelineService({
+      workspaceRoot,
+      stateDir: resolveWrenyardPipelinesDir(workspaceRoot),
+      currentEnvName: () => resolveEnvName(runtime.readConfig()),
+      readConfig: runtime.readConfig,
+      piRuntime: runtime.piRuntime,
+      eventBus: getWrenyardEventBus(),
+      canRun: () => !options.isShuttingDown() && options.isSwitching?.() !== true,
+      // Late binding: botAgents is constructed right below and started before pipelines.start().
+      onFailureEscalation: async (payload) => {
+        await botAgents.wakePipelineFailure(payload)
+      },
+      log: writeDaemonLog,
+    })
     let projectRefresh = Promise.resolve()
     const reconcileProjectChannels = () => {
       const refresh = projectRefresh.then(async () => {
-        invalidateProjectCache()
-        const projects = await discoverProjectsAsync(workspaceRoot)
-        const visible = hostVisibleProjects(projects)
-        const knownRoots = new Set<string>()
-        const localRoots = new Set<string>()
-        for (const id of projects.keys()) {
-          const root = rootProjectOf(id)
-          if (!root) continue
-          knownRoots.add(root)
-          if (id === root && root.toLowerCase() !== 'workspace' && visible?.has(root)) localRoots.add(root)
-        }
-        const inactiveBindings = await channelStore.reconcileProjectChannels(visible === null ? null : localRoots)
-        await botAgents.reconcileProjectBots(localRoots, new Set([...knownRoots, ...inactiveBindings]))
+        await reconcileProjectBindings(workspaceRoot, channelStore, botAgents)
+        await pipelines.reload()
       })
       projectRefresh = refresh.catch(() => {})
       return refresh
@@ -839,18 +897,9 @@ async function createWrenyardDaemonResources(
     // One external Pi session service serves the ticket channel and the Story sync alignment reviews alike.
     const ticketSessions = new TicketSessionService(workspaceRoot, new ProjectManager({ workspaceRoot, readWorktreeConfig: () => runtime.readConfig().router }), runtime.piRuntime, runtime.readConfig)
     const channelBridge = new ChannelTicketBridge(workspaceRoot, channelStore, error => writeDaemonLog('warn', 'ticket channel delivery failed', error), ticketEvents)
-    const selectWorkSessionModels = async (): Promise<readonly AgentModelRoute[]> => {
-      const current = runtime.readConfig()
-      const selected = resolveRoleModel(current, 'default')
-      const separator = selected.model.lastIndexOf('/')
-      const provider = separator > 0 ? selected.model.slice(0, separator) : 'wrenyard'
-      const metadata = await runtime.metadata(effectiveEndpoint(current), selected.model)
-      return [{ provider, model: selected.model.slice(separator + 1), reasoningEffort: selected.reasoningEffort,
-        contextWindow: metadata?.contextWindow ?? metadata?.maxInputTokens, maxOutputTokens: metadata?.maxOutputTokens }]
-    }
     const session = new SessionService({ workspaceRoot, stateRoot: sessionStateRoot, persistence: sessionPersistence,
       runtime: runtime.piRuntime, snapshot: () => workspaceSnapshot(workspaceRoot, workspaceDocService),
-      gateway: gatewayConnectionSnapshot,
+      directory: runtime.directory,
       readConfig: runtime.readConfig,
     })
     // The daemon-owned scheduler persists to the same state root as the session
@@ -868,9 +917,10 @@ async function createWrenyardDaemonResources(
     }
     const scheduler = createScheduler({
       statePath: join(sessionStateRoot, 'routines.json'),
+      historyDir: join(sessionStateRoot, 'routines-history', sha256hex(workspaceRoot)),
       // Late binding: the kernel is constructed right below the scheduler, so a
       // routine fire can only ever run once the kernel exists.
-      wake: routine => botAgents.wakeRoutine(routine),
+      wake: (routine, meta) => botAgents.wakeRoutine(routine, meta),
       busy: routine => botAgents.routineBusy(routine),
       workspaceRoot,
       log: writeDaemonLog,
@@ -881,15 +931,12 @@ async function createWrenyardDaemonResources(
       // Routine files on this device are the definitions.
       routinesDir: botId => join(deviceBotsDir, botId, 'routines'),
     })
-    const isModelUsable = async (provider: string, model: string) => {
-      const connection = await gatewayConnectionSnapshot()
-      return connection.models.some(row => row.provider === provider && row.id === model)
-    }
     const botAgents: BotAgentKernel = createBotAgentKernel({
       workspaceRoot,
       workspaceBotsDir: join(workspaceRoot, 'bots'),
       deviceBotsDir,
       syncRoutines: (botId, routines) => scheduler.sync(botId, routines),
+      removeRoutines: botId => scheduler.removeForBot(botId),
       routines: scheduler,
       stateDir: join(sessionStateRoot, 'bot-agents', sha256hex(workspaceRoot)),
       piRuntime: runtime.piRuntime,
@@ -915,6 +962,11 @@ async function createWrenyardDaemonResources(
       channels: channelStore,
       proactiveEnabled: id => runtime.readConfig().botAlerts?.connectors?.[id] !== false,
       alertEnabled: id => runtime.readConfig().botAlerts?.connectors?.[id] === true,
+      botNotificationsEnabled: botId => botAgents.notificationsEnabled(botId),
+      webBaseUrl: () => {
+        const cfg = runtime.readConfig()
+        return cfg.web?.allowedOrigins?.[0] ?? cfg.nodes?.mesh?.publicUrl ?? (cfg.nodes?.relay.enabled ? cfg.nodes.relay.url : undefined)
+      },
       wakeExternal: request => botAgents.wakeExternal(request),
       // A decision pressed in Telegram goes through the same channel as one clicked in the Web App.
       actOnCard: params => channelBridge.act(params),
@@ -941,15 +993,12 @@ async function createWrenyardDaemonResources(
       if (!release) throw new Error('The Router lock is held.')
       try {
         const migrated = existsSync(join(workspaceRoot, 'tickets'))
-          ? await TicketBoard.mutateAsync(workspaceRoot, board => ({
-            delivery: board.migrateDeliveryTargets(), e2e: board.migrateE2EItems(),
-          }))
-          : { delivery: 0, e2e: 0 }
-        writeDaemonLog('info', `Ticket delivery targets migrated: ${migrated.delivery}`)
-        writeDaemonLog('info', `Ticket E2E items migrated: ${migrated.e2e}`)
+          ? await TicketBoard.mutateAsync(workspaceRoot, board => board.migrateACItems())
+          : 0
+        writeDaemonLog('info', `Ticket AC items migrated: ${migrated}`)
       } finally { await release() }
     } catch (error) {
-      writeDaemonLog('warn', 'Ticket delivery migration failed; it will retry on startup', error)
+      writeDaemonLog('warn', 'Ticket AC migration failed. It will retry on startup', error)
     }
     return {
       eventPolls: new AbortController(),
@@ -961,10 +1010,10 @@ async function createWrenyardDaemonResources(
       stopWatchingProjects,
       session,
       scheduler,
+      pipelines,
       botAgents,
       connectors,
       ticketSessions,
-      resolveAutoModel: (sessionId) => resolveSessionModel(session, sessionId, { selectModels: selectWorkSessionModels, isModelUsable }),
     }
   }
 
@@ -986,14 +1035,15 @@ async function createWrenyardDaemonResources(
     coreOptions.onProjectsChanged = bindings.reconcileProjectChannels
     coreOptions.eventPollSignal = bindings.eventPolls.signal
     registerCoreHandlers(rpcRouter, coreOptions)
-    registerSessionHandlers(rpcRouter, {
-      session: bindings.session,
-      resolveAutoModel: bindings.resolveAutoModel,
-    })
+    registerSessionHandlers(rpcRouter, { session: bindings.session })
     registerRoutineHandlers(rpcRouter, { scheduler: bindings.scheduler })
+    registerPipelineHandlers(rpcRouter, { pipelines: bindings.pipelines, mesh, log: writeDaemonLog })
     registerAgentHandlers(rpcRouter, { kernel: bindings.botAgents })
     registerConnectorHandlers(rpcRouter, {
-      connectors: bindings.connectors, configPath: authoritativeConfigPath, refreshConfig: options.refreshConfig,
+      connectors: bindings.connectors,
+      configPath: authoritativeConfigPath,
+      refreshConfig: options.refreshConfig,
+      log: writeDaemonLog,
     })
     registerTicketHandlers(rpcRouter, bindings.ticketRouter, runtime.piRuntime, runtime.readConfig, bindings.botAgents.deliverMessage, bindings.ticketSessions)
     registerChannelHandlers(rpcRouter, bindings.channelStore, bindings.ticketRouter.channelBridge, bindings.botAgents.channelActivity)
@@ -1052,23 +1102,8 @@ async function createWrenyardDaemonResources(
     daemonActiveWork: () => ({ activeExecutionCount: runtime.piRuntime.activeCount }),
     lowDiskState: options.lowDiskState,
     workspaceDocService: workspaceScoped.workspaceDocService,
-    gatewayConnection: gatewayConnectionSnapshot,
-    gatewaySettings: async () => {
-      const current = runtime.readConfig()
-      const endpoint = effectiveEndpoint(current)
-      const url = new URL(endpoint.url)
-      const port = Number(url.port || (url.protocol === 'https:' ? 443 : 80))
-      const defaultWorkerModel = findModelSlot(current, 'worker')?.primary.model
-      return {
-        ...(defaultWorkerModel !== undefined && { defaultWorkerModel }),
-        savedPortMode: 'fixed', savedPort: port, tokenSaved: current.endpoint !== undefined,
-        portChangePending: false, tokenChangePending: false,
-        effective: {
-          host: url.hostname, port, token: endpoint.token,
-          openaiChatBaseUrl: endpoint.url, openaiResponsesBaseUrl: endpoint.url, anthropicBaseUrl: endpoint.url,
-        },
-      }
-    },
+    gatewayConnection: async () => ({ models: (await runtime.directory.read()).models }),
+    gatewaySettings: async () => ({ defaultWorkerModel: findModelSlot(runtime.readConfig(), 'worker')?.primary.model }),
     gatewayHealth: async () => ({ generatedAt: new Date().toISOString(), routes: [], providers: [], pools: [] }),
     gatewaySettingsSave: retired,
     providerList: async () => ({ providers: [] }),
@@ -1087,16 +1122,17 @@ async function createWrenyardDaemonResources(
   registerWorkspaceRoutes(workspaceScoped)
   await restoreResourceSlots(workspaceScoped)
   options.onScheduler?.(workspaceScoped.scheduler)
+  options.onPipelines?.(workspaceScoped.pipelines)
   options.onBotAgents?.(workspaceScoped.botAgents)
 
   // During drain, preserve status/cancel/signals and the calls required by
   // admitted work. New top-level dispatch and long polling cannot hold the
   // daemon open or create more work after the shutdown request is accepted.
-  const ticketMutations = ['channel.card.action', 'channel.attachment.upload', 'ticket.attachment.upload', 'ticket.create', 'ticket.syncPlanned', 'ticket.storyAc.mark', 'ticket.botReply', 'ticket.instruct', 'ticket.update', 'ticket.transition', 'ticket.reopen', 'ticket.deliver', 'ticket.retryDelivery', 'ticket.comment', 'ticket.links', 'ticket.close', 'ticket.chat.send', 'ticket.link', 'ticket.unlink', 'ticket.spec', 'ticket.session.add', 'ticket.session.update', 'ticket.session.start', 'ticket.session.send', 'router.tick', 'router.drain', 'router.resume']
+  const ticketMutations = ['channel.card.action', 'channel.attachment.upload', 'ticket.attachment.upload', 'ticket.create', 'ticket.syncPlanned', 'ticket.ac.mark', 'ticket.botReply', 'ticket.start', 'ticket.update', 'ticket.transition', 'ticket.reopen', 'ticket.deliver', 'ticket.rework', 'ticket.comment', 'ticket.links', 'ticket.close', 'ticket.chat.send', 'ticket.link', 'ticket.unlink', 'ticket.spec', 'ticket.session.add', 'ticket.session.update', 'ticket.session.start', 'ticket.session.send', 'router.tick', 'router.drain', 'router.resume']
   const databaseCleanupMethods = ['storage.cleanup.preview', 'storage.cleanup.run']
   const blockedDuringShutdown = new Set([
     ...ticketMutations, ...databaseCleanupMethods,
-    'session.send', 'event.list', 'workspace.sync',
+    'session.send', 'event.list', 'workspace.sync', 'pipeline.trigger',
   ])
   // The same rule while a workspace hot switch holds the gate: no new admitting
   // work and no new workspace-mutating request may start, so the state swap
@@ -1111,7 +1147,8 @@ async function createWrenyardDaemonResources(
     'workspace.vcs.commit', 'workspace.vcs.push', 'workspace.vcs.pull', 'workspace.sync',
     'workspace.doc.create', 'workspace.doc.update', 'workspace.doc.edit', 'workspace.doc.delete',
     'routine.create', 'routine.update', 'routine.run', 'routine.delete',
-    'agent.wake', 'agent.permissions.update',
+    'pipeline.trigger', 'pipeline.stop', 'pipeline.toggle',
+    'agent.wake', 'agent.create', 'agent.update', 'agent.delete', 'agent.permissions.update',
     'channel.create', 'channel.update', 'channel.message.post', 'channel.thread.reply', 'channel.card.post',
     'connector.save', 'connector.setEnabled', 'connector.delete',
   ])
@@ -1127,7 +1164,8 @@ async function createWrenyardDaemonResources(
     'workspace.vcs.commit', 'workspace.vcs.push', 'workspace.vcs.pull', 'workspace.sync',
     'workspace.doc.create', 'workspace.doc.update', 'workspace.doc.edit', 'workspace.doc.delete',
     'routine.create', 'routine.update', 'routine.run', 'routine.delete',
-    'agent.wake', 'agent.permissions.update',
+    'pipeline.trigger', 'pipeline.stop', 'pipeline.toggle',
+    'agent.wake', 'agent.create', 'agent.update', 'agent.delete', 'agent.permissions.update',
     'channel.create', 'channel.update', 'channel.message.post', 'channel.thread.reply', 'channel.card.post',
     'connector.save', 'connector.setEnabled', 'connector.delete',
   ]
@@ -1171,6 +1209,7 @@ async function createWrenyardDaemonResources(
   // A shutdown requested during startup skips start entirely: no interval is
   // armed and the stopped scheduler stays stopped.
   if (!options.isShuttingDown()) await workspaceScoped.scheduler.start()
+  if (!options.isShuttingDown()) await workspaceScoped.pipelines.start()
   const startRouter = (bindings: WorkspaceScopedResources) => bindings.ticketRouter.start(
     () => !options.isShuttingDown() && !options.isSwitching?.(),
     error => writeDaemonLog('warn', 'ticket router tick failed', error),
@@ -1279,10 +1318,12 @@ async function createWrenyardDaemonResources(
     resources.ticketRouter = staged.ticketRouter
     resources.session = staged.session
     resources.scheduler = staged.scheduler
+    resources.pipelines = staged.pipelines
     resources.stopWatchingProjects = staged.stopWatchingProjects
     resources.botAgents = staged.botAgents
     resources.connectors = staged.connectors
     options.onScheduler?.(staged.scheduler)
+    options.onPipelines?.(staged.pipelines)
     options.onBotAgents?.(staged.botAgents)
     void options.refreshConfig?.()
     // Retire the previous workspace before enabling new ticks: its scheduler
@@ -1312,6 +1353,11 @@ async function createWrenyardDaemonResources(
       } catch (error) {
         writeDaemonLog('warn', 'scheduler failed to start after workspace switch', error)
       }
+      try {
+        await staged.pipelines.start()
+      } catch (error) {
+        writeDaemonLog('warn', 'pipeline service failed to start after workspace switch', error)
+      }
     }
     return { ok: true, outcome: 'switched', workspace_root: targetRoot, ...(durabilityWarning && { message: durabilityWarning }) }
   }
@@ -1320,10 +1366,18 @@ async function createWrenyardDaemonResources(
   // instance; this helper only returns the assembled resources. The session,
   // scheduler and task service are replaced by rebindWorkspace,
   // so close() and the resource getters always observe the current workspace.
-  if (mesh) registerRemoteAgentTaskCalls(mesh.calls, () => workspaceScoped.botAgents.remoteTasks)
+  if (mesh) {
+    registerDaemonMeshCalls(
+      mesh.calls,
+      rpcRouter,
+      () => workspaceScoped.botAgents.remoteTasks,
+      () => workspaceScoped.pipelines,
+    )
+  }
   webServer = await startWebServer({ ipcPath, web: config.web, nodes: config.nodes, nodeId: options.nodeId, mesh,
     envName, workspace: () => workspaceScoped.workspaceRoot,
     channels: () => workspaceScoped.channelStore, currentEnvName: () => resolveEnvName(runtime.readConfig()),
+    bark: () => runtime.readConfig().botAlerts?.bark,
     warn: error => writeDaemonLog('warn', 'web listener unavailable', error), logPush: writeDaemonLog })
   // The first sample precedes the Web Push event subscription.
   notifyAdmission(runtime.budget.snapshot().machine)
@@ -1342,6 +1396,7 @@ async function createWrenyardDaemonResources(
     ipcServer: runningIpcServer,
     session: workspaceScoped.session,
     scheduler: workspaceScoped.scheduler,
+    pipelines: workspaceScoped.pipelines,
     stopWatchingProjects: workspaceScoped.stopWatchingProjects,
     botAgents: workspaceScoped.botAgents,
     connectors: workspaceScoped.connectors,
@@ -1429,6 +1484,11 @@ async function teardownWorkspaceBindings(bindings: WorkspaceScopedResources): Pr
     writeDaemonLog('warn', 'workspace scheduler shutdown failed', error)
   }
   try {
+    await bindings.pipelines.stop()
+  } catch (error) {
+    writeDaemonLog('warn', 'workspace pipeline service shutdown failed', error)
+  }
+  try {
     await bindings.connectors.stop()
   } catch (error) {
     writeDaemonLog('warn', 'workspace external connectors shutdown failed', error)
@@ -1457,6 +1517,8 @@ export interface DaemonResourceTeardownHandles {
   session?: SessionService
   /** Stopped before the session so no scheduled fire starts a new turn during teardown. */
   scheduler?: Scheduler
+  /** Local automation pipeline service; stops attached runs and leaves detached groups running. */
+  pipelines?: PipelineService
   /** Stopped with the scheduler so no bot agent turn starts during teardown. */
   botAgents?: BotAgentKernel
   /** External connectors stopped before bot agents so no new external messages arrive during teardown. */
@@ -1504,6 +1566,13 @@ export async function teardownDaemonResources(handles: DaemonResourceTeardownHan
       handles.scheduler.stop()
     } catch (error) {
       recordFailure('scheduler shutdown failed', error)
+    }
+  }
+  if (handles.pipelines) {
+    try {
+      await handles.pipelines.stop()
+    } catch (error) {
+      recordFailure('pipeline service shutdown failed', error)
     }
   }
   try { await handles.stopWatchingProjects?.() } catch (error) { recordFailure('project watcher shutdown failed', error) }
@@ -1554,10 +1623,9 @@ export async function teardownDaemonResources(handles: DaemonResourceTeardownHan
 interface WrenyardDaemonRuntime {
   db: WrenyardDatabase
   readConfig: () => WrenyardServiceConfig
-  connection: ReturnType<typeof createEndpointDirectory>['connection']
-  metadata: ReturnType<typeof createEndpointDirectory>['metadata']
-  /** Daemon-wide pi launcher; reads role slots from the live config on every launch. */
-  piRuntime: PiRuntimeService
+  directory: PiModelDirectory
+  /** Daemon-wide domain-agnostic agent executor. */
+  piRuntime: AgentExecutor
   budget: ResourceBudgetManager
 }
 
@@ -1611,13 +1679,30 @@ async function bootstrapWrenyardDaemonRuntime(
     }
     const log = (level: 'info' | 'warn', message: string, meta?: unknown) => writeDaemonLog(level, message, meta)
     const budget = new ResourceBudgetManager(sampler ?? new SystemResourceSampler(resolveWrenyardStateRoot()), log)
-    const directory = createEndpointDirectory()
-    // One pi launcher for Bot turns, Router workers and Ticket working sessions.
-    const piRuntime = new PiRuntimeService({ readConfig, budget, log,
-      resolveReasoningEfforts: async model => (await directory.metadata(effectiveEndpoint(readConfig()), model))?.reasoningEfforts,
+    // The catalog merges the local Pi models with the models of the installed ACP clients, read from `acp.clients` on every pass.
+    const directory = createPiModelDirectory(undefined, {
+      cachePath: join(stateRoot, MODEL_CATALOG_CACHE_FILE),
+      discoverAcp: () => discoverCatalogAcp({ customClients: readConfig().acp?.clients }),
+      log,
+      onUpdate: () => {
+        void publishWrenyardEvent({
+          id: randomUUID(),
+          kind: 'config.models.updated',
+          source: 'model-directory',
+          severity: 'info',
+          refs: {},
+          occurredAt: new Date().toISOString(),
+        })
+      },
+    })
+    // Warm the catalog asynchronously without blocking daemon startup; reads hit the persisted snapshot immediately.
+    void directory.warmup().catch(error => writeDaemonLog('warn', 'model directory probe failed', error))
+    // Unified domain-agnostic agent executor for Bot turns, Router workers and Ticket sessions.
+    const piRuntime = new AgentExecutor({ readConfig, budget, log,
+      resolveReasoningEfforts: async model => (await directory.lookup(model))?.reasoningEfforts,
     })
 
-    return { db, readConfig, ...directory, piRuntime, budget }
+    return { db, readConfig, directory, piRuntime, budget }
   } catch (error) {
     await releaseDaemonDb().catch(closeError => writeDaemonLog('warn', 'database release failed', closeError))
     throw error

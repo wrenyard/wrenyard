@@ -1,6 +1,4 @@
-import { DEFAULT_REASONING_EFFORT } from '@wrenyard/models'
 import type { LiveCall } from '@wrenyard/protocol/session'
-import { MissingModelConfigurationError } from '../../config/endpoint.mts'
 import type { SessionService } from '../../daemon/services/session-service.mts'
 import { INVALID_PARAMS, ProtocolError } from '@wrenyard/protocol/common'
 import type {
@@ -8,7 +6,6 @@ import type {
   SessionEventsResult,
 } from '../../protocol/methods/session.mts'
 import type { RpcRouter } from '../rpc-router.mts'
-import type { AgentModelRoute } from '../../daemon/services/session-model.mts'
 
 /** Minimum spacing between two normal long-poll returns. */
 const LIVE_MIN_INTERVAL_MS = 150
@@ -184,7 +181,6 @@ async function pollEvents(
 
 export interface SessionRpcHandlerOptions {
   session: SessionService
-  resolveAutoModel: (sessionId: string) => Promise<AgentModelRoute>
 }
 
 /**
@@ -217,25 +213,7 @@ export function registerSessionHandlers(router: RpcRouter, options: SessionRpcHa
   router.register('session.list', (_params, _message, context) =>
     call(context, 'session.list', () => ({ sessions: session.listSessions() })))
   router.register('session.send', (params, _message, context) =>
-    call(context, 'session.send', async () => session.send(params.sessionId, {
-      text: params.text,
-      // The Auto form resolves to the shared automatic route; the turn records
-      // the concrete route plus Auto-selection provenance.
-      model: 'auto' in params.model
-        ? await options.resolveAutoModel(params.sessionId).then(route => ({
-          provider: route.provider,
-          model: route.model,
-          reasoningEffort: params.model.reasoningEffort ?? route.reasoningEffort,
-          autoSelected: true,
-        }))
-        : { ...params.model, reasoningEffort: params.model.reasoningEffort ?? await options.resolveAutoModel(params.sessionId)
-          .then(route => route.reasoningEffort, error => {
-            if (error instanceof MissingModelConfigurationError) return DEFAULT_REASONING_EFFORT
-            throw error
-          }) },
-      ...(params.attachments === undefined ? {} : { attachments: params.attachments }),
-      ...(params.sender === undefined ? {} : { sender: params.sender }),
-    })))
+    call(context, 'session.send', () => session.send(params.sessionId, params)))
   router.register('session.interrupt', (params, _message, context) =>
     call(context, 'session.interrupt', async () => {
       await session.interrupt(params.sessionId, params.turn)

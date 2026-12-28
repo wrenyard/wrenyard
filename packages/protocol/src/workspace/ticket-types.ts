@@ -1,5 +1,5 @@
 import type { DecisionCardPayload, EvidenceCardPayload } from '../channel.ts'
-import type { AwaitingDecision, RecordedTicketStatus, TicketAttachment, TicketCreationStatus, TicketDeliveryTarget, TicketE2EInput, TicketE2EItem, TicketReviewFocus, TicketStatus, TicketType } from '../common/index.ts'
+import type { AwaitingDecision, RecordedTicketStatus, SessionPlanSummary, TicketAttachment, TicketCreationStatus, TicketDeliveryTarget, TicketAcDecision, TicketAcStatus, TicketACInput, TicketACItem, TicketReviewFocusSelection, TicketStatus, TicketType } from '../common/index.ts'
 
 export const TICKET_PRIORITIES = ['urgent', 'highest', 'high', 'medium', 'low', 'lowest'] as const
 export const TICKET_RESOLUTIONS = ['done', 'wontfix', 'duplicate'] as const
@@ -31,7 +31,7 @@ export interface SyncWorkInput {
   env?: string | null
   priority?: TicketPriority
   spec_paths?: string[]
-  e2e?: TicketE2EInput[]
+  ac?: TicketACInput[]
   story_ac_ids?: string[]
   blocked_by?: string[]
   attachments?: string[]
@@ -56,7 +56,8 @@ export interface TicketFile {
   width?: number
   height?: number
   duration_ms?: number
-  e2e_id?: string
+  description?: string
+  ac_id?: string
   added_by: string
   added_at: string
   expired?: boolean
@@ -102,7 +103,6 @@ export interface TicketHistoryEntry extends Partial<SyncTaskLists> {
   from_status?: RecordedTicketStatus
   decision?: { id: string; optionId: string }
   comment_id?: string
-  instruction?: TicketInstruction
   to_status?: RecordedTicketStatus
   resolution?: TicketResolution | null
   reason?: string
@@ -169,6 +169,7 @@ export interface TicketLiveStage {
   kind: typeof TICKET_LIVE_STAGE_KINDS[number]
   label: string
   detail?: string
+  plan?: SessionPlanSummary
   started_at?: string
   retry_at?: string
   attempts?: number
@@ -186,27 +187,6 @@ export interface TicketCiView {
   last?: Pick<TicketCiRun, 'phase' | 'target' | 'started_at'>
   passed: number
   total: number
-}
-export const TICKET_INSTRUCTION_KINDS = ['approve', 'rework', 'follow_up', 'option'] as const
-export interface TicketInstructionInput {
-  kind: typeof TICKET_INSTRUCTION_KINDS[number]
-  text?: string
-  optionId?: string
-  attachments?: string[]
-}
-export interface TicketInstruction extends TicketInstructionInput {
-  id: string
-  comment_id?: string
-  at: string
-  intent_hash: string
-  candidate_commit: string | null
-  text: string
-}
-export interface TicketApproval {
-  instruction_id: string
-  intent_hash: string
-  delivery_target: TicketDeliveryTarget | null
-  invalidated?: true
 }
 export interface EscalationInput { reason: string; summary: string; suggestedOptions?: string[] }
 export interface TicketEscalation extends EscalationInput {
@@ -233,12 +213,9 @@ export type ReworkVerification = 'media' | 'spec_tests'
 export interface TicketDeliveryMeta {
   /** The Router neither dispatches a Worker nor delivers while this is set. */
   awaiting_decision?: AwaitingDecision
-  pending_instruction?: TicketInstruction
-  human_approval?: TicketApproval
   review_required?: true
   review_reply?: string
-  awaiting_rework_details?: true
-  /** Legacy rework hint retained optional for reading older ticket records; live decisions derive from `e2e`. */
+  /** Legacy rework hint retained optional for reading older ticket records; live decisions derive from `ac`. */
   rework?: { verification?: ReworkVerification }
   review_summary?: TicketReviewSummary & { candidate_commit: string; intent_hash: string }
   worker_rounds?: number
@@ -246,8 +223,6 @@ export interface TicketDeliveryMeta {
   /** Absent until a ticket raised from a person's own words asks a channel Bot to complete it. */
   enrichment?: TicketEnrichment
   last_failure?: TicketFailure
-  /** Review intent for a requested retry of the bound candidate. */
-  delivery_retry?: string
   integration_failure?: IntegrationFailure
   ci_runs?: TicketCiRun[]
   escalation?: TicketEscalation
@@ -263,8 +238,6 @@ export interface TicketDeliveryMeta {
   pending_cleanup?: PendingDeliveryCleanup
   close_cleanup_requested?: true
   merged_branch: string | null
-  remote_ref: string | null
-  pushed: boolean
   merged_at: string | null
   attempts: number
   /** Verified candidate awaiting a human review decision. */
@@ -272,8 +245,10 @@ export interface TicketDeliveryMeta {
   acceptance_evidence: AcceptanceArtifactMeta[]
 }
 export interface DeliveryInput {
-  todo_id?: string
-  commit?: string
+  ignore_checks?: boolean
+  whatChanged?: string
+  whatVerified?: string
+  reason?: string
   evidence?: string[]
   evidence_summary?: string
   actor?: string
@@ -285,7 +260,6 @@ export interface DeliveryResult {
   /** The delivery branch tip right before the fast-forward; `delivery_base..commit` is then exactly the delivered work. */
   base?: string | null
   mergedBranch?: string
-  pushed: boolean
   released: boolean
   evidence: AcceptanceArtifactMeta[]
   decision?: TicketHistoryEntry['decision']
@@ -295,7 +269,7 @@ export interface PendingDeliveryCleanup {
   branch: string
   head?: string
   result: DeliveryResult
-  completion: Pick<DeliveryInput, 'actor' | 'evidence_summary'>
+  completion: Omit<DeliveryInput, 'evidence'>
 }
 
 export type TicketSessionOrigin = { by: 'router' } | { by: 'ticket-bot'; turns: string[] } | { by: 'user' } | { by: 'bot'; id: string }
@@ -316,7 +290,6 @@ export interface PlannerState {
   reminded?: boolean
   specs: { path: string; change: 'created' | 'updated' }[]
   plans: Record<string, { tasks: string[]; covered: string[]; questions: string[] }>
-  pendingSummary?: { thread: SyncThread; text: string }
   /** Set while the planner waits for an upstream model outage; the round resumes by itself. */
   pause?: import('./ticket-router.ts').UpstreamPause
 }
@@ -340,7 +313,7 @@ export interface TicketSessionRef {
   /** Automatic continuations of the current request, independent of the Worker budget. */
   readonly restart_count?: number
   /** What a reviewer session checks. */
-  readonly focus?: TicketReviewFocus
+  readonly focus?: TicketReviewFocusSelection
   readonly origin?: TicketSessionOrigin
   /** The initial run predates recorded origins, even though later Bot turns are known. */
   readonly legacyStart?: true
@@ -352,7 +325,7 @@ export interface TicketSessionInput {
   sessionId: string
   kind?: typeof TICKET_SESSION_KINDS[number]
   planner?: PlannerState
-  focus?: TicketReviewFocus
+  focus?: TicketReviewFocusSelection
   piSessionId?: string
   model?: string
   status?: TicketSessionStatus
@@ -368,7 +341,7 @@ export interface StoryAcEvidence {
   bytes: number
   width?: number
   height?: number
-  e2e_id?: string
+  ac_id?: string
   captured_at?: string
 }
 
@@ -383,7 +356,7 @@ export interface StoryAcceptanceCriterion {
   given: string
   when: string
   then: string
-  status: 'pending' | 'passed' | 'failed'
+  status: TicketAcStatus
   checked_by?: string
   checked_at?: string
   note?: string
@@ -416,11 +389,11 @@ export interface StoryFieldsPatch {
   notes?: string | null
 }
 
-export interface StoryAcMarkInput {
+export interface TicketAcMarkInput {
   key: string
   id: string
-  status: StoryAcceptanceCriterion['status']
-  note?: string
+  status: TicketAcDecision
+  note: string
   actor?: string
 }
 
@@ -514,8 +487,8 @@ export interface Ticket {
   resolution: TicketResolution | null
   spec_paths: string[]
   spec_tests: SpecTestItem[]
-  /** Absent in records written before E2E acceptance existed; the store normalizes it to []. */
-  e2e?: TicketE2EItem[]
+  /** Absent in records written before AC acceptance existed; the store normalizes it to []. */
+  ac?: TicketACItem[]
   /** Acceptance criteria this execution ticket is responsible for. */
   story_ac_ids?: string[]
   /** Why an Epic or Story was cancelled; null once it leaves cancelled. */
@@ -533,6 +506,13 @@ export interface Ticket {
   created_at: string
   updated_at: string
 }
+export const TICKET_WAITING_REASONS = ['disk_space'] as const
+export type TicketWaitingReason = typeof TICKET_WAITING_REASONS[number]
+export interface TicketWaitingDetail {
+  availableBytes: number
+  requiredBytes: number
+}
+
 export interface TicketSummary extends Omit<Ticket, 'description' | 'reporter' | 'spec_tests' | 'history' | 'comments' | 'created_at'> {
   delivery_target: TicketDeliveryTarget | null
   spec_summary: SpecSummary
@@ -540,6 +520,8 @@ export interface TicketSummary extends Omit<Ticket, 'description' | 'reporter' |
   comment_count: number
   upstream_paused?: import('./ticket-router.ts').UpstreamPause
   run_state?: import('./ticket-phase.ts').TicketRunState
+  waitingReason?: TicketWaitingReason
+  waitingDetail?: TicketWaitingDetail
   /** False when this device should omit the ticket from its inbox. */
   inboxVisible?: false
   /** When a done ticket last entered done, from its history. Absent for every other status and on devices on older versions. */
@@ -550,6 +532,8 @@ export interface TicketView extends Ticket {
   readonly live_stage?: TicketLiveStage
   upstream_paused?: TicketSummary['upstream_paused']
   run_state?: TicketSummary['run_state']
+  waitingReason?: TicketSummary['waitingReason']
+  waitingDetail?: TicketSummary['waitingDetail']
   delivery_target: TicketDeliveryTarget | null
   /** Root through direct parent. Older daemons only provide parent. */
   ancestors?: readonly string[]
@@ -579,7 +563,7 @@ export interface TicketFilter {
 export const TICKET_ACTIVE_KINDS = ['agent', 'bot', 'ci', 'preparing', 'system_wait'] as const
 export const TICKET_SYSTEM_STAGES = ['preflight', 'rebase', 'merge', 'cleanup', 'waiting_lock', 'waiting_backoff'] as const
 export interface TicketQueueRow extends Pick<TicketSummary, 'key' | 'title' | 'project' | 'type' | 'status' | 'priority' | 'env' |
-  'updated_at' | 'completed_at' | 'labels' | 'syncState' | 'inboxVisible' | 'upstream_paused' | 'run_state'> {
+  'updated_at' | 'completed_at' | 'labels' | 'syncState' | 'inboxVisible' | 'upstream_paused' | 'run_state' | 'waitingReason' | 'waitingDetail'> {
   /** Direct parent used to associate execution tickets with an Epic or Story preview. */
   parent?: TicketSummary['parent']
   activeSessions: number
@@ -649,7 +633,7 @@ export interface CreateInput extends TicketLinks {
   labels?: string[]
   spec_paths?: string[]
   spec_tests?: SpecInput[]
-  e2e?: TicketE2EInput[]
+  ac?: TicketACInput[]
   story_ac_ids?: string[]
 }
 export interface UpdateInput {
@@ -680,8 +664,8 @@ export interface UpdateInput {
   addPaths?: string[]
   removePaths?: string[]
   specs?: SpecEdits
-  /** Replace all E2E declarations before the ticket first enters review. */
-  e2e?: TicketE2EInput[]
+  /** Replace all AC declarations before the ticket first enters review. */
+  ac?: TicketACInput[]
 }
 
 export interface TicketFileRead {
@@ -700,6 +684,12 @@ export interface IntentProgress {
   total: number
 }
 
+/** Acceptance criteria summary for a Story or rolled up across non-cancelled descendant Stories. */
+export interface IntentAcProgress {
+  passed: number
+  total: number
+}
+
 export interface IntentNode extends Pick<Ticket, 'key' | 'title' | 'type' | 'status' | 'cancelled_reason'> {
   children: IntentNode[]
   /** The planner is checking the Story or all Stories under the Epic. */
@@ -707,6 +697,7 @@ export interface IntentNode extends Pick<Ticket, 'key' | 'title' | 'type' | 'sta
   syncIssue?: SyncIssue
   syncState?: StorySyncState
   progress?: IntentProgress
+  ac?: IntentAcProgress
 }
 
 interface Bug extends Pick<Ticket, 'key' | 'title' | 'status'> { affects: string[] }

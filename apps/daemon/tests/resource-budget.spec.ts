@@ -133,10 +133,12 @@ describe('resource sampling and budget leases', () => {
     const budget = new ResourceBudgetManager({ sample: async () => sample(pressure, pressure) }, undefined, { initialLimit: 4 })
     try {
       await budget.sample()
-      expect(budget.tryAcquire('pi-worker', worker)).toBeUndefined()
+      const session = budget.tryAcquire('pi-worker', worker)!
+      expect(session.active).toBe(true)
       const held = await budget.acquire('bash', bot)
       expect(budget.tryAcquire('bash', bot)).toBeUndefined()
       expect(budget.tryAcquire('bash', router)).toBeUndefined()
+      session.release()
       pressure = 79
       await budget.sample()
       const acceptance = budget.tryAcquire('bash', router)!
@@ -149,76 +151,53 @@ describe('resource sampling and budget leases', () => {
     } finally { budget.close() }
   })
 
-  it('DRC-CPU-BRAKE keeps two bash places for running workers and blocks new worker admission', async () => {
-    let cpuBusyPct = 50
-    const budget = new ResourceBudgetManager({ sample: async () => sample(50, cpuBusyPct) }, undefined, { initialLimit: 4 })
+  it.each(['cpu', 'memory'] as const)('keeps one shared Pi and one independent Bash during a %s brake', async reason => {
+    const pressure = reason === 'cpu' ? sample(50, 95) : sample(95, 50)
+    const budget = new ResourceBudgetManager({ sample: async () => pressure }, undefined, { initialLimit: 8 })
     try {
       await budget.sample()
-      const firstWorker = budget.tryAcquire('pi-worker', worker)!
-      const secondWorker = budget.tryAcquire('pi-worker', worker)!
-      cpuBusyPct = 90
-      await budget.sample()
-      expect(budget.admission()).toMatchObject({ open: false, zone: 'brake', reason: 'cpu', limit: 2 })
+      expect(budget.admission()).toMatchObject({ open: false, zone: 'brake', reason, limit: 4 })
+      const shell = budget.tryAcquire('bash', router)!
+      expect(shell.startCi()).toBe(true)
+      expect(budget.dispatchCapacity([])).toBe(1)
+      const session = budget.tryAcquire('pi-worker', { ...worker, flow: 'intake' })!
+      expect(budget.canStartWorker(session)).toBe(true)
+      expect(budget.dispatchCapacity([])).toBe(0)
+      expect(budget.tryAcquire('bash', worker, 'regular')).toBeUndefined()
+      const quick = budget.acquire('bash', worker, { bashClass: 'quick' })
+      const nextWorker = budget.acquire('pi-worker', worker)
+      const interactive = budget.acquire('reviewer', bot)
+      expect(budget.snapshot().pools).toMatchObject({
+        'pi-worker': { active: 1, queued: 1 }, reviewer: { active: 0, queued: 1 }, bash: { active: 1, queued: 1 },
+      })
+      session.release()
+      expect(budget.snapshot().pools.reviewer.active).toBe(1)
       expect(budget.tryAcquire('pi-worker', worker)).toBeUndefined()
-      const regular = budget.tryAcquire('bash', worker, 'regular')
-      const quick = budget.tryAcquire('bash', worker, 'quick')
-      expect(regular?.active).toBe(true)
-      expect(quick?.active).toBe(true)
-      expect(budget.snapshot().pools.bash.active).toBe(2)
-      firstWorker.release()
-      secondWorker.release()
+      shell.release()
+      expect((await quick).active).toBe(true)
+      expect(budget.tryAcquire('bash', worker)).toBeUndefined()
+      const botSession = await interactive
+      botSession.release()
+      expect((await nextWorker).active).toBe(true)
     } finally { await budget.close() }
   })
 
-  it('DRC-CPU-BRAKE skips a blocked long command for the quick bash lane', async () => {
+  it('drains existing Pi leases before reusing the single CPU brake slot', async () => {
     let cpuBusyPct = 50
     const budget = new ResourceBudgetManager({ sample: async () => sample(50, cpuBusyPct) }, undefined, { initialLimit: 4 })
-    const workers: Lease[] = []
     try {
       await budget.sample()
-      workers.push(budget.tryAcquire('pi-worker', worker)!, budget.tryAcquire('pi-worker', worker)!)
+      const first = budget.tryAcquire('pi-worker', worker)!
+      const second = budget.tryAcquire('reviewer', bot)!
       cpuBusyPct = 90
       await budget.sample()
-      const regular = budget.tryAcquire('bash', worker, 'regular')!
-      const quick = budget.tryAcquire('bash', worker, 'quick')!
-      const longWait = budget.acquire('bash', worker, { bashClass: 'regular' })
-      const quickWait = budget.acquire('bash', worker, { bashClass: 'quick' })
-      quick.release()
-      const admittedQuick = await quickWait
-      expect(admittedQuick.active).toBe(true)
-      expect(budget.snapshot().pools.bash).toMatchObject({ active: 2, queued: 1 })
-      admittedQuick.release()
-      regular.release()
-      expect((await longWait).active).toBe(true)
-    } finally {
-      workers.forEach(lease => lease.release())
-      await budget.close()
-    }
-  })
-
-  it('DRC-CPU-BRAKE limits regular commands even with spare aggregate capacity', async () => {
-    let cpuBusyPct = 50
-    const budget = new ResourceBudgetManager({ sample: async () => sample(50, cpuBusyPct) }, undefined, { initialLimit: 8, parallelism: 8 })
-    const workers: Lease[] = []
-    try {
-      await budget.sample()
-      workers.push(budget.tryAcquire('pi-worker', worker)!, budget.tryAcquire('pi-worker', worker)!)
-      cpuBusyPct = 90
-      await budget.sample()
-      expect(budget.admission()).toMatchObject({ open: false, zone: 'brake', reason: 'cpu', limit: 4 })
-      const regular = budget.tryAcquire('bash', worker, 'regular')
-      const secondRegular = budget.tryAcquire('bash', worker, 'regular')
-      const quick = budget.tryAcquire('bash', worker, 'quick')
-      expect(regular?.active).toBe(true)
-      expect(secondRegular).toBeUndefined()
-      expect(quick?.active).toBe(true)
-      expect(budget.snapshot().pools.bash.active).toBe(2)
-      regular?.release()
-      quick?.release()
-    } finally {
-      workers.forEach(lease => lease.release())
-      await budget.close()
-    }
+      expect(budget.canStartWorker(first)).toBe(false)
+      second.release()
+      expect(budget.canStartWorker(first)).toBe(true)
+      expect(budget.tryAcquire('reviewer', bot)).toBeUndefined()
+      first.release()
+      expect(budget.tryAcquire('reviewer', bot)?.active).toBe(true)
+    } finally { await budget.close() }
   })
 
   it('DRC-QUICK-LANE allows multiple quick commands when normal budget is available', async () => {
@@ -312,19 +291,20 @@ describe('resource sampling and budget leases', () => {
     } finally { await budget.close() }
   })
 
-  it('DRC-NON-CPU-BRAKE keeps strict bash protection', async () => {
-    let memory = 50
-    const budget = new ResourceBudgetManager({ sample: async () => sample(memory, 50) }, undefined, { initialLimit: 4 })
+  it('keeps new worktrees blocked when CPU pressure masks low disk space', async () => {
+    const pressure = sample(50, 95)
+    pressure.machine.diskFreeGB = 10
+    const budget = new ResourceBudgetManager({ sample: async () => pressure })
     try {
       await budget.sample()
-      memory = 90
-      await budget.sample()
-      expect(budget.admission()).toMatchObject({ open: false, zone: 'brake', reason: 'memory', limit: 2 })
-      const first = budget.tryAcquire('bash', worker, 'regular')
-      expect(first?.active).toBe(true)
-      expect(budget.tryAcquire('bash', worker, 'quick')).toBeUndefined()
-      expect(budget.tryAcquire('bash', worker, 'regular')).toBeUndefined()
-      first?.release()
+      expect(budget.admission()).toMatchObject({ zone: 'brake', reason: 'cpu', limit: 1 })
+      expect(budget.dispatchCapacity([])).toBe(0)
+      expect(budget.tryAcquire('pi-worker', { ...worker, flow: 'intake', todoId: 'new-task' })).toBeUndefined()
+      const session = budget.tryAcquire('reviewer', bot)!
+      expect(budget.tryAcquire('bash', worker)?.active).toBe(true)
+      session.release()
+      const existing = budget.tryAcquire('pi-worker', { ...worker, todoId: 'existing-task' })!
+      expect(budget.canStartWorker(existing)).toBe(true)
     } finally { await budget.close() }
   })
 
@@ -341,38 +321,63 @@ describe('resource sampling and budget leases', () => {
       return { budget, async press(next: Partial<typeof load>) { load = { ...load, ...next }; await budget.sample() } }
     }
 
-    it('runs one delivery command while CPU load or event-loop delay closes admission to new work', async () => {
+    it('pauses both CPU brake slots during event-loop delay and wakes a waiting delivery on recovery', async () => {
       const { budget, press } = await fixture(2)
       try {
-        const sessions = [budget.tryAcquire('pi-worker', worker)!, budget.tryAcquire('pi-worker', worker)!]
-        const shell = budget.tryAcquire('bash', worker)!
         await press({ cpu: 90 })
         for (const sequence of [1, 2]) budget.observeEventLoop({ sequence, sampledAt: performance.now(), count: 100, p99Ms: 900, maxMs: 1_800, elapsedMs: 5_000, lagMs: 0 })
         expect(budget.snapshot()).toMatchObject({ controller: { open: false, reason: 'cpu' }, eventLoop: { reason: 'event_loop_delay' } })
-        expect(budget.tryAcquire('bash', router)).toBeUndefined()
-        const delivery = budget.tryAcquire('bash', exit)!
-        expect(delivery.startCi()).toBe(true)
+        expect(budget.tryAcquire('reviewer', bot)).toBeUndefined()
+        expect(budget.tryAcquire('bash', worker)).toBeUndefined()
         expect(budget.tryAcquire('bash', exit)).toBeUndefined()
         expect(budget.takeWakeup()).toBe(false)
-        delivery.release()
+        budget.resetEventLoop()
         expect(budget.takeWakeup()).toBe(true)
         expect(budget.takeWakeup()).toBe(false)
-        for (const lease of [...sessions, shell]) lease.release()
+        const delivery = budget.tryAcquire('bash', exit)!
+        expect(delivery.startCi()).toBe(true)
+        expect(budget.tryAcquire('reviewer', bot)?.active).toBe(true)
+        expect(budget.tryAcquire('bash', worker)).toBeUndefined()
       } finally { await budget.close() }
     })
 
-    it('keeps the memory limit to one command and lets a delivery use it', async () => {
+    it.each(['cpu', 'memory'] as const)('gives a waiting delivery the next Bash slot during a %s brake', async reason => {
       const { budget, press } = await fixture(4)
       try {
         const shell = budget.tryAcquire('bash', worker)!
-        await press({ memory: 90 })
+        await press({ [reason]: 90 })
         expect(budget.tryAcquire('bash', exit)).toBeUndefined()
+        budget.setExiting(['APP-1'])
+        const queued = budget.acquire('bash', worker)
         shell.release()
+        expect(budget.takeWakeup()).toBe(true)
+        // Router refreshes the exit list before it retries the delivery.
+        budget.setExiting(['APP-1'])
+        expect(budget.snapshot().pools.bash).toMatchObject({ active: 0, queued: 1 })
         const delivery = budget.tryAcquire('bash', exit)!
-        expect(delivery.active).toBe(true)
-        expect(budget.tryAcquire('bash', worker)).toBeUndefined()
-        expect(budget.tryAcquire('pi-worker', dispatch)).toBeUndefined()
+        expect(delivery.startCi()).toBe(true)
+        expect(budget.snapshot().pools.bash).toMatchObject({ active: 1, queued: 1 })
+        delivery.release()
+        expect((await queued).active).toBe(true)
       } finally { await budget.close() }
+    })
+
+    it('returns the Bash slot to the queue when a delivery skips its retry', async () => {
+      const { budget, press } = await fixture(1)
+      vi.useFakeTimers()
+      try {
+        await press({ memory: 95 })
+        const shell = budget.tryAcquire('bash', worker)!
+        budget.setExiting(['APP-1'])
+        expect(budget.tryAcquire('bash', exit)).toBeUndefined()
+        const queued = budget.acquire('bash', worker)
+        shell.release()
+        expect(budget.takeWakeup()).toBe(true)
+        vi.advanceTimersByTime(2_000)
+        await budget.sample()
+        expect(budget.snapshot().pools.bash).toMatchObject({ active: 1, queued: 0 })
+        expect((await queued).active).toBe(true)
+      } finally { vi.useRealTimers(); await budget.close() }
     })
 
     it('holds back dispatch and planners for pending deliveries but not the sessions that finish work', async () => {

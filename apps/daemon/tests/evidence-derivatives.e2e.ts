@@ -12,7 +12,9 @@ import { evidencePrograms, type EvidencePrograms } from '../lib/core/router/evid
 import { evidenceViewTool, viewEvidence } from '../lib/core/router/evidence-view.mts'
 import { runManagedCleanup } from '../lib/core/storage/cleanup.mts'
 import { closeDb, initDb } from '../lib/db/connection.mts'
-import { openBotTools } from '../lib/daemon/services/bot-agents/pi-tools.mts'
+import { pathToFileURL } from 'node:url'
+import { openBotTools } from '../lib/daemon/services/bot-agents/tool-bridge.mts'
+import { renderPiToolsExtension } from '../lib/daemon/execution/drivers/pi/tool-extensions.mts'
 import { reviewClipPath } from './review-clip.ts'
 
 const key = 'APP-1'
@@ -101,11 +103,13 @@ it('returns a real image via the Bot tool extension and falls back to text for u
   const artifacts = await collect()
   const [artifact] = artifacts
   const manifest = await describeEvidence(key, artifact)
-  const bridge = await openBotTools(join(root, 'tools'), [evidenceViewTool], call =>
+  const bridge = await openBotTools([evidenceViewTool], call =>
     viewEvidence(key, artifacts, JSON.parse(call.arguments), call.acceptsImages))
   onTestFinished(bridge.close)
   for (const [name, value] of Object.entries(bridge.env)) vi.stubEnv(name, value)
-  const { default: register } = await import(bridge.extension)
+  const extensionPath = join(root, 'tools.mjs')
+  writeFileSync(extensionPath, renderPiToolsExtension({ customTools: bridge.customTools }), { mode: 0o600 })
+  const { default: register } = await import(pathToFileURL(extensionPath).href)
   let tool: { execute: (id: string, args: unknown, signal: undefined, update: undefined, ctx: unknown) =>
     Promise<{ content: { type: string; text?: string; data?: string; mimeType?: string }[] }> } | undefined
   register({ registerTool(definition: typeof tool) { tool = definition } })

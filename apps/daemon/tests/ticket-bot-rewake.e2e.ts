@@ -12,7 +12,7 @@ import { workerFiles } from '../lib/core/router/state-store.mts'
 import { reviewIntentHash } from '../lib/core/ticket/intent-tree.mts'
 import { acquireBoardLockAsync } from '../lib/core/ticket/persistence.mts'
 import { TicketBoard } from '../lib/core/ticket/store.mts'
-import { PiRuntimeService, type PiLaunchSpec, type PiRunResult } from '../lib/daemon/execution/pi-runtime-service.mts'
+import { AgentExecutor, type AgentRunOutcome, type AgentRunSpec } from '../lib/daemon/execution/index.mts'
 import { TicketRouterService } from '../lib/daemon/services/ticket-router-service.mts'
 import { readChannelJournal, TicketChannel, type TicketTrigger } from '../lib/daemon/services/ticket-channel.mts'
 import type { WrenyardMethod, MethodParams, MethodResult } from '../lib/protocol/registry.mts'
@@ -36,9 +36,9 @@ const verdict = { whatChanged: '导出了字幕。', whatVerified: '门禁全部
 const start = Date.parse('2026-12-10T08:00:00.000Z')
 const git = (cwd: string, ...args: string[]) => execFileSync('git', args, { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim()
 
-let root: string, workspace: string, state: string, rpc: RpcRouter, service: TicketRouterService, runtime: PiRuntimeService
-let launches: PiLaunchSpec[]
-let model: (spec: PiLaunchSpec) => Script | Promise<Script>
+let root: string, workspace: string, state: string, rpc: RpcRouter, service: TicketRouterService, runtime: AgentExecutor
+let launches: AgentRunSpec[]
+let model: (spec: AgentRunSpec) => Script | Promise<Script>
 /** The runs a `hang` script keeps active, each ended by the test through its release. */
 let hanging: (() => void)[]
 
@@ -46,7 +46,7 @@ const call = <M extends WrenyardMethod>(method: M, params: MethodParams<M>) => r
 const tick = () => call('router.tick', { project: 'sample' })
 /** Move the clock to `seconds` after the start of the test. */
 const at = (seconds: number) => vi.setSystemTime(start + seconds * 1000)
-const turns = () => launches.filter(spec => spec.owner?.kind === 'ticket-bot').length
+const turns = () => launches.filter(spec => spec.meta.owner?.kind === 'ticket-bot').length
 const channelDir = (key: string) => join(state, 'ticket-chats', workspaceHash(workspace), key)
 const ledger = (key: string) => new TicketChannel(channelDir(key), key).binding().stalled
 /** The durable request file of the review round a test queues for the ticket Bot of `key`. */
@@ -120,24 +120,23 @@ beforeEach(async () => {
 
   const config = normalizeWrenyardServiceConfig({ workspace: { root: workspace }, router: { intervalMs: 120_000 },
     models: { default: { model: 'bot-model' } } }, { configDir: root })
-  runtime = new PiRuntimeService({ readConfig: () => config })
+  runtime = new AgentExecutor({ readConfig: () => config })
   launches = []
   hanging = []
   // The ticket Bot fails with a model error no upstream pause covers unless a test scripts another ending. Every other role stays
   // active until released.
-  model = spec => spec.owner?.kind === 'ticket-bot' ? { error: 'The model returned a malformed reply.' } : { hang: true }
-  vi.spyOn(runtime, 'launch').mockImplementation(async (spec, options) => {
+  model = spec => spec.meta.owner?.kind === 'ticket-bot' ? { error: 'The model returned a malformed reply.' } : { hang: true }
+  vi.spyOn(runtime, 'run').mockImplementation(async (spec, options) => {
     launches.push(spec)
     const script = await model(spec)
     if ('throws' in script) throw new Error(script.throws)
     const text = 'text' in script ? script.text : ''
-    if (text) options?.onEvent?.({ type: 'record', runId: spec.runId, attempt: 0,
-      record: { type: 'message_end', message: { role: 'assistant', content: [{ type: 'text', text }] } } })
-    const result: PiRunResult = { exitCode: 'error' in script ? 1 : 0, model: 'bot-model', reasoningEffort: 'default',
+    if (text) options?.onEvent?.({ type: 'turn.finished', runId: spec.meta.runId, attempt: 0, ts: Date.now(), finalText: text })
+    const result: AgentRunOutcome = { status: 'hang' in script ? 'cancelled' : 'error' in script ? 'failed' : 'completed', finalText: text, exitCode: 'error' in script ? 1 : 0, model: 'bot-model', reasoningEffort: 'default',
       outputStarted: !!text, timedOut: false, cancelled: 'hang' in script, ...('hang' in script && { cancelReason: 'shutdown' }),
       ...('error' in script && { error: script.error }) }
-    return { runId: spec.runId, pid: process.pid, model: 'bot-model', subscribe: () => () => {}, kill: async () => {},
-      wait: () => new Promise(resolve => { if ('hang' in script) hanging.push(() => resolve(result)); else resolve(result) }) }
+    return { runId: spec.meta.runId, pid: process.pid, model: 'bot-model', subscribe: () => () => {}, cancel: async () => {},
+      result: new Promise(resolve => { if ('hang' in script) hanging.push(() => resolve(result)); else resolve(result) }) }
   })
   service = new TicketRouterService(workspace, () => config, await fixedBudget(), runtime)
   rpc = new RpcRouter()
@@ -234,17 +233,17 @@ describe('Ticket Bot re-wake of a stalled verified candidate', () => {
   // Source: Router reconcile spec, invariant 3, exclusions. Each one is set up after the first wake ended in a model error.
   // `holds` checks that the condition is really in place after the poll.
   const exclusions: { condition: string; env?: string; busy?: true; block: (candidate: Candidate) => unknown; holds: (key: string) => Promise<void> }[] = [
-    { condition: 'a human instruction is pending',
-      // The next poll hands the instruction to the ticket Bot, whose turn fails like the first one.
-      block: ({ key }) => TicketBoard.run(workspace, false, board => board.instruct(key, { kind: 'follow_up', text: '请再核对一次导出结果。' }, 'local')),
-      holds: async () => { expect(turns()).toBe(2) } },
     { condition: 'an escalation waits for a decision',
       block: ({ key, commit, intent }) => TicketBoard.run(workspace, false, board => board.recordReview(key, commit, intent, { ...verdict, decisionNeeded: true }, [])),
       holds: async key => { expect(await call('ticket.get', { key })).toMatchObject({ status: 'in_progress', meta: { escalation: { reason: 'review_requested' } } }) } },
     { condition: 'a review summary matches the candidate',
       // A verdict that needs nobody is delivered by the same poll.
       block: ({ key, commit, intent }) => TicketBoard.run(workspace, false, board => board.recordReview(key, commit, intent, { ...verdict, decisionNeeded: false }, [])),
-      holds: async key => { expect((await call('ticket.get', { key })).status).toBe('done') } },
+      holds: async key => {
+        expect((await call('ticket.get', { key })).status).toBe('done')
+        expect(turns()).toBe(1)
+        expect(existsSync(channelDir(key))).toBe(false)
+      } },
     { condition: 'a Worker round is queued',
       block: ({ key }) => TicketBoard.run(workspace, false, board => board.requestWorkerRound(key, { id: 'round-1', text: '补上导出测试。' }, 3)),
       holds: async key => { expect((await call('ticket.runtime.get', { id: todoId })).worker.run_id).toBe(`router-${todoId}-1-r1`) } },
@@ -268,7 +267,7 @@ describe('Ticket Bot re-wake of a stalled verified candidate', () => {
       },
       // The round is still due: its request is on disk and no report has reached the channel.
       holds: async key => {
-        await vi.waitFor(() => expect(launches.filter(spec => spec.role === 'reviewer')).toHaveLength(1))
+        await vi.waitFor(() => expect(launches.filter(spec => spec.meta.owner?.kind === 'reviewer')).toHaveLength(1))
         expect(existsSync(reviewRequest(key))).toBe(true)
         expect(existsSync(reviewRequest(key).replace(/\.json$/, '.reported.json'))).toBe(false)
       } },
@@ -291,7 +290,8 @@ describe('Ticket Bot re-wake of a stalled verified candidate', () => {
     await tick()
     if (!busy) await settled(key)
     await holds(key)
-    expect(await wakes(key)).toEqual([firstWake])
+    const delivered = (await call('ticket.get', { key })).status === 'done'
+    expect(await wakes(key)).toEqual(delivered ? [] : [firstWake])
   })
 
   // Source: upstream quota pause and auto-resume spec. An upstream outage is not a failed turn: this one waits, then resumes.
@@ -300,7 +300,7 @@ describe('Ticket Bot re-wake of a stalled verified candidate', () => {
     await call('ticket.transition', { key, to: 'in_progress' })
     let replies = 0
     model = spec => {
-      if (spec.owner?.kind !== 'ticket-bot') return { hang: true }
+      if (spec.meta.owner?.kind !== 'ticket-bot') return { hang: true }
       return ++replies === 1 ? { error: 'HTTP 429 quota exceeded' } : { text: '导出正常。' }
     }
     const reply = call('ticket.chat.send', { key, message: '检查一下导出。' })
@@ -323,7 +323,7 @@ describe('Ticket Bot re-wake of a stalled verified candidate', () => {
     expect(await reply).toMatchObject({ text: '导出正常。' })
     expect(turns()).toBe(2)
     // Both runs belong to the one turn the person's message opened.
-    expect(new Set(launches.filter(spec => spec.owner?.kind === 'ticket-bot').map(spec => spec.runId)).size).toBe(1)
+    expect(new Set(launches.filter(spec => spec.meta.owner?.kind === 'ticket-bot').map(spec => spec.meta.runId)).size).toBe(1)
     expect(await call('ticket.get', { key })).not.toHaveProperty('upstream_paused')
     expect((await call('ticket.get', { key })).meta?.last_failure).toBeUndefined()
     expect((await call('ticket.chat.list', { key })).activeRuns).toEqual([])

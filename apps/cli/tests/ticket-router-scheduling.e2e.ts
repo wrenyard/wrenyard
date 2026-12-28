@@ -213,12 +213,12 @@ describe('worker model slot', () => {
     await s.tick()
     const id = (await s.show(ticket.key)).meta!.todo_id!
     const { worktree_path } = s.runtimeTodo(id)
-    expect(s.runtimeTodo(id).worker).toMatchObject({ model: primary.model, reasoning_effort: primary.reasoningEffort })
+    expect(s.runtimeTodo(id).worker).toMatchObject({ model: `pi:${primary.model}`, reasoning_effort: primary.reasoningEffort })
     await expect.poll(() => existsSync(join(s.ctl, 'calls', `${id}.json`)) ? s.call(id).argv : [], { timeout: 10_000, interval: 5 })
       .toEqual(expect.arrayContaining(['--model', primary.model, '--thinking', primary.reasoningEffort]))
     await s.tickUntil(s.gateFailed(ticket.key))
     expect((await s.show(ticket.key)).meta?.last_failure?.code).toBe('worker_failed')
-    expect(s.runtimeTodo(id)).toMatchObject({ status: 'awaiting_bot', worker: { model: primary.model, reasoning_effort: primary.reasoningEffort, exit_code: 3 } })
+    expect(s.runtimeTodo(id)).toMatchObject({ status: 'awaiting_bot', worker: { model: `pi:${primary.model}`, reasoning_effort: primary.reasoningEffort, exit_code: 3 } })
     // The Worker that exited before any output is not launched again on the default model.
     expect(readFileSync(join(s.ctl, `attempts-${id}`), 'utf8')).toBe('1')
     expect(git(worktree_path, 'status', '--porcelain')).toBe('')
@@ -241,10 +241,10 @@ describe('worker model slot', () => {
     const ticket = await s.create('Block exhausted worker', '--status', 'todo')
     await s.tick('--reasoning-effort', 'high')
     const id = (await s.show(ticket.key)).meta!.todo_id!
-    expect(s.runtimeTodo(id).worker).toMatchObject({ model: 'shared', reasoning_effort: 'high' })
+    expect(s.runtimeTodo(id).worker).toMatchObject({ model: 'pi:shared', reasoning_effort: 'high' })
     await s.tickUntil(s.gateFailed(ticket.key))
     expect((await s.show(ticket.key)).meta?.last_failure?.code).toBe('worker_failed')
-    expect(s.runtimeTodo(id)).toMatchObject({ status: 'awaiting_bot', worker: { model: 'shared', reasoning_effort: 'high', exit_code: 3 } })
+    expect(s.runtimeTodo(id)).toMatchObject({ status: 'awaiting_bot', worker: { model: 'pi:shared', reasoning_effort: 'high', exit_code: 3 } })
     expect(s.slotCount()).toBe(0)
     expect(readFileSync(join(s.ctl, `attempts-${id}`), 'utf8')).toBe('1')
   }, 60_000)

@@ -4,7 +4,8 @@ import { join, resolve } from 'node:path'
 import type { WorkspaceSyncStatus } from '@wrenyard/protocol/daemon'
 import { resolveEnvName } from '../../config/env-name.mts'
 import { DEFAULT_WORKSPACE_SYNC_INTERVAL_MS, type WrenyardServiceConfig } from '../../config/types.mts'
-import { acquireBoardLockAsync } from '../../core/ticket/persistence.mts'
+import { acquireBoardLockAsync, atomicWriteAsync } from '../../core/ticket/persistence.mts'
+import { isAutoMergeableTicketPath, mergeTicketJsonFile } from '../../core/ticket/merge.mts'
 import { invalidateProjectCache } from '../../core/project/loader.mts'
 import { TicketError } from '../../core/ticket/types.mts'
 import { TicketBoard } from '../../core/ticket/store.mts'
@@ -43,9 +44,42 @@ const literal = (path: string) => `:(top,literal)${path}`
 const excluded = (path: string) => `:(top,exclude,literal)${path}`
 const nulList = (text: string) => text.split('\0').filter(Boolean)
 const covers = (entry: string, path: string) => entry.endsWith('/') ? path.startsWith(entry) : path === entry
+const regularFileModes = new Set(['100644', '100755'])
+
+interface UnmergedStage {
+  mode: string
+  oid: string
+}
+
+interface UnmergedEntry {
+  base?: UnmergedStage
+  ours?: UnmergedStage
+  theirs?: UnmergedStage
+}
+
+function parseUnmergedFiles(raw: string): Map<string, UnmergedEntry> | undefined {
+  const entries = new Map<string, UnmergedEntry>()
+  for (const record of nulList(raw)) {
+    const tab = record.indexOf('\t')
+    if (tab < 0) return undefined
+    const match = /^(\d{6}) ([0-9a-f]+) ([123])$/.exec(record.slice(0, tab))
+    if (!match) return undefined
+    const [, mode, oid, stage] = match
+    const path = record.slice(tab + 1)
+    let entry = entries.get(path)
+    if (!entry) {
+      entry = {}
+      entries.set(path, entry)
+    }
+    if (stage === '1') entry.base = { mode, oid }
+    else if (stage === '2') entry.ours = { mode, oid }
+    else entry.theirs = { mode, oid }
+  }
+  return entries
+}
 
 async function syncWorkspace(workspace: string, envName: string, log: WorkspaceSyncLog): Promise<Outcome> {
-  const env = { ...process.env, GIT_TERMINAL_PROMPT: '0', GIT_OPTIONAL_LOCKS: '0', LC_ALL: 'C' }
+  const env = { ...process.env, GIT_TERMINAL_PROMPT: '0', GIT_OPTIONAL_LOCKS: '0', GIT_EDITOR: 'true', LC_ALL: 'C' }
   const git = (args: string[], timeout?: number) => runGit(workspace, ['-c', 'submodule.recurse=false', ...args], { env, timeout, work: 'git' })
   const checked = async (args: string[], reason: string) => {
     const result = await git(args)
@@ -195,19 +229,82 @@ async function syncWorkspace(workspace: string, envName: string, log: WorkspaceS
       stash = stashed
     }
     if (ahead) {
-      const rebase = await git(['-c', 'rerere.enabled=false', 'rebase', '--no-autostash', '--no-update-refs', remote])
-      if (rebase.code !== 0) {
-        const unmerged = await git(['ls-files', '--unmerged'])
-        if ((await Promise.all(statePaths.slice(1, 3).map(stateExists))).some(Boolean)) {
-          const abort = await git(['rebase', '--abort'])
-          if (abort.code !== 0) {
-            // Restoring onto a half-rebased tree would mix files; keep the stash for the user.
-            stash = undefined
-            return finish('failed', 'Git could not abort the rebase. The rebase is still in progress and local changes stay in the Git stash.')
-          }
-          if (unmerged.stdout) return finish('conflict', 'Rebase conflicted and was aborted. The original branch was restored.')
+      const inRebase = async () => (await Promise.all(statePaths.slice(1, 3).map(stateExists))).some(Boolean)
+      const abortRebase = async (conflicted: boolean): Promise<Outcome> => {
+        const abort = await git(['rebase', '--abort'])
+        if (abort.code !== 0) {
+          // Restoring onto a half-rebased tree would mix files; keep the stash for the user.
+          stash = undefined
+          return finish('failed', 'Git could not abort the rebase. The rebase is still in progress and local changes stay in the Git stash.')
         }
-        return finish('failed', 'Git could not rebase the workspace branch.')
+        return conflicted
+          ? finish('conflict', 'Rebase conflicted and was aborted. The original branch was restored.')
+          : finish('failed', 'Git could not rebase the workspace branch.')
+      }
+      const resolveTicketConflicts = async (entries: Map<string, UnmergedEntry>): Promise<boolean> => {
+        const resolvedContents = new Map<string, string>()
+        for (const [path, entry] of entries) {
+          if (!isAutoMergeableTicketPath(path)) return false
+          if (!entry.ours || !entry.theirs) return false
+          if (!regularFileModes.has(entry.ours.mode) || !regularFileModes.has(entry.theirs.mode)) return false
+          if (entry.base && !regularFileModes.has(entry.base.mode)) return false
+          const [oursBlob, theirsBlob, baseBlob] = await Promise.all([
+            git(['cat-file', 'blob', entry.ours.oid]),
+            git(['cat-file', 'blob', entry.theirs.oid]),
+            entry.base ? git(['cat-file', 'blob', entry.base.oid]) : Promise.resolve(undefined),
+          ])
+          if (oursBlob.code !== 0 || theirsBlob.code !== 0 || (baseBlob && baseBlob.code !== 0)) return false
+          const merged = mergeTicketJsonFile(path, {
+            base: baseBlob?.stdout,
+            ours: oursBlob.stdout,
+            theirs: theirsBlob.stdout,
+          })
+          if (!merged.ok) {
+            log('warn', 'workspace sync could not auto-merge conflicted ticket file', { path, reason: merged.reason })
+            return false
+          }
+          resolvedContents.set(path, merged.content)
+        }
+        try {
+          for (const [path, content] of resolvedContents) {
+            await atomicWriteAsync(join(workspace, path), content)
+          }
+        } catch (error) {
+          log('warn', 'workspace sync could not write auto-merged ticket file', {
+            paths: [...resolvedContents.keys()],
+            error: error instanceof Error ? error.message : String(error),
+          })
+          return false
+        }
+        const paths = [...resolvedContents.keys()]
+        const add = await git(['add', '--', ...paths.map(literal)])
+        if (add.code !== 0) return false
+        log('info', 'workspace sync auto-merged conflicted ticket files', { paths })
+        return true
+      }
+
+      let rebase = await git(['-c', 'rerere.enabled=false', 'rebase', '--no-autostash', '--no-update-refs', remote])
+      const maxSteps = Math.max(64, ahead * 4 + 16)
+      let steps = 0
+      while (rebase.code !== 0) {
+        if (!await inRebase()) return finish('failed', 'Git could not rebase the workspace branch.')
+        const unmerged = await git(['ls-files', '--unmerged', '-z'])
+        if (unmerged.code !== 0) return await abortRebase(false)
+        const hasUnmerged = Boolean(unmerged.stdout)
+        const entries = hasUnmerged ? parseUnmergedFiles(unmerged.stdout) : undefined
+        if (!entries || entries.size === 0 || steps >= maxSteps) {
+          return await abortRebase(hasUnmerged)
+        }
+        if (!await resolveTicketConflicts(entries)) return await abortRebase(true)
+        steps++
+        const stagedDiff = await git(['diff', '--cached', '--quiet'])
+        if (stagedDiff.code === 0) {
+          rebase = await git(['-c', 'rerere.enabled=false', 'rebase', '--skip'])
+        } else if (stagedDiff.code === 1) {
+          rebase = await git(['-c', 'rerere.enabled=false', '-c', 'core.editor=true', 'rebase', '--continue'])
+        } else {
+          return await abortRebase(false)
+        }
       }
       integrated = 'rebased'
       ahead = (await compare()).ahead

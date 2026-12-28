@@ -9,7 +9,7 @@ import { getWrenyardEventBus } from '../lib/events/event-bus.mts'
 import type { WrenyardEvent } from '../lib/events/event-types.mts'
 import { eventNotification } from '../lib/server/web-push.mts'
 import { normalizeWrenyardServiceConfig } from '../lib/config/normalize.mts'
-import { PiRuntimeService } from '../lib/daemon/execution/pi-runtime-service.mts'
+import { AgentExecutor } from "../lib/daemon/execution/index.mts"
 import { ChannelStore } from '../lib/daemon/services/channel-store.mts'
 import { messageScope, messageTrigger } from '../lib/daemon/services/bot-agents/message-trigger.mts'
 import { WORKTREE_METADATA_DIR } from '../lib/core/storage/legacy-state.mts'
@@ -29,19 +29,17 @@ const media = [
   { name: 'preview.png', source: join(import.meta.dirname, '../../../docs/images/agents.png'), kind: 'screenshot' },
   { name: 'preview.webm', source: reviewClipPath(), kind: 'video' },
 ] as const
-const updatedScreenshot = join(import.meta.dirname, '../../../docs/images/mobile/390x844-dark.png')
 const gate = { feature: 'Preview', rule: 'Caption', example: 'The preview contains a caption', kind: 'example', status: 'pending',
   command: 'grep -qx caption preview.txt' } as const
 
 // The model adapter supplies a verdict. Git, the Router, media validation, and RPC handlers run normally.
 const model = String.raw`
 import { execFileSync } from 'node:child_process'
-import { copyFileSync, existsSync, mkdirSync, writeFileSync } from 'node:fs'
+import { copyFileSync, existsSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
 const prompt = process.argv.at(-1)
 const evidenceDir = process.env.WRENYARD_EVIDENCE_DIR
-const visualWorker = /Repair visual (checks|source|capture) round (\d+)/.exec(prompt)
 async function tool(name, args) {
   const response = await fetch(process.env.WRENYARD_BOT_TOOL_URL, { method: 'POST',
     headers: { authorization: process.env.WRENYARD_BOT_TOOL_TOKEN },
@@ -61,48 +59,24 @@ else if (input && (failure || input.triggers.some(trigger => trigger.kind === 'w
 if (input?.triggers.some(trigger => trigger.kind === 'ticket.message' && trigger.message.text === 'Repeat only the failed caption gate.')) {
   const state = process.env.WRENYARD_STATE_HOME
   while (!existsSync(join(state, 'allow-caption-ruling'))) await delay(10)
-  const result = await tool('pi_session', { op: 'resume', prompt: 'Repeat the formal caption gate on the original commit.', verificationOnly: 'spec_tests' })
+  const result = await tool('agent_session', { op: 'resume', prompt: 'Repeat the formal caption gate on the original commit.', verificationOnly: 'spec_tests' })
     .catch(error => error.message)
   writeFileSync(join(state, 'caption-ruling-result'), result)
-} else if (input?.triggers.some(trigger => trigger.instruction?.kind === 'rework')) {
-  await tool('ticket_rework', { brief: 'Move the caption above the footer.' })
 } else if (failure) {
-  const { used, limit } = input.workerRounds
-  if (used < limit) await tool('pi_session', { op: 'resume', prompt: 'Repair visual ' + title.split(' ').at(-1) + ' round ' + (used + 1) })
-  else await tool('message', { to: '#sample', text: failure.detail })
+  await tool('message', { to: '@sample-bot', text: failure.detail })
 } else if (input?.triggers.some(trigger => trigger.kind === 'worker.finished')) {
   const summary = { whatChanged: 'Adjusted the preview caption.', whatVerified: 'Verified the caption in the rendered preview.', reason: 'Check its position.' }
   const { evidence } = input.factPack.sections
   const hasEvidence = Boolean(evidence?.content.text)
-  const repairing = title.startsWith('Review with media after repair')
-  const visual = title.startsWith('Review with media') && (!repairing || input.workerRounds.used >= (title.endsWith('checks') ? 2 : 1))
+  const visual = title.startsWith('Review with media')
   if (title === 'Verify a fresh recording' && !hasEvidence) {
-    await tool('pi_session', { op: 'resume', prompt: 'Record the complete preview with the caption and footer in view.', verificationOnly: 'media' })
+    await tool('agent_session', { op: 'resume', prompt: 'Record the complete preview with the caption and footer in view.', verificationOnly: 'media' })
   } else if (title === 'Rerun the preview gate' && input.workerRounds.used === 0) {
-    await tool('pi_session', { op: 'resume', prompt: 'Repeat the caption check.', verificationOnly: 'spec_tests' })
-  } else if (visual) await tool('message', { to: '#sample', text: summary.reason, review: summary, category: 'product_decision' })
-  else await tool('ticket_approve_done', summary)
+    await tool('agent_session', { op: 'resume', prompt: 'Repeat the caption check.', verificationOnly: 'spec_tests' })
+  } else if (visual) await tool('message', { to: '@sample-bot', text: summary.reason, review: summary, category: 'product_decision' })
+  else await tool('ticket_deliver', summary)
 } else if (process.env.WRENYARD_BOT_TOOL_URL) {
   // Project-channel replies are independent of the ticket verdict.
-} else if (visualWorker) {
-  const [, scenario, round] = visualWorker
-  if (scenario === 'checks' && round === '1') {
-    writeFileSync('tests/preview.sh', "grep -qx '<h1>Intermediate</h1>' preview.html\n")
-  } else if (scenario === 'checks') {
-    writeFileSync('tests/preview.sh', "grep -qx '<h1>Current</h1>' preview.html\n")
-  } else if (round === '1') {
-    writeFileSync('preview.html', '<h1>Updated</h1>\n')
-    writeFileSync('tests/preview.sh', "grep -qx '<h1>Updated</h1>' preview.html\n")
-    if (scenario === 'capture') copyFileSync('updated.png', join(evidenceDir, 'updated.png'))
-  }
-  if (scenario === 'checks' || round === '1') execFileSync('git', ['commit', '-am', 'fix: repair visual candidate'])
-} else if (prompt.includes('Review with media after repair')) {
-  mkdirSync('tests', { recursive: true })
-  writeFileSync('preview.html', '<h1>Current</h1>\n')
-  writeFileSync('tests/preview.sh', "grep -qx '<h1>Previous</h1>' preview.html\n")
-  copyFileSync('preview.png', join(evidenceDir, 'initial.png'))
-  execFileSync('git', ['add', 'preview.html', 'tests/preview.sh'])
-  execFileSync('git', ['commit', '-qm', 'feat: add visual preview'])
 } else if (prompt.includes('Record the complete preview with the caption and footer in view.')) {
   copyFileSync('preview.webm', join(evidenceDir, 'complete-preview.webm'))
 } else if (prompt.includes('Repeat the caption check.')) {
@@ -141,7 +115,6 @@ beforeEach(async ({ onTestFinished }) => {
   git(checkout, 'config', 'user.email', 'noreply@example.org')
   await writeFile(join(checkout, 'preview.txt'), 'preview\n')
   for (const { source, name } of media) await copyFile(source, join(checkout, name))
-  await copyFile(updatedScreenshot, join(checkout, 'updated.png'))
   git(checkout, 'add', '.')
   git(checkout, 'commit', '-qm', 'chore: initialize preview')
   await writeFile(join(project, 'sample.fmproj'), JSON.stringify({ name: 'sample', description: 'Preview fixture',
@@ -152,7 +125,7 @@ beforeEach(async ({ onTestFinished }) => {
   vi.stubEnv('PI_CODING_AGENT_DIR', join(root, 'pi'))
   const config = () => normalizeWrenyardServiceConfig({ workspace: { root: workspace },
     models: { default: { model: 'fixture/model', reasoningEffort: 'low' } } }, { configDir: workspace })
-  const runtime = new PiRuntimeService({ readConfig: config, resolveExecutable: async () => executable })
+  const runtime = new AgentExecutor({ readConfig: config, resolveExecutable: async () => executable })
   onTestFinished(() => runtime.shutdown())
   service = new TicketRouterService(workspace, config, await fixedBudget(), runtime)
   onTestFinished(() => service.stop())
@@ -324,10 +297,10 @@ describe('Ticket review Thread', () => {
     expect(await thread()).toMatchObject([report])
     const note = 'Confirm the caption position before delivery.'
     await call('ticket.comment', { key, body: note, author: 'bot:sample-owner' })
-    await call('ticket.instruct', { key, kind: 'rework', text: brief })
+    await call('ticket.rework', { key, text: brief })
     await expect.poll(() => call('ticket.get', { key })).toMatchObject({ status: 'todo', description,
-      meta: { acceptance_evidence: [] }, comments: expect.arrayContaining([expect.objectContaining({ body: brief, author: 'ticket-bot' })]) })
-    expect(await thread()).toMatchObject([report, { authorKind: 'bot', text: note }, { authorKind: 'user', text: brief }, { authorKind: 'bot', text: brief }])
+      meta: { acceptance_evidence: [] }, comments: expect.arrayContaining([expect.objectContaining({ body: brief, author: 'local' })]) })
+    expect(await thread()).toMatchObject([report, { authorKind: 'bot', text: note }, { authorKind: 'user', text: brief }])
   }, 15_000)
 
   // A managed ticket enters review only for a human decision now, so its status event must reach devices.
@@ -365,7 +338,7 @@ describe('Ticket review Thread', () => {
     expect(meta?.candidate_commit).toBe(todo.verified_commit)
     expect(git(checkout, 'rev-list', '--count', `${todo.base_sha}..${todo.verified_commit}`).toString().trim()).toBe('1')
     // Source: Concise Bot replies spec, section 5.4.
-    expect((await call('ticket.chat.list', { key })).messages).toContainEqual(expect.objectContaining({ text: '已让 Worker 继续处理，要求见会话记录。' }))
+    expect((await call('ticket.chat.list', { key })).messages).toContainEqual(expect.objectContaining({ text: '已让执行员继续处理，要求见会话记录。' }))
   }, 15_000)
 
   it('reruns executable spec tests on the same candidate without a new commit or channel escalation', async () => {
@@ -377,38 +350,6 @@ describe('Ticket review Thread', () => {
     expect(git(checkout, 'rev-list', '--count', `${todo.base_sha}..${todo.verified_commit}`).toString().trim()).toBe('1')
     expect(spec_summary).toMatchObject({ passed: 1 })
   }, 15_000)
-
-  // Visual evidence across Worker rounds, ST-1.
-  it.each([
-    { scenario: 'checks', repairs: 2, file: 'attempt-1-round-0/initial.png' },
-    { scenario: 'capture', repairs: 1, file: 'attempt-1-round-1/updated.png' },
-    { scenario: 'source', repairs: 3, file: undefined },
-  ])('keeps visual evidence tied to the reviewed candidate after repairing $scenario', async ({ scenario, repairs, file }) => {
-    const { key } = await call('ticket.create', { title: `Review with media after repair ${scenario}`, description, project: 'sample',
-      labels: ['review:screenshot'], spec_tests: [{ ...gate, command: 'sh tests/preview.sh' }],
-      ...(scenario === 'source' && { acceptance: { mode: 'cli-render', command: 'cat preview.html', expect_output: ['Updated'] } }),
-    })
-    const advance = async () => {
-      await call('router.tick', { project: 'sample' })
-      return call('ticket.get', { key })
-    }
-    const poll = { timeout: 12_000, interval: 40 }
-    await expect.poll(advance, poll).toMatchObject({ status: 'in_progress', meta: { last_failure: { code: file ? 'failed_spec_tests' : 'acceptance_failed' } } })
-    if (!file) {
-      await expect.poll(advance, poll).toMatchObject({ status: 'in_progress', spec_summary: { pending: 1 }, blocked_reason: null,
-        meta: { worker_rounds: repairs, last_failure: { code: 'acceptance_failed', detail: expect.stringContaining('截图缺失') }, acceptance_evidence: [] } })
-      return
-    }
-    await expect.poll(advance, poll).toMatchObject({ status: 'in_progress', spec_summary: { pending: 1 },
-      meta: { worker_rounds: repairs, review_summary: { decisionNeeded: true, channelMessageId: expect.stringMatching(/^msg-/) } } })
-    const { meta } = await call('ticket.get', { key })
-    const uri = `state://evidence/${key}/${meta!.todo_id}/${file}`
-    const bytes = await readFile(scenario === 'capture' ? updatedScreenshot : media[0].source)
-    expect(meta?.acceptance_evidence).toEqual([expect.objectContaining({ kind: 'screenshot', uri, sha256: createHash('sha256').update(bytes).digest('hex') })])
-    expect(await readFile(join(state, uri.slice('state://'.length)))).toEqual(bytes)
-    expect((await call('ticket.chat.list', { key })).messages).toContainEqual(expect.objectContaining({ authorId: 'ticket-bot',
-      cards: [expect.objectContaining({ kind: 'evidence', summary: '验收证据', artifacts: [expect.objectContaining({ uri, mediaType: 'image' })] })] }))
-  }, 25_000)
 
   it.each(['in_progress', 'blocked'] as const)('TRT_1b rejects a large Bot append in %s and accepts the human edit', async status => {
     const original = '需'.repeat(100)

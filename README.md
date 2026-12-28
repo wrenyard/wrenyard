@@ -53,11 +53,10 @@ global npm commands. Keep the clone and its dependencies in place.
 
 ### Five minutes to your first ticket
 
-1. **Set up the workspace and model.** Run `wrenyard init`. Accept
+1. **Set up the workspace and model.** Run `pi auth login` or configure a
+   [provider](docs/model-providers.md) in Pi. Run `wrenyard init` and accept
    `~/wrenyard-workspace` for tickets and instructions. Keep it separate from
-   your code. Choose a [provider](docs/model-providers.md),
-   enter your key when prompted and pick a chat model that supports tool calls.
-   For local Ollama, start the server and pull a model first.
+   your code. Press Enter to follow Pi's default or pick a model with tool support.
 2. **Register a project and start the service.** Try a local repository
    with no remote. From the Wrenyard clone, make sure `../aurora` is unused.
 
@@ -101,7 +100,7 @@ wrenyard workspace sync        # Sync workspace files with Git
 
 ## Documentation
 
-- [Bots and routines](docs/guides/bots.md) · [Model endpoint](docs/model-providers.md)
+- [Bots and routines](docs/guides/bots.md) · [Model providers](docs/model-providers.md)
 - [Architecture](docs/architecture.md) · [Development](docs/development.md)
 - [Contributing](CONTRIBUTING.md) · [Security](SECURITY.md) · [Changelog](CHANGELOG.md)
 

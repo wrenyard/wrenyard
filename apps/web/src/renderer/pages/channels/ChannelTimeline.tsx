@@ -1,25 +1,29 @@
 import type { ReactNode } from 'react';
-import { Fragment, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { Fragment, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { ActionSheet, sheetAction } from '../../app/mobile/ActionSheet';
 import { userMessageBody, TICKET_IMAGE_TYPES } from '@wrenyard/protocol/common';
 import { userMessageLabel } from '../../lib/conversation/describe';
 import { useShellLayout } from '../../lib/layout';
 import { formatBytes } from '../../lib/format';
 import { DEVICE_OFFLINE_NOTICE } from '../../lib/offline-owner';
-import { AlertCircle, Check, Copy, Download, Ellipsis, File, FileArchive, FileCode, FileJson, FileSpreadsheet, FileText, FileVideo, Hash, Info, MessageSquareText, MessageSquareReply, type LucideIcon } from 'lucide-react';
-import { channelAttachmentUrl, TICKET_BOT_AUTHOR_PREFIX, type ChannelAttachment, type ChannelMessage, type ChannelThreadSummary } from '@wrenyard/protocol/channel';
+import { AlertCircle, Check, Copy, Download, Ellipsis, File, FileArchive, FileCode, FileJson, FileSpreadsheet, FileText, FileVideo, Hash, Info, MessageSquareText, MessageSquareReply, Play, type LucideIcon } from 'lucide-react';
+import { channelAttachmentUrl, TICKET_BOT_AUTHOR_PREFIX, type ChannelAttachment, type ChannelMessage, type ChannelThreadSummary, type EvidenceCardPayload } from '@wrenyard/protocol/channel';
+import type { BotAvatarConfig } from '@wrenyard/protocol/agent';
 import { openLightbox, useLightboxItem } from '../../components/lightbox-store';
+import { openSidePanel } from '../../lib/side-panel';
 import type { TicketLinkSource } from '../../lib/ticket-refs';
-import { useVerifiedMedia } from '../../lib/use-evidence-source';
+import { claimVideoSlot, releaseVideoSlot, useVideoSlot } from '../../lib/active-video-slot';
+import { needsClickToStream, useVerifiedMedia } from '../../lib/use-evidence-source';
+import { mergeRefs, useInViewport } from '../../lib/use-in-viewport';
 import { cn } from 'cn';
 import type { BoardTicket } from '../board/model';
 import { Avatar } from './Avatar';
 import { ChannelMarkdown } from './ChannelMarkdown';
-import { RichCard, ticketTarget, type CardHandlers, type ChannelTicket } from './RichCard';
+import { normalizeRichCard, RichCard, ticketTarget, type CardHandlers, type ChannelTicket } from './RichCard';
 import { copyToClipboard } from './shell-actions';
 
 export type ChannelTickets = ReadonlyMap<string, ChannelTicket>;
-type Member = { id: string; name: string };
+type Member = { id: string; name: string; avatar?: BotAvatarConfig; primary?: boolean };
 
 interface TimelineProps extends CardHandlers {
   messages: readonly ChannelMessage[];
@@ -31,8 +35,14 @@ interface TimelineProps extends CardHandlers {
   renderDecisionEvidence?: (key: string, meta?: BoardTicket['meta']) => ReactNode;
   /** The latest acceptance evidence of a ticket as its card thumbnail; the card shows none without it. */
   renderTicketThumbnail?: (key: string, meta?: BoardTicket['meta']) => ReactNode;
+  /** One compact thumbnail badge for an evidence card; the card shows none when no preview is available. */
+  renderEvidenceThumbnail?: (card: EvidenceCardPayload, meta?: BoardTicket['meta']) => ReactNode;
+  /** Message id temporarily highlighted after jumping from a notification or deep link. */
+  highlightedMessageId?: string;
   /** The last row of the list, after every message: a Bot at work stands where its reply will appear. */
   tail?: ReactNode;
+  /** Invoked when clicking a Bot message's avatar to open that Bot's profile panel. */
+  onOpenBotProfile?: (botId: string, botName?: string) => void;
 }
 
 const clock = new Intl.DateTimeFormat(undefined, { hour: '2-digit', minute: '2-digit' });
@@ -175,24 +185,54 @@ function ThreadRootText({ text, muted = false, ticketLinks }: { text: string; mu
     {long && <button type="button" className="min-h-11 text-primary" aria-expanded={expanded} onClick={() => setExpanded(!expanded)}>{expanded ? '收起全文' : '展开全文'}</button>}</>;
 }
 function ChannelImage({ label, source }: { label: string; source: string }) {
-  const { src, originalPath, localUrl, failed } = useVerifiedMedia(source, 320);
+  const { ref: viewportRef, visible } = useInViewport<HTMLElement>();
+  const { src, originalPath, localUrl, failed } = useVerifiedMedia(source, 320, { enabled: visible });
   const [broken, setBroken] = useState(false);
   const ref = useLightboxItem(src && !broken ? { src, originalPath, localUrl, name: label } : undefined);
   if (broken || failed) return <p role="status" className="text-xs text-muted-foreground">图片无法读取 · {label}</p>;
-  if (!src) return <span role="status" className="grid h-28 w-36 max-w-full place-items-center rounded-lg bg-surface-container text-xs text-muted-foreground">正在读取图片…</span>;
-  return <button ref={ref} type="button" aria-label={`放大图片 · ${label}`} onClick={event => openLightbox(event.currentTarget)}
+  if (!src) return <span ref={viewportRef as (node: HTMLSpanElement | null) => void} role="status" className="grid h-28 w-36 max-w-full place-items-center rounded-lg bg-surface-container text-xs text-muted-foreground">正在读取图片…</span>;
+  return <button ref={mergeRefs(viewportRef as (node: HTMLButtonElement | null) => void, ref)} type="button" aria-label={`放大图片 · ${label}`} onClick={event => openLightbox(event.currentTarget)}
     className="block max-w-full cursor-zoom-in overflow-hidden rounded-lg border border-border/60 bg-surface-container hover:opacity-90">
     <img src={src} alt={label} loading="lazy" onError={() => setBroken(true)} className="block h-28 w-36 max-w-full object-cover" />
   </button>;
 }
 
-/** An inline player that waits for a tap: the controls are the browser's own and nothing autoplays. */
+/** An inline player that waits for a tap: the controls are the browser's own and nothing preloads or autoplays. */
 function ChannelVideo({ label, source }: { label: string; source: string }) {
-  const { src, failed } = useVerifiedMedia(source);
+  const initialManualStart = needsClickToStream(source);
+  const { ref: viewportRef, visible } = useInViewport<HTMLElement>();
+  const slotId = useId();
+  const hasSlot = useVideoSlot(slotId);
+  const videoRef = useRef<HTMLVideoElement | null>(null);
+  const active = !initialManualStart || hasSlot;
+  useEffect(() => {
+    if (!visible && hasSlot) releaseVideoSlot(slotId);
+  }, [visible, hasSlot, slotId]);
+  useEffect(() => {
+    if (!hasSlot && videoRef.current && !videoRef.current.paused) videoRef.current.pause();
+  }, [hasSlot]);
+  useEffect(() => () => releaseVideoSlot(slotId), [slotId]);
+  const { src, crossOrigin, failed, requiresClick } = useVerifiedMedia(
+    active ? source : undefined,
+    undefined,
+    { stream: true, enabled: visible && active, userInitiated: hasSlot },
+  );
+  const manualStart = initialManualStart || requiresClick;
   const [broken, setBroken] = useState(false);
+  if (manualStart && !hasSlot) {
+    return <button ref={viewportRef as (node: HTMLButtonElement | null) => void} type="button" data-video-poster="" aria-label={`播放视频 · ${label}`}
+      onClick={() => claimVideoSlot(slotId)}
+      className="flex h-36 w-64 max-w-full cursor-pointer flex-col items-center justify-center gap-2 rounded-lg border border-border/60 bg-surface-container text-foreground transition-colors hover:bg-surface-container-high">
+      <span className="grid size-10 place-items-center rounded-full bg-background/90 text-foreground shadow-xs">
+        <Play className="size-4 translate-x-0.5 fill-current" aria-hidden="true" />
+      </span>
+      <span className="max-w-full truncate px-3 text-xs text-muted-foreground">{label}</span>
+    </button>;
+  }
   if (broken || failed) return <p role="status" className="text-xs text-muted-foreground">视频无法读取 · {label}</p>;
-  if (!src) return <span role="status" className="grid h-28 w-36 max-w-full place-items-center rounded-lg bg-surface-container text-xs text-muted-foreground">正在读取视频…</span>;
-  return <video controls playsInline preload="metadata" src={src} aria-label={label} onError={() => setBroken(true)}
+  if (!src) return <span ref={viewportRef as (node: HTMLSpanElement | null) => void} role="status" className="grid h-28 w-36 max-w-full place-items-center rounded-lg bg-surface-container text-xs text-muted-foreground">正在读取视频…</span>;
+  return <video ref={mergeRefs(viewportRef as (node: HTMLVideoElement | null) => void, videoRef)} controls playsInline autoPlay={manualStart} preload="none" src={src} crossOrigin={crossOrigin} aria-label={label}
+    onPlay={() => claimVideoSlot(slotId)} onError={() => setBroken(true)}
     className="block max-h-64 max-w-[min(100%,28rem)] rounded-lg border border-border/60 bg-surface-container" />;
 }
 
@@ -242,9 +282,15 @@ function ChannelAttachment({ file, source }: { file: ChannelAttachment; source: 
 }
 
 /** `botTag` marks every Bot author with the BOT chip, including a ticket Bot that a channel names after its ticket. */
-export function MessageRow({ message, author, continued, actions, children, onOptions, root, hideText, botTag = false, layout, ticketLinks }: {
-  message: ChannelMessage; author: string; continued: boolean; actions?: ReactNode; children?: ReactNode; onOptions?: () => void; root?: boolean; hideText?: boolean;
-  botTag?: boolean; layout?: 'stacked'; ticketLinks?: TicketLinkSource;
+export function MessageRow({ message, author, avatar, primary, continued, actions, children, onOptions, root, botTag = false, layout, ticketLinks, highlighted = false, dmSeq, markdownAttachments, onAvatarClick }: {
+  message: ChannelMessage; author: string; avatar?: BotAvatarConfig; primary?: boolean; continued: boolean; actions?: ReactNode; children?: ReactNode; onOptions?: () => void; root?: boolean;
+  botTag?: boolean; layout?: 'stacked'; ticketLinks?: TicketLinkSource; highlighted?: boolean;
+  /** Secondary `dm-seq:<seq>` anchor for private conversation messages that also carry an alert message id. */
+  dmSeq?: string;
+  /** Optional session-file attachment resolver forwarded to `ChannelMarkdown`. */
+  markdownAttachments?: Pick<import('../../components/markdown').MarkdownProps, 'attachments' | 'attachmentSessionId' | 'onReadAttachment' | 'onRevealAttachment'>;
+  /** Invoked when clicking a Bot message's avatar to open its profile page. */
+  onAvatarClick?: () => void;
 }) {
   const system = message.authorKind === 'system';
   const press = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
@@ -254,7 +300,13 @@ export function MessageRow({ message, author, continued, actions, children, onOp
   const time = Date.parse(message.createdAt);
   const valid = Number.isFinite(time);
   const stamp = valid ? clock.format(time) : '';
-  return <li data-lightbox-root="" data-message-id={message.id}
+  const avatarNode = message.authorKind === 'bot' && message.authorName
+    ? <span aria-hidden="true" className="inline-flex size-8 items-center justify-center rounded-lg bg-primary/12 text-primary"><Hash size={16} /></span>
+    : <Avatar id={message.authorId} name={message.authorKind === 'user' && !message.authorId.startsWith('ext:') ? message.authorId : author}
+      avatar={avatar} primary={primary} kind={message.authorKind}
+      size={layout === 'stacked' ? 'sm' : 'md'} className={layout === 'stacked' ? 'size-[18px] rounded-sm text-[9px]' : undefined} />;
+  const clickableBotAvatar = message.authorKind === 'bot' && onAvatarClick !== undefined;
+  return <li data-lightbox-root="" data-message-id={message.id} data-dm-seq={dmSeq} data-highlighted={highlighted ? 'true' : undefined}
     onPointerDown={onOptions && (event => {
       cancel();
       if (!event.isPrimary || event.button !== 0 || (event.target as Element).closest('button,a,input,video')) return;
@@ -264,15 +316,28 @@ export function MessageRow({ message, author, continued, actions, children, onOp
     onPointerMove={onOptions && (event => { if (Math.hypot(event.clientX - origin.current.x, event.clientY - origin.current.y) > 8) cancel(); })}
     onPointerUp={cancel} onPointerCancel={cancel} onPointerLeave={cancel} data-continued={continued ? 'true' : undefined}
     className={cn('group/message relative flex gap-3 px-5 transition-colors hover:bg-surface-container-low/70 focus-within:bg-surface-container-low/70',
+      highlighted && 'bg-primary/10 ring-1 ring-inset ring-primary/30',
       onOptions && 'px-4', layout === 'stacked' && 'flex-col gap-1 px-0', root && 'sticky top-0 z-10 bg-surface-canvas',
       continued ? 'py-0.5' : 'mt-1.5 pt-2 pb-0.5')}>
     <div className={cn('shrink-0', layout === 'stacked' ? [continued || system ? 'hidden' : 'flex items-center gap-2', onOptions && 'pr-11'] : 'w-8')}>
       {system || continued
         ? valid && <time dateTime={message.createdAt} title={new Date(time).toLocaleString()}
           className="block pt-[3px] text-right text-[10px] leading-5 tabular-nums text-muted-foreground opacity-0 transition-opacity group-hover/message:opacity-100 group-focus-within/message:opacity-100">{stamp}</time>
-        : message.authorKind === 'bot' && message.authorName ? <span aria-hidden="true" className="inline-flex size-8 items-center justify-center rounded-lg bg-primary/12 text-primary"><Hash size={16} /></span>
-        : <Avatar id={message.authorId} name={message.authorKind === 'user' && !message.authorId.startsWith('ext:') ? message.authorId : author} kind={message.authorKind}
-          size={layout === 'stacked' ? 'sm' : 'md'} className={layout === 'stacked' ? 'size-[18px] rounded-sm text-[9px]' : undefined} />}
+        : clickableBotAvatar
+          ? <button
+              type="button"
+              data-bot-avatar-trigger={message.authorId}
+              aria-label={`查看 ${author} 的资料`}
+              title={`查看 ${author} 的资料`}
+              onClick={onAvatarClick}
+              className={cn(
+                'inline-flex shrink-0 cursor-pointer transition-opacity hover:opacity-85 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/50',
+                layout === 'stacked' ? 'rounded-sm' : 'rounded-lg',
+              )}
+            >
+              {avatarNode}
+            </button>
+          : avatarNode}
       {layout === 'stacked' && !continued && !system && <><strong className="truncate text-sm font-semibold text-foreground">{author}</strong>
         {message.authorKind === 'bot' && <span className="rounded-sm bg-surface-container px-1 text-[10px] text-muted-foreground">BOT</span>}
         <TimelineTime createdAt={message.createdAt} /></>}
@@ -283,8 +348,8 @@ export function MessageRow({ message, author, continued, actions, children, onOp
         {message.authorKind === 'bot' && !message.authorName && (botTag || !message.authorId.startsWith(TICKET_BOT_AUTHOR_PREFIX)) && <span className="rounded-sm bg-surface-container px-1 py-px text-[10px] font-medium leading-none text-muted-foreground">BOT</span>}
         {valid && <time dateTime={message.createdAt} title={new Date(time).toLocaleString()} className="text-[11px] tabular-nums text-muted-foreground">{stamp}</time>}
       </div>}
-      {!hideText && message.text && (root ? <ThreadRootText text={message.text} muted={system} ticketLinks={ticketLinks} />
-        : <ChannelMarkdown className={cn('channel-message-text leading-relaxed', system ? 'text-muted-foreground' : 'text-foreground/90')} ticketLinks={ticketLinks}>{message.text}</ChannelMarkdown>)}
+      {message.text && (root ? <ThreadRootText text={message.text} muted={system} ticketLinks={ticketLinks} />
+        : <ChannelMarkdown className={cn('channel-message-text leading-relaxed', system ? 'text-muted-foreground' : 'text-foreground/90')} ticketLinks={ticketLinks} {...markdownAttachments}>{message.text}</ChannelMarkdown>)}
       {message.attachments && message.attachments.length > 0 && <div className="mt-2 flex min-w-0 flex-wrap items-start gap-2" aria-label="附件">
         {message.attachments.map(file => <ChannelAttachment key={file.sha256} file={file}
           source={channelAttachmentUrl(message.channelId, message.id, file.sha256)} />)}
@@ -302,7 +367,7 @@ export function MessageRow({ message, author, continued, actions, children, onOp
   </li>;
 }
 
-export function ChannelTimeline({ messages, threads, threadRootId, readOnly, members, ticketsByKey, renderDecisionEvidence, renderTicketThumbnail, onOpen, onAction, tail }: TimelineProps) {
+export function ChannelTimeline({ messages, threads, threadRootId, readOnly, members, ticketsByKey, renderDecisionEvidence, renderTicketThumbnail, renderEvidenceThumbnail, onOpen, onAction, onOpenBotProfile, highlightedMessageId, tail }: TimelineProps) {
   const compact = useShellLayout() === 'compact';
   const [selected, setSelected] = useState<ChannelMessage | null>(null);
   // A ticket key in prose opens its ticket through the same target as its card.
@@ -317,13 +382,13 @@ export function ChannelTimeline({ messages, threads, threadRootId, readOnly, mem
     {entries.map(({ message, continued, day }, index) => {
       const system = message.authorKind === 'system';
       const ticketBot = message.authorKind === 'bot' && message.authorId.startsWith(TICKET_BOT_AUTHOR_PREFIX);
+      const member = message.authorKind === 'bot' ? members.find(bot => bot.id === message.authorId) : undefined;
       const author = ticketBot ? `${message.authorId.slice(TICKET_BOT_AUTHOR_PREFIX.length)} Bot`
-        : message.authorName ?? (message.authorKind === 'bot' ? members.find(bot => bot.id === message.authorId)?.name : undefined) ?? message.authorId;
+        : message.authorName ?? member?.name ?? message.authorId;
       const summary = counts.get(message.id);
       // A plain system notice is a capsule of the timeline; one that carries a card or a Thread is an event row without a sender.
       const capsule = system && !message.cards?.length && !message.attachments?.length && !!message.text.trim()
         && threadRootId !== message.id && !summary;
-      const hasDecision = message.cards?.some(card => card.kind === 'decision');
       const openThread = () => onOpen({ view: 'thread', threadRootId: message.id });
       const actions = <>
         {!threadRootId && !readOnly && <button type="button" aria-label="在 Thread 中回复" title="在 Thread 中回复" onClick={openThread} className={actionButton}>
@@ -331,20 +396,31 @@ export function ChannelTimeline({ messages, threads, threadRootId, readOnly, mem
         </button>}
         {message.text && <CopyMessage text={message.text} />}
       </>;
+      const canOpenBotProfile = message.authorKind === 'bot' && !ticketBot && !message.authorId.startsWith('ext:');
+      const handleOpenBotProfile = canOpenBotProfile
+        ? () => {
+          if (onOpenBotProfile) onOpenBotProfile(message.authorId, author);
+          else openSidePanel({ view: 'bot-profile', botId: message.authorId, botName: author, generation: 0 });
+        }
+        : undefined;
       // One keyed fragment per message: an earlier page prepends entries without remounting the rows already shown.
       return <Fragment key={message.id}>
         {day && <DayDivider label={day} />}
         {capsule && <TimelineCapsule messageId={message.id} kind="notice" text={message.text} icon={Info} tone="muted" createdAt={message.createdAt} compact={compact} />}
-        {!capsule && <MessageRow message={message} author={author} continued={continued} actions={actions} hideText={hasDecision} ticketLinks={ticketLinks}
+        {!capsule && <MessageRow message={message} author={author} avatar={member?.avatar} primary={member?.primary} continued={continued} actions={actions} ticketLinks={ticketLinks}
+          highlighted={highlightedMessageId === message.id}
+          onAvatarClick={handleOpenBotProfile}
           onOptions={compact ? () => setSelected(message) : undefined} root={compact && threadRootId === message.id}>
           {message.cards && message.cards.length > 0 && <div className="mt-1.5 grid max-w-xl gap-2">
-            {message.cards.map((card, cardIndex) => {
+            {message.cards.map((rawCard, cardIndex) => {
+              const card = normalizeRichCard(rawCard);
               const key = card.ticketKey?.toUpperCase();
               const ticket = key ? ticketsByKey.get(key) : undefined;
               const displayCard = card.kind === 'ticket' && !card.ticketType && ticket ? { ...card, ticketType: ticket.type } : card;
               return <RichCard key={cardIndex} card={displayCard} channelId={message.channelId} messageId={message.id} cardIndex={cardIndex}
                 status={ticket?.status} text={card.kind === 'decision' ? message.text : undefined}
-                thumbnail={card.kind === 'ticket' && key && renderTicketThumbnail?.(key, ticket?.meta) || undefined}
+                thumbnail={displayCard.kind === 'ticket' && key ? renderTicketThumbnail?.(key, ticket?.meta) || undefined
+                  : displayCard.kind === 'evidence' ? renderEvidenceThumbnail?.(displayCard, ticket?.meta) || undefined : undefined}
                 evidence={card.kind === 'decision' && key && renderDecisionEvidence?.(key, ticket?.meta)} onOpen={onOpen} onAction={onAction} />;
             })}
           </div>}

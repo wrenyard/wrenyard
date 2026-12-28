@@ -111,12 +111,13 @@ describe('MOB_1b compact layout and navigation', () => {
     expect(layoutOverrideFromSearch('?layout=compact')).toBe('compact');
     expect(layoutOverrideFromSearch('?layout=small')).toBeNull();
   });
-  it('renders three ordered touch targets, one current page and a capped unfinished count badge', () => {
+  it('renders four ordered touch targets, one current page and a capped unfinished count badge', () => {
     const html = compact(<MobileTabBar page="work" unfinishedWorkCount={5} reviewCount={3} unreadChannels={2} />);
     expect(html).toContain('<nav aria-label="主导航"');
+    expect(html).toContain('grid-cols-4');
     const buttons = html.match(/<button\b[^]*?<\/button>/g)!;
-    expect(buttons).toHaveLength(3);
-    ['工作', '项目', '频道'].forEach((label, i) => {
+    expect(buttons).toHaveLength(4);
+    ['工作', '项目', '频道', '自动化'].forEach((label, i) => {
       expect(buttons[i]).toContain(label); expect(buttons[i]).toContain('min-h-11');
       expect(buttons[i].includes('aria-current="page"')).toBe(i === 0);
     });
@@ -216,7 +217,7 @@ describe('MNR_1 returning from a Story or Epic detail', () => {
     expect(tree).not.toMatch(/\bmax-h-/);
     expect(tree).not.toMatch(/\boverflow-(?:[xy]-)?(?:auto|scroll)\b/);
     // WAS_1e keeps the tree on the page surface. Only compact titles always truncate.
-    expect(tree).toMatch(/<span className=\{cn\([^}]*\bcompact\s*\?\s*'truncate'\s*:\s*'break-words'\)\}>\{node\.title\}<\/span>/);
+    expect(tree).toMatch(/<span className=\{cn\([^}]*\bcompact\s*\?\s*'truncate'\s*:\s*'break-words @2xl\/main:truncate'\)\}>\{node\.title\}<\/span>/);
     expect(source('app/mobile/MobileStackView.tsx')).not.toContain('history.back'); expect(source('app/mobile/MobileShell.tsx')).not.toContain('onTouch');
   });
 

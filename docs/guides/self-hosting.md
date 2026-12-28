@@ -15,7 +15,7 @@ Browser / PWA <--> Local daemon / Gateway <--> Shared Git workspace
 - Node.js ≥ 24.19, pnpm 11.19 and Git. On Windows, install Git for Windows
   for Bash and POSIX-style checks.
 - [Pi](https://www.npmjs.com/package/@earendil-works/pi-coding-agent) on
-  `PATH` and a [model endpoint](../model-providers.md) for agent runs.
+  `PATH` and a [provider configured in Pi](../model-providers.md) for agent runs.
 - At least **20 GB free** on the volume containing the state directory
   (by default `~/.local/state/wrenyard/`). Below this threshold Wrenyard
   pauses new tasks. Leave extra room for worktrees and build caches.
@@ -103,8 +103,8 @@ worktree:
 env:
   AURORA_ROOT: ${worktree}
   AURORA_MODE: test
-automation:
-  ci:
+delivery:
+  checks:
     - name: Unit tests
       command: pnpm test
 ```
@@ -114,11 +114,17 @@ automation:
 Prewarming requires a shared copy-on-write volume. Set `router.worktreeRoot`
 to an absolute path on the checkout volume if needed.
 
-Replace `pnpm test` with the project's CI command. Wrenyard runs these checks
-before integrating into local `main`. See [Getting started](getting-started.md)
+`delivery.checks` lists shell commands that must pass before ticket changes
+are integrated into the target local Git branch. Each check requires a
+`command` and can include a display `name`. Use `checks: []` for no project
+checks. Delivery never pushes to a remote. See [Getting started](getting-started.md)
 to run a ticket.
 
-`env` sets variables for project CI, ticket spec tests, acceptance commands and
+Move existing `automation.ci` lists to `delivery.checks` without changing the
+entries. Wrenyard warns when it reads the old key and uses it only when the
+`delivery` section is absent.
+
+`env` sets variables for delivery checks, ticket spec tests, acceptance commands and
 coding workers, so commands need no `export`. Child projects inherit the `env`
 of their parents and can override individual names. Project values override the
 daemon's own environment, including `PATH`.
@@ -297,10 +303,9 @@ wrenyard router status
 - **Workspace or project unavailable.** Check the workspace permissions and
   `wrenyard project list`. Register an unlisted checkout with `wrenyard project add .`
   from its root. For a shared project, check this device's `hosts` entry.
-- **Model check fails.** Test the endpoint under **设置 → 模型**. For HTTP 401
-  or 403, check credentials and access. For an empty list, check the `/models`
-  path or pull a local model. Choose a listed default and check [provider
-  compatibility](../model-providers.md).
+- **Model check fails.** Run `pi --list-models` as the daemon user. For an
+  empty list, run `pi auth login` or check [Pi's provider settings](../model-providers.md).
+  Click **重新检测** under **设置 → 模型** and check each role's selection.
 - **Task stays queued.** Look for **已暂停启动新任务** in **Work** (工作).
   When `admission.zone` is `brake`, read `admission.reason`. For `disk`, run
   `wrenyard storage preview` to review cleanup candidates. Free space on the

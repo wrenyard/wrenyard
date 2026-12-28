@@ -121,7 +121,7 @@ defineSpecSuite('Daemon IPC-only ticket and router CLI', [feature('Daemon-owned 
     const src = join(root, 'apps', 'cli', 'src')
     mkdirSync(tools)
     mkdirSync(src, { recursive: true })
-    for (const name of ['check-architecture.mjs', 'architecture-isolation.mjs', 'daemon-runtime-blocking.mjs']) {
+    for (const name of ['check-architecture.mjs', 'architecture-isolation.mjs', 'daemon-runtime-blocking.mjs', 'execution-boundary.mjs']) {
       copyFileSync(join(repo, 'tools', name), join(tools, name))
     }
     writeFileSync(join(tools, 'daemon-runtime-blocking-exceptions.mjs'), 'export const daemonBlockingExceptions = {}\n')

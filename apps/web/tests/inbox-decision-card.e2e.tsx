@@ -3,7 +3,7 @@
 // L3 half of inbox-decision-card.spec.tsx: these tests start real child processes (sh, ps). The in-process cases stay in
 // inbox-decision-card.spec.tsx. docs/development.md describes the test tiers.
 import { createHash } from 'node:crypto';
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
@@ -72,14 +72,9 @@ console.log(JSON.stringify({ type: 'agent_end', messages: [] }));
   });
 });
 
-async function mount(cleanup: (fn: () => Promise<void>) => void, { options, screenshot = false, autoPush = false, review }: {
-  options?: TicketReviewSummary['options']; screenshot?: boolean; autoPush?: boolean; review?: Partial<TicketReviewSummary>;
+async function mount(cleanup: (fn: () => Promise<void>) => void, { options, screenshot = false, review }: {
+  options?: TicketReviewSummary['options']; screenshot?: boolean; review?: Partial<TicketReviewSummary>;
 } = {}) {
-  if (autoPush) {
-    const project = join(workspace, 'projects', 'sample');
-    await mkdir(project, { recursive: true });
-    await writeFile(join(project, 'sample.fmproj'), 'name: sample\ndescription: Sample project\ngit:\n  default_branch: release\n  auto_push: true\n');
-  }
   const { key } = await api.ticket.create({ title: 'Verify the canvas', project: 'sample',
     spec_tests: [{ feature: 'Preview', rule: 'Scale', example: 'Canvas fits', kind: 'example', status: 'passed' }] });
   const candidate = 'a'.repeat(40);
@@ -105,13 +100,13 @@ async function mount(cleanup: (fn: () => Promise<void>) => void, { options, scre
 describe('Inbox decision card', () => {
 
   // Decision-first inbox spec §5.2 and §6.3.
-  it('sends a pasted screenshot with an image-only instruction', async ({ onTestFinished }) => {
+  it('sends a pasted screenshot with an image-only comment', async ({ onTestFinished }) => {
     const { key, card } = await mount(onTestFinished);
     const bytes = await renderTerminalPng(['Canvas preview']);
     const image = new File([new Uint8Array(bytes)], 'preview.png', { type: 'image/png' });
     const clipboardData = new DataTransfer();
     clipboardData.items.add(image);
-    const input = card.querySelector('input[aria-label="给单据 Bot 发指令"]')!;
+    const input = card.querySelector('input[aria-label="添加评论"]')!;
     await act(() => input.dispatchEvent(new ClipboardEvent('paste', { bubbles: true, cancelable: true, clipboardData })));
     expect(card.querySelector('[aria-label="待上传图片"]')?.textContent).toContain(image.name);
     const id = createHash('sha256').update(bytes).digest('hex');

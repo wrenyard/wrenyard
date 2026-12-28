@@ -16,7 +16,7 @@ export interface ProjectCatalogParams {
   scope?: ReadScope
 }
 
-export interface CiCommand {
+export interface DeliveryCheck {
   command: string
   name?: string
 }
@@ -29,7 +29,7 @@ export interface ProjectEntry {
   worktreePool?: number
   gitRemote?: string
   defaultBranch?: string
-  automation?: { ci: CiCommand[] }
+  delivery?: { checks: DeliveryCheck[] }
   implicit?: boolean
 }
 
@@ -41,7 +41,6 @@ export type ProjectCatalogResult = (Pick<ProjectEntry, 'name' | 'displayName'> &
 export type ProjectDeliverySettingsResult = {
   name: string
   defaultBranch: string
-  autoPush: boolean
 }[]
 
 export interface ProjectDescribeParams {

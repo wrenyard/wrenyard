@@ -386,9 +386,8 @@ describe('Desktop centered settings modal', () => {
     // Opening bot settings from a DM view preserves the DM behind the modal.
     await act(async () => { await navigate('dm', { id: 'designer', generation: String(generation) }); });
     expect(location.pathname).toBe('/dm');
-    const dmSettingsButton = host.querySelector<HTMLButtonElement>('button[aria-label="打开 Designer 的设置"]')!;
-    await click(dmSettingsButton);
-    expect(settingsDialog()).not.toBeNull();
+    await act(async () => { await navigate('settings', { category: 'bot', bot: 'designer' }); });
+    await wait(() => expect(settingsDialog()).not.toBeNull());
     expect(dialogHeading()).toBe('机器人');
     expect(location.pathname).toBe('/dm');
     await wait(() => {

@@ -7,7 +7,7 @@ import { dirname, join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { normalizeWrenyardServiceConfig } from '../lib/config/normalize.mts'
 import { TicketBoard } from '../lib/core/ticket/store.mts'
-import { PiRuntimeService } from '../lib/daemon/execution/pi-runtime-service.mts'
+import { AgentExecutor } from "../lib/daemon/execution/index.mts"
 import { fixedBudget } from './resource-fixtures.ts'
 import { TicketRouterService } from '../lib/daemon/services/ticket-router-service.mts'
 import { TicketSessionService } from '../lib/daemon/services/ticket-session-service.mts'
@@ -36,7 +36,7 @@ const git = (cwd: string, ...args: string[]) => execFileSync('git', args, { cwd,
 describe('Thread instructions in ticket prompts', () => {
   let root: string
   let workspace: string
-  let runtime: PiRuntimeService
+  let runtime: AgentExecutor
   let service: TicketRouterService
   let sessions: TicketSessionService
   let rpc: RpcRouter
@@ -57,7 +57,7 @@ describe('Thread instructions in ticket prompts', () => {
     const readConfig = () => normalizeWrenyardServiceConfig({ workspace: { root: workspace },
       models: { default: { model: 'ok/preview', reasoningEffort: 'low' } } }, { configDir: root })
     const executable = installFakePi(root)
-    runtime = new PiRuntimeService({ readConfig, resolveExecutable: async () => executable,
+    runtime = new AgentExecutor({ readConfig, resolveExecutable: async () => executable,
       env: { ...process.env, FAKE_PI_ARGV_LOG: join(root, 'argv.jsonl') } })
     service = new TicketRouterService(workspace, readConfig, await fixedBudget(), runtime)
     sessions = new TicketSessionService(workspace, service.engine.projects, runtime, readConfig)
@@ -81,7 +81,7 @@ describe('Thread instructions in ticket prompts', () => {
     await at(1, () => addComment('Verify the initial layout.'))
     await at(2, () => addComment('Keep the full character visible.'))
     await at(4, () => addComment(reworkComment))
-    await at(5, () => call('ticket.reopen', { key, to: 'todo', reason: reopenReason }))
+    await at(5, () => call('ticket.rework', { key, text: reopenReason }))
     expect(await call('router.tick', { project: 'preview' })).toMatchObject({ picked_up: [key] })
     const ticket = await call('ticket.get', { key })
     const todo = await call('ticket.runtime.get', { id: ticket.meta!.todo_id! })
@@ -119,7 +119,7 @@ describe('Thread instructions in ticket prompts', () => {
     expect(brief).toContain(reopenLine)
 
     // One writer per worktree: wait for Pi to release its registration before the Router reaps the Worker.
-    await runtime.get(todo.worker.run_id!)?.wait()
+    await runtime.get(todo.worker.run_id!)?.result
     expect(existsSync(todo.worker.result_file)).toBe(true)
     await call('router.tick', { project: 'preview' })
     await expect.poll(async () => (await sessions.list(key)).some(ref => ref.status === 'running'), poll).toBe(false)

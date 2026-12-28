@@ -594,6 +594,37 @@ describe('Ticket Transcript inspector', () => {
     expect(host.querySelector('[aria-label="工具参数"]')?.textContent).toBe(JSON.stringify(args, null, 2));
   });
 
+  it('renders canonical icons, summaries, diff stats and grouped units for ACP tool calls', async () => {
+    status('completed');
+    await writeFile(log, jsonl([
+      assistant(
+        thought('Check repo'),
+        { type: 'toolCall', id: 'r1', name: 'read_file', arguments: { Path: '/repo/src/a.ts', StartLine: 1, EndLine: 20 } },
+        { type: 'toolCall', id: 'b1', name: 'run_command', arguments: { CommandLine: 'git status' } },
+        { type: 'toolCall', id: 'e1', name: 'edit_file', arguments: { Path: '/repo/src/a.ts', Target: 'old', Replacement: 'a\nb' } },
+        { type: 'toolCall', id: 'g1', name: 'grep_search', arguments: { Query: 'toolIcons' } },
+      ),
+      { ...result('r1'), toolName: 'read_file' },
+      { ...result('b1'), toolName: 'run_command' },
+      { ...result('e1'), toolName: 'edit_file' },
+      { ...result('g1'), toolName: 'grep_search' },
+      text('All done'),
+    ]));
+    const { viewport } = await mount();
+    await openUnit();
+    expect(viewport.textContent).toContain('查看 1 个文件、运行 1 条命令、编辑 1 个文件、搜索 1 次');
+    expect(viewport.textContent).not.toContain('调用 ');
+    expect(viewport.textContent).toContain('查看 a.ts#L1-20');
+    expect(viewport.textContent).toContain('查看 git 状态');
+    expect(viewport.textContent).toContain('编辑 a.ts+2 -1');
+    expect(viewport.textContent).toContain('搜索 toolIcons');
+    expect(viewport.querySelector('svg.lucide-wrench')).toBeNull();
+    expect(viewport.querySelector('svg.lucide-file-text')).not.toBeNull();
+    expect(viewport.querySelector('svg.lucide-square-terminal')).not.toBeNull();
+    expect(viewport.querySelector('svg.lucide-file-pen')).not.toBeNull();
+    expect(viewport.querySelector('svg.lucide-search')).not.toBeNull();
+  });
+
   it('sticks to new replies at the bottom and counts replies while reading above it', async () => {
     await writeFile(log, jsonl([text('First reply')]));
     const { viewport, resize } = await mount();
@@ -619,4 +650,127 @@ describe('Ticket Transcript inspector', () => {
       expect(viewport.textContent).not.toContain('正在工作…');
     });
   }, 12_000);
+
+  it('renders expected interruptions as neutral dividers and keeps real errors in alert notices', async () => {
+    status('completed');
+    await writeFile(log, jsonl([
+      call('a'), result('a'),
+      { type: 'message_end', message: { role: 'assistant', content: [], stopReason: 'aborted' } },
+      { type: 'agent_end', aborted: true },
+      { type: 'agent_start' },
+      text('Resumed after restart'),
+      { type: 'agent_end', aborted: true },
+    ]));
+    const { viewport } = await mount();
+    await eventually(() => expect(viewport.textContent).toContain('Resumed after restart'));
+
+    const dividers = [...viewport.querySelectorAll('[data-slot="interrupted"]')];
+    expect(dividers.map(row => row.textContent)).toEqual(['会话已中断并续跑', '会话已停止']);
+    expect(viewport.textContent).not.toContain('会话已中止');
+    expect(viewport.querySelector('.text-destructive')).toBeNull();
+    expect(viewport.querySelector('svg.lucide-circle-alert')).toBeNull();
+
+    status('running');
+    await act(() => cache.invalidateQueries({ queryKey: ['workspace', 1, 'ticket', key, 'sessions'] }));
+    await eventually(() => {
+      expect([...viewport.querySelectorAll('[data-slot="interrupted"]')].map(row => row.textContent))
+        .toEqual(['会话已中断并续跑', '会话已中断并续跑']);
+    });
+
+    await appendFile(log, jsonl([
+      { type: 'agent_start' },
+      { type: 'message_end', message: { role: 'assistant', content: [], stopReason: 'aborted', errorMessage: 'upstream 503' } },
+      { type: 'agent_start' },
+      { type: 'message_end', message: { role: 'assistant', content: [], stopReason: 'error' } },
+    ]));
+    status('completed');
+    await act(() => cache.invalidateQueries({ queryKey: ['workspace', 1, 'ticket', key, 'sessions'] }));
+    await eventually(() => {
+      const notices = [...viewport.querySelectorAll('p.text-destructive')];
+      expect(notices.map(node => node.textContent)).toEqual(['upstream 503', '会话出错']);
+    });
+    expect(viewport.querySelectorAll('svg.lucide-circle-alert')).toHaveLength(2);
+    expect([...viewport.querySelectorAll('[data-slot="interrupted"]')].map(row => row.textContent))
+      .toEqual(['会话已中断并续跑', '会话已中断并续跑']);
+  });
+
+  it('pins the step checklist to the bottom, toggles expand/collapse, auto-collapses on finish, and filters plan tools from body', async () => {
+    await writeFile(log, jsonl([
+      assistant(
+        thought('Plan work'),
+        { type: 'toolCall', id: 's1', name: 'update_steps', arguments: { steps: [
+          { title: 'Inspect codebase', status: 'done' },
+          { title: 'Build checklist bar', status: 'in_progress' },
+          { title: 'Check skipped step', status: 'skipped' },
+          { title: 'Handle failure state', status: 'failed' },
+          { title: 'Run final tests', status: 'pending' },
+        ] } },
+        read('a'),
+      ),
+      { ...result('s1'), toolName: 'update_steps' },
+      result('a'),
+      assistant(
+        { type: 'toolCall', id: 's2', name: 'TodoWrite', arguments: { todos: [
+          { content: 'Inspect codebase', status: 'completed' },
+          { content: 'Build checklist bar', status: 'in_progress' },
+          { content: 'Check skipped step', status: 'skipped' },
+          { content: 'Handle failure state', status: 'failed' },
+          { content: 'Run final tests', status: 'pending' },
+        ] } },
+      ),
+      { ...result('s2'), toolName: 'TodoWrite' },
+      text('Working through the checklist'),
+    ]));
+    const { viewport } = await mount();
+    await eventually(() => expect(host.querySelector('[data-slot="plan-bar"]')).not.toBeNull());
+
+    // Body tool groups exclude update_steps / TodoWrite / update_plan.
+    await openUnit();
+    expect(viewport.textContent).toContain('查看 1 个文件');
+    expect(viewport.textContent).not.toContain('update_steps');
+    expect(viewport.textContent).not.toContain('TodoWrite');
+    expect(viewport.textContent).not.toContain('调用 ');
+
+    // Collapsed by default: single line with current step + count.
+    const bar = () => host.querySelector('[data-slot="plan-bar"]')!;
+    const toggle = () => bar().querySelector<HTMLButtonElement>('button[aria-expanded]')!;
+    expect(toggle().getAttribute('aria-expanded')).toBe('false');
+    expect(toggle().textContent).toContain('Build checklist bar');
+    expect(bar().querySelector('[data-slot="plan-count"]')?.textContent).toBe('1/5');
+    expect(bar().querySelector('ol[aria-label="待办清单"]')).toBeNull();
+
+    // Clicking expands the full checklist upward with all 5 status indicators.
+    await act(() => toggle().click());
+    expect(toggle().getAttribute('aria-expanded')).toBe('true');
+    const items = [...bar().querySelectorAll('ol[aria-label="待办清单"] > li')];
+    expect(items).toHaveLength(5);
+    expect(items.map(item => item.getAttribute('data-step-status'))).toEqual(['done', 'in_progress', 'skipped', 'failed', 'pending']);
+
+    // Finishing all steps via ACP plan_update and settling the session auto-collapses to "全部待办已完成".
+    await appendFile(log, jsonl([
+      {
+        type: 'plan_update',
+        steps: [
+          { title: 'Inspect codebase', status: 'done' },
+          { title: 'Build checklist bar', status: 'done' },
+          { title: 'Check skipped step', status: 'done' },
+          { title: 'Handle failure state', status: 'done' },
+          { title: 'Run final tests', status: 'done' },
+        ],
+      },
+    ]));
+    await eventually(() => expect(bar().querySelector('[data-slot="plan-count"]')?.textContent).toBe('5/5'));
+    status('completed');
+    await act(() => cache.invalidateQueries({ queryKey: ['workspace', 1, 'ticket', key, 'sessions'] }));
+    await eventually(() => expect(toggle().getAttribute('aria-expanded')).toBe('false'));
+    expect(toggle().textContent).toContain('全部待办已完成');
+  });
+
+  it('omits the bottom step bar when a session has no plan updates', async () => {
+    status('completed');
+    await writeFile(log, jsonl([text('Plain answer')]));
+    await mount();
+    await eventually(() => expect(host.textContent).toContain('Plain answer'));
+    expect(host.querySelector('[data-slot="plan-bar"]')).toBeNull();
+  });
 });

@@ -16,7 +16,7 @@ import { atomicWriteAsync } from '../ticket/persistence.mts'
 import { portableTicketText } from '../ticket/portable-text.mts'
 import { TicketError, type AcceptanceArtifactMeta, type SpecTestItem, type Ticket } from '../ticket/types.mts'
 import type { Lease } from '../resources/budget-manager.mts'
-import { RunRegistry } from '../../daemon/execution/run-registry.mts'
+import { RunRegistry } from '../../daemon/execution/index.mts'
 import { boundWindowsOutputDrain, childHasExited, closeExitedWindowsOutput } from '../../adapters/shell/process.mts'
 import { signalChildGroup } from '../resources/managed-bash/process-groups.mts'
 import { spawnCommand } from '../../adapters/shell/shell.mts'
@@ -436,12 +436,11 @@ async function captureBaseline(path: string) {
 }
 
 interface CaptureInput {
-  ticket: Pick<Ticket, 'key' | 'acceptance'> & Partial<Pick<Ticket, 'e2e' | 'project' | 'meta'>>
+  ticket: Pick<Ticket, 'key' | 'acceptance'> & Partial<Pick<Ticket, 'ac' | 'project' | 'meta'>>
   todoId: string
   worktree: string
   attempt: number
   round: number
-  visualFallback?: AsyncIterable<string> | Iterable<string>
   freshMediaRequired?: boolean
   programs?: EvidencePrograms
   lease?: Lease
@@ -454,9 +453,8 @@ export function hasProductMedia(artifacts: AcceptanceArtifactMeta[]): boolean {
   return artifacts.some(artifact => !cliRendering.test(artifact.uri.slice(artifact.uri.lastIndexOf('/') + 1)))
 }
 
-export async function captureAcceptance({ ticket, todoId, worktree, attempt, round, visualFallback, freshMediaRequired, programs, lease, run }: CaptureInput): Promise<AcceptanceArtifactMeta[] | { code: 'acceptance_failed'; detail: string }> {
+export async function captureAcceptance({ ticket, todoId, worktree, attempt, round, freshMediaRequired, programs, lease, run }: CaptureInput): Promise<AcceptanceArtifactMeta[] | { code: 'acceptance_failed'; detail: string }> {
   const failed = (detail: string) => ({ code: 'acceptance_failed', detail } as const)
-  const missing = '截图缺失。请为当前候选保存产品截图或演示视频。'
   const spec = ticket.acceptance
   const custom = spec?.mode === 'custom'
   const command = spec?.command
@@ -502,52 +500,31 @@ export async function captureAcceptance({ ticket, todoId, worktree, attempt, rou
       }
     }
     const pending: PendingMedia[] = []
-    const e2eIds = new Set((ticket.e2e ?? []).map(item => item.id))
+    const acIds = new Set((ticket.ac ?? []).map(item => item.id))
     const normalizedEvidenceName = (name: string) => {
       const parts = name.split(sep)
-      return parts.length > 1 && e2eIds.has(parts[0]!) ? join('e2e', parts[0]!, ...parts.slice(1)) : name
+      return parts.length > 1 && acIds.has(parts[0]!) ? join('ac', parts[0]!, ...parts.slice(1)) : name
     }
-    const collect = async (dir: string, include: (name: string, fingerprint: string) => boolean, terminal?: string) => {
-      const media = await checkDirectory(dir)
-      const artifacts: AcceptanceArtifactMeta[] = []
-      const files = await evidenceFiles(dir, evidenceRoot, signal)
-      for (const [name, fingerprint] of files) {
-        if (cliRendering.test(name.split(sep).at(-1) ?? '') && name !== terminal) continue
-        if (!include(name, fingerprint)) continue
-        const file = join(dir, name)
-        const allowedRoots = dir === evidenceDir ? [worktree, evidenceDir] : [evidenceRoot]
-        const verified = await verifyAcceptanceArtifact(file, dir, { directory: media, path: join(media, name), captureFingerprint: fingerprint, allowedRoots, signal })
-        if (name === terminal && name !== `cli-${verified.sha256}.png`) invalidEvidence('Rendered acceptance evidence has changed.')
-        const storedName = dir === evidenceDir ? normalizedEvidenceName(name) : name
-        if (dir === evidenceDir) pending.push({ name: storedName, sourceName: name, fingerprint, sha256: verified.sha256 })
-        const stored = dir === evidenceDir ? join(archive, storedName) : file
-        const uri = `state://evidence/${ticket.key}/${todoId}/${relative(evidenceRoot, stored).split(sep).join('/')}`
-        artifacts.push({ ...verified, uri })
-      }
-      return artifacts
-    }
+    const mediaDir = await checkDirectory(evidenceDir)
+    const artifacts: AcceptanceArtifactMeta[] = []
     let captured = false
-    const artifacts = await collect(evidenceDir, (name, fingerprint) => {
+    for (const [name, fingerprint] of await evidenceFiles(evidenceDir, evidenceRoot, signal)) {
+      if (cliRendering.test(name.split(sep).at(-1) ?? '') && name !== rendered) continue
       // Ignore partial output from an interrupted capture unless this command rewrote it.
-      if (baseline && before?.get(name) === fingerprint && baseline.get(name) !== fingerprint) return false
+      if (baseline && before?.get(name) === fingerprint && baseline.get(name) !== fingerprint) continue
       if (before?.get(name) !== fingerprint) captured = true
-      return true
-    }, rendered)
-    const hasCurrentMedia = hasProductMedia(artifacts)
-    if (custom && !captured) return failed(`${visualFallback && !hasCurrentMedia ? `${missing} ` : ''}Custom command produced no verified media.`)
-    if (freshMediaRequired && !hasCurrentMedia) return failed('Rework requires fresh product screenshots or video in the current evidence directory.')
-    if (visualFallback && !hasCurrentMedia) {
-      // An earlier round's media is found through Git, so the fallback may be produced asynchronously.
-      for await (const dir of visualFallback) {
-        if (!await evidenceStat(dir)) continue
-        const baseline = await captureBaseline(join(await checkDirectory(dir), '.capture.json'))
-        const previous = await collect(dir, (name, fingerprint) => !baseline || baseline.get(name) === fingerprint)
-        if (!previous.length) continue
-        artifacts.push(...previous)
-        break
-      }
-      if (!hasProductMedia(artifacts)) return failed(missing)
+      const file = join(evidenceDir, name)
+      const verified = await verifyAcceptanceArtifact(file, evidenceDir, { directory: mediaDir, path: join(mediaDir, name), captureFingerprint: fingerprint, allowedRoots: [worktree, evidenceDir], signal })
+      if (name === rendered && name !== `cli-${verified.sha256}.png`) invalidEvidence('Rendered acceptance evidence has changed.')
+      const storedName = normalizedEvidenceName(name)
+      pending.push({ name: storedName, sourceName: name, fingerprint, sha256: verified.sha256 })
+      const stored = join(archive, storedName)
+      const uri = `state://evidence/${ticket.key}/${todoId}/${relative(evidenceRoot, stored).split(sep).join('/')}`
+      artifacts.push({ ...verified, uri })
     }
+    const hasCurrentMedia = hasProductMedia(artifacts)
+    if (custom && !captured) return failed('Custom command produced no verified media.')
+    if (freshMediaRequired && !hasCurrentMedia) return failed('Rework requires fresh product screenshots or video in the current evidence directory.')
     for (const media of pending) {
       signal?.throwIfAborted()
       await archiveMedia(inbox, archive, media, signal)
@@ -563,6 +540,6 @@ export async function captureAcceptance({ ticket, todoId, worktree, attempt, rou
     run?.signal?.throwIfAborted()
     if (error instanceof TicketError && error.code === 'acceptance_busy') throw error
     const detail = error instanceof TicketError ? error.message : 'Could not execute the acceptance command or capture its evidence.'
-    return failed(visualFallback ? `${missing} ${detail}` : detail)
+    return failed(detail)
   }
 }

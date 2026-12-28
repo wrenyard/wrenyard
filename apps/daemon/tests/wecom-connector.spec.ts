@@ -9,7 +9,7 @@ import { setImmediate } from 'node:timers/promises'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { WebSocket, WebSocketServer } from 'ws'
 import { normalizeWrenyardServiceConfig } from '../lib/config/normalize.mts'
-import { PiRuntimeService, type PiLaunchSpec } from '../lib/daemon/execution/pi-runtime-service.mts'
+import { AgentExecutor, type AgentRunSpec } from '../lib/daemon/execution/index.mts'
 import { createBotDirectory } from '../lib/daemon/services/bot-agents/config.mts'
 import { writeConnectorsConfig } from '../lib/daemon/services/bot-agents/connectors/config.mts'
 import { createConnectorManager } from '../lib/daemon/services/bot-agents/connectors/manager.mts'
@@ -120,18 +120,17 @@ async function fixture(onFinished: (fn: () => Promise<void>) => void) {
   }])
   await configure(credentials.secret)
   const readConfig = () => normalizeWrenyardServiceConfig({ workspace: { root: workspaceRoot } }, { configDir })
-  const runtime = new PiRuntimeService({ readConfig })
+  const runtime = new AgentExecutor({ readConfig })
   const inputs: string[] = []
-  const model = { answer: async (input: string, _spec: PiLaunchSpec) => `答：${input}` }
-  vi.spyOn(runtime, 'launch').mockImplementation(async (spec, options) => {
+  const model = { answer: async (input: string, _spec: AgentRunSpec) => `答：${input}` }
+  vi.spyOn(runtime, 'run').mockImplementation(async (spec, options) => {
     const input = spec.prompt.split('\nCurrent message: ').at(-1)!.replace(/^\[wake:user\] /u, '')
     inputs.push(input)
     const answer = await model.answer(input, spec)
-    options?.onEvent?.({ type: 'record', runId: spec.runId, attempt: 0,
-      record: { type: 'message_end', message: { role: 'assistant', content: [{ type: 'text', text: answer }] } } })
+    options?.onEvent?.({ type: 'turn.finished', runId: spec.meta.runId, attempt: 0, ts: Date.now(), finalText: answer })
     return {
-      runId: spec.runId, pid: 0, model: 'fixture/bot', subscribe: () => () => {}, kill: async () => {},
-      wait: async () => ({ exitCode: 0, model: 'fixture/bot', reasoningEffort: 'default', outputStarted: true, timedOut: false, cancelled: false }),
+      runId: spec.meta.runId, pid: 0, model: 'fixture/bot', subscribe: () => () => {}, cancel: async () => {},
+      result: Promise.resolve({ status: 'completed' as const, finalText: answer, exitCode: 0, model: 'fixture/bot', reasoningEffort: 'default', outputStarted: true, timedOut: false, cancelled: false }),
     }
   })
   const channels = new ChannelStore({ workspaceRoot, stateRoot })
@@ -214,9 +213,9 @@ describe('WeCom smart bot', () => {
     model.answer = async (_input, spec) => {
       attached = await fetch(spec.env!.WRENYARD_BOT_TOOL_URL!, {
         method: 'POST', headers: { authorization: spec.env!.WRENYARD_BOT_TOOL_TOKEN! },
-        body: JSON.stringify({ id: 'files', name: 'reply_files', arguments: JSON.stringify({ paths: ['notes.md'] }) }),
+        body: JSON.stringify({ id: 'files', name: 'message', arguments: JSON.stringify({ text: '说明见附件。', attachments: ['notes.md'] }) }),
       })
-      return '说明见附件。'
+      return ''
     }
     const request = peer.push('files', text('把说明发我'))
     await until(() => peer.replies.length >= 1)

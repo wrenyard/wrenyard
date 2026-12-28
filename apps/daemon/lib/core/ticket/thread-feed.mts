@@ -1,6 +1,6 @@
 import type { EvidenceCardPayload } from '@wrenyard/protocol/channel'
 import { proposalSummary } from '@wrenyard/protocol/channel'
-import { shownTransition, ticketEventText, ticketSessionTitle, type TicketSessionLink, type TicketThreadEvent } from '@wrenyard/protocol/common'
+import { TICKET_AC_STATUSES, shownTransition, ticketEventText, ticketSessionTitle, type TicketSessionLink, type TicketThreadEvent } from '@wrenyard/protocol/common'
 import type { TicketChatMessage, TicketThreadMessage } from '../../protocol/methods/ticket-session.mts'
 import { ticketSessionRounds, type AcceptanceArtifactMeta, type TicketComment, type TicketHistoryEntry, type TicketSessionRef, type TicketView } from './types.mts'
 
@@ -57,14 +57,16 @@ function commentAuthor(author: string): { authorId: string; authorName: string }
   const project = /^bot:(.+)-bot$/.exec(author)
   if (project) return { authorId: `#${project[1]}`, authorName: `#${project[1]}` }
   if (author.startsWith('planner:')) return { authorId: author, authorName: '规划员' }
-  if (/^(?:bot|worker):/.test(author)) return { authorId: author, authorName: author }
+  if (author.startsWith('worker:')) return { authorId: author, authorName: '执行员' }
+  if (author.startsWith('reviewer:')) return { authorId: author, authorName: '评审员' }
+  if (author.startsWith('bot:')) return { authorId: author, authorName: author }
   return { authorId: 'user', authorName: '你' }
 }
 
 /** System comments carry one finished fact each; their text is the daemon's own record. */
 function systemComment(body: string): TicketThreadEvent {
-  const merged = /^已合入 (\S+) @([a-f0-9]{7,40})(，已推送至远端)?。$/.exec(body)
-  if (merged) return { kind: 'merged', target: `${merged[1]}@${merged[2].slice(0, 7)}`, ...(merged[3] && { pushed: `origin/${merged[1]}` }) }
+  const merged = /^已合入 (\S+) @([a-f0-9]{7,40})。$/.exec(body)
+  if (merged) return { kind: 'merged', target: `${merged[1]}@${merged[2].slice(0, 7)}` }
   const created = /^工作树已创建(?:[ ：]+`?([^`\s。]+)`?)?[。]?$/.exec(body)
   if (created) return { kind: 'worktree', action: 'created', branch: created[1] ?? '' }
   const retained = /^工作树已回收，未合入的分支 `([^`]+)` 保留。$/.exec(body)
@@ -103,24 +105,30 @@ function historyEvent(ticket: TicketView, entry: TicketHistoryEntry): TicketThre
     if (!proposal) return undefined
     return { kind: 'proposal', decision: submitted ? 'submitted' : resolved![2] as 'accept' | 'reject' | 'stale', summary: proposalSummary(proposal, ticket.title) }
   }
-  if (entry.field === 'e2e') {
-    const mark = /^E2E (\S+): (passed|failed)$/.exec(entry.summary)
-    const item = ticket.e2e?.find(item => item.id === mark?.[1])
-    return item && mark ? { kind: 'e2e', title: item.title, status: mark[2] as 'passed' | 'failed' } : undefined
+  if (entry.field === 'ac' || entry.field === 'e2e' || entry.field === 'story_fields') {
+    const mark = /^(?:E2E|AC) (\S+): (\S+)$/.exec(entry.summary)
+    const status = TICKET_AC_STATUSES.find(value => value === mark?.[2])
+    if (mark && status) {
+      const story = entry.field === 'story_fields'
+      const title = story ? ticket.story_fields?.acceptance_criteria.find(item => item.id === mark[1])?.then
+        : ticket.ac?.find(item => item.id === mark[1])?.title
+      if (title) return { kind: 'ac', title, status, ...(story && { story: true }) }
+    }
   }
   if (entry.field === 'worktree' && entry.summary === 'Created worktree' && typeof entry.to === 'string') return { kind: 'worktree', action: 'created', branch: entry.to }
   if (entry.field === 'worktree_id' && entry.summary === 'Reclaimed the worktree') return { kind: 'worktree', action: 'removed', branch: '' }
-  if (entry.summary === 'Migrated legacy delivery mode') return { kind: 'notice', summary: '已迁移旧版交付设置' }
-  if (entry.summary === 'Migrated legacy E2E items') return { kind: 'notice', summary: '已迁移旧版验收条目' }
+  if (entry.summary === 'Migrated legacy AC items' || entry.summary === 'Migrated legacy E2E items') return { kind: 'notice', summary: '已迁移旧版验收条目' }
   return undefined
 }
 
-function sessionLink(session: TicketSessionRef, now: number, rework = false, createdAt = session.createdAt): TicketSessionLink {
-  const { sessionId, status, model } = session
-  const started = Date.parse(status === 'queued' ? session.updatedAt : createdAt)
+/** `createdAt` on the link is the logical session's start, so a running card ticks from the same moment as the sessions tab. */
+function sessionLink(session: TicketSessionRef, now: number, rework = false, runStartedAt = session.createdAt): TicketSessionLink {
+  const { sessionId, status, model, createdAt } = session
+  // A running session has run since the logical session began, whatever run is current; an ended run is measured on its own.
+  const started = Date.parse(status === 'queued' ? session.updatedAt : status === 'running' ? createdAt : runStartedAt)
   const end = status === 'running' || status === 'queued' ? now : Date.parse(session.updatedAt)
   const elapsedMs = Number.isFinite(started) && Number.isFinite(end) ? Math.max(0, end - started) : undefined
-  return { sessionId, title: ticketSessionTitle(session, rework), status, model, ...(elapsedMs !== undefined && { elapsedMs }) }
+  return { sessionId, title: ticketSessionTitle(session, rework), status, model, createdAt, ...(elapsedMs !== undefined && { elapsedMs }) }
 }
 
 type RoundEvent = Extract<TicketThreadEvent, { kind: 'round' }>
@@ -242,6 +250,7 @@ export function ticketThreadFeed(ticket: TicketView, sources: ThreadSources, now
   for (const comment of ticket.comments) if (!recorded.has(comment.id)) push(commentEntry(ticket.key, comment))
   const replies: TicketThreadMessage[] = []
   for (const record of sources.journal) {
+    if (record.role === 'user' && recorded.has(record.id)) continue
     const message = journalEntry(ticket.key, record, known)
     if (message?.authorId === 'ticket-bot') replies.push(message)
     push(message)

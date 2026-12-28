@@ -63,7 +63,7 @@ it('delivers a ticket locally through the CLI, a daemon process and real shells'
   await s.tickUntil('WY-1', ({ status }) => status === 'done')
   const ticket = await s.command<TicketJson>('ticket', 'show', 'WY-1')
   expect(ticket).toMatchObject({ status: 'done', resolution: 'done', spec_tests: [{ status: 'passed', evidence: 'exit 0' }],
-    meta: { merged_branch: 'main', remote_ref: null, pushed: false, worktree_id: null } })
+    meta: { merged_branch: 'main', worktree_id: null } })
   const { commit, todo_id: todoId } = ticket.meta!
   expect(git(s.origin, 'rev-parse', 'refs/heads/main')).toBe(seed)
   expect(git(s.checkout, 'rev-parse', 'HEAD')).toBe(commit)
@@ -81,7 +81,7 @@ it('keeps the worktree of a candidate whose spec test fails in a real shell', as
   const seed = git(s.origin, 'rev-parse', 'refs/heads/main')
   const ticket = await s.tickUntil('WY-1', ({ meta }) => !!meta?.last_failure)
   expect(ticket).toMatchObject({ status: 'in_progress', spec_tests: [{ status: 'failed', evidence: 'exit 7' }],
-    meta: { candidate_commit: null, pushed: false, last_failure: { code: 'failed_spec_tests' } } })
+    meta: { candidate_commit: null, last_failure: { code: 'failed_spec_tests' } } })
   const worktree = join(s.state, 'worktrees', ticket.meta!.todo_id!)
   expect(git(worktree, 'rev-parse', 'HEAD')).toBe(s.todo(ticket).candidate_commit)
   expect(git(s.checkout, 'rev-parse', 'HEAD')).toBe(seed)

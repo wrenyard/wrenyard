@@ -1,10 +1,13 @@
-import { useLayoutEffect, useRef, useState } from 'react';
+import { useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import type { WorkspaceBridge } from '../../../workspace-bridge';
 import { ChannelComposer } from '../../pages/channels/ChannelComposer';
 import { conversationQuery, loadOlderMessages, postChannelMessage } from '../../pages/channels/ChannelConversation';
 import { ChannelMessageBody } from '../ChannelMessageBody';
 import { transport } from '../../lib/node-transport';
+import { pushSidePanel } from '../../lib/side-panel';
+import { ticketMentions, type TicketLinkSource } from '../../lib/ticket-refs';
+import { useTicketSummaries } from '../../lib/ticket-queries';
 
 type WorkspaceProps = { api: WorkspaceBridge; generation: number };
 
@@ -20,6 +23,15 @@ export function ThreadView({ api, generation, channelId, threadRootId }: Workspa
   const replies = data?.messages.slice(1) ?? [];
   const oldest = replies[0]?.id;
   const hasMore = data?.hasMore ?? false;
+  const keys = [...new Set(data?.messages.flatMap(message => ticketMentions(message.text)) ?? [])].sort();
+  const references = useTicketSummaries(api.ticket, generation, { keys }, keys.length > 0);
+  const ticketLinks = useMemo<TicketLinkSource | undefined>(() => {
+    if (!references.data?.length) return undefined;
+    return {
+      tickets: new Map(references.data.map(ticket => [ticket.key, ticket])),
+      open: ticketKey => pushSidePanel({ view: 'ticket', ticketKey, generation }),
+    };
+  }, [references.data, generation]);
   useLayoutEffect(() => {
     const el = scroll.current;
     const held = anchor.current;
@@ -46,10 +58,10 @@ export function ThreadView({ api, generation, channelId, threadRootId }: Workspa
     }}>
       {(loadingOlder || hasMore) && <p role="status" className="h-8 px-4 text-center text-xs leading-8 text-muted-foreground">{loadingOlder ? '正在读取更早的回复…' : ''}</p>}
       <ol className="pt-2">
-        <ChannelMessageBody message={root} generation={generation} />
+        <ChannelMessageBody message={root} generation={generation} ticketLinks={ticketLinks} />
         <li role="separator" className="mx-5 my-2 flex items-center gap-2 text-[11px] font-medium text-muted-foreground">{data.totalReplies ?? replies.length} 条回复<span className="h-px flex-1 bg-border/60" /></li>
         {replies.map((reply, index) => <ChannelMessageBody key={reply.id} message={reply} generation={generation}
-          continued={index > 0 && replies[index - 1].authorId === reply.authorId} />)}
+          continued={index > 0 && replies[index - 1].authorId === reply.authorId} ticketLinks={ticketLinks} />)}
       </ol>
     </div>
     <div className="sticky bottom-0 bg-surface-canvas px-3 pt-1 pb-3">

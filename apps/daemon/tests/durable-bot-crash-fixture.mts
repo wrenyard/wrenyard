@@ -18,8 +18,8 @@ if (checkpoint === 'tool-started') {
     if (tool === 'ticket_create') crash()
   }
 } else if (checkpoint === 'reply-posted') {
-  const post = ChannelStore.prototype.postMessage
-  ChannelStore.prototype.postMessage = async function (input, hops, id) {
+  const post = ChannelStore.prototype.replyInThread
+  ChannelStore.prototype.replyInThread = async function (input, hops, id) {
     const message = await post.call(this, input, hops, id)
     if (message.authorKind === 'bot') crash()
     return message

@@ -6,9 +6,9 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { normalizeWrenyardServiceConfig } from '../lib/config/normalize.mts'
 import { defineSpecSuite, example, feature, rule } from '../../../tests/spec/_suite.ts'
 import { TicketBoard } from '../lib/core/ticket/store.mts'
-import { acquireBoardLock } from '../lib/core/ticket/persistence.mts'
+import { pendingChannelEvents, ticketCard } from '../lib/core/ticket/channel-events.mts'
 import { renderTerminalPng } from '../lib/core/router/acceptance.mts'
-import { PiRuntimeService } from '../lib/daemon/execution/pi-runtime-service.mts'
+import { AgentExecutor } from "../lib/daemon/execution/index.mts"
 import { ChannelStore } from '../lib/daemon/services/channel-store.mts'
 import { ChannelTicketBridge } from '../lib/daemon/services/channel-ticket-bridge.mts'
 import { fixedBudget } from './resource-fixtures.ts'
@@ -24,6 +24,7 @@ let workspace: string, stateRoot: string, channelId: string, store: ChannelStore
 const services: TicketRouterService[] = []
 const user = { authorKind: 'user' as const, authorId: 'user' }
 const owner = { authorKind: 'bot' as const, authorId: 'planning-bot' }
+let bridge: ChannelTicketBridge
 const errors: unknown[] = []
 
 function question(fields: { ticketKey?: string; decisionId?: string } = {}) {
@@ -34,22 +35,11 @@ function bind() {
   const readConfig = () => normalizeWrenyardServiceConfig({ workspace: { root: workspace },
     models: { default: { model: 'stub/model' } } }, { configDir: workspace })
   store = new ChannelStore({ stateRoot, workspaceRoot: workspace })
-  const bridge = new ChannelTicketBridge(workspace, store, error => errors.push(error))
-  const runtime = new PiRuntimeService({ readConfig })
-  vi.spyOn(runtime, 'launch').mockImplementation(async spec => {
-    const instruction = spec.prompt.startsWith('[ticket-trigger-batch ') && JSON.parse(spec.prompt.split('\n')[1]).triggers.find((trigger: { instruction?: unknown }) => trigger.instruction)?.instruction
-    if (instruction) {
-      const { kind, text } = instruction
-      const rework = kind === 'rework'
-      if (kind === 'approve' || rework) {
-        const response = await fetch(spec.env!.WRENYARD_BOT_TOOL_URL!, { method: 'POST',
-          headers: { authorization: spec.env!.WRENYARD_BOT_TOOL_TOKEN! },
-          body: JSON.stringify({ id: 'decision', name: rework ? 'ticket_rework' : 'ticket_deliver', arguments: JSON.stringify(rework ? { brief: text } : {}) }) })
-        if (!response.ok) throw new Error(await response.text())
-      }
-    }
-    return { runId: spec.runId, pid: 0, model: 'stub/model', subscribe: () => () => {}, kill: async () => {},
-      wait: async () => ({ model: 'stub/model', reasoningEffort: 'default', exitCode: 0, outputStarted: false, timedOut: false, cancelled: false }) }
+  bridge = new ChannelTicketBridge(workspace, store, error => errors.push(error))
+  const runtime = new AgentExecutor({ readConfig })
+  vi.spyOn(runtime, 'run').mockImplementation(async spec => {
+    return { runId: spec.meta.runId, pid: 0, model: 'stub/model', subscribe: () => () => {}, cancel: async () => {},
+      result: Promise.resolve({ status: 'completed' as const, finalText: '', model: 'stub/model', reasoningEffort: 'default', exitCode: 0, outputStarted: false, timedOut: false, cancelled: false }) }
   })
   const tickets = new TicketRouterService(workspace, readConfig, budget, runtime, bridge)
   services.push(tickets)
@@ -82,37 +72,52 @@ afterEach(async () => {
 })
 
 describe('channel ticket bridge', () => {
-  it('posts one ticket snapshot to the originating thread and skips unlinked tickets', async () => {
+  it('keeps creation, blocking and cancellation out of the originating thread', async () => {
     const { message } = await call('channel.message.post', { channelId, ...user, text: 'Discuss this change' })
     const { key } = await call('ticket.create', { title: 'Add export', sourceChannelId: channelId, sourceThreadId: message.id,
       spec_tests: [{ feature: 'Export', rule: 'format', example: 'CSV', kind: 'example', status: 'passed' }] })
     await call('ticket.create', { title: 'Private discussion' })
-    await call('ticket.comment', { key, body: 'Understood' })
+    await call('ticket.transition', { key, to: 'blocked', reason: 'Check scope' })
+    await call('ticket.close', { key, reason: 'No longer needed', resolution: 'wontfix' })
     await expect(call('ticket.create', { title: 'Invalid source', sourceChannelId: channelId, sourceThreadId: 'missing' })).rejects.toThrow()
     expect(await call('ticket.list', {})).toHaveLength(2)
     expect((await call('channel.message.list', { channelId })).messages).toEqual([message])
-    expect((await call('channel.thread.list', { channelId, threadRootId: message.id })).replies).toMatchObject([
-      { authorId: 'system', authorKind: 'system', threadRootId: message.id, cards: [{ kind: 'ticket', ticketKey: key, title: 'Add export', project: null,
-        status: 'todo', specSummary: { passed: 1, total: 1 } }] },
-    ])
+    expect((await call('channel.thread.list', { channelId, threadRootId: message.id })).replies).toEqual([])
+    expect(await pendingChannelEvents(workspace)).toEqual([])
   })
 
   // Channel authors and local ticket rework spec, ST-1.
-  it('loads a historical ticket-bot author and ticket association from disk', async () => {
-    const message = { id: 'legacy', channelId, author: 'ticket-bot', ticketKey: 'TKT-1', text: 'Recorded evidence', createdAt: '2026-01-01T00:00:00Z' }
+  it('loads historical ticket reports and settles their decisions across reloads', async () => {
+    const ticket = await call('ticket.create', { project: 'planning', title: 'Export' })
+    const ticketKey = ticket.key, threadRootId = `ticket-message:${ticketKey}`
+    const base = { channelId, createdAt: '2026-01-01T00:00:00Z' }
+    const history = [
+      { ...base, id: 'legacy', author: 'ticket-bot', ticketKey, text: 'Recorded evidence' },
+      { ...base, id: threadRootId, authorKind: 'system', authorId: 'system', text: '', cards: [ticketCard(ticket)] },
+      { ...base, id: 'report', threadRootId, authorKind: 'bot', authorId: `ticket-bot:${ticketKey}`, text: 'Review', cards: [ticketCard(ticket)] },
+      { ...base, id: 'ask', threadRootId, ...owner, text: '', cards: [question({ ticketKey })] },
+    ]
     const messagesDir = join(store.dir, 'messages')
     await mkdir(messagesDir, { recursive: true })
-    await writeFile(join(messagesDir, `${channelId}.jsonl`), JSON.stringify(message) + '\n')
+    await writeFile(join(messagesDir, `${channelId}.jsonl`), history.map(row => JSON.stringify(row)).join('\n') + '\n')
+    bind()
     expect((await call('channel.message.list', { channelId })).messages).toMatchObject([
-      { id: message.id, authorId: 'ticket-bot', authorKind: 'bot', ticketKey: message.ticketKey },
+      { id: 'legacy', authorId: 'ticket-bot', authorKind: 'bot', ticketKey }, history[1],
+    ])
+    expect((await call('ticket.get', { key: ticketKey })).decisionCard).toMatchObject({ threadRootId, messageId: 'ask' })
+    await call('channel.card.action', { channelId, messageId: 'ask', action: 'resolve_decision', optionId: 'csv' })
+    bind()
+    expect((await call('channel.thread.list', { channelId, threadRootId })).replies).toMatchObject([
+      history[2], { id: 'ask', cards: [{ resolvedOptionId: 'csv' }] }, { authorKind: 'user', text: '已决定：CSV' },
     ])
   })
 
-  it('approves only a backlog ticket and returns verified delivery evidence to the same thread for rework', async () => {
+  it('supports explicitly posted ticket and evidence actions without posting delivery cards', async () => {
     const { message: root } = await call('channel.message.post', { channelId, ...user, text: 'Review this change' })
     const thread = { channelId, threadRootId: root.id }
     const epic = await call('ticket.create', { type: 'epic', title: 'Export report', sourceChannelId: channelId, sourceThreadId: root.id })
-    const approve = { channelId, messageId: (await call('channel.thread.list', thread)).replies[0].id, action: 'approve_todo' as const }
+    const { message: snapshot } = await call('channel.card.post', { ...thread, ...owner, card: ticketCard(epic) })
+    const approve = { channelId, messageId: snapshot.id, action: 'approve_todo' as const }
     expect(await call('channel.card.action', approve)).toMatchObject({ card: { ticketKey: epic.key, status: 'in_progress' } })
     await expect(call('channel.card.action', approve)).rejects.toMatchObject({ data: { code: 'invalid_transition' } })
     const { key } = await call('ticket.create', { type: 'task', title: 'Build export', sourceChannelId: channelId, sourceThreadId: root.id })
@@ -121,19 +126,18 @@ describe('channel ticket bridge', () => {
     await mkdir(dir, { recursive: true })
     const path = join(dir, 'export.png')
     await writeFile(path, await renderTerminalPng(['Export complete']))
-    await call('ticket.deliver', { key, evidence: [path], evidence_summary: 'Export complete' })
+    await call('ticket.close', { key })
     const { replies } = await call('channel.thread.list', thread)
-    expect(replies.map(message => message.cards?.[0])).toMatchObject([
-      { kind: 'ticket', status: 'backlog' }, { kind: 'ticket', status: 'todo' },
-      { kind: 'evidence', ticketKey: key, summary: 'Export complete', artifacts: [{ uri: `state://evidence/${key}/export.png`, mediaType: 'image' }] },
-    ])
-    await call('channel.card.action', { channelId, messageId: replies[2].id, action: 'reopen' })
-    expect(await call('ticket.get', { key })).toMatchObject({ status: 'todo', resolution: null, meta: { acceptance_evidence: [] } })
+    expect(replies).toEqual([snapshot])
+    const { message: evidence } = await call('channel.card.post', { ...thread, ...owner, card: {
+      kind: 'evidence', ticketKey: key, summary: 'Export complete', artifacts: [{ uri: `state://evidence/${key}/export.png`, mediaType: 'image' }] } })
+    await call('channel.card.action', { channelId, messageId: evidence.id, action: 'reopen' })
+    expect(await call('ticket.get', { key })).toMatchObject({ status: 'todo', resolution: null })
     expect((await call('channel.message.list', { channelId })).messages).toEqual([root])
   })
 
   defineSpecSuite({ name: 'Escalation delivery', requireItemIds: true, features: [feature('Root channel routing', [
-    rule('ESC_1', 'Report a blocker from the ticket', [example('ESC_1c', 'Deliver one structured exception to the root channel and retain the worktree')]),
+    rule('ESC_1', 'Report a blocker from the ticket', [example('ESC_1c', 'Deliver one structured exception to the root owner and retain the worktree')]),
   ])] }, { verify_ESC_1c })
 
   async function verify_ESC_1c() {
@@ -146,12 +150,17 @@ describe('channel ticket bridge', () => {
     await store.reconcileProjectChannels([project])
     const root = (await store.getChannelByRootProject(project))!
     bind()
-    await call('router.tick', {})
-    await call('router.tick', {})
-    const { messages } = await call('channel.message.list', { channelId: root.id })
-    expect(messages).toMatchObject([{ authorId: `ticket-bot:${key}`, authorKind: 'bot', cards: [{ ticketKey: key, escalation: { reason: 'rebase_conflict' } }] }])
-    expect((await call('channel.message.list', { channelId })).messages).toHaveLength(1)
-    await call('channel.card.action', { channelId: root.id, messageId: messages[0].id, action: 'reopen' })
+    const wake = vi.fn(async () => true)
+    bridge.wakeEscalation = wake
+    await bridge.flush()
+    await bridge.flush()
+    expect(wake).toHaveBeenCalledExactlyOnceWith(root, expect.objectContaining({ ticketKey: key, reason: failure.code, summary: failure.detail, ticket: blocked }))
+    expect(await call('ticket.get', { key })).toMatchObject({ needsHumanDecision: true, projectChannelId: root.id })
+    expect((await call('ticket.get', { key })).projectThreadRootId).toBeUndefined()
+    expect((await call('channel.message.list', { channelId: root.id })).messages).toEqual([])
+    expect((await call('channel.message.list', { channelId })).messages).toEqual([])
+    const { message } = await call('channel.card.post', { channelId: root.id, authorId: root.ownerBotId, authorKind: 'bot', card: ticketCard(blocked) })
+    await call('ticket.rework', { key, text: 'Fix the export' })
     expect(await call('ticket.get', { key })).toMatchObject({ status: 'todo', blocked_reason: null, meta: { worktree_id: 'retained' } })
   }
 
@@ -159,7 +168,8 @@ describe('channel ticket bridge', () => {
   it.each(['blocked', 'in_progress'] as const)('ST-2 提问发到对应话题并进入待关注与通知（单据处于 %s）', async status => {
     const { key } = await call('ticket.create', { project: 'planning', title: 'Choose an export format', status: 'todo' })
     await call('ticket.transition', { key, to: 'in_progress' })
-    const threadRootId = TicketBoard.run(workspace, false, board => board.escalate(key, { reason: 'format', summary: 'A format must be chosen' })).meta!.escalation!.threadRootId
+    const { message: { id: threadRootId } } = await call('channel.message.post', { channelId, ...user, text: 'Export options' })
+    TicketBoard.run(workspace, false, board => board.escalate(key, { reason: 'format', summary: 'A format must be chosen' }))
     await call('router.tick', {})
     if (status === 'in_progress') {
       await call('ticket.transition', { key, to: 'todo' })
@@ -199,22 +209,16 @@ describe('channel ticket bridge', () => {
     expect((await call('channel.list', { includeDecisions: true })).decisions).toEqual([])
   })
 
-  it('delivers pending cards in order after a channel write failure and service restart', async () => {
-    const messagesPath = join(store.dir, 'messages')
-    await writeFile(messagesPath, 'occupied')
-    const { key } = await call('ticket.create', { title: 'Keep this ticket', sourceChannelId: channelId })
-    await call('ticket.transition', { key, to: 'blocked', reason: 'Needs a decision' })
-    expect(errors.splice(0)).toHaveLength(2)
-    await rm(messagesPath)
-    await mkdir(messagesPath)
-    await writeFile(join(messagesPath, `${channelId}.jsonl`), '{"id":')
-    bind()
-    await call('router.tick', {})
-    bind()
-    await call('router.tick', {})
-    expect((await call('channel.message.list', { channelId })).messages).toMatchObject([
-      { cards: [{ ticketKey: key, status: 'todo' }] }, { cards: [{ ticketKey: key, status: 'blocked' }] },
-    ])
+  it('acknowledges historical status and evidence events without looking up deleted tickets or posting cards', async () => {
+    const ticket = ticketCard(await call('ticket.create', { title: 'Keep this ticket', sourceChannelId: channelId }))
+    await writeFile(join(workspace, 'tickets', '_channel-events.json'), JSON.stringify([
+      { id: 'status', channelId, ticket },
+      { id: 'delivery', channelId, ticket: { ...ticket, ticketKey: 'OLD-9' }, evidence: [{ kind: 'screenshot', uri: 'old.png' }] },
+    ]))
+    expect(await pendingChannelEvents(workspace)).toHaveLength(2)
+    await bridge.flush()
+    expect(await pendingChannelEvents(workspace)).toEqual([])
+    expect((await call('channel.message.list', { channelId })).messages).toEqual([])
   })
 
   it('refuses new cards that carry retired fields, a reserved option or a second open question', async () => {
@@ -247,21 +251,22 @@ describe('channel ticket bridge', () => {
     expect((await call('channel.thread.list', { channelId, threadRootId: message.id })).replies).toMatchObject([{ text: '已决定：Wait' }])
   })
 
-  it('recognizes an already posted card after interruption before acknowledgement', async () => {
-    let release: (() => void) | undefined
-    const unsubscribe = store.subscribeMessages(() => { release = acquireBoardLock(join(workspace, 'tickets')) })
-    try {
-      await call('ticket.create', { title: 'Review scope', sourceChannelId: channelId })
-      expect(errors.splice(0)).toMatchObject([{ code: 'board_locked' }])
-    } finally {
-      unsubscribe()
-      release?.()
-    }
-    const before = await call('channel.message.list', { channelId })
-    expect(before.messages).toHaveLength(1)
+  it('retries a Router environment blocker privately after the owner becomes available', async () => {
+    const { key } = await call('ticket.create', { project: 'planning', title: 'Inspect checkout' })
+    await call('ticket.transition', { key, to: 'in_progress' })
+    TicketBoard.run(workspace, false, board => board.environmentBlocked(key, 'worktree_busy'))
+    bridge.wakeEscalation = async () => false
+    await bridge.flush()
+    expect(await pendingChannelEvents(workspace)).toHaveLength(1)
     bind()
-    await call('router.tick', {})
-    expect(await call('channel.message.list', { channelId })).toEqual(before)
+    const wake = vi.fn(async () => true)
+    bridge.wakeEscalation = wake
+    await bridge.flush()
+    expect(wake).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ id: channelId }), expect.objectContaining({
+      reason: '环境阻塞', summary: 'worktree_busy', ticket: expect.objectContaining({ key, status: 'blocked' }),
+    }))
+    expect(await pendingChannelEvents(workspace)).toEqual([])
+    expect((await call('channel.message.list', { channelId })).messages).toEqual([])
   })
 
   it('settles the selected card of an older message with two questions and expires its sibling', async () => {

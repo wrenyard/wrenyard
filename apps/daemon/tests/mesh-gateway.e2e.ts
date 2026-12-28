@@ -2,7 +2,7 @@
 // credential in this file is synthetic. The nodes run in this process: the real web service with the real
 // mesh runtime, loopback ports, a fake clock and one certificate endpoint for the Access tokens.
 import { createServer, type IncomingHttpHeaders, type IncomingMessage, type Server, type ServerResponse } from 'node:http'
-import { mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import type { AddressInfo } from 'node:net'
 import { tmpdir } from 'node:os'
 import { performance } from 'node:perf_hooks'
@@ -346,7 +346,7 @@ class FakePeer {
 beforeEach(async () => {
   stateRoot = mkdtempSync(join(tmpdir(), 'wy-mesh-gateway-'))
   vi.stubEnv('WRENYARD_WEB_PORT', '0')
-  vi.stubEnv('WRENYARD_STATE_HOME', stateRoot)
+  vi.stubEnv('WRENYARD_STATE_HOME', stateRoot); vi.stubEnv('WRENYARD_CONFIG_HOME', join(stateRoot, 'config'))
   clock = Date.now()
   fakeTimers()
   jwt = await accessToken()
@@ -517,6 +517,46 @@ describe('Directory exchange', () => {
     expect(frames()).toBe(settled)
     for (const node of [a, b]) expect((await healthAt(node, onGateway(node))).mesh!.nodes.find(entry => entry.nodeId === d.id)?.envName).toBe('node-d-renamed')
   }, 60000)
+
+  it('keeps one device behind each public address: a leftover record of another device under a gateway\'s address is dropped there and wherever the gateway is connected', async () => {
+    const a = await gateway('a')
+    const c = await device('c', { seeds: [a.publicUrl!] })
+    expect(await settle(() => reaches(a, c))).toBe(true)
+    const e = await FakePeer.connect(a.base, { nodeId: ID.e })
+    await e.waitForDirectory()
+    await settle(() => c.logs.includes(`info mesh: connected to the gateway ${a.publicUrl}`))
+    // A temporary process once read the gateway's configuration: its record carries the gateway's address and name.
+    const ghost = { nodeId: ID.f, envName: a.name, version: '2.0.0', publicUrl: a.publicUrl, lanUrls: [], revision: Date.now(), ageMs: 0 }
+    e.send({ type: 'dir', nodes: [ghost] })
+    await passTime(3000)
+    const listed = async (node: TestNode) => (await healthAt(node, node === a ? onGateway(a) : {})).mesh?.nodes.map(entry => entry.nodeId)
+    expect(await listed(a)).not.toContain(ID.f)
+    expect(await listed(c)).not.toContain(ID.f)
+    // A device of another name under its own address is a device still.
+    e.send({ type: 'dir', nodes: [{ ...ghost, nodeId: ID.g, envName: 'node-g', publicUrl: urlOf('node-g') }] })
+    await passTime(3000)
+    expect(await listed(a)).toContain(ID.g)
+    expect(await listed(c)).toContain(ID.g)
+  }, 20000)
+
+  it('keeps the device a gateway connection named behind its address, whatever the directory guessed of it from a cached leftover', async () => {
+    const a = await gateway('a')
+    // The device remembers a leftover under the gateway's address, seen a moment ago and sorting after the gateway.
+    const ghost = { nodeId: ID.g, envName: a.name, version: '2.0.0', publicUrl: a.publicUrl, lanUrls: [], revision: Date.now(), lastSeen: clock }
+    mkdirSync(join(stateRoot, ID.c, 'mesh'), { recursive: true })
+    writeFileSync(join(stateRoot, ID.c, 'mesh', 'directory.json'), JSON.stringify({ nodes: [ghost] }))
+    const c = await device('c', { seeds: [a.publicUrl!] })
+    expect(await settle(() => reaches(a, c))).toBe(true)
+    await settle(() => c.logs.includes(`info mesh: connected to the gateway ${a.publicUrl}`))
+    // The gateway named itself over the connection: it stays, and the leftover under its address goes.
+    expect(await settle(async () => (await entryAt(c, a))?.envName === a.name)).toBe(true)
+    const listed = (await healthAt(c)).mesh?.nodes.map(entry => entry.nodeId)
+    expect(listed).toContain(a.id)
+    expect(listed).not.toContain(ID.g)
+    // The next write of the cache, ten seconds later at the most, no longer holds it.
+    await passTime(10_000)
+    expect(readFileSync(join(stateRoot, ID.c, 'mesh', 'directory.json'), 'utf8')).not.toContain(ID.g)
+  }, 20000)
 
   it('never sends a directory frame over a v1 relay connection, and counts one from a device as a protocol error', async () => {
     const relay = await createRelayServer({ token: relayToken, allowedOrigins: [appOrigin], host: '127.0.0.1', port: 0, log: () => {} })

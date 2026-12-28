@@ -7,8 +7,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { normalizeWrenyardServiceConfig } from '../lib/config/normalize.mts'
 import { DEFAULT_PI_SESSION_TIMEOUT_MS, type WrenyardServiceConfig } from '../lib/config/types.mts'
 import { TicketBoard } from '../lib/core/ticket/store.mts'
-import { PiRuntimeService } from '../lib/daemon/execution/pi-runtime-service.mts'
-import { parseReviewerReport, readReviewerOutcome, type ReviewFocus } from '../lib/daemon/execution/ticket-reviewer.mts'
+import { AgentExecutor } from "../lib/daemon/execution/index.mts"
+import { parseReviewerReport, readReviewerOutcome, type ReviewFocus } from '../lib/daemon/services/ticket-reviewer.mts'
 import { TicketRouterService } from '../lib/daemon/services/ticket-router-service.mts'
 import type { TicketSessionEventOptions } from '../lib/protocol/methods/ticket-session.mts'
 import type { WrenyardMethod, MethodParams, MethodResult } from '../lib/protocol/registry.mts'
@@ -51,14 +51,8 @@ const sessionFile = sessionDir && join(sessionDir, stored || new Date().toISOStr
 let serial = 0
 const store = entry => fs.appendFileSync(sessionFile, JSON.stringify({ type: 'message', id: 'e' + ++serial, parentId: null, timestamp: new Date().toISOString(), message: { timestamp: Date.now(), ...entry } }) + '\n')
 const say = entry => { emit({ type: 'message_end', message: entry }); if (sessionFile) store(entry) }
-const hooks = new Map()
 async function run() {
   log('argv.jsonl', { argv, cwd: process.cwd(), keys: Object.keys(env) })
-  const extension = argv.find(arg => arg.endsWith('.budget.mjs'))
-  if (extension) {
-    const { default: register } = await import(pathToFileURL(extension).href)
-    register({ on: (name, handler) => hooks.set(name, handler), sendUserMessage: (value, options) => log('steer.jsonl', { value, options }) })
-  }
   const instructions = argv.find(arg => arg.endsWith('.instructions.mjs'))
   if (instructions) {
     const { default: register } = await import(pathToFileURL(instructions).href)
@@ -80,12 +74,9 @@ async function run() {
   if (calls.length) {
     const request = message([text('Partial findings.'), ...calls], 'toolUse')
     say(request)
-    hooks.get('message_end')({ message: request })
     for (const { id } of calls) {
-      const decision = hooks.get('tool_call')({ toolCallId: id })
-      if (!decision?.block) log('reads.jsonl', { read: Number(id) })
+      log('reads.jsonl', { read: Number(id) })
       emit({ type: 'tool_execution_start', toolCallId: id })
-      if (decision?.terminate) return setInterval(() => {}, 1000)
     }
   }
   if (scenario === 'fail-early') {
@@ -100,8 +91,11 @@ async function run() {
     process.exitCode = 1
     return
   }
-  const focus = (/^Review focus: (\w+)/m.exec(prompt) || [])[1] || 'code'
-  const report = { focus, verdict: 'pass', findings: [], summary: focus + ' verified the candidate' }
+  const rawFocus = (/^Review focus: (.+)$/m.exec(prompt) || [])[1] || 'code'
+  const focusList = rawFocus.split(',').map(part => part.trim()).filter(Boolean)
+  const focus = focusList.length > 1 ? focusList : (focusList[0] || 'code')
+  const focusLabel = Array.isArray(focus) ? focus.join('+') : focus
+  const report = { focus, verdict: 'pass', findings: [], summary: focusLabel + ' verified the candidate' }
   const answer = scenario === 'report' ? '\x60\x60\x60json\n' + JSON.stringify(report) + '\n\x60\x60\x60' : 'hello from ' + model
   say(message([text(answer)], 'stop'))
   emit({ type: 'agent_end', messages: [] })
@@ -115,7 +109,7 @@ run().catch(error => { console.error(error); process.exitCode = 1 })
 
 type Launch = { argv: string[]; cwd: string; keys: string[] }
 const poll = { timeout: 10_000, interval: 25 }
-let root: string, workspace: string, checkout: string, budget: Awaited<ReturnType<typeof fixedBudget>>, runtime: PiRuntimeService
+let root: string, workspace: string, checkout: string, budget: Awaited<ReturnType<typeof fixedBudget>>, runtime: AgentExecutor
 let tickets: TicketRouterService, rpc: RpcRouter, sessions: ReturnType<typeof externalSessions>, config: WrenyardServiceConfig
 let release: boolean
 
@@ -138,7 +132,7 @@ beforeEach(async () => {
     reviewer: { model: 'report/reviewer', reasoningEffort: 'low' },
   } }, { configDir: root })
   budget = await fixedBudget(2)
-  runtime = new PiRuntimeService({ readConfig: () => config, budget, resolveExecutable: async () => join(root, 'pi'),
+  runtime = new AgentExecutor({ readConfig: () => config, budget, resolveExecutable: async () => join(root, 'pi'),
     env: { PATH: process.env.PATH, SESSION_FIXTURE: root, WRENYARD_STATE_HOME: join(root, 'state') } })
   tickets = new TicketRouterService(workspace, () => config, budget, runtime)
   sessions = externalSessions(workspace, runtime, () => config)
@@ -158,7 +152,7 @@ afterEach(async () => {
 
 const call = <M extends WrenyardMethod>(method: M, params: MethodParams<M>) => rpc.invoke(method, params) as Promise<MethodResult<M>>
 const list = (key: string) => call('ticket.session.list', { key })
-const start = (key: string, message: string, role: 'worker' | 'reviewer' = 'worker', focus?: ReviewFocus) =>
+const start = (key: string, message: string, role: 'worker' | 'reviewer' | 'manual' = 'worker', focus?: ReviewFocus) =>
   call('ticket.session.start', { key, message, role, ...(focus && { focus }) })
 const page = (key: string, sessionId: string, options: TicketSessionEventOptions = {}) => call('ticket.session.events', { key, sessionId, ...options })
 const argv = (): Launch[] => existsSync(join(root, 'argv.jsonl')) ? readFileSync(join(root, 'argv.jsonl'), 'utf8').trim().split('\n').map(line => JSON.parse(line)) : []
@@ -188,7 +182,7 @@ const reported = () => argv()
 
 /** Waits until the session's Pi run has written its first record, so its launch arguments and lease are observable. */
 const running = async (key: string, sessionId: string) => {
-  await expect.poll(async () => (await page(key, sessionId)).events.length, poll).toBeGreaterThan(0)
+  await expect.poll(async () => (await page(key, sessionId)).events.some(event => event.type !== 'run.started'), poll).toBe(true)
 }
 
 describe('External Pi sessions', () => {
@@ -233,10 +227,10 @@ describe('External Pi sessions', () => {
     expect(flag(reviewerLaunch.argv, '--thinking')).toBe('low')
     expect(flag(reviewerLaunch.argv, '--tools')).toBe('read,grep,find,ls,instruction')
     expect(reviewerLaunch.argv.some(arg => arg.endsWith('.instructions.mjs'))).toBe(true)
-    expect(flag(reviewerLaunch.argv, '--append-system-prompt')).toContain('about 40 tool calls')
-    expect(flag(reviewerLaunch.argv, '--append-system-prompt')).toContain('hard limit for this review is 200 tool calls')
+    expect(flag(reviewerLaunch.argv, '--append-system-prompt')).not.toMatch(/tool calls?/i)
+    expect(flag(reviewerLaunch.argv, '--append-system-prompt')).not.toContain('reviewerMaxToolCalls')
     expect(reviewerLaunch.argv).toEqual(expect.arrayContaining(['--no-extensions', '--no-mcp', '--no-skills', '--no-context-files']))
-    expect(reviewerLaunch.argv.some(arg => arg.endsWith('.budget.mjs'))).toBe(true)
+    expect(reviewerLaunch.argv.some(arg => arg.endsWith('.budget.mjs'))).toBe(false)
     expect(reviewerLaunch.argv.some(arg => arg.endsWith('managed-bash.mjs'))).toBe(false)
     expect(reviewerLaunch.keys).not.toContain('WRENYARD_BASH_URL')
     expect(reviewerLaunch.argv).not.toContain('--no-session')
@@ -244,8 +238,8 @@ describe('External Pi sessions', () => {
     expect(reviewerLaunch.argv.at(-1)).toContain('Verify the caption export against the acceptance criteria.')
     expect(reviewerLaunch.keys).not.toContain('WRENYARD_EVIDENCE_DIR')
     expect(await list(key)).toEqual(expect.arrayContaining([
-      expect.objectContaining({ sessionId: worker.sessionId, kind: 'worker', status: 'running', model: 'hold/worker' }),
-      expect.objectContaining({ sessionId: reviewer.sessionId, kind: 'reviewer', focus: 'code', status: 'running', model: 'hold/reviewer' }),
+      expect.objectContaining({ sessionId: worker.sessionId, kind: 'worker', status: 'running', model: 'pi:hold/worker' }),
+      expect.objectContaining({ sessionId: reviewer.sessionId, kind: 'reviewer', focus: 'code', status: 'running', model: 'pi:hold/reviewer' }),
     ]))
     // The board stores only the original session fields.
     expect((await call('ticket.get', { key })).sessions).toEqual((await list(key)).map(({ round, toolCalls, elapsedMs, ...ref }) => ref))
@@ -267,7 +261,7 @@ describe('External Pi sessions', () => {
       reviewer: { model: 'report/reviewer' } } }, { configDir: root })
     const { key } = await ticket()
     const ref = await settled(key, (await start(key, 'Implement the caption export', 'worker')).sessionId, 'failed')
-    expect(ref).toMatchObject({ model: 'fail-early/worker', status: 'failed' })
+    expect(ref).toMatchObject({ model: 'pi:fail-early/worker', status: 'failed' })
     expect(argv().map(launch => [flag(launch.argv, '--model'), flag(launch.argv, '--thinking')])).toEqual([['fail-early/worker', 'high']])
   })
 
@@ -295,10 +289,12 @@ describe('External Pi sessions', () => {
     expect(flag(resumedReviewer, '--session')).toBe(reviewerDone.piSessionId)
     expect(flag(resumedReviewer, '--tools')).toBe('read,grep,find,ls,instruction')
     expect(resumedReviewer).not.toContain('--no-session')
-    // Both runs of the reviewer session continue the one session pi stored for it, behind one header: the prompt and the reply of each round.
+    // Both runs of the reviewer session continue on one canonical event stream.
     const events = (await page(key, reviewer.sessionId)).events
-    expect(events.map(event => event.type)).toEqual(['session', 'message', 'message', 'message', 'message'])
-    expect(events.slice(1).map(event => (event.message as { role: string }).role)).toEqual(['user', 'assistant', 'user', 'assistant'])
+    expect(events.map(event => event.type)).toEqual([
+      'run.started', 'turn.started', 'text.delta', 'turn.finished', 'run.ended',
+      'run.started', 'turn.started', 'text.delta', 'turn.finished', 'run.ended',
+    ])
     expect(await list(key)).toHaveLength(2)
     expect(await refOf(key, reviewer.sessionId)).toMatchObject({ kind: 'reviewer', focus: 'code', status: 'completed' })
   })
@@ -312,9 +308,8 @@ describe('External Pi sessions', () => {
     const reviewer = await start(key, 'Keep reviewing.', 'reviewer', 'alignment')
     // Source: pi native session transcript spec, section 6.3. A running session shows the turn in progress behind what Pi has stored.
     const workerEvents = async () => (await page(key, worker.sessionId)).events
-    await expect.poll(async () => (await workerEvents()).at(-1), poll).toMatchObject({ type: 'message_update', provisional: true,
-      message: { role: 'assistant', content: [{ type: 'text', text: 'working' }] } })
-    expect((await workerEvents())[1]).toMatchObject({ type: 'message', message: { role: 'user', content: [{ type: 'text', text: expect.stringContaining('Keep working') }] } })
+    await expect.poll(async () => (await workerEvents()).at(-1), poll).toMatchObject({ type: 'text.delta', delta: 'working' })
+    expect((await workerEvents())[1]).toMatchObject({ type: 'turn.started', prompt: expect.stringContaining('Keep working') })
     expect(argv().find(launch => flag(launch.argv, '--model') === 'hold/worker')!.keys).toContain('WRENYARD_SCOPE')
     await expect.poll(async () => (await page(key, reviewer.sessionId, { direction: 'backward', view: 'transcript' })).events.some(event => event.type === 'message_update'), poll).toBe(true)
     for (const method of ['events', 'interrupt', 'send'] as const) {
@@ -337,13 +332,13 @@ describe('External Pi sessions', () => {
   it('applies the two-hour default work timeout to every external Pi session and follows the configured limit or its alias', async () => {
     expect(DEFAULT_PI_SESSION_TIMEOUT_MS).toBe(7_200_000)
     expect(tickets.piSessionTimeoutMs).toBe(DEFAULT_PI_SESSION_TIMEOUT_MS)
-    const launched = vi.spyOn(runtime, 'launch')
+    const launched = vi.spyOn(runtime, 'run')
     const { key } = await ticket()
     await start(key, 'Implement the caption export', 'worker')
     await start(key, 'Verify the caption export.', 'reviewer', 'code')
-    const sessionsLaunched = () => launched.mock.calls.filter(([spec]) => spec.owner?.kind !== 'ticket-bot')
+    const sessionsLaunched = () => launched.mock.calls.filter(([spec]) => spec.meta.owner?.kind !== 'ticket-bot')
     await expect.poll(() => sessionsLaunched().length, poll).toBe(2)
-    expect(sessionsLaunched().map(([spec]) => [spec.role, spec.timeoutMs])).toEqual([['worker', 7_200_000], ['reviewer', 7_200_000]])
+    expect(sessionsLaunched().map(([spec]) => [spec.meta.owner?.kind, spec.timeoutMs])).toEqual([['session', 7_200_000], ['reviewer', 7_200_000]])
     await Promise.all((await list(key)).map(ref => settled(key, ref.sessionId)))
 
     const normalize = (router: unknown) => normalizeWrenyardServiceConfig({ router }, { configDir: root }).router
@@ -359,48 +354,38 @@ describe('External Pi sessions', () => {
     expect(await sessions.reviewReport(key, slow.sessionId)).toMatchObject({ error: expect.stringContaining('只读核查超过') })
   })
 
-  // Owner Bot ruling of 2026-12-06, spec §3.3: only external Pi sessions get the two-hour budget.
-  it('keeps the ticket channel Bot turn at thirty minutes while coding Workers and reviewers run for two hours', async () => {
+  it('applies the unified two-hour timeout across Workers, reviewers, manual sessions, and ticket channel Bot turns', async () => {
     config = normalizeWrenyardServiceConfig({ router: { workerTimeoutMs: 7_200_000 }, models: {
       default: { model: 'ok/default' }, worker: { model: 'ok/worker' }, reviewer: { model: 'report/reviewer' } } }, { configDir: root })
-    const launched = vi.spyOn(runtime, 'launch')
+    const launched = vi.spyOn(runtime, 'run')
     const { key } = await ticket()
-    await start(key, 'Implement the caption export', 'worker')
-    await start(key, 'Verify the caption export.', 'reviewer', 'code')
-    const sessionsLaunched = () => launched.mock.calls.filter(([spec]) => spec.owner?.kind !== 'ticket-bot')
-    await expect.poll(() => sessionsLaunched().length, poll).toBe(2)
-    expect(sessionsLaunched().map(([spec]) => [spec.role, spec.timeoutMs])).toEqual([['worker', 7_200_000], ['reviewer', 7_200_000]])
-    await Promise.all((await list(key)).map(ref => settled(key, ref.sessionId)))
+    const worker = await start(key, 'Implement the caption export', 'worker')
+    const reviewer = await start(key, 'Verify the caption export.', 'reviewer', 'code')
+    await Promise.all([settled(key, worker.sessionId), settled(key, reviewer.sessionId)])
+    const manual = await start(key, 'Inspect manually.', 'manual')
+    await settled(key, manual.sessionId)
+    const sessionsLaunched = () => launched.mock.calls.filter(([spec]) => spec.meta.owner?.kind !== 'ticket-bot')
+    expect(sessionsLaunched().map(([spec]) => [spec.meta.owner?.kind ?? 'manual', spec.timeoutMs])).toEqual([['session', 7_200_000], ['reviewer', 7_200_000], ['manual', 7_200_000]])
 
-    // The ticket channel Bot that assesses these sessions launches with its own, unchanged turn limit.
+    // The ticket channel Bot shares the same unified two-hour run timeout.
     expect(tickets.piSessionTimeoutMs).toBe(7_200_000)
-    expect(tickets.botTimeoutMs).toBe(1_800_000)
     const reply = await call('ticket.chat.send', { key, message: 'Summarize the sessions.' })
     expect(reply.authorKind).toBe('bot')
-    const bot = launched.mock.calls.map(([spec]) => spec).find(spec => spec.owner?.kind === 'ticket-bot')
-    expect(bot?.timeoutMs).toBe(1_800_000)
+    const bot = launched.mock.calls.map(([spec]) => spec).find(spec => spec.meta.owner?.kind === 'ticket-bot')
+    expect(bot?.timeoutMs).toBe(7_200_000)
   })
 
-  it('reads the ticket channel Bot turn limit from router.botTimeoutMs and falls back to thirty minutes for an invalid value', () => {
-    config = normalizeWrenyardServiceConfig({ router: { botTimeoutMs: 2_400_000 } }, { configDir: root })
-    expect(config.router).toEqual({ botTimeoutMs: 2_400_000 })
-    expect(tickets.botTimeoutMs).toBe(2_400_000)
+  it('ignores retired bot timeout and reviewer tool-call limit keys and shares router.workerTimeoutMs everywhere', () => {
+    config = normalizeWrenyardServiceConfig({
+      bots: { turnTimeoutMs: 900_000 },
+      router: { botTimeoutMs: 2_400_000, reviewerMaxToolCalls: 50 },
+    }, { configDir: root })
+    expect(config.router).toBeUndefined()
+    expect(tickets.piSessionTimeoutMs).toBe(7_200_000)
 
-    const warn = vi.fn()
-    for (const botTimeoutMs of [0, -1, 1.5, '600000', null]) {
-      config = normalizeWrenyardServiceConfig({ router: { botTimeoutMs } }, { configDir: root, warn })
-      expect(config.router, String(botTimeoutMs)).toBeUndefined()
-      expect(tickets.botTimeoutMs, String(botTimeoutMs)).toBe(1_800_000)
-    }
-    expect(warn).toHaveBeenCalledTimes(5)
-    expect(warn).toHaveBeenLastCalledWith('router.botTimeoutMs is invalid; the default ticket Bot turn timeout applies')
-
-    // Neither limit leaks into the other: the sessions follow workerTimeoutMs, the Bot turn follows botTimeoutMs.
-    config = normalizeWrenyardServiceConfig({ router: { workerTimeoutMs: 7_200_000, botTimeoutMs: 900_000 } }, { configDir: root })
-    expect(config.router).toEqual({ workerTimeoutMs: 7_200_000, botTimeoutMs: 900_000 })
-    expect([tickets.piSessionTimeoutMs, tickets.botTimeoutMs]).toEqual([7_200_000, 900_000])
-    config = normalizeWrenyardServiceConfig({ router: { botTimeoutMs: 900_000 } }, { configDir: root })
-    expect([tickets.piSessionTimeoutMs, tickets.botTimeoutMs]).toEqual([7_200_000, 900_000])
+    config = normalizeWrenyardServiceConfig({ router: { workerTimeoutMs: 5_400_000, botTimeoutMs: 900_000 } }, { configDir: root })
+    expect(config.router).toEqual({ workerTimeoutMs: 5_400_000 })
+    expect(tickets.piSessionTimeoutMs).toBe(5_400_000)
   })
 
   it('files a structured report on success and a concerns report naming the failure otherwise', async () => {
@@ -430,7 +415,7 @@ describe('External Pi sessions', () => {
     expect(await sessions.reviewReport(key, ref.sessionId)).toBeUndefined()
   })
 
-  it('gracefully wraps up a reviewer when a parallel batch exceeds its tool-call budget', async () => {
+  it('runs all reviewer tool calls without loading a budget extension or enforcing a tool-call cap', async () => {
     config = normalizeWrenyardServiceConfig({ router: { reviewerMaxToolCalls: 2 }, models: { default: { model: 'ok/default' }, reviewer: { model: 'hold/reviewer' } } }, { configDir: root })
     writeFileSync(join(root, 'calls'), '12')
     const { key } = await ticket()
@@ -440,15 +425,12 @@ describe('External Pi sessions', () => {
       await running(key, ref.sessionId)
       expect(budget.snapshot().pools).toMatchObject({ 'pi-worker': { active: 1 }, reviewer: { active: 1 } })
       const reviewerLaunch = argv().find(launch => flag(launch.argv, '--model') === 'hold/reviewer')!
-      expect(flag(reviewerLaunch.argv, '--append-system-prompt')).toContain('about 40 tool calls')
-      expect(flag(reviewerLaunch.argv, '--append-system-prompt')).toContain('hard limit for this review is 2 tool calls')
+      expect(reviewerLaunch.argv.some(arg => arg.endsWith('.budget.mjs'))).toBe(false)
+      expect(flag(reviewerLaunch.argv, '--append-system-prompt')).not.toMatch(/tool calls?/i)
       release = true
       writeFileSync(join(root, 'release'), '')
-      // The extension blocks the excess calls and steers the reviewer to its final report. Pi stays alive
-      // so the reviewer can finish the report after the parallel batch has been rejected.
       await expect.poll(async () => (await refOf(key, ref.sessionId)).status, poll).toBe('completed')
-      expect(lines('reads.jsonl').map(row => row.read)).toEqual([1, 2])
-      expect(lines('steer.jsonl')).toEqual([{ value: expect.stringContaining('final report immediately'), options: { deliverAs: 'steer' } }])
+      expect(lines('reads.jsonl').map(row => row.read)).toEqual(Array.from({ length: 12 }, (_, i) => i + 1))
       expect(await sessions.reviewReport(key, ref.sessionId)).toMatchObject({
         report: { focus: 'code', verdict: 'concerns', findings: [], summary: 'hello from hold/reviewer' },
       })
@@ -505,6 +487,28 @@ describe('External Pi sessions', () => {
     expect(await call('ticket.get', { key })).toMatchObject({ status: 'backlog', meta: null })
   })
 
+  it('starts and persists read-only reviewers for security, privacy, and combined focuses while rejecting invalid focus inputs', async () => {
+    const { key } = await ticket()
+    const sec = await start(key, 'Audit security boundaries.', 'reviewer', 'security')
+    await settled(key, sec.sessionId)
+    expect(await sessions.reviewReport(key, sec.sessionId)).toMatchObject({
+      report: { focus: 'security', verdict: 'pass', findings: [], summary: 'security verified the candidate' },
+    })
+
+    const combined = await start(key, 'Audit security and privacy boundaries.', 'reviewer', ['security', 'privacy'])
+    await settled(key, combined.sessionId)
+    expect(await sessions.reviewReport(key, combined.sessionId)).toMatchObject({
+      report: { focus: ['security', 'privacy'], verdict: 'pass', findings: [], summary: 'security+privacy verified the candidate' },
+    })
+    expect((await list(key)).map(ref => [ref.kind, ref.focus, ref.status])).toEqual([
+      ['reviewer', 'security', 'completed'],
+      ['reviewer', ['security', 'privacy'], 'completed'],
+    ])
+
+    await expect(start(key, 'Empty focus list', 'reviewer', [] as never)).rejects.toThrow()
+    await expect(start(key, 'Unknown focus item', 'reviewer', ['security', 'unknown'] as never)).rejects.toThrow()
+  })
+
   it('runs a read-only reviewer on a ticket in review or delivered in its held worktree, and in the project checkout once the worktree is released', async () => {
     const { key } = await call('ticket.create', { title: 'Export the caption', project: 'sample' })
     const tree = await tickets.engine.projects.createWorktree('sample')
@@ -512,9 +516,12 @@ describe('External Pi sessions', () => {
     await call('ticket.transition', { key, to: 'in_progress' })
     const inReview = await start(key, 'Verify the caption export.', 'reviewer', 'code')
     await settled(key, inReview.sessionId)
+    await expect.poll(() => reported().length, poll).toBe(1)
     // A delivered ticket that keeps its worktree is reviewed there.
     // The settled review already queued the Bot's next round in this process; its admission holds the board for a moment.
-    await TicketBoard.mutateAsync(workspace, board => board.move(key, 'done', 'local'), undefined, undefined, undefined, true)
+    await TicketBoard.mutateAsync(workspace, board => board.completeDelivery(key, {}, {
+      candidate: 'abcd1234', commit: 'abcd1234', released: false, evidence: [],
+    }), undefined, undefined, undefined, true)
     const delivered = await start(key, 'Verify the delivered caption export.', 'reviewer', 'code')
     await settled(key, delivered.sessionId)
     expect(reviewerCwds()).toEqual([tree.path, tree.path])
@@ -524,8 +531,11 @@ describe('External Pi sessions', () => {
     await settled(key, released.sessionId)
     expect(reviewerCwds()).toEqual([tree.path, tree.path, checkout])
     expect((await list(key)).map(ref => [ref.kind, ref.focus, ref.status])).toEqual([['reviewer', 'code', 'completed'], ['reviewer', 'code', 'completed'], ['reviewer', 'evidence', 'completed']])
-    await expect.poll(() => reported().length, poll).toBe(3)
-    expect(reported().map(report => [report.id.split('@')[0], report.report.focus])).toEqual([[inReview.sessionId, 'code'], [delivered.sessionId, 'code'], [released.sessionId, 'evidence']])
+    // Later reviews still file their reports, but cannot wake the closed ticket Bot.
+    expect(await sessions.reviewReport(key, delivered.sessionId)).toMatchObject({ report: { focus: 'code', verdict: 'pass' } })
+    expect(await sessions.reviewReport(key, released.sessionId)).toMatchObject({ report: { focus: 'evidence', verdict: 'pass' } })
+    await tickets.chat!.reconcile()
+    expect(reported().map(report => [report.id.split('@')[0], report.report.focus])).toEqual([[inReview.sessionId, 'code']])
   })
 
   // Source: Unified Bot, Worker, Messaging and Review Architecture §3.2: a start refused for a reason of argument or state
@@ -565,7 +575,7 @@ describe('External Pi sessions', () => {
     const main = (await list(routerKey)).find(ref => ref.kind === 'router-worker')!
     await running(routerKey, main.sessionId)
     // While the Router's main Worker holds the worktree, a second writer is refused and told the way back to the Router.
-    await expect(start(routerKey, 'A second writer', 'worker')).rejects.toMatchObject({ data: { code: 'session_running' }, message: expect.stringContaining('pi_session op "resume"') })
+    await expect(start(routerKey, 'A second writer', 'worker')).rejects.toMatchObject({ data: { code: 'session_running' }, message: expect.stringContaining('agent_session op "resume"') })
     await expect(call('ticket.session.send', { key: routerKey, sessionId: main.sessionId, message: 'Continue' })).rejects.toMatchObject({ data: { code: 'session_running' } })
     // A read-only reviewer leases its own pool and shares the worktree without taking the writer's place.
     const reviewer = await start(routerKey, 'Verify the caption export.', 'reviewer', 'code')

@@ -53,9 +53,9 @@ npm link
 
 ### 5 分钟上手第一张单据
 
-1. **配置工作区和模型。** 运行 `wrenyard init`。接受默认工作区 `~/wrenyard-workspace`，
-   用它保存单据和指令，与代码仓库分开。选择[模型提供商](docs/model-providers.md)，按提示输入密钥，
-   再选择支持工具调用的对话模型。使用本机 Ollama 时，请先启动服务并拉取模型。
+1. **配置工作区和模型。** 运行 `pi auth login` 或在 Pi 中配置[模型提供商](docs/model-providers.md)。
+   运行 `wrenyard init`，接受默认工作区 `~/wrenyard-workspace`，用它保存单据和指令，与代码仓库分开。
+   回车跟随 Pi 默认模型，或选择支持工具调用的模型。
 2. **注册项目并启动常驻服务。** 用一个没有远端的本地仓库试跑。
    在 Wrenyard 源码目录下确认 `../aurora` 尚不存在，再运行以下命令。
 
@@ -97,7 +97,7 @@ wrenyard workspace sync        # 通过 Git 同步工作区文件
 
 ## 文档
 
-- [机器人与例行任务](docs/guides/bots.md) · [模型端点](docs/model-providers.md)
+- [机器人与例行任务](docs/guides/bots.md) · [模型提供商](docs/model-providers.md)
 - [架构](docs/architecture.md) · [开发指南](docs/development.md)
 - [贡献指南](CONTRIBUTING.md) · [安全](SECURITY.md) · [更新日志](CHANGELOG.md)
 

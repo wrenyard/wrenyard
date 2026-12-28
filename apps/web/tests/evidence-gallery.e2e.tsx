@@ -17,7 +17,7 @@ import {
     fixedBudget,
     normalizeWrenyardServiceConfig,
     registerProjectHandlers,
-    registerTicketHandlers,
+    registerTicketHandlers, recordTestDelivery,
     renderTerminalPng,
     resolveWebEvidence,
 } from '../../../tests/spec/_web-daemon';
@@ -53,7 +53,7 @@ beforeEach(async () => {
   await mkdir(folder, { recursive: true });
   file = join(folder, 'acceptance-1700000000000.png');
   await writeFile(file, png);
-  await api.ticket.deliver({ key, evidence: [file] });
+  await recordTestDelivery(dir, key, [file]);
   ticket = await api.ticket.get({ key });
   activeWorkspace = dir;
   url = `/api/evidence/${key}/${sha}`;
@@ -75,7 +75,10 @@ describe('Evidence workbench', () => {
     const item = { id: 'ST-1', feature: 'Export', rule: 'reports errors', example: 'invalid input', kind: 'example' as const,
       status: 'passed' as const, command: `printf 'first line\\n<last line>\\n' >&2; exit 7` };
     const { key } = await api.ticket.create({ title: 'Review invalid export', project: 'export', spec_tests: [item] });
-    const worktree = await call<{ worktree_id: string }>('project.worktree.create', { project: 'export' });
+    const worktree = await call<{ worktree_id: string; path: string }>('project.worktree.create', { project: 'export' });
+    await writeFile(join(worktree.path, 'report.txt'), 'export');
+    execFileSync('git', ['add', 'report.txt'], { cwd: worktree.path });
+    execFileSync('git', ['-c', 'user.name=Fixture', '-c', 'user.email=noreply@example.org', 'commit', '-qm', 'feat: export report'], { cwd: worktree.path });
     await api.ticket.update({ key, worktree_id: worktree.worktree_id });
     await api.ticket.transition({ key, to: 'in_progress' });
     await expect(api.ticket.deliver({ key })).rejects.toMatchObject({ data: { code: 'failed_spec_tests' } });

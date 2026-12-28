@@ -1,4 +1,6 @@
-import { CircleAlert, CircleCheck, CircleSlash } from 'lucide-react';
+import { CircleAlert } from 'lucide-react';
+import { ticketOutcomeLabels } from '@wrenyard/protocol/common';
+import { TicketTypeIcon } from '../../components/TicketTypeIcon';
 import type { ActivityItem } from '@wrenyard/protocol/daemon';
 import { cn } from 'cn';
 import { Button } from '../../components/ui/button';
@@ -8,13 +10,13 @@ import { formatRelativeUpdated } from '../../lib/format';
 // A plain review without an escalation summary reads "需要关注"; an escalation summary (e.g. a gate failure) is the headline itself.
 function statusTitle(item: ActivityItem): string {
   if (item.kind === 'bot.alert') return item.title;
-  if (item.kind === 'done') return `单据${item.detail ?? '已完成'}`;
+  if (item.kind === 'done') return ticketOutcomeLabels[item.ticketType][item.detail === '已关闭' ? 'closed' : 'done'];
   return item.detail && item.detail !== '待验收' ? item.detail : '需要关注';
 }
 
 function ActivityRow({ item, unread, now, onOpen }: { item: ActivityItem; unread: boolean; now: number; onOpen: () => void }) {
   const closed = item.kind === 'done' && item.detail === '已关闭';
-  const Icon = item.kind !== 'done' ? CircleAlert : closed ? CircleSlash : CircleCheck;
+  const typeLabel = item.kind === 'done' ? ticketOutcomeLabels[item.ticketType].label : undefined;
   const label = item.kind === 'bot.alert' ? [item.botId, item.ticketKey].filter(Boolean).join(' · ') : item.ticketKey;
   const description = item.kind === 'bot.alert' ? item.detail : item.title;
   const headline = statusTitle(item);
@@ -22,10 +24,13 @@ function ActivityRow({ item, unread, now, onOpen }: { item: ActivityItem; unread
     <button type="button" className="grid min-h-11 w-full grid-cols-[6px_16px_minmax(0,1fr)_auto] items-center gap-x-2 gap-y-0.5 rounded-lg px-2.5 py-2.5 text-left hover:bg-surface-container focus-visible:outline-2 focus-visible:outline-ring"
       onClick={onOpen}>
       <span aria-hidden="true" className={cn('size-1.5 rounded-full', unread && 'bg-destructive')} data-unread-dot={unread || undefined} />
-      <Icon aria-hidden="true" className={cn('size-[13px]', item.kind !== 'done' ? 'text-warning' : closed ? 'text-muted-foreground' : 'text-success')} />
+      {item.kind === 'done'
+        ? <span aria-hidden="true" className={cn('[&>svg]:text-inherit', closed ? 'text-muted-foreground' : 'text-success')}><TicketTypeIcon type={item.ticketType} /></span>
+        : <CircleAlert aria-hidden="true" className="size-[13px] text-warning" />}
       <span className="truncate text-sm font-medium" title={headline}>{headline}</span>
       <time dateTime={item.at} className="text-xs tabular-nums text-muted-foreground">{formatRelativeUpdated(item.at, now)}</time>
       <span className="col-span-2 col-start-3 flex min-w-0 items-baseline gap-1.5 text-xs text-muted-foreground" title={`${label} ${description}`}>
+        {typeLabel && <span className="shrink-0">{typeLabel}</span>}
         <span className="shrink-0 font-mono text-[11px]">{label}</span>
         <span className="truncate">{description}</span>
       </span>
@@ -44,10 +49,10 @@ export function ActivityFeedView({ items, unreadIds, markRead, markAllRead, onOp
   const groups = new Map<string, ActivityItem[]>();
   const reviews = items.filter(item => item.kind === 'review');
   if (reviews.length) groups.set(`需要你处理 (${reviews.length})`, reviews);
-  const alerts = items.filter(item => item.kind === 'bot.alert');
-  if (alerts.length) groups.set(`Bot 主动提醒 (${alerts.length})`, alerts);
-  for (const item of items) {
-    if (item.kind !== 'done') continue;
+  const timeline = items
+    .filter(item => item.kind !== 'review')
+    .sort((a, b) => (Date.parse(b.at) || 0) - (Date.parse(a.at) || 0));
+  for (const item of timeline) {
     const at = new Date(item.at);
     const group = at.toDateString() === today.toDateString() ? '今天'
       : at.toDateString() === yesterday.toDateString() ? '昨天' : `${at.getMonth() + 1}月${at.getDate()}日`;

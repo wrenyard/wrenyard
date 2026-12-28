@@ -91,7 +91,7 @@ describe('Ticket first screen', () => {
     const panel = await openTicket(key);
     expect(panel.querySelector('select')).toBeNull();
     expect(panel.querySelector('[data-property="delivery"]')?.textContent).toBe(project ? '交付到：main' : '交付到：无');
-    expect(panel.querySelector('[aria-label="单据决策"]')?.textContent).not.toContain('交付到');
+    expect(panel.querySelector('[aria-label="单据决策"]')).toBeNull();
     expect(panel.textContent).not.toMatch(/流转状态|批准 → Todo|通过 → Done|FF-Merge|Push|清理 Worktree/);
     await act(() => panel.querySelector<HTMLButtonElement>('[role="tab"][id$="-discussion"]')!.click());
     const form = panel.querySelector<HTMLFormElement>('form[data-composer]')!;
@@ -103,18 +103,9 @@ describe('Ticket first screen', () => {
     expect(textarea.value).toBe('Check the preview margins.');
     expect(form.querySelector<HTMLButtonElement>('button[type="submit"]')?.disabled).toBe(false);
     await actOnMutation(cache, () => { form.requestSubmit(); });
-    if (project) {
-      expect(invoke).toHaveBeenCalledWith('ticket.comment', { key, body: 'Check the preview margins.' });
-      expect((await api.ticket.chat.list({ key })).messages.filter(message => message.authorKind !== 'system')).toMatchObject([{ authorKind: 'user', text: 'Check the preview margins.' }]);
-    } else {
-      expect(invoke).toHaveBeenCalledWith('ticket.instruct', { key, kind: 'follow_up', text: 'Check the preview margins.' });
-      // The model runs in a real child process. Wait for its actual turn to finish before reading the reply.
-      await expect.poll(() => service.chat!.isActive(key), { timeout: 5_000, interval: 50 }).toBe(false);
-      expect((await api.ticket.chat.list({ key })).messages.filter(message => message.authorKind !== 'system')).toMatchObject([
-        { authorKind: 'user', text: 'Check the preview margins.' }, { authorKind: 'bot', text: 'I checked the preview.' },
-      ]);
-    }
-    expect(invoke.mock.calls.map(([method]) => method)).not.toContain('ticket.chat.send');
+    expect(invoke).toHaveBeenCalledWith('ticket.comment', { key, body: 'Check the preview margins.' });
+    expect((await api.ticket.chat.list({ key })).messages.filter(message => message.authorKind !== 'system')).toMatchObject([{ authorKind: 'user', text: 'Check the preview margins.' }]);
+    expect(invoke.mock.calls.map(([method]) => method)).not.toContain('ticket.rework');
     expect((await api.ticket.get({ key })).status).toBe('in_progress');
   }, 10_000);
 

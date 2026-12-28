@@ -6,13 +6,14 @@ import { request as httpRequest, type IncomingHttpHeaders } from 'node:http'
 import { hostname, tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { INVALID_PARAMS } from '@wrenyard/protocol/common'
+import { isTransientWrenyardRuntime } from '@wrenyard/paths'
 import { afterEach, describe, expect, it, onTestFinished, vi } from 'vitest'
 import { Sandbox } from '../../../tests/spec/_sandbox.ts'
 import { resolveEnvName } from '../lib/config/env-name.mts'
 import { normalizeWrenyardServiceConfig } from '../lib/config/normalize.mts'
 import { invalidateProjectCache } from '../lib/core/project/loader.mts'
 import { deriveMeshKey, loadOrCreateNodeId, meshFor } from '../lib/mesh/index.mts'
-import { PiRuntimeService } from '../lib/daemon/execution/pi-runtime-service.mts'
+import { AgentExecutor } from "../lib/daemon/execution/index.mts"
 import { ChannelStore } from '../lib/daemon/services/channel-store.mts'
 import { ChannelTicketBridge } from '../lib/daemon/services/channel-ticket-bridge.mts'
 import { TicketRouterService } from '../lib/daemon/services/ticket-router-service.mts'
@@ -82,7 +83,7 @@ function send(url: URL) {
 async function startNode(config: Record<string, unknown>, stateRoot = mkdtempSync(join(tmpdir(), 'wy-nodes-'))) {
   const root = stateRoot
   vi.stubEnv('WRENYARD_WEB_PORT', '0')
-  vi.stubEnv('WRENYARD_STATE_HOME', root)
+  vi.stubEnv('WRENYARD_STATE_HOME', root); vi.stubEnv('WRENYARD_CONFIG_HOME', join(root, 'config'))
   const fetchMock = vi.fn(() => Promise.reject(new Error('unexpected network request')))
   vi.stubGlobal('fetch', fetchMock)
   const { nodes } = normalizeWrenyardServiceConfig(config, { configDir: root })
@@ -200,6 +201,30 @@ describe('Mesh configuration', () => {
     for (const lan of ['yes', { enabled: 'yes' }, { port: 0 }, { port: 70000 }, { port: 47822.5 }]) {
       expect(() => normalize({ nodes: { meshToken, lan } })).toThrow('Invalid nodes.lan')
     }
+  })
+
+  // Source: duplicate offline ghost nodes of one device. A temporary process of a device has an identity of its own
+  // and must not announce it under the device's name and address.
+  it('keeps a temporary process of a device off the mesh, with a warning and nothing else, and recognizes it by its roots', async () => {
+    const { nodes, web } = normalize({ web: { cfAccess }, nodes: { meshToken, trackerUrl, lan: { enabled: false } } })
+    const logs: string[] = []
+    const deps = { nodeId: '11111111-1111-4111-8111-111111111111', envName: () => 'studio', version: suiteVersion, stateRoot: mkdtempSync(join(tmpdir(), 'wy-transient-')), web,
+      log: (level: string, message: string) => { logs.push(`${level} ${message}`) } }
+    try {
+      expect(meshFor(nodes, { ...deps, transient: true })).toBeUndefined()
+      expect(logs).toEqual(['warn mesh: this process keeps a private state root but reads the regular configuration; it stays off the mesh and announces nothing'])
+      logs.length = 0
+      const joined = meshFor(nodes, deps)
+      expect(joined).toBeDefined()
+      await joined!.close()
+      expect(logs).toEqual([])
+    } finally { rmSync(deps.stateRoot, { recursive: true, force: true }) }
+    // The roots tell a temporary process from the device: a private state root with the regular configuration root.
+    expect(isTransientWrenyardRuntime({ WRENYARD_STATE_HOME: '/tmp/state' })).toBe(true)
+    expect(isTransientWrenyardRuntime({ WRENYARD_STATE_HOME: ' ' })).toBe(false)
+    expect(isTransientWrenyardRuntime({ WRENYARD_STATE_HOME: '/tmp/state', WRENYARD_CONFIG_HOME: '/tmp/config' })).toBe(false)
+    expect(isTransientWrenyardRuntime({ WRENYARD_CONFIG_HOME: '/tmp/config' })).toBe(false)
+    expect(isTransientWrenyardRuntime({})).toBe(false)
   })
 })
 
@@ -343,7 +368,7 @@ describe('Workspace-scope reads', () => {
     const channels = new ChannelStore({ workspaceRoot: workspace, stateRoot, envName: () => resolveEnvName(readConfig()) })
     const bridge = new ChannelTicketBridge(workspace, channels, error => { throw error })
     const budget = await fixedBudget()
-    const runtime = new PiRuntimeService({ readConfig, budget })
+    const runtime = new AgentExecutor({ readConfig, budget })
     const service = new TicketRouterService(workspace, readConfig, budget, runtime, bridge)
     const rpc = new RpcRouter()
     registerProjectHandlers(rpc, { workspaceRoot: workspace })

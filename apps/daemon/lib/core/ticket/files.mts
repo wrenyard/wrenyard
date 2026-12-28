@@ -6,11 +6,11 @@ import { basename, extname, resolve } from 'node:path'
 import { resolveWrenyardStateRoot } from '@wrenyard/paths'
 import { evidencePath, ticketAttachmentPath } from '@wrenyard/paths/evidence'
 import type { TicketAttachment } from '@wrenyard/protocol/common'
-import type { TicketFileRead } from '@wrenyard/protocol/workspace'
+import type { AcceptanceArtifactMeta, TicketFileRead } from '@wrenyard/protocol/workspace'
 import { resolveWorkspaceSpecPath } from '../workspace/doc-paths.mts'
 import { describeEvidence } from '../router/evidence-derivatives.mts'
 import { assertRealInside } from '../../daemon/services/bot-agents/config.mts'
-import { evidenceFileId } from './e2e.mts'
+import { evidenceFileId } from './ac.mts'
 import { htmlFile, ticketAttachmentRetentionDays } from './attachments.mts'
 import { TicketError, type TicketFile, type TicketView } from './types.mts'
 
@@ -46,10 +46,24 @@ async function fileTime(path: string): Promise<{ bytes: number; added_at: string
   } catch { return }
 }
 
+/** Story criteria reference the execution ticket that owns the captured bytes. */
+export function ticketEvidenceSources(ticket: TicketView, artifacts = ticket.meta?.acceptance_evidence ?? []) {
+  const sources = new Map<string, { key: string; artifact: AcceptanceArtifactMeta; ac_id?: string }>()
+  for (const artifact of artifacts) {
+    const id = evidenceFileId(artifact.uri)
+    const ac = ticket.ac?.find(item => item.evidence.includes(id))
+    sources.set(artifact.uri, { key: ticket.key, artifact, ...(ac && { ac_id: ac.id }) })
+  }
+  for (const ac of ticket.story_fields?.acceptance_criteria ?? []) {
+    for (const artifact of ac.evidence ?? []) {
+      sources.set(artifact.uri, { key: artifact.ticket_key, artifact, ac_id: ac.id })
+    }
+  }
+  return [...sources.values()]
+}
+
 /** A read-only projection. The three sources retain their existing storage locations; a spec keeps its recorded URI and is read from where the document lives now. */
-export async function ticketFiles(workspace: string, ticket: TicketView): Promise<TicketFile[]> {
-  const bindings = new Map<string, string>()
-  for (const item of ticket.e2e ?? []) for (const id of item.evidence) bindings.set(id, item.id)
+export async function ticketFiles(workspace: string, ticket: TicketView, artifacts?: AcceptanceArtifactMeta[]): Promise<TicketFile[]> {
   const specs = await Promise.all(ticket.spec_paths.map(async path => {
     const file = resolve(workspace, (await resolveWorkspaceSpecPath(workspace, path)).path)
     let info: Awaited<ReturnType<typeof fileTime>>
@@ -63,18 +77,18 @@ export async function ticketFiles(workspace: string, ticket: TicketView): Promis
     ...(item.height !== undefined && { height: item.height }), added_by: item.added_by, added_at: item.added_at,
     ...(uploadExpired(workspace, ticket, item) && { expired: true }),
   }))
-  const artifacts = new Map((ticket.meta?.acceptance_evidence ?? []).map(item => [item.uri, item]))
-  const evidence = await Promise.all([...artifacts.values()].map(async artifact => {
+  const evidence = await Promise.all(ticketEvidenceSources(ticket, artifacts).map(async ({ key, artifact, ac_id }) => {
     const id = evidenceFileId(artifact.uri)
-    const described = await describeEvidence(ticket.key, artifact)
+    const described = await describeEvidence(key, artifact)
     let path: string | null = null
-    try { path = await evidencePath(resolveWrenyardStateRoot(), ticket.key, artifact.uri) } catch { path = null }
+    try { path = await evidencePath(resolveWrenyardStateRoot(), key, artifact.uri) } catch { path = null }
     const info = path ? await fileTime(path) : undefined
     return { id, kind: 'evidence' as const, name: basename(artifact.uri), uri: artifact.uri,
       mime: evidenceMime(artifact.uri, artifact.kind), bytes: artifact.bytes, sha256: artifact.sha256,
       ...(described.width !== undefined && { width: described.width }), ...(described.height !== undefined && { height: described.height }),
       ...(described.durationMs != null && { duration_ms: described.durationMs }),
-      ...(bindings.has(id) && { e2e_id: bindings.get(id) }), added_by: 'worker', added_at: info?.added_at ?? ticket.updated_at,
+      ...(described.description && { description: described.description }),
+      ...(ac_id && { ac_id }), added_by: 'worker', added_at: info?.added_at ?? ticket.updated_at,
       ...(info?.expired && { expired: true }) }
   }))
   const order = { spec: 0, upload: 1, evidence: 2 }
@@ -93,6 +107,7 @@ export async function readTicketFile(workspace: string, ticket: TicketView, id: 
   if (!file) throw new TicketError('file_not_found', 'Select a file listed on this ticket.')
   const base = { id: file.id, kind: file.kind, name: file.name, mime: file.mime }
   let path: string | null = null
+  let owner = ticket.key
   if (file.kind === 'spec') {
     if (!file.mime.startsWith('text/')) throw new TicketError('file_unavailable', 'This specification file is not text and cannot be read as text.')
     path = resolve(workspace, (await resolveWorkspaceSpecPath(workspace, file.uri.slice('workspace://'.length))).path)
@@ -102,14 +117,15 @@ export async function readTicketFile(workspace: string, ticket: TicketView, id: 
     const attachment = ticket.attachments?.find(item => item.id === id)
     path = attachment ? ticketAttachmentPath(workspace, ticket.key, attachment.path) : null
   } else {
-    try { path = await evidencePath(resolveWrenyardStateRoot(), ticket.key, file.uri) } catch { path = null }
+    owner = ticketEvidenceSources(ticket).find(source => source.artifact.uri === file.uri)?.key ?? ticket.key
+    try { path = await evidencePath(resolveWrenyardStateRoot(), owner, file.uri) } catch { path = null }
     if (!path) throw new TicketError('file_unavailable', 'This evidence file no longer exists.')
     if (file.expired) throw new TicketError('file_expired', 'This evidence file has expired.')
   }
   if (!path) throw new TicketError('file_unavailable', 'This file is not available.')
   if (!file.mime.startsWith('text/')) {
     if (!file.sha256) throw new TicketError('file_unavailable', 'This media file is not available.')
-    return { ...base, url: `/api/evidence/${ticket.key}/${file.sha256}` }
+    return { ...base, url: `/api/evidence/${owner}/${file.sha256}` }
   }
   try {
     const handle = await open(path, constants.O_RDONLY | constants.O_NONBLOCK)

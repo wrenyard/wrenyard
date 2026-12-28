@@ -4,7 +4,8 @@ import { hostname, tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { beforeEach, expect, it, vi } from 'vitest'
 import { normalizeWrenyardServiceConfig } from '../lib/config/normalize.mts'
-import { PiRuntimeService } from '../lib/daemon/execution/pi-runtime-service.mts'
+import { AgentExecutor } from "../lib/daemon/execution/index.mts"
+import { ticketCard } from '../lib/core/ticket/channel-events.mts'
 import { ChannelStore } from '../lib/daemon/services/channel-store.mts'
 import { ChannelTicketBridge } from '../lib/daemon/services/channel-ticket-bridge.mts'
 import { TicketRouterService } from '../lib/daemon/services/ticket-router-service.mts'
@@ -50,32 +51,31 @@ if (prompt.startsWith('[ticket-trigger-batch ')) {
   append('triggers.jsonl', { triggers, factPack, workerRounds })
   const failure = triggers.find(trigger => trigger.kind === 'gate.failed')?.failure
   const finished = triggers.find(trigger => trigger.kind === 'worker.finished')
-  const instruction = triggers.find(trigger => trigger.instruction)?.instruction
   const human = triggers.find(trigger => trigger.kind === 'human.message')?.message
-  if (instruction?.kind === 'rework') {
-    await tool('ticket_rework', { brief: instruction.text })
-  } else if (human?.text.startsWith('Retry the failed gate')) {
-    await tool('pi_session', { op: 'resume', prompt: 'Recheck the current committed output. ' + human.text })
+  if (human?.text.startsWith('Retry the failed gate')) {
+    await tool('agent_session', { op: 'resume', prompt: 'Recheck the current committed output. ' + human.text })
   } else if (failure) {
     const text = failure.code === 'commit_hygiene' ? 'Amend the commit subject and retain its tree.' : 'Recheck the current committed output.'
-    if (!(await tool('pi_session', { op: 'resume', prompt: text }))) {
-      await tool('message', { to: '#sample', text: 'The gate still fails and the Worker round budget is exhausted.' }, 'report')
+    if (!(await tool('agent_session', { op: 'resume', prompt: text }))) {
+      await tool('message', { to: '@sample-bot', text: 'The gate still fails and the Worker round budget is exhausted.' }, 'report')
     } else if (failure.code === 'commit_hygiene') {
-      await tool('pi_session', { op: 'resume', prompt: text })
-      await tool('pi_session', { op: 'resume', prompt: text }, 'duplicate-round')
+      await tool('agent_session', { op: 'resume', prompt: text })
+      await tool('agent_session', { op: 'resume', prompt: text }, 'duplicate-round')
     }
   } else if (finished && workerRounds.used === 0 && !factPack.sections.diff?.content.text.includes('+broken')) {
     const args = { op: 'resume', prompt: ${JSON.stringify(followUpPrompt)} }
     if (factPack.sections.ticket.content.title === 'Continue with a discussion note') {
-      await tool('pi_session', { ...args, note: '字'.repeat(60) + '🧪' }, 'long-note')
+      await tool('agent_session', { ...args, note: '字'.repeat(60) + '🧪' }, 'long-note')
       args.note = ${JSON.stringify(followUpNote)}
     }
-    await tool('pi_session', args)
+    await tool('agent_session', args)
   } else if (finished) {
-    await tool('ticket_approve_done', { whatChanged: 'Updated the output', whatVerified: 'The executable gate passed', reason: 'Ready' })
+    await tool('ticket_deliver', { whatChanged: 'Updated the output', whatVerified: 'The executable gate passed', reason: 'Ready' })
   }
 } else if (!process.env.WRENYARD_BOT_TOOL_URL) {
   runWorker()
+} else {
+  append('owner.jsonl', prompt)
 }
 if (!process.exitCode) {
   emit({ type: 'message_end', message: { role: 'assistant', content: [{ type: 'text', text: 'Turn finished.' }], stopReason: 'stop' } })
@@ -172,7 +172,7 @@ beforeEach(async ({ onTestFinished }) => {
   vi.stubEnv('ROUND_FIXTURE', root)
   const config = () => normalizeWrenyardServiceConfig({ workspace: { root: workspace }, router: { maxWorkerRounds: limit },
     models: { default: { model: 'fixture/model', reasoningEffort: 'low' }, worker: { model: 'fixture/model', reasoningEffort: 'low' } } }, { configDir: workspace })
-  const runtime = new PiRuntimeService({ readConfig: config, resolveExecutable: async () => executable })
+  const runtime = new AgentExecutor({ readConfig: config, resolveExecutable: async () => executable })
   rpc = new RpcRouter()
   channels = new ChannelStore({ workspaceRoot: workspace, stateRoot: state })
   await channels.reconcileProjectChannels(['sample'])
@@ -239,7 +239,7 @@ it('never reviews a ticket whose candidate was replaced by a Worker round or a c
 // Source: Concise Bot replies spec, section 5.4.
 it.each([
   ['Continue with a discussion note', followUpNote],
-  ['Continue a verified candidate', '已让 Worker 继续处理，要求见会话记录。'],
+  ['Continue a verified candidate', '已让执行员继续处理，要求见会话记录。'],
 ])('continues the main Worker and gives the discussion a short notice (%s)', async (title, notice) => {
   const { key } = await create(title)
   await expect.poll(() => advance(key), poll).toMatchObject({ status: 'done', spec_summary: { passed: 1 }, meta: { worker_rounds: 1, attempts: 1 } })
@@ -250,7 +250,7 @@ it.each([
   expect(discussion.filter(message => message.id.startsWith('round-'))).toMatchObject([{ text: notice }])
   expect(discussion.map(message => message.text).join('\n')).not.toContain(followUpPrompt)
   if (notice === followUpNote) {
-    expect(tools().filter(entry => entry.name === 'pi_session')).toMatchObject([
+    expect(tools().filter(entry => entry.name === 'agent_session')).toMatchObject([
       { status: 400, body: expect.stringContaining('Worker note is 61 characters; the limit is 60.') }, { status: 200 },
     ])
   }
@@ -305,7 +305,7 @@ it.each(['startup', 'provider'])('reports a %s failure of a Bot-requested round 
   const { key } = await create('Keep the session after round failure')
   await expect.poll(async () => {
     const ticket = await advance(key)
-    return { ticket, reported: tools().some(tool => tool.args.to === '#sample' && tool.status === 200) }
+    return { ticket, reported: tools().some(tool => tool.args.to === '@sample-bot' && tool.status === 200) }
   }, poll).toMatchObject({ ticket: { status: 'in_progress', meta: { worker_rounds: 1, last_failure: { code: 'worker_failed' } } }, reported: true })
   const [first] = workers()
   // The role has one model: the failed round is not launched again on another one.
@@ -355,7 +355,7 @@ it('reports commit hygiene and ignores historical counters while the resumed Wor
   expect(git(join(root, 'checkout'), 'show', '-s', '--format=%s', second.head)).toBe('fix: keep validated output')
   expect(batches()[0].triggers).toMatchObject([{ kind: 'gate.failed', failure: { code: 'commit_hygiene', detail: expect.stringContaining(first.head.slice(0, 12)) } }])
   expect(batches()[0].factPack.sections.gates.content.text).toContain('Commit hygiene: 1 violation')
-  expect(tools().map(tool => [tool.name, tool.status])).toEqual([['pi_session', 200], ['pi_session', 200], ['pi_session', 400], ['ticket_approve_done', 200]])
+  expect(tools().map(tool => [tool.name, tool.status])).toEqual([['agent_session', 200], ['agent_session', 200], ['agent_session', 400], ['ticket_deliver', 200]])
   expect(tools()[1].body).toBe(tools()[0].body)
 })
 
@@ -376,30 +376,21 @@ it('starts a fresh pi session over the same worktree when the original session i
   for (const detail of ['Current git log:', 'feat: record output', 'Current git status:']) expect(second.system).toContain(detail)
 })
 
-it('rejects a round beyond the configured budget, reports to the root channel, and resets on human rework and reopening', async () => {
+it('rejects a round beyond the configured budget, reports privately to the project owner, and resets on human rework and reopening', async () => {
   limit = 1
   const { key } = await create('Exhaust the budget')
   const channel = (await channels.getChannelByRootProject('sample'))!
   await expect.poll(async () => {
     await advance(key)
-    return tools().find(tool => tool.name === 'pi_session' && tool.body.includes('budget exhausted'))
+    return tools().find(tool => tool.name === 'agent_session' && tool.body.includes('budget exhausted'))
   }, poll).toMatchObject({ status: 400 })
   expect(workers()).toHaveLength(2)
   // The tool refusal reaches the Worker before the Bot's review handoff is persisted.
   await expect.poll(() => view(key), poll).toMatchObject({ status: 'in_progress', meta: { worker_rounds: 1, last_failure: { code: 'failed_spec_tests' } } })
-  const thread = async () => {
-    const feed = await channels.listMessages({ channelId: channel.id })
-    const rootMessage = feed.messages.find(message => message.cards?.some(card => card.kind === 'ticket' && card.ticketKey === key))
-    return rootMessage ? (await channels.listThread({ channelId: channel.id, threadRootId: rootMessage.id })).replies : []
-  }
-  // The project Bot can finish its reply before the first thread read.
-  await expect.poll(thread, poll).toMatchObject([
-    { authorKind: 'bot', authorId: `ticket-bot:${key}`, text: expect.stringContaining('budget is exhausted') },
-    { authorKind: 'bot', authorId: channel.ownerBotId, text: 'Turn finished.' },
-  ])
+  await expect.poll(() => records<string>('owner.jsonl'), poll).toEqual([expect.stringContaining('budget is exhausted')])
+  expect((await channels.listMessages({ channelId: channel.id })).messages).toEqual([])
   expect(batches().flatMap(batch => batch.triggers).filter(trigger => trigger.kind === 'gate.failed')).toHaveLength(2)
-  await expect(call('ticket.instruct', { key, kind: 'approve' })).rejects.toMatchObject({ data: { code: 'approval_unavailable' } })
-  await call('ticket.instruct', { key, kind: 'rework', text: 'Write passing output' })
+  await call('ticket.rework', { key, text: 'Write passing output' })
   await expect.poll(() => view(key), poll).toMatchObject({ status: 'todo' })
   expect((await view(key)).meta?.worker_rounds).toBeUndefined()
   await expect.poll(() => advance(key), poll).toMatchObject({ status: 'done', meta: { attempts: 2, worker_rounds: 1 }, spec_summary: { passed: 1 } })
@@ -417,7 +408,7 @@ it('rejects a round beyond the configured budget, reports to the root channel, a
 it.each(['workbench', 'channel'] as const)('admits a Worker round after a new human instruction from the %s', async source => {
   limit = 1
   const { key } = await create('Exhaust the budget')
-  const rejections = () => tools().filter(tool => tool.name === 'pi_session' && tool.status === 400 && tool.body.includes('budget exhausted'))
+  const rejections = () => tools().filter(tool => tool.name === 'agent_session' && tool.status === 400 && tool.body.includes('budget exhausted'))
   const exhaust = async (count: number) => {
     await expect.poll(async () => {
       const ticket = await advance(key)
@@ -436,6 +427,8 @@ it.each(['workbench', 'channel'] as const)('admits a Worker round after a new hu
   if (source === 'workbench') {
     await call('ticket.chat.send', { key, message: text })
   } else {
+    // Only historical ticket threads forward human replies to the ticket Bot.
+    await channels.postCard({ channelId: channel.id, authorKind: 'system', authorId: 'system', card: ticketCard(previous) }, undefined, threadRootId)
     const reply = await call('channel.thread.reply', { channelId: channel.id, threadRootId, authorKind: 'user', authorId: 'user', text })
     replyId = `channel-${reply.message.id}`
   }

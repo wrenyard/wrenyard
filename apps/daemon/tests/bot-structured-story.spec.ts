@@ -3,7 +3,7 @@ import { hostname, tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { normalizeWrenyardServiceConfig } from '../lib/config/normalize.mts'
-import { PiRuntimeService } from '../lib/daemon/execution/pi-runtime-service.mts'
+import { AgentExecutor } from "../lib/daemon/execution/index.mts"
 import { createAgentToolRunner, type AgentToolContext } from '../lib/daemon/services/bot-agents/tools.mts'
 import { humanInputForWake } from '../lib/daemon/services/bot-agents/kernel.mts'
 import { enrichmentPrompt } from '../lib/daemon/services/bot-agents/ticket-enrichment.mts'
@@ -24,7 +24,7 @@ let rpc: RpcRouter
 let channels: ChannelStore
 let bridge: ChannelTicketBridge
 let tickets: TicketRouterService
-let runtime: PiRuntimeService
+let runtime: AgentExecutor
 let channel: ChannelRecord
 let budget: Awaited<ReturnType<typeof fixedBudget>>
 
@@ -51,7 +51,7 @@ beforeEach(async () => {
     hosts: { [hostname()]: join(root, 'checkout') },
     git: { remote: join(root, 'checkout'), default_branch: 'main' },
   }))
-  runtime = new PiRuntimeService({ readConfig: config, resolveExecutable: async () => join(root, 'model.mjs') })
+  runtime = new AgentExecutor({ readConfig: config, resolveExecutable: async () => join(root, 'model.mjs') })
   channels = new ChannelStore({ workspaceRoot: root, stateRoot: join(root, 'state') })
   bridge = new ChannelTicketBridge(root, channels, () => {})
   tickets = new TicketRouterService(root, config, budget, runtime, bridge, undefined, id => id === botId)
@@ -115,6 +115,7 @@ describe('Bot structured Story contract', () => {
     const runner = createAgentToolRunner({ rpc })
     const result = await runner({ name: 'ticket_create', arguments: JSON.stringify(structuredCreate('导出报表')) }, botContext(humanText, userMessage.id))
     expect(result.status).toBe('done')
+    if (typeof result.result !== 'string') throw new Error('Expected ticket JSON')
     const created = JSON.parse(result.result) as { key: string }
     expect((await call('ticket.get', { key: created.key })).human_input).toBe(humanText)
 

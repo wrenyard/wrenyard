@@ -1,6 +1,7 @@
 import { existsSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { expect } from 'vitest'
+import { recordReviewedWork } from '../../../tests/spec/_ticket-delivery.ts'
 import type { TicketBoard } from '../lib/core/ticket/store.mts'
 import { git, poll, useDevice, type LaunchDaemon, type TestDaemon } from './durable-fixture.ts'
 
@@ -11,6 +12,7 @@ const { execFileSync } = require('node:child_process')
 const { join } = require('node:path')
 const { setTimeout: delay } = require('node:timers/promises')
 const argv = process.argv.slice(2)
+if (argv[0] === '--list-models') process.exit(0)
 const prompt = argv.at(-1)
 const root = process.env.TEST_ROOT
 const emit = entry => console.log(JSON.stringify(entry))
@@ -28,8 +30,8 @@ const sessionData = existing ? fs.readFileSync(join(dir, existing), 'utf8') : ''
 const entries = sessionData.split('\n').filter(Boolean).flatMap(line => { try { return [JSON.parse(line)] } catch { return [] } })
 const batchText = prompt.startsWith('[ticket-trigger-batch ') ? prompt : entries.findLast(entry => entry.message?.role === 'user' && entry.message.content.startsWith('[ticket-trigger-batch '))?.message.content
 const triggers = batchText ? JSON.parse(batchText.split('\n')[1]).triggers : []
-const instruction = triggers.find(trigger => trigger.instruction)?.instruction
-const role = ticketBot ? (instruction ? 'instruction' : triggers.some(trigger => trigger.kind === 'worker.finished') ? 'review' : 'ticket')
+const human = triggers.some(trigger => trigger.kind === 'human.message')
+const role = ticketBot ? (human ? 'instruction' : triggers.some(trigger => trigger.kind === 'worker.finished') ? 'review' : 'ticket')
   : process.env.WRENYARD_BOT_TOOL_URL ? 'channel' : 'worker'
 let session
 // Loading fetch costs more than everything else this script does.
@@ -52,7 +54,8 @@ async function run() {
     const at = new Date().toISOString()
     const id = existing ? entries[0].id : 'fixture-' + process.pid
     session = join(dir, existing || 'fixture_' + id + '.jsonl')
-    const runId = require('node:path').basename(require('node:path').dirname(argv[argv.indexOf('--extension') + 1]))
+    const runId = /^\[ticket-trigger-batch ([^\]]+)\]/.exec(batchText || '')?.[1]
+      || require('node:path').basename(require('node:path').dirname(argv[argv.indexOf('--extension') + 1]))
     if (!existing) fs.writeFileSync(session, JSON.stringify({ type: 'session', version: 3, id, cwd: process.cwd(), timestamp: at }) + '\n')
     emit({ type: 'session', id, timestamp: at })
     fs.appendFileSync(join(root, role + '-calls'), JSON.stringify({ pid: process.pid, id, session, runId, prompt, continued: !!existing,
@@ -77,16 +80,8 @@ async function run() {
     }
     if (role === 'review') {
       const review = { whatChanged: 'Recorded work', whatVerified: 'Passed gates', reason: 'Fixture verdict' }
-      if (process.env.TEST_REVIEW_APPROVAL) await tool('handoff', 'message', { to: '#app', text: review.reason, review })
-      else await tool('approve', 'ticket_approve_done', review)
-    } else if (instruction?.kind === 'approve' && !prompt.includes('recovered the approved delivery with status done')) {
-      const ticket = JSON.parse(await tool('inspect-' + process.pid, 'ticket_inspect', {}))
-      if (ticket.status !== 'done') {
-        fs.appendFileSync(session, JSON.stringify({ type: 'message', id: 'delivery-' + process.pid, parentId: 'user-' + process.pid,
-          timestamp: at, message: { role: 'assistant', stopReason: 'toolUse', content: [{ type: 'toolCall', id: 'deliver', name: 'ticket_deliver', arguments: {} }] } }) + '\n')
-        fs.appendFileSync(join(root, 'delivery-calls'), 'deliver\n')
-        await tool('deliver', 'ticket_deliver', {})
-      }
+      if (process.env.TEST_REVIEW_APPROVAL) await tool('handoff', 'message', { to: '@app-bot', text: review.reason, category: 'product_decision', review })
+      else if (!fs.existsSync(join(root, 'prepare-integration'))) await tool('deliver', 'ticket_deliver', review)
     }
   }
   const answer = { role: 'assistant', content: [{ type: 'text', text: process.env.TEST_ANSWER || 'Stage completed' }], stopReason: 'stop' }
@@ -144,14 +139,22 @@ export function useStages(launch: LaunchDaemon) {
     return key
   }
 
+  async function waitForIntegration(key: string) {
+    await expect.poll(() => launches('review').length, poll).toBe(1)
+    await expect.poll(() => device().registry().read(device().workspace, launches('review')[0].runId), poll).toBeUndefined()
+    if (!(await view(key)).meta?.review_summary) board(store => recordReviewedWork(store, key), false)
+    await device().waitForReviewCompletion(key)
+  }
+
   async function preparedDelivery(command = `git rev-parse HEAD >> '${fixture('spec-runs')}'`, deliverTo?: string) {
+    writeFileSync(fixture('prepare-integration'), '')
     const key = await candidate([command], deliverTo)
     await expect.poll(async () => {
       if ((await todo(key)).status !== 'ready') await tick()
       return (await todo(key)).status
     }, poll).toBe('ready')
     expect((await view(key)).status).toBe('in_progress')
-    await device().waitForReviewCompletion(key)
+    await waitForIntegration(key)
     writeFileSync(join(device().checkout, 'upstream.txt'), 'target advanced\n')
     git(device().checkout, 'add', 'upstream.txt')
     git(device().checkout, 'commit', '-qm', 'chore: advance target')
@@ -173,5 +176,5 @@ export function useStages(launch: LaunchDaemon) {
   }
 
   return { device, head, fixture, lines, launches, board, view, store, todo, rpc, tick, start, kill,
-    create, working, candidate, preparedDelivery, assertDelivered }
+    create, working, candidate, preparedDelivery, waitForIntegration, assertDelivered }
 }

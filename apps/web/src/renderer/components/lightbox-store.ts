@@ -5,6 +5,7 @@
  * same `[data-lightbox-root]` in document order.
  */
 import { useCallback } from 'react';
+import { clearVideoSlot } from '@/renderer/lib/active-video-slot';
 
 /** One image the lightbox can show. */
 export interface LightboxItem {
@@ -35,6 +36,7 @@ const listeners = new Set<() => void>();
 
 /** Replace the open state; `null` closes the lightbox. */
 export function setLightboxState(next: LightboxState | null): void {
+  if (next !== null) clearVideoSlot();
   state = next;
   for (const listener of listeners) listener();
 }

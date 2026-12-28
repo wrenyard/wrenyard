@@ -50,7 +50,13 @@ export interface MeshOutboundOptions {
 /** One gateway worth a connection. */
 interface Candidate { url: string; nodeId?: string; recent: boolean }
 /** A connection that is being made or is up. */
-interface Connection { url: string; link: MeshLink; tunnel?: RelayTunnel }
+interface Connection {
+  url: string
+  link: MeshLink
+  tunnel?: RelayTunnel
+  /** The first directory frame of the connection arrived and named the device behind the address. */
+  named?: boolean
+}
 /** How long a gateway that could not be connected is left alone. */
 interface Backoff { attempts: number; notBefore: number }
 
@@ -167,10 +173,19 @@ export class MeshOutbound {
   private received(connection: Connection, nodes: MeshDirectoryEntry[]): void {
     const link = connection.link
     const unnamed = link.nodeId === undefined
+    // The first frame of a connection opens with the gateway's own record: that, and not what the directory
+    // guessed of this address, is the device behind it.
+    const named = !connection.named && nodes[0] !== undefined ? nodes[0].nodeId : undefined
+    if (named !== undefined) {
+      connection.named = true
+      link.nodeId = named
+      // A record of any other device under this address is a leftover, and whatever the directory guessed of the
+      // address gives way before the frame is merged.
+      this.known.set(connection.url, named)
+      this.options.directory.backs(connection.url, named)
+    }
     this.options.exchange.receive(link, nodes)
-    if (link.nodeId === undefined) return
-    this.known.set(connection.url, link.nodeId)
-    if (!unnamed) return
+    if (named === undefined || !unnamed) return
     // A bare address turned out to be a device this device already reaches over another connection: the duplicate is closed.
     const twin = [...this.connections.values()].find(other => other !== connection && other.link.nodeId === link.nodeId)
     if (!twin) return

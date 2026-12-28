@@ -6,7 +6,7 @@
   "license": "MIT",
   "type": "module",
   "scripts": {
-    "test": "vitest run --root ../.. apps/tracker/tests"
+    "test": "node ../../tools/test-package.mjs"
   },
   "engines": {
     "node": ">=24.19.0"

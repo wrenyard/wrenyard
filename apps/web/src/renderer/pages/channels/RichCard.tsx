@@ -1,6 +1,6 @@
 import { DECISION_REPLY_MAX_LENGTH } from '@wrenyard/protocol/channel';
 import { currentTicketStatus, TICKET_STATUS_LABELS, ticketElapsedLabel } from '@wrenyard/protocol/common';
-import type { ChannelCardActionParams, DecisionCardPayload, DiffTbdCardPayload, EvidenceCardPayload, LiveRunCardPayload, RichCardPayload, TicketCardPayload } from '@wrenyard/protocol/channel';
+import type { ChannelCardActionParams, DecisionCardPayload, DiffCardPayload, EvidenceCardPayload, LiveRunCardPayload, RichCardPayload, TicketCardPayload } from '@wrenyard/protocol/channel';
 import { useState, type ReactNode } from 'react';
 import { useShellLayout } from '../../lib/layout';
 import { Activity, ChevronRight, FileText, GitCompareArrows, Images, LoaderCircle, type LucideIcon } from 'lucide-react';
@@ -8,9 +8,12 @@ import { cn } from 'cn';
 import { cardSurfaces } from '../../lib/card-surfaces';
 import { statusTone } from '../board/status';
 import { StatusLabel, type StatusTone } from '../../components/status-label';
+import { ClientIcon } from '../../components/ClientIcon';
 import { TicketTypeIcon } from '../../components/TicketTypeIcon';
 import type { ChannelPanelTarget } from '../../lib/side-panel';
 import type { BoardTicket } from '../board/model';
+import { useFormattedModelParts } from '../../lib/model-display';
+import { actorRoleLabel } from '../../lib/role-labels';
 import { DEVICE_OFFLINE_NOTICE, requestFailure } from '../../lib/offline-owner';
 
 /** What a conversation knows about a ticket on the local board: a summary row, or the fuller board entry. */
@@ -19,8 +22,20 @@ export type ChannelTicket = Pick<BoardTicket, 'status' | 'type' | 'title'> & Par
 type CardAddress = Pick<ChannelCardActionParams, 'channelId' | 'messageId' | 'cardIndex'>;
 interface ActionButton { label: string; action: ChannelCardActionParams & { action: 'resolve_decision' } }
 
-export function cardTarget(card: RichCardPayload, text?: string): ChannelPanelTarget {
-  return card.kind === 'evidence' ? { view: 'evidence', card } : { view: 'ticket', card, ...(text && { text }) };
+/** Legacy diff card persisted before `diff-tbd` was promoted to `diff`. */
+export type LegacyDiffTbdCardPayload = Omit<DiffCardPayload, 'kind'> & { readonly kind: 'diff-tbd' };
+export type RenderableRichCardPayload = RichCardPayload | LegacyDiffTbdCardPayload;
+
+/** Normalizes historical `diff-tbd` cards to the canonical `diff` card payload. */
+export function normalizeRichCard(card: RenderableRichCardPayload): RichCardPayload {
+  return card.kind === 'diff-tbd' ? { ...card, kind: 'diff' } : card;
+}
+
+export function cardTarget(card: RenderableRichCardPayload, text?: string): ChannelPanelTarget {
+  const normalized = normalizeRichCard(card);
+  if (normalized.kind === 'evidence') return { view: 'evidence', card: normalized };
+  if (normalized.kind === 'diff') return { view: 'ticket-diff', ticketKey: normalized.ticketKey, card: normalized };
+  return { view: 'ticket', card: normalized, ...(text && { text }) };
 }
 
 /** Where a ticket named in message prose opens: the same ticket view its card opens. */
@@ -29,12 +44,13 @@ export function ticketTarget(ticketKey: string, ticket: ChannelTicket): ChannelP
     project: ticket.project ?? null, specSummary: { passed: ticket.spec_summary?.passed ?? 0, total: ticket.spec_summary?.total ?? 0 } } };
 }
 
-export function cardActions(card: RichCardPayload, address: CardAddress): ActionButton[] {
-  if (card.kind !== 'decision' || card.resolvedOptionId !== undefined) return [];
-  return card.options.map(option => ({ label: option.label, action: { ...address, action: 'resolve_decision', optionId: option.id } }));
+export function cardActions(card: RenderableRichCardPayload, address: CardAddress): ActionButton[] {
+  const normalized = normalizeRichCard(card);
+  if (normalized.kind !== 'decision' || normalized.resolvedOptionId !== undefined) return [];
+  return normalized.options.map(option => ({ label: option.label, action: { ...address, action: 'resolve_decision', optionId: option.id } }));
 }
 
-const labels = { ticket: '单据', evidence: '交付证据', 'live-run': '运行记录', decision: '决策', 'diff-tbd': 'Diff (TBD)' };
+const labels = { ticket: '单据', evidence: '交付证据', 'live-run': '运行记录', decision: '决策', diff: 'Diff' };
 const statuses: Record<string, string> = { ...TICKET_STATUS_LABELS, running: '运行中', completed: '已完成', failed: '失败' };
 export function statusLabel(status: string) { return statuses[status] ?? status; }
 
@@ -43,7 +59,7 @@ const tiles: Record<DetailCardPayload['kind'], { icon: LucideIcon; tone: string 
   ticket: { icon: FileText, tone: 'bg-primary/10 text-primary' },
   evidence: { icon: Images, tone: 'bg-surface-container text-muted-foreground' },
   'live-run': { icon: Activity, tone: 'bg-secondary-container text-on-secondary-container' },
-  'diff-tbd': { icon: GitCompareArrows, tone: 'bg-surface-container-high text-muted-foreground' },
+  diff: { icon: GitCompareArrows, tone: 'bg-surface-container-high text-muted-foreground' },
 };
 
 function CardBody({ card, title, detail, summary, status }: { card: RichCardPayload; title: string; detail?: ReactNode; summary?: string; status?: { label: string; tone: StatusTone } }) {
@@ -68,9 +84,10 @@ function EvidenceCard({ card }: { card: EvidenceCardPayload }) {
   return <CardBody card={card} title={card.summary} detail={`${card.artifacts.length} 个附件 · 点击查看画廊`} />;
 }
 function LiveRunCard({ card }: { card: LiveRunCardPayload }) {
-  const tone = card.status === 'running' ? 'active' : card.status === 'failed' ? 'danger' : 'success';
+  const tone = card.status === 'running' ? 'running' : card.status === 'failed' ? 'danger' : 'success';
+  const modelParts = useFormattedModelParts(card.model);
   return <CardBody card={card} title={card.summary} status={{ label: statusLabel(card.status), tone }}
-    detail={<>{card.actor} · {card.model}{card.fallbackUsed && '（回退模型）'}
+    detail={<>{actorRoleLabel(card.actor)}{modelParts && <> · <ClientIcon client={modelParts.clientId} size={13} className="mr-1 inline-block align-[-0.18em]" />{modelParts.label}</>}{card.fallbackUsed && '（回退模型）'}
       {card.elapsedMs !== undefined && <> · <span className="font-mono tabular-nums">{ticketElapsedLabel(card.elapsedMs)}</span></>}</>} />;
 }
 function DecisionCard({ card }: { card: DecisionCardPayload }) {
@@ -79,17 +96,23 @@ function DecisionCard({ card }: { card: DecisionCardPayload }) {
     {card.summary && <p className="mt-1 text-xs leading-relaxed whitespace-pre-wrap wrap-anywhere text-muted-foreground">{card.summary}</p>}
   </>;
 }
-function DiffTbdCard({ card }: { card: DiffTbdCardPayload }) {
-  return <CardBody card={card} title={card.summary} detail={`${card.commitCount} 次提交`} />;
+function DiffCard({ card }: { card: DiffCardPayload }) {
+  const detail = [
+    `${card.commitCount} 次提交`,
+    card.filesChanged !== undefined ? `${card.filesChanged} 个文件` : undefined,
+    card.additions !== undefined || card.deletions !== undefined ? `+${card.additions ?? 0}/-${card.deletions ?? 0}` : undefined,
+  ].filter(Boolean).join(' · ');
+  return <CardBody card={card} title={card.summary} detail={detail} />;
 }
 
-export function CardSummary({ card, status }: { card: RichCardPayload; status?: string }) {
-  switch (card.kind) {
-    case 'ticket': return <TicketCard card={card} status={status} />;
-    case 'evidence': return <EvidenceCard card={card} />;
-    case 'live-run': return <LiveRunCard card={card} />;
-    case 'decision': return <DecisionCard card={card} />;
-    case 'diff-tbd': return <DiffTbdCard card={card} />;
+export function CardSummary({ card, status }: { card: RenderableRichCardPayload; status?: string }) {
+  const normalized = normalizeRichCard(card);
+  switch (normalized.kind) {
+    case 'ticket': return <TicketCard card={normalized} status={status} />;
+    case 'evidence': return <EvidenceCard card={normalized} />;
+    case 'live-run': return <LiveRunCard card={normalized} />;
+    case 'decision': return <DecisionCard card={normalized} />;
+    case 'diff': return <DiffCard card={normalized} />;
   }
 }
 
@@ -146,7 +169,7 @@ function DecisionInline({ card, address, text, evidence, disabled = false, onOpe
 }
 
 type RichCardProps = CardHandlers & {
-  card: RichCardPayload; status?: string; channelId: string; messageId: string; cardIndex: number; text?: string; evidence?: ReactNode;
+  card: RenderableRichCardPayload; status?: string; channelId: string; messageId: string; cardIndex: number; text?: string; evidence?: ReactNode;
   /** The ticket's latest acceptance evidence as a small thumbnail; absent when the ticket has none. */
   thumbnail?: ReactNode;
   /** Set while the device that would take a decision is offline; the decision can then only be read. */
@@ -154,11 +177,12 @@ type RichCardProps = CardHandlers & {
 };
 
 export function RichCard({ card, text, evidence, thumbnail, ...props }: RichCardProps) {
-  if (card.kind === 'decision') {
+  const normalized = normalizeRichCard(card);
+  if (normalized.kind === 'decision') {
     const { channelId, messageId, cardIndex, onOpen, onAction, disabled } = props;
-    return <DecisionInline card={card} text={text} evidence={evidence} address={{ channelId, messageId, cardIndex }} onOpen={onOpen} onAction={onAction} disabled={disabled} />;
+    return <DecisionInline card={normalized} text={text} evidence={evidence} address={{ channelId, messageId, cardIndex }} onOpen={onOpen} onAction={onAction} disabled={disabled} />;
   }
-  return <DetailCard card={card} {...props} thumbnail={thumbnail} />;
+  return <DetailCard card={normalized} {...props} thumbnail={thumbnail} />;
 }
 
 function DetailCard({ card, status, onOpen, thumbnail }: Pick<RichCardProps, 'status' | 'onOpen' | 'thumbnail'> & { card: DetailCardPayload }) {

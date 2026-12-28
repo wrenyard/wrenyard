@@ -20,7 +20,7 @@ export function sameExecution(a: RuntimeTodoRecord, b: RuntimeTodoRecord) {
 }
 
 export type Step =
-  | { kind: 'run'; action: 'dispatch' | 'worker' | 'reverify' | 'review' | 'delivery' | 'cleanup' | 'instruction' | 'failure' | 'planner' }
+  | { kind: 'run'; action: 'dispatch' | 'worker' | 'review' | 'delivery' | 'cleanup' | 'failure' | 'planner' }
   | { kind: 'running'; owner: string }
   | { kind: 'wait'; owner: 'user' | 'project' | 'router' | 'device'; reason: string }
   | { kind: 'terminal'; receipt: string }
@@ -38,7 +38,6 @@ export function nextStep(ticket: Issue & Pick<TicketSummary, 'spec_summary'>, to
   if (observed.run) return { kind: 'running', owner: observed.run }
   if (todo?.infra_retry && ownsAttempt(ticket, todo) && todo.infra_retry.retry_at > observed.now && status !== 'blocked') return wait('infrastructure_backoff', 'router')
   if (meta?.pending_cleanup) return run('cleanup')
-  if (meta?.pending_instruction) return run('instruction')
   if (meta?.escalation || isRequestedTicketReview(ticket)) return wait('decision', 'project')
   if (status === 'blocked') return wait(observed.dependencies.join(',') || 'blocked', 'project')
   if (canPlanTicket(ticket.type)) return ticket.sessions?.some(ref => ref.kind === 'planner' && ['queued', 'running'].includes(ref.status))
@@ -46,13 +45,13 @@ export function nextStep(ticket: Issue & Pick<TicketSummary, 'spec_summary'>, to
   if (status === 'todo') {
     if (meta?.enrichment?.status === 'pending') return wait('enrichment', 'project')
     if (observed.dependencies.length) return wait(observed.dependencies.join(','), 'router')
-    return ticket.project && !meta?.awaiting_rework_details ? run('dispatch') : wait('scope', 'user')
+    return ticket.project ? run('dispatch') : wait('scope', 'user')
   }
   if (status === 'backlog') return wait('backlog', 'user')
   if (meta?.todo_id && (!todo || !ownsAttempt(ticket, todo))) return wait('execution_binding', 'router')
   if (todo?.delivery_intent && !isAwaitingDecision(ticket)) return run('delivery')
   if (observed.bot) return { kind: 'running', owner: 'ticket-bot' }
-  if (todo?.spec_retry) return run('reverify')
+  if (todo?.spec_retry) return run('review')
   // The failure or candidate was already handed over. Nothing runs again until the decision clears the hold.
   if (isAwaitingDecision(ticket) && !meta?.review_required) return wait('decision', 'project')
   if (meta?.last_failure) return run('failure')

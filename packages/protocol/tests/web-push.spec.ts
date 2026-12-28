@@ -3,15 +3,16 @@ import { defaultNotificationKinds, isSavedNotificationKinds, notificationFilters
 
 const decisions = ['review', 'ticket.escalated'] as const
 const critical = ['workspace_sync.failed', 'system.resource_brake', 'rsi_update.failed'] as const
-const defaults = [...decisions, ...critical] as const
+const outcomes = ['story.done', 'bug.done'] as const
+const defaults = [...decisions, ...critical, ...outcomes] as const
 const tickets = ['done', 'blocked'] as const
 const channel = 'channel.bot_message'
 const v1 = ['ticket.escalated', 'rsi_update.failed', ...tickets, 'in_review'] as const
 const v7 = [...decisions, 'rsi_update.failed'] as const
 const v6 = [...v7, 'done'] as const
 
-it('defaults new subscriptions to decisions and critical system failures', () => {
-  expect(notificationFiltersVersion).toBe(8)
+it('defaults new subscriptions to decisions, critical failures and outcomes', () => {
+  expect(notificationFiltersVersion).toBe(9)
   expect(defaultNotificationKinds).toEqual(defaults)
   expect(upgradeNotificationFilters()).toEqual(defaults)
 })
@@ -24,6 +25,7 @@ it.each([
   [5, [...v7, 'resource.peak']],
   [6, ['done', ...v7, 'done']],
   [7, v7],
+  [8, [...decisions, ...critical]],
 ] as const)('migrates the v%i default set to the current defaults', (version, filters) => {
   expect(upgradeNotificationFilters(filters, version)).toEqual(defaults)
 })
@@ -48,7 +50,9 @@ it.each([
   [8, ['done', 'in_review', 'blocked'], tickets],
   [8, ['in_review'], tickets],
   [8, [], []],
-  [8, decisions, decisions],
+  [8, decisions, [...decisions, ...outcomes]],
+  [9, decisions, decisions],
+  [9, ['story.done'], outcomes],
   [8, critical, critical],
   [8, ['system.resource_pressure'], ['system.resource_pressure']],
 ] as const)('maps v%i selection %j to complete groups and keeps them on reload', (version, filters, expected) => {

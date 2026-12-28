@@ -50,16 +50,16 @@ export function createTicketDaemon() {
     }
   })
 
-  async function start(models?: WrenyardServiceConfig['models'], initialLimit = 2, router?: WrenyardServiceConfig['router']) {
+  async function start(models?: WrenyardServiceConfig['models'], initialLimit = 2, router?: WrenyardServiceConfig['router'], extra: Record<string, unknown> = {}, env: Record<string, string> = {}) {
     seedAdmissionLimit(workspace, state, initialLimit)
     // Manual tick cases drive each step after the daemon's initial empty poll.
-    writeFileSync(config, JSON.stringify({ workspace: { root: '../workspace' }, service: { ipc: { path: socket } }, router: { intervalMs: 3600000, ...router }, models }))
+    writeFileSync(config, JSON.stringify({ workspace: { root: '../workspace' }, service: { ipc: { path: socket } }, router: { intervalMs: 3600000, ...router }, models, ...extra }))
     daemon = new DaemonProcess({
       command: process.execPath,
       args: ['--import', 'tsx', fileURLToPath(new URL('../../daemon/tests/daemon-resource-fixture.mts', import.meta.url)), '--config', config],
       env: { HOME: root, USERPROFILE: root, PATH: process.env.PATH, WRENYARD_STATE_HOME: state, WRENYARD_CONFIG_HOME: configHome,
-        ...resourceFixtureEnv, WRENYARD_WEB_PORT: '0', WRENYARD_CONFIG: config, WRENYARD_IPC_PATH: socket, WRENYARD_PI_BIN: join(root, 'bin', 'pi'), WRENYARD_MIN_FREE_DISK_BYTES: '0',
-        GIT_CONFIG_GLOBAL: join(root, 'gitconfig'), GIT_CONFIG_NOSYSTEM: '1' },
+        ...resourceFixtureEnv, WRENYARD_WEB_PORT: process.env.WRENYARD_E2E_WEB_PORT ?? '0', WRENYARD_CONFIG: config, WRENYARD_IPC_PATH: socket, WRENYARD_PI_BIN: join(root, 'bin', 'pi'), WRENYARD_MIN_FREE_DISK_BYTES: '0',
+        GIT_CONFIG_GLOBAL: join(root, 'gitconfig'), GIT_CONFIG_NOSYSTEM: '1', ...env },
       ipcPath: socket, stdio: ['ignore', 'ignore', 'pipe', 'ipc'],
     })
     const ready = daemon.launch()

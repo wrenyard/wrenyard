@@ -60,8 +60,15 @@ export function routeWorkspaceEvent(kind: string, data: Record<string, unknown> 
     if (kind === 'ticket.decision_changed') publish('channel-data-changed', { channelId: data?.channelId });
     if (kind === 'ticket.board_changed' && source === 'ticket-board') return;
   }
+  if (kind === 'bot.alert') {
+    if (typeof data?.channelId === 'string') publish('channel-data-changed', { channelId: data.channelId });
+    else if (typeof data?.botId === 'string') publish('agent-events-changed', { botId: data.botId });
+  }
   if (kind.startsWith('channel.')) publish('channel-data-changed', { channelId: data?.channelId });
   if (kind.startsWith('router.')) publish('router-data-changed');
+  if (kind === 'pipeline.run.updated') publish('pipeline-run-updated', data);
+  if (kind === 'pipeline.log.chunk') publish('pipeline-log-chunk', data);
+  if (kind === 'config.models.updated') publish('model-catalog-updated');
   if (/^(workspace|session)\./.test(kind)) publish('web-workspace');
 }
 

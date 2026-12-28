@@ -1,5 +1,4 @@
 import { execFileSync } from 'node:child_process'
-import { createHash } from 'node:crypto'
 import { appendFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs'
 import { devNull, hostname, tmpdir } from 'node:os'
 import { delimiter, join } from 'node:path'
@@ -14,9 +13,10 @@ import { CI_COMMAND_TIMEOUT_MS, runSpecTests, type runCommand } from '../lib/cor
 import { CiExecution, ciFailureTail } from '../lib/core/router/ci.mts'
 import { DEFAULT_TRANSIENT_RETRY_BACKOFF_MS } from '../lib/core/router/gate-retry.mts'
 import { specInput } from '../lib/core/ticket/spec-items.mts'
+import { recordReviewedWork } from '../../../tests/spec/_ticket-delivery.ts'
 import { TicketBoard } from '../lib/core/ticket/store.mts'
 import type { CiItem, SpecTestItem, TicketView } from '../lib/core/ticket/types.mts'
-import { PiRuntimeService } from '../lib/daemon/execution/pi-runtime-service.mts'
+import { AgentExecutor } from "../lib/daemon/execution/index.mts"
 import { ChannelStore } from '../lib/daemon/services/channel-store.mts'
 import { TicketRouterService } from '../lib/daemon/services/ticket-router-service.mts'
 import type { TicketTrigger } from '../lib/daemon/services/ticket-channel.mts'
@@ -107,20 +107,15 @@ if (prompt.startsWith('[ticket-trigger-batch ')) {
     }
     if (status !== 200) { log('bot-errors.jsonl', { name, status, body }); throw new Error(body) }
   }
-  const instruction = batch.triggers.find(item => item.instruction)?.instruction
-  if (instruction?.kind === 'rework') {
-    await tool('ticket_rework', { brief: instruction.text })
-    answer = [{ type: 'text', text: 'The original Worker will address the integration check.' }]
-  } else if (instruction?.kind === 'approve') await tool('ticket_deliver')
-  else if (batch.triggers.some(item => item.kind === 'gate.failed') && process.env.CI_RESUME === 'bot') await tool('pi_session', { op: 'resume', prompt: 'Continue after the integration failure.' })
+  if (batch.triggers.some(item => item.kind === 'gate.failed') && process.env.CI_RESUME === 'bot') await tool('agent_session', { op: 'resume', prompt: 'Continue after the integration failure.' })
   else if (batch.triggers.some(item => item.kind === 'worker.finished')) {
     if (process.env.CI_DECISION) {
-      await tool('message', { to: '#gol', text: 'Confirm the candidate is ready to deliver.', review: { whatChanged: 'Recorded candidate', whatVerified: 'Ran ticket checks', reason: 'Confirm the candidate is ready to deliver.' }, category: 'product_decision' })
-    } else await tool('ticket_approve_done', { whatChanged: 'Recorded candidate', whatVerified: 'Ran ticket checks', reason: 'Ready to deliver' })
+      await tool('message', { to: '@gol-bot', text: 'Confirm the candidate is ready to deliver.', review: { whatChanged: 'Recorded candidate', whatVerified: 'Ran ticket checks', reason: 'Confirm the candidate is ready to deliver.' }, category: 'product_decision' })
+    }
   } else if (batch.triggers.some(item => item.kind === 'human.message' && item.message.text === 'Resume the worker.')) {
-    await tool('pi_session', { op: 'resume', prompt: 'Resolve the integration check.' })
+    await tool('agent_session', { op: 'resume', prompt: 'Resolve the integration check.' })
   } else if (batch.triggers.some(item => item.kind === 'human.message' && item.message.text === 'Escalate the integration failure.')) {
-    await tool('message', { to: '#gol', text: 'The integration check requires a project decision.' })
+    await tool('message', { to: '@gol-bot', text: 'The integration check requires a project decision.' })
   }
 } else if (!process.env.WRENYARD_BOT_TOOL_URL) {
   const cwd = process.cwd()
@@ -163,7 +158,7 @@ let workspace: string
 let checkout: string
 let rpc: RpcRouter
 let service: TicketRouterService
-let runtime: PiRuntimeService
+let runtime: AgentExecutor
 let budget: Awaited<ReturnType<typeof fixedBudget>>
 let stopKernel: (() => Promise<void>) | undefined
 // The interval only bounds how late a finished step is noticed; the timeout is spent by failures alone.
@@ -187,11 +182,11 @@ const triggers = (key: string) => journal<{ trigger?: TicketTrigger }>(join(stat
 const head = (path = checkout) => git(path, 'rev-parse', 'HEAD')
 const configPath = (project: string) => join(workspace, 'projects', project, `${project.split('/').at(-1)}.fmproj`)
 
-function configure(project: string, ci: unknown) {
+function configure(project: string, checks: unknown) {
   const directory = join(workspace, 'projects', project)
   mkdirSync(directory, { recursive: true })
   writeFileSync(configPath(project), JSON.stringify({ name: project.split('/').at(-1), description: 'Automation fixture',
-    hosts: { [hostname()]: checkout }, git: { remote: checkout, default_branch: 'trunk' }, automation: { ci } }))
+    hosts: { [hostname()]: checkout }, git: { remote: checkout, default_branch: 'trunk' }, delivery: { checks } }))
   invalidateProjectCache()
 }
 
@@ -199,7 +194,7 @@ async function start(withOwner = false, env: Record<string, string> = {}) {
   const readConfig = () => normalizeWrenyardServiceConfig({ workspace: { root: workspace }, router: { intervalMs: 60_000 },
     models: { default: { model: 'stub/model', reasoningEffort: 'low' } } }, { configDir: workspace })
   budget = await fixedBudget()
-  runtime = new PiRuntimeService({ readConfig, env: { ...process.env, CI_FIXTURE: root, ...env }, resolveExecutable: async () => join(template, 'pi.mjs') })
+  runtime = new AgentExecutor({ readConfig, env: { ...process.env, CI_FIXTURE: root, ...env }, resolveExecutable: async () => join(template, 'pi.mjs') })
   service = new TicketRouterService(workspace, readConfig, budget, runtime)
   rpc = new RpcRouter()
   if (withOwner) {
@@ -278,26 +273,17 @@ async function withIpc(action: (client: WrenyardIpcClient) => Promise<void>) {
   }
 }
 
-/** Serialize the pre-removal intent with the old timeout slot. */
-function legacyIntentHash(ticket: TicketView, timeout: number | null) {
-  const tests = ticket.spec_tests.map(test => [test.id, test.feature, test.rule, test.rule_description, test.example,
-    test.kind, test.command, timeout, test.spec_path]).sort(([a], [b]) => String(a).localeCompare(String(b), 'en'))
-  const e2e = (ticket.e2e ?? []).map(item => [item.id, item.title, item.description]).sort(([a], [b]) => String(a).localeCompare(String(b), 'en'))
-  const acceptance = ticket.acceptance
-  return createHash('sha256').update(JSON.stringify([ticket.title, ticket.description, [...ticket.spec_paths].sort(), tests, e2e,
-    acceptance && [acceptance.mode, acceptance.command, acceptance.expect_output]])).digest('hex')
-}
-
 /** Ticks until the ticket Bot approved the candidate. The ticket stays in progress; the next tick delivers it. */
 async function reviewed(key: string) {
   await expect.poll(async () => {
     const current = await ticket(key)
     if (!current.meta?.candidate_commit) await tick()
-    return (await ticket(key)).meta?.review_summary
-  }, poll).toMatchObject({ decisionNeeded: false })
+    return (await ticket(key)).meta?.candidate_commit
+  }, poll).toBeTruthy()
+  await expect.poll(() => service.chat?.isActive(key), poll).toBe(false)
+  TicketBoard.run(workspace, false, board => recordReviewedWork(board, key))
   expect(await ticket(key)).toMatchObject({ status: 'in_progress' })
   expect((await ticket(key)).meta?.last_failure).toBeUndefined()
-  await expect.poll(() => service.chat?.isActive(key), poll).toBe(false)
   const id = (await ticket(key)).meta!.todo_id!
   return call('ticket.runtime.get', { id })
 }
@@ -327,11 +313,11 @@ const statePath = (uri: string) => join(state, uri.slice('state://'.length))
 const systemMessages = async (key: string) => (await thread(key)).filter(message => message.event?.kind === 'integration_failed' || message.event?.kind === 'merged')
 const speech = async (key: string) => (await thread(key)).filter(message => message.authorKind !== 'system')
 
-describe('Project automation CI', { timeout: 60_000 }, () => {
+describe('Project delivery checks', { timeout: 60_000 }, () => {
   it('validates each field and exposes an exact project registration', async () => {
     // The loader drops legacy timeout_ms so project.describe exposes only command and name.
     configure('gol', [{ command: 'pnpm test', name: 'Full test suite', timeout_ms: 3_600_000 }, { command: 'pnpm lint' }])
-    expect(await call('project.describe', { project: 'gol' })).toEqual(expect.objectContaining({ automation: { ci: [
+    expect(await call('project.describe', { project: 'gol' })).toEqual(expect.objectContaining({ delivery: { checks: [
       { command: 'pnpm test', name: 'Full test suite' }, { command: 'pnpm lint' }] } }))
     const story = await call('ticket.create', { type: 'story', project: 'gol', title: 'Plan project checks' })
     const unassigned = await call('ticket.create', { title: 'Discuss project checks' })
@@ -339,9 +325,9 @@ describe('Project automation CI', { timeout: 60_000 }, () => {
     const report = vi.spyOn(console, 'error').mockImplementation(() => {})
     try {
       for (const [invalid, field] of [
-        [null, 'automation.ci'], [{}, 'automation.ci'], [[null], 'automation.ci[0]'],
-        [[{}], 'automation.ci[0].command'], [[{ command: ' ' }], 'automation.ci[0].command'],
-        [[{ command: 'true', name: 42 }], 'automation.ci[0].name'],
+        [null, 'delivery.checks'], [{}, 'delivery.checks'], [[null], 'delivery.checks[0]'],
+        [[{}], 'delivery.checks[0].command'], [[{ command: ' ' }], 'delivery.checks[0].command'],
+        [[{ command: 'true', name: 42 }], 'delivery.checks[0].name'],
       ] as const) {
         configure('gol', invalid)
         expect(discoverProjects(workspace).has('gol')).toBe(false)
@@ -433,7 +419,7 @@ describe('Project automation CI', { timeout: 60_000 }, () => {
     expect(steps).toEqual([])
     expect((await ticket(key)).meta?.ci_runs).toBeUndefined()
     const before = await thread(key)
-    const wakes = triggers(key)
+    expect(triggers(key)).toMatchObject([{ kind: 'worker.finished' }])
     const turns = botTurns()
     const target = upstream('baseline.txt')
     expect((await tick()).delivered).toEqual([key])
@@ -445,7 +431,7 @@ describe('Project automation CI', { timeout: 60_000 }, () => {
       { phase: 'integration', commit: head(), target: `trunk@${target.slice(0, 7)}`, items: [{ source: 'ticket', status: 'passed' }, { source: 'project', status: 'passed' }] },
     ] }, ci: { passed: 2, total: 2 } })
     expect(existsSync(todo.worktree_path!)).toBe(false)
-    expect(triggers(key)).toEqual(wakes)
+    expect(existsSync(join(state, 'ticket-chats', workspaceHash(workspace), key))).toBe(false)
     expect(botTurns()).toEqual(turns)
     expect(await systemMessages(key)).toEqual([expect.objectContaining({ authorKind: 'system', event: { kind: 'merged', target: `trunk@${head().slice(0, 7)}` } })])
     expect(await speech(key)).toEqual(before.filter(message => message.authorKind !== 'system'))
@@ -478,52 +464,7 @@ describe('Project automation CI', { timeout: 60_000 }, () => {
     expect(done.spec_tests[0].evidence).toBe('exit 0')
   })
 
-  // Approvals with an empty timeout slot keep their intent. A configured timeout forces a new gate run.
-  it.each([null, 60_000])('checks an existing approval whose old timeout slot was %s', async timeout => {
-    const project = command('project-check')
-    const check = command('ticket-check')
-    configure('gol', [{ command: project }])
-    await stop()
-    await start(true, { CI_DECISION: '1' })
-    const { key } = await create('gol', check)
-    await expect.poll(async () => {
-      const current = await ticket(key)
-      if (!current.meta?.awaiting_decision) await tick()
-      return (await ticket(key)).meta?.awaiting_decision
-    }, poll).toBeDefined()
-    await expect.poll(() => service.chat?.isActive(key), poll).toBe(false)
-    const approved = TicketBoard.run(workspace, false, board => board.instruct(key, { kind: 'approve', text: '批准交付' }, 'local'))
-    const instruction = approved.instruction!
-    const oldIntent = legacyIntentHash(approved.ticket, timeout)
-    const reviewHash = createHash('sha256').update(JSON.stringify([oldIntent, approved.ticket.project, approved.ticket.type, approved.ticket.labels])).digest('hex')
-    const path = ticketPath(key)
-    const stored = JSON.parse(readFileSync(path, 'utf8'))
-    if (timeout !== null) stored.spec_tests[0].timeout_ms = timeout
-    stored.meta.review_summary.intent_hash = reviewHash
-    stored.meta.pending_instruction.intent_hash = reviewHash
-    stored.meta.human_approval.intent_hash = reviewHash
-    writeFileSync(path, JSON.stringify(stored))
-    const todo = service.engine.state.readTodo(stored.meta.todo_id)
-    todo.verified_intent = reviewHash
-    service.engine.state.writeTodo(todo)
-
-    if (timeout === null) {
-      expect(await service.engine.deliverInstruction(key, instruction.id)).toMatchObject({ status: 'done' })
-      expect(ran(project)).toBe(1)
-      return
-    }
-    const before = head()
-    await expect(service.engine.deliverInstruction(key, instruction.id)).rejects.toMatchObject({ code: 'approval_stale' })
-    await expect.poll(async () => {
-      await tick()
-      return (await ticket(key)).meta?.human_approval
-    }, poll).toBeUndefined()
-    expect(ran(check)).toBe(0)
-    expect(head()).toBe(before)
-    expect(ran(project)).toBe(0)
-  })
-
-  it.each(['integration_ci_failed', 'integration_conflict'])('retires the human approval on %s so the resumed Worker is reviewed again', async code => {
+  it.each(['integration_ci_failed', 'integration_conflict'])('retains the worktree on direct delivery failure %s', async code => {
     const ciFails = code === 'integration_ci_failed'
     configure('gol', [{ command: ciFails ? rejectTarget('project-check') : CANDIDATE_CHECK }])
     await stop()
@@ -537,46 +478,13 @@ describe('Project automation CI', { timeout: 60_000 }, () => {
     }, poll).toMatchObject({ decisionNeeded: true })
     await expect.poll(() => service.chat?.isActive(key), poll).toBe(false)
     const todo = await call('ticket.runtime.get', { id: (await ticket(key)).meta!.todo_id! })
-    // Human approves the reviewed candidate.
-    await call('ticket.instruct', { key, kind: 'approve', text: '批准交付' })
-    expect(await ticket(key)).toMatchObject({ status: 'in_progress', meta: { pending_instruction: { kind: 'approve' }, human_approval: { instruction_id: expect.any(String) } } })
-    const approved = (await ticket(key)).meta!.human_approval!
-    // The target advances before the approval is delivered, so integration fails after rebase.
     const target = upstream(ciFails ? 'reject-ci' : 'change.txt')
-    await expect.poll(async () => {
-      await tick()
-      return (await ticket(key)).meta?.integration_failure?.code
-    }, poll).toBe(code)
-    const failed = await ticket(key)
-    expect(failed).toMatchObject({ status: 'in_progress', meta: { integration_failure: { target: `trunk@${target.slice(0, 7)}` } } })
-    // The stale approval is gone; a fresh review is required before the next approve.
-    expect(failed.meta).not.toHaveProperty('human_approval')
-    expect(failed.meta).not.toHaveProperty('pending_instruction')
-    expect(failed.meta?.review_required).toBe(true)
-    // The old approval must not deliver anything on its own.
-    await expect(call('ticket.instruct', { key, kind: 'approve', text: '批准交付' })).rejects.toMatchObject({ data: { code: 'approval_unavailable' } })
-    // gate.failed -> Bot messages the Worker -> Worker resumes and hands off a new candidate.
-    await expect.poll(async () => (await ticket(key)).meta?.worker_request, poll).toMatchObject({ text: 'Continue after the integration failure.' })
-    expect(failed.meta?.human_approval?.instruction_id).not.toBe(approved.instruction_id)
-    // New handoff enters review again (review_required) and the Bot asks the human again.
-    await expect.poll(async () => {
-      const current = await ticket(key)
-      if (!current.meta?.awaiting_decision) await tick()
-      return (await ticket(key)).meta?.review_summary
-    }, poll).toMatchObject({ decisionNeeded: true })
-    await expect.poll(() => service.chat?.isActive(key), poll).toBe(false)
-    const reviewedAgain = await ticket(key)
-    expect(reviewedAgain.meta?.review_summary?.candidate_commit).not.toBe(todo.candidate_commit)
-    expect(reviewedAgain.meta).not.toHaveProperty('human_approval')
-    expect(reviewedAgain.meta).not.toHaveProperty('review_required')
-    // Only a new human approval delivers the new candidate.
-    await call('ticket.instruct', { key, kind: 'approve', text: '批准交付' })
-    await expect.poll(async () => (await ticket(key)).status, poll).toBe('done')
-    const done = await ticket(key)
-    expect(done.status).toBe('done')
-    expect(done.meta).not.toHaveProperty('integration_failure')
-    expect(done.meta?.candidate_commit).toBe(reviewedAgain.meta?.candidate_commit)
-    expect(head()).toBe(done.meta?.commit)
+    const turns = botTurns().length
+    await expect(call('ticket.deliver', { key })).rejects.toMatchObject({ data: { code } })
+    expect((await ticket(key)).meta?.worktree_id).toBeTruthy()
+    expect(head()).toBe(target)
+    expect(botTurns()).toHaveLength(turns)
+    expect(await call('ticket.rework', { key, text: 'Resolve the integration failure' })).toMatchObject({ status: 'todo' })
   })
 
   it('restores the original candidate and records one conflict receipt and one gate trigger', async () => {
@@ -600,7 +508,7 @@ describe('Project automation CI', { timeout: 60_000 }, () => {
     expect(await call('ticket.runtime.list', { status: 'awaiting_bot' })).toMatchObject([{ id: todo.id }])
   })
 
-  it.each(['message', 'instruction'])('waits across a service restart and resumes the original Worker with a Bot %s', async resume => {
+  it('waits across a service restart and resumes the original Worker with a Bot message', async () => {
     const command = rejectTarget('project-check', Array.from({ length: 45 }, (_, index) => `${index + 1}\n`).join(''))
     configure('gol', [{ command }])
     const { key } = await create()
@@ -625,18 +533,16 @@ describe('Project automation CI', { timeout: 60_000 }, () => {
     expect((await call('router.status', {})).slots).toEqual([])
     expect(workerTurns()).toEqual([initialWorker])
     expect(triggers(key).filter(trigger => trigger.kind === 'gate.failed')).toHaveLength(1)
-    if (resume === 'message') service.chat!.receiveHumanMessage(key, 'resume-worker', 'Resume the worker.')
-    else await call('ticket.instruct', { key, kind: 'rework', text: 'Resolve the integration check.' })
+    await service.chat!.receiveHumanMessage(key, 'resume-worker', 'Resume the worker.')
     await expect.poll(async () => (await ticket(key)).meta?.worker_request, poll).toMatchObject({ text: 'Resolve the integration check.', turnId: expect.any(String) })
     const { turnId } = (await ticket(key)).meta!.worker_request!
     await reviewed(key)
     expect(workerTurns()).toEqual([initialWorker, { ...initialWorker, resumed: true }])
     expect(await ticket(key)).toMatchObject({ meta: { worker_rounds: 1 } })
-    // Source: thread activity and system timeline redesign spec, section 5.2. A human rework instruction goes through ticket_rework.
     const sessionId = `router-${todo.id}-${todo.attempt}`
     await expect.poll(async () => (await thread(key)).filter(message => message.sessions?.length), poll).toMatchObject([
-      { id: `${turnId}-reply`, authorId: 'ticket-bot', text: resume === 'instruction' ? 'The original Worker will address the integration check.' : '',
-        sessions: [{ sessionId, title: 'Worker 返工' }] },
+      { id: `${turnId}-reply`, authorId: 'ticket-bot', text: '',
+        sessions: [{ sessionId, title: '执行员返工' }] },
     ])
     expect(await call('ticket.session.list', { key })).toMatchObject([{ sessionId, kind: 'router-worker', piSessionId: initialWorker.id }])
     expect((await tick()).delivered).toEqual([key])
@@ -692,7 +598,7 @@ describe('Project automation CI', { timeout: 60_000 }, () => {
     expect(git(worktree, 'status', '--porcelain', '-uall')).toBe('')
     for (const path of ['generated.txt', 'nested-init', 'nested-clone']) expect(existsSync(join(worktree, path))).toBe(false)
     expect(readFileSync(join(worktree, 'node_modules', 'dep.txt'), 'utf8')).toBe('ignored\n')
-    expect(service.engine.deliveryIntent(deferred)).toBeUndefined()
+    expect(service.engine.state.readTodo(todo.id).delivery_intent).toBeUndefined()
 
     // The target advances again during the next round, which is deferred the same way.
     const clean = heldCommand('project-check')

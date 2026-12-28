@@ -9,25 +9,24 @@
 
 import type { WakeSource } from './kernel.mts'
 import { NOTIFY_USER_TOOL, readAlert, type UserAlert } from './alerts.mts'
-import { toolPermission } from './tool-loading.mts'
-import { MESSAGE_TOOL, messageTrigger, parseAttachmentPaths, type MessageScope, type MessageTrigger } from './message-trigger.mts'
+import { AGENT_GUIDANCE, NATIVE_FILE_TOOLS, toolPermission, type BotTool } from './tool-loading.mts'
+import { isReadonlyTool, remoteReadonlyInvoker, type ReadonlyToolDevices } from './remote-readonly-tools.mts'
+import { MESSAGE_TOOL, messageTrigger, type MessageDeliveryResult, type MessageScope, type MessageTrigger } from './message-trigger.mts'
 import { TICKET_AUTHORING_TEMPLATE } from '@wrenyard/protocol/workspace'
-import { DECISION_MAX_OPTIONS, DECISION_MIN_OPTIONS, DECISION_OPTION_LABEL_MAX_LENGTH, DECISION_PROMPT_MAX_LENGTH, DECISION_STALE, DECISION_SUMMARY_MAX_LENGTH, rootProjectOf, type ChannelRecord, type DecisionOption, type TicketCardPayload } from '@wrenyard/protocol/channel'
-import { MAX_TICKET_ATTACHMENTS_PER_UPLOAD, TICKET_STATUSES } from '@wrenyard/protocol/common'
+import { TICKET_STATUSES } from '@wrenyard/protocol/common'
 import { methodRegistry, type WrenyardMethod } from '../../../protocol/registry.mts'
-import { richCardPayloadSchema } from '../../../protocol/methods/channel.mts'
 import { TicketBoard } from '../../../core/ticket/store.mts'
 import { discoverProjects } from '../../../core/project/loader.mts'
 import type { TicketView } from '../../../core/ticket/types.mts'
 import type { EnrichmentRequest } from '../../../core/ticket/enrichment.mts'
-import { evidenceViewTool } from '../../../core/router/evidence-view.mts'
+import { channelEvidenceTool } from './channel-evidence.mts'
+import type { TicketResults } from '@wrenyard/protocol/workspace'
 import type { BotPermission } from '@wrenyard/protocol/agent'
 import type { RpcRouter } from '../../../server/rpc-router.mts'
-import type { ProjectListResult } from '../../../protocol/methods/project.mts'
+import { botRead, botTicketField, boundedText, readOptions, resultCursor } from './bot-reads.mts'
 import { basename, dirname, join } from 'node:path'
 import { botDirectoryExists } from './bot-files.mts'
 import { createWorkspaceMemory, type WorkspaceMemoryPort } from '../workspace-memory.mts'
-import { parseMarkdownFrontmatter } from '../../../core/workspace/frontmatter.mts'
 import type { ToolSpec } from '@wrenyard/ai/transport'
 import {
   formatIdentity,
@@ -65,19 +64,13 @@ export interface AgentToolContext {
   /** Adopt a freshly written identity in the running kernel. */
   refreshIdentity(identity: BotAgentIdentity): void
   startTask(callId: string, task: string, project?: string, node?: string): Promise<{ taskId: string; nodeId: string }>
-  listTasks(): unknown[]
+  listTasks(): unknown[] | Promise<unknown[]>
   cancelTask(taskId: string): Promise<{ cancelled: boolean }>
   /** Who this turn sends as and what it may address; a refused address reports these targets. */
   messageScope(): MessageScope | Promise<MessageScope>
   notifyUser?(alert: UserAlert): Promise<void>
-  /** Ask the person in the project channel; only the Bot of a root project channel offers this. */
-  askQuestion?(question: UserQuestion, callId?: string): Promise<{ messageId: string; threadRootId: string }>
-  /** Deliver an addressed message with this turn's sender authority. */
-  message(trigger: MessageTrigger): void | Promise<void>
-  /** Read local files into the conversation for this turn's final reply; only an external conversation offers this. */
-  replyFiles?(paths: string[]): Promise<{ name: string; bytes: number }[]>
-  /** Capture board ticket cards for this turn's final reply; only an inherited external conversation offers this. */
-  replyTickets?(keys: string[]): Promise<TicketCardPayload[]>
+  /** Deliver a message (with text, optional cards and optional attachments) using this turn's sender authority. */
+  message(trigger: MessageTrigger, callId?: string): MessageDeliveryResult | void | Promise<MessageDeliveryResult | void>
 }
 
 /** What one tool call returns: a JSON payload, or the failure text. */
@@ -85,7 +78,12 @@ type ToolOutcome = { status: 'done' | 'failed'; result: string }
 
 const AGENT_TOOL: ToolSpec = {
   name: 'agent',
-  description: 'Delegate code research, local diagnostics or verification to a one-shot background task. After start succeeds, tell the user what you will check and end your reply immediately. The conclusion arrives as a new wake in this conversation.',
+  description: [
+    AGENT_GUIDANCE,
+    'After start succeeds in a human conversation, briefly tell the user what you will check and end your reply immediately.',
+    'For a private ticket Bot report or escalation (bot-message / ticket-trigger), do not call message to reply that you are checking; end this turn silently and wait for the agent-task result wake before sending one final reply or acting on the ticket.',
+    'The conclusion arrives as a new wake in this conversation.',
+  ].join(' '),
   parameters: {
     type: 'object',
     properties: {
@@ -178,80 +176,19 @@ const ROUTINE_TOOL: ToolSpec = {
   },
 }
 
-const TOOL_SPECS: readonly ToolSpec[] = [MESSAGE_TOOL, AGENT_TOOL, MEMORY_TOOL, ROUTINE_TOOL, NOTIFY_USER_TOOL, evidenceViewTool]
-
-/** Offered only in an external conversation: the files go out with the Bot's final reply there. */
-export const REPLY_FILES_TOOL = {
-  name: 'reply_files',
-  description: 'Attach local files to your final reply in this conversation. Call it before you answer; images are sent as photos, videos as videos and anything else as files.',
-  parameters: { type: 'object', properties: {
-    paths: { type: 'array', items: { type: 'string', minLength: 1 }, maxItems: MAX_TICKET_ATTACHMENTS_PER_UPLOAD,
-      description: 'Local files in the workspace, this project\'s ticket evidence directory, or the temporary output directory. Relative paths start at the workspace.' },
-  }, required: ['paths'], additionalProperties: false },
-} satisfies ToolSpec
-
-/** Offered only in an inherited external conversation: board snapshots go out below its final reply. */
-export const REPLY_TICKETS_TOOL = {
-  name: 'reply_tickets',
-  description: 'Attach one to five ticket cards to your final reply in this conversation. Call it before you answer. Every key must exist on the local board; an unknown key attaches nothing.',
-  parameters: { type: 'object', properties: {
-    keys: { type: 'array', items: { type: 'string', minLength: 1 }, minItems: 1, maxItems: 5,
-      description: 'One to five existing ticket keys, in card order.' },
-  }, required: ['keys'], additionalProperties: false },
-} satisfies ToolSpec
-
-export interface UserQuestion {
-  prompt: string
-  summary?: string
-  options: DecisionOption[]
-  ticketKey?: string
-}
-
-/** Offered only to the Bot of a root project channel, never in a silent routine. */
-export const ASK_QUESTION_TOOL = {
-  name: 'ask_question',
-  description: 'Ask the user one question with 2–4 options and end your turn. The question appears in the current thread, or in the thread of ticketKey. Choosing an option or replying in the thread wakes you there with the answer. The choice changes nothing by itself: carry it out with your own tools. A new question replaces the open one in its thread.',
-  parameters: { type: 'object', properties: {
-    prompt: { type: 'string', minLength: 1, maxLength: DECISION_PROMPT_MAX_LENGTH, description: 'The question in one plain sentence that names the ticket, if any.' },
-    summary: { type: 'string', maxLength: DECISION_SUMMARY_MAX_LENGTH, description: 'What the user needs to know to decide without opening the ticket. Omit when the question is enough.' },
-    options: { type: 'array', minItems: DECISION_MIN_OPTIONS, maxItems: DECISION_MAX_OPTIONS, items: {
-      type: 'object', additionalProperties: false, required: ['id', 'label'],
-      properties: { id: { type: 'string', minLength: 1, description: `A short unique id other than "${DECISION_STALE}".` },
-        label: { type: 'string', minLength: 1, maxLength: DECISION_OPTION_LABEL_MAX_LENGTH, description: 'Button text, best kept to 2–8 characters.' } },
-    } },
-    ticketKey: { type: 'string', minLength: 1, description: 'The open ticket of this project that the question is about.' },
-  }, required: ['prompt', 'options'], additionalProperties: false },
-} satisfies ToolSpec
-
-function readQuestion(args: Record<string, unknown>): UserQuestion {
-  const { options } = args
-  if (!Array.isArray(options) || options.length < DECISION_MIN_OPTIONS || options.length > DECISION_MAX_OPTIONS) {
-    throw new Error(`Offer ${DECISION_MIN_OPTIONS} to ${DECISION_MAX_OPTIONS} options.`)
-  }
-  const summary = optionalString(args, 'summary')?.trim()
-  const ticketKey = optionalString(args, 'ticketKey')?.trim().toUpperCase()
-  return { prompt: requireString(args, 'prompt', 'Supply the question as prompt.').trim(), ...(summary && { summary }),
-    // The channel store checks the fields and lengths of each option.
-    options: options as DecisionOption[], ...(ticketKey && { ticketKey }) }
-}
+const TOOL_SPECS: readonly ToolSpec[] = [MESSAGE_TOOL, AGENT_TOOL, MEMORY_TOOL, ROUTINE_TOOL, NOTIFY_USER_TOOL, channelEvidenceTool]
 
 const RPC_TOOLS = {
   ticket_tree: 'ticket.tree',
   ticket_create: 'ticket.create', ticket_update: 'ticket.update', ticket_list: 'ticket.list',
-  ticket_retry_delivery: 'ticket.retryDelivery', ticket_reverify: 'ticket.retryDelivery',
-  ticket_instruct: 'ticket.instruct', ticket_story_ac_mark: 'ticket.storyAc.mark',
-  ticket_show: 'ticket.get', ticket_changes: 'ticket.changes', ticket_diff: 'ticket.diff', ticket_evidence: 'ticket.evidence', ticket_chat_read: 'ticket.chat.list',
-  ticket_deliver: 'ticket.deliver', ticket_transition: 'ticket.transition', ticket_reopen: 'ticket.reopen',
+  ticket_start: 'ticket.start', ticket_rework: 'ticket.rework', ticket_ac_mark: 'ticket.ac.mark',
+  ticket_show: 'ticket.get', ticket_changes: 'ticket.changes', ticket_diff: 'ticket.diff', ticket_attachments_list: 'ticket.attachments.list', ticket_attachments_view: 'ticket.attachments.view', ticket_chat_read: 'ticket.chat.list',
+  ticket_deliver: 'ticket.deliver', ticket_reopen: 'ticket.reopen',
   ticket_comment: 'ticket.comment', ticket_close: 'ticket.close', ticket_link: 'ticket.link', ticket_unlink: 'ticket.unlink', ticket_spec: 'ticket.spec',
-  project_list: 'project.list', project_describe: 'project.describe', project_worktree_list: 'project.worktree.list',
-  workspace_doc_list: 'workspace.doc.list', workspace_doc_read: 'workspace.doc.read', workspace_doc_create: 'workspace.doc.create', workspace_doc_update: 'workspace.doc.update',
-  channel_post_card: 'channel.card.post', evidence_inspect: 'ticket.get',
+  project_list: 'project.list', project_describe: 'project.describe', project_status: 'project.status', project_diff: 'project.diff', project_worktree_list: 'project.worktree.list',
   workspace_vcs_status: 'workspace.vcs.status', workspace_vcs_diff: 'workspace.vcs.diff',
   workspace_vcs_commit: 'workspace.vcs.commit', workspace_vcs_push: 'workspace.vcs.push', workspace_vcs_pull: 'workspace.vcs.pull',
 } satisfies Record<string, WrenyardMethod>
-
-/** Every card a Bot posts directly. A question goes through ask_question. */
-const POSTABLE_CARD = { oneOf: richCardPayloadSchema.oneOf.filter(card => card.properties.kind.const !== 'decision') }
 
 const rpcSpecs = Object.entries(RPC_TOOLS).map(([name, method]) => rpcToolSpec(name, method))
 
@@ -259,50 +196,74 @@ export function rpcToolSpec(name: string, method: WrenyardMethod): ToolSpec {
   const schema = methodRegistry[method]
   const params = schema.params as { properties: Record<string, unknown>; required?: string[] }
   const bound = new Set(['author', 'authorKind', 'authorId', 'actor', 'reporter', 'workspace', 'rootProject', 'external_source', 'entry'])
+  if (method === 'ticket.tree') bound.delete('rootProject')
   if (method === 'ticket.syncPlanned') bound.add('questions')
   // A person's own words are not a Bot's to write, and a Bot never asks for or closes an enrichment round itself.
   if (method === 'ticket.create' || method === 'ticket.update') bound.add('human_input')
   if (method === 'ticket.create' || method === 'ticket.update') bound.add('supersedes')
   if (method === 'ticket.create') bound.add('enrich')
   if (method === 'ticket.update') bound.add('enrichment_done')
-  if (method === 'ticket.instruct') for (const field of ['optionId', 'attachments', 'uploads']) bound.add(field)
-  const description = name === 'ticket_create'
+  let description = name === 'ticket_create'
     ? `Create a ticket. A Bot creating a Story must provide complete story_fields with 用户价值描述 and Given / When / Then acceptance criteria. Do not send human_input because the system binds the triggering human message. Omit status to start a Task, Bug or Subtask in todo for automatic router pickup, or to start a Story or Epic in backlog. Use blocked to pause execution work. Omit project for an unbound ticket. Supply a registered project name only when it applies.\n\n${TICKET_AUTHORING_TEMPLATE}`
-    : name === 'ticket_update' ? 'Update a ticket. Follow the ticket_create template for title and description. Only a human can edit Epic intent. The project channel Bot may change the title, story_fields and spec test definitions of a backlog Story in its own root project. Before changing a Story, ask the user about each change as 「原：…」→「改：…」 with the reason and wait for agreement. Send story_fields for a Story, never description. A Story in in_progress, done or cancelled cannot be modified: create a new Story and ask the user to set supersedes to the old one. Never rewrite a person’s own words (human_input); writing description completes a pending enrichment round.'
-    : method === 'ticket.retryDelivery' ? 'Retry delivery of the existing candidate after correcting spec commands or resolving a transient failure. Rechecks outstanding gates without starting a Worker or spending a Worker round.'
-    : name === 'ticket_instruct' ? 'Rule on an execution ticket of your root project as its project channel Bot. Use kind approve to deliver a verified candidate that waits for a decision. All delivery gates still apply, and a refused approval leaves the ticket unchanged. Use kind rework with the concrete changes in text to send it back and reset the Worker round budget, even after the budget is exhausted.'
-    : name === 'ticket_story_ac_mark' ? 'Mark one acceptance criterion of an in_progress Story in your root project as its project channel Bot. Use passed only when every non-cancelled execution ticket linked to the criterion is done and the delivery summary and evidence prove its expected Then result. Always give a concise verification note.'
+    : name === 'ticket_tree' ? 'Start here for branch progress. Use type=["story","epic"] and scope=workspace for closure candidates. Default todo/in_progress/blocked, depth 2 (roots at 0). Use status for backlog/done/cancelled or includeArchived for all. Progress and open_descendant_count include filtered and folded descendants. Focus with rootKey or project.'
+    : name === 'ticket_list' ? 'Page through lightweight ticket rows, including closed tickets unless filtered. Default 50, byte bounded. Continue with offset=nextOffset. Use ticket_tree for branch analysis.'
+    : name === 'ticket_show' ? 'Inspect one ticket, runtime, acceptance and recent comments. Use include for history, sessions, meta, full comments or other details.'
+    : name === 'ticket_changes' ? 'Inspect changed files and commits for a ticket.'
+    : name === 'ticket_diff' ? 'Read patches for a ticket, optionally limited to paths or a commit.'
+    : name === 'ticket_chat_read' ? 'Read the latest 10 discussion messages. Pass before to page backwards.'
+    : name === 'project_list' ? 'Page through projects (50 by default). Use project_describe for configuration.'
+    : name === 'ticket_update' ? 'Update a ticket. Follow the ticket_create template for title and description. Only a human can edit Epic intent. You may change the title, story_fields and spec test definitions of a backlog Story in any authorized project. Before changing a Story, ask the user about each change as 「原：…」→「改：…」 with the reason and wait for agreement. Send story_fields for a Story, never description. A Story in in_progress, done or cancelled cannot be modified: create a new Story and ask the user to set supersedes to the old one. Never rewrite a person’s own words (human_input); writing description completes a pending enrichment round.'
+    : name === 'ticket_start' ? 'Start a backlog Story to trigger planning, or resume a blocked ticket.'
+    : name === 'ticket_deliver' ? 'Merge all commits on a clean Task, Bug or Subtask worktree. Repeat to retry. Deliver directly even with missing evidence. Pending and failed ACs become skipped only on successful merge. In authorized projects you may set ignore_checks to bypass spec tests and CI.'
+    : name === 'ticket_rework' ? 'Queue a new Worker round with concrete changes for an open execution ticket and reset its round budget.'
+    : name === 'ticket_close' ? 'Cancel execution work without merging and release its resources. Complete or cancel a Story. Epics require human confirmation.'
+    : name === 'ticket_reopen' ? 'Reopen closed execution work to todo or an Epic to in_progress or backlog. Stories cannot reopen.'
+    : name === 'ticket_ac_mark' ? 'Mark one acceptance criterion of an execution ticket or in_progress Story in any authorized project. Mark a Story criterion passed only when every non-cancelled linked execution ticket is done and the evidence proves the expected result. Always give a concise verification note.'
     : name === 'ticket_comment' ? 'Leave a conclusion that needs to stay on the ticket or answer a user comment there. Give the result and any next action in one to three lines.'
-    : name === 'channel_post_card' ? 'Post one ticket, evidence, live-run or diff-tbd card to a channel. This tool cannot ask the user a question.'
-    : name === 'evidence_inspect' ? 'Inspect recorded ticket acceptance artifacts and spec test evidence.'
+    : name === 'ticket_attachments_list' ? 'List ticket evidence, uploads and specifications with file ids and AC bindings.'
+    : name === 'ticket_attachments_view' ? 'View a ticket image or recording by id or evidence URI. For video choose frame (1-8) or atSeconds, never both.'
     : name === 'intent_sync_plan' ? 'Submit a complete plan for one Story. Cite covering ticket keys in summary. Use local ref names or existing ticket keys in blocked_by.'
     : schema.description ?? name.replaceAll('_', ' ')
   const properties = Object.fromEntries(Object.entries(params.properties ?? {}).filter(([key]) => !bound.has(key)))
-  if (method === 'ticket.instruct') properties.kind = { type: 'string', enum: ['approve', 'rework'] }
+  if (isReadonlyTool(method)) {
+    if (method.startsWith('project.')) {
+      properties.env = { type: 'string', minLength: 1, description: 'Target device name or nodeId. Defaults to this device.' }
+      description += ' Set env to query another device directly.'
+    } else {
+      description += ' Automatically routes to the device that owns the ticket.'
+    }
+  }
   // Retired statuses stay accepted from older callers but are not offered to a Bot.
-  if (method === 'ticket.transition') properties.to = { type: 'string', enum: TICKET_STATUSES }
   if (method === 'ticket.list') properties.status = { type: 'array', items: { type: 'string', enum: TICKET_STATUSES } }
-  if (name === 'channel_post_card') properties.card = POSTABLE_CARD
+  if (readOptions[method]) Object.assign(properties, readOptions[method], { resultCursor })
   return { name, description,
     parameters: { ...params, properties,
-      required: [...(params.required ?? []).filter(key => !bound.has(key)), ...(name === 'ticket_story_ac_mark' ? ['note'] : [])] },
+      required: (params.required ?? []).filter(key => !bound.has(key)) },
   }
 }
 
-function ticketMutation(method: WrenyardMethod): boolean {
-  return method.startsWith('ticket.') && !['ticket.get', 'ticket.list', 'ticket.tree', 'ticket.changes', 'ticket.diff', 'ticket.evidence', 'ticket.chat.list'].includes(method)
+function ticketScopeRequired(method: WrenyardMethod): boolean {
+  return method.startsWith('ticket.') && !['ticket.list', 'ticket.tree', 'ticket.get'].includes(method)
 }
 
-function ticketScopeRequired(method: WrenyardMethod): boolean {
-  return method.startsWith('ticket.') && !['ticket.create', 'ticket.list', 'ticket.tree'].includes(method)
+export const WORKSPACE_FILES_LIST: ToolSpec = {
+  name: 'workspace_files_list',
+  description: 'List authorized workspace-relative file paths for read, edit and write. Optionally filter by kind.',
+  parameters: { type: 'object', additionalProperties: false, properties: {
+    kind: { type: 'string', enum: ['project', 'instructions', 'docs'] },
+  } },
 }
 
 /** The same permissions gate declaration and execution. */
-export function agentToolSpecs(permissions: readonly BotPermission[]): ToolSpec[] {
-  return [...TOOL_SPECS, ...rpcSpecs].filter(spec => {
+export function agentToolSpecs(permissions: readonly BotPermission[], project?: { allProjects: boolean }): BotTool[] {
+  const tools: BotTool[] = [...TOOL_SPECS, ...rpcSpecs].filter(spec => {
+    if (project && !project.allProjects && spec.name.startsWith('workspace_vcs_')) return false
     const permission = toolPermission(spec.name)
     return permission === undefined || permissions.includes(permission)
   })
+  tools.push(WORKSPACE_FILES_LIST)
+  for (const name of NATIVE_FILE_TOOLS) tools.push({ name, native: true })
+  return tools
 }
 
 /** A project is in scope when it equals a grant or lies below one; malformed IDs never match. */
@@ -329,35 +290,37 @@ export function ticketKeyRedactor(prefixes: Iterable<string>, visible: (key: str
 }
 
 /** A key may leave the daemon only when it names an existing in-scope ticket; other tickets' keys, existing or not, are hidden alike. */
-function ticketRedactor(board: TicketBoard, projects: ReadonlySet<string>) {
+export function ticketRedactor(board: TicketBoard, projects: ReadonlySet<string>) {
   const visible = (key: string) => projectAllowed(projects, board.ticketProject(key))
   return { visible, redact: ticketKeyRedactor(board.ticketPrefixes(), visible) }
 }
 
 /** Resolve links against the board, even when a list query omits the linked ticket. */
-function scopedTicketResult(root: string, projects: ReadonlySet<string>, result: unknown): Promise<ToolOutcome> {
-  return TicketBoard.read(root, board => {
-    const { visible, redact } = ticketRedactor(board, projects)
-    const json = JSON.stringify(result, (field, value) => {
-      if (Array.isArray(value)) {
-        if (['children', 'story_tasks'].includes(field)) return value.filter(child => visible(child.key))
-        if (['blocks', 'blocked_by', 'stories', 'tasks', 'covered', 'created_tasks', 'covered_tasks'].includes(field)) return value.filter(visible)
-      }
-      if (field === 'plans' && isPlainObject(value)) return Object.fromEntries(Object.entries(value).filter(([key]) => visible(key)))
-      if (typeof value !== 'string') return value
-      if ((field === 'parent' || field === 'base_parent') && !visible(value)) return null
-      if (field === 'story_key' && !visible(value)) return undefined
-      // Link history and planner summaries also contain ticket keys in prose.
-      return redact(value)
-    })
-    return { status: 'done', result: json }
+export function scopedTicketJson(board: TicketBoard, projects: ReadonlySet<string>, result: unknown): string {
+  const { visible, redact } = ticketRedactor(board, projects)
+  return JSON.stringify(result, (field, raw) => {
+    const value = botTicketField(field, raw)
+    if (Array.isArray(value)) {
+      if (['children', 'story_tasks'].includes(field)) return value.filter(child => visible(child.key))
+      // Ticket detail and AC responses also embed the files collected from execution tickets.
+      if (field === 'files' || field === 'evidence' || field === 'attachments') return value.filter(item => {
+        if (typeof item?.uri !== 'string' || !item.uri.startsWith('state://evidence/')) return true
+        const owner = /^state:\/\/evidence\/([^/]+)\//.exec(item.uri)?.[1]
+        return !!owner && visible(owner) && (!item.ticket_key || item.ticket_key === owner)
+      })
+      if (['blocks', 'blocked_by', 'stories', 'tasks', 'covered', 'created_tasks', 'covered_tasks'].includes(field)) return value.filter(visible)
+    }
+    if (field === 'plans' && isPlainObject(value)) return Object.fromEntries(Object.entries(value).filter(([key]) => visible(key)))
+    if (typeof value !== 'string') return value
+    if ((field === 'parent' || field === 'base_parent') && !visible(value)) return null
+    if (field === 'story_key' && !visible(value)) return undefined
+    // Link history and planner summaries also contain ticket keys in prose.
+    return redact(value)
   })
 }
 
-function unknownProject(method: string, project: unknown): Error {
-  return new Error(method.startsWith('workspace.doc.')
-    ? `Project is not registered: ${String(project)}`
-    : `Project '${String(project)}' is not registered`)
+function unknownProject(project: unknown): Error {
+  return new Error(`Project '${String(project)}' is not registered`)
 }
 
 /**
@@ -365,17 +328,16 @@ function unknownProject(method: string, project: unknown): Error {
  * one model tool call onto one `done` payload or one `failed` message and never
  * throws.
  */
-export function createAgentToolRunner(deps: { rpc: Pick<RpcRouter, 'invoke'> }): (
-  call: { id?: string; name: string; arguments: string },
+export function createAgentToolRunner(deps: ReadonlyToolDevices & { rpc: Pick<RpcRouter, 'invoke'> }): (
+  call: { id?: string; name: string; arguments: string; acceptsImages?: boolean },
   ctx: AgentToolContext,
-) => Promise<ToolOutcome> {
+) => Promise<ToolOutcome | TicketResults['ticket.attachments.view']> {
   return async (call, ctx) => {
     // Set once a scoped Bot calls a ticket tool: every failure it reports then hides keys the way results do.
     let redactFailure: ((text: string) => Promise<string>) | undefined
     try {
       const rpcSpec = rpcSpecs.find(tool => tool.name === call.name)
-      const spec = rpcSpec ?? TOOL_SPECS.find(tool => tool.name === call.name) ??
-        (call.name === ASK_QUESTION_TOOL.name ? ASK_QUESTION_TOOL : call.name === REPLY_FILES_TOOL.name ? REPLY_FILES_TOOL : call.name === REPLY_TICKETS_TOOL.name ? REPLY_TICKETS_TOOL : undefined)
+      const spec = rpcSpec ?? TOOL_SPECS.find(tool => tool.name === call.name)
       if (spec === undefined) return failed(`unknown tool: ${call.name}`)
       const args = parseArguments(call.arguments)
       // An argument the tool does not declare is refused, never silently
@@ -389,38 +351,47 @@ export function createAgentToolRunner(deps: { rpc: Pick<RpcRouter, 'invoke'> }):
       }
       if (rpcSpec) {
         const method = RPC_TOOLS[call.name as keyof typeof RPC_TOOLS]
-        const mutation = ticketMutation(method)
         const access = await ctx.currentProjectScope()
         const allowedProjects = access === '*' ? undefined : access
         if (allowedProjects && method.startsWith('ticket.')) {
           redactFailure = async text => TicketBoard.read(ctx.workspaceRoot, board => ticketRedactor(board, allowedProjects).redact(text))
         }
-        const channel = ctx.channel && mutation
-          ? (await deps.rpc.invoke('channel.get', { channelId: ctx.channel.channelId }) as { channel: ChannelRecord }).channel : undefined
-        let syncProject: string | undefined
         if (allowedProjects && method.startsWith('workspace.vcs.')) return failed('Workspace version control requires access to all projects.')
         if (method === 'ticket.create' && allowedProjects && args.project == null) return failed('project is required for a Bot with a project scope.')
         // A scoped Bot names exactly a registered project: an unregistered ID below a grant would otherwise reach the board, whose error lists every project.
-        const registered = allowedProjects && (method === 'ticket.create' || method.startsWith('workspace.doc.') || method.startsWith('project.') && method !== 'project.list')
-          ? discoverProjects(ctx.workspaceRoot, true) : undefined
-        if (registered && (!projectAllowed(access, args.project) || !registered.has(args.project as string))) throw unknownProject(method, args.project)
-        if (allowedProjects && method.startsWith('workspace.doc.') && typeof args.content === 'string' && !args.id) {
-          // The document service keeps a scalar `projects` as one owner and a sequence as many; a write may not add an owner outside the scope.
-          const declared = parseMarkdownFrontmatter(args.content).data.projects
-          for (const id of Array.isArray(declared) ? declared : typeof declared === 'string' ? [declared] : []) {
-            if (typeof id !== 'string' || !projectAllowed(access, id)) throw unknownProject(method, id)
-          }
+        if (method === 'project.diff' || method === 'project.worktree.list') requireString(args, 'project', 'A project is required.')
+        const scopedProject = allowedProjects && (method === 'ticket.create' || method === 'project.describe')
+        const namedProject = isReadonlyTool(method) && method.startsWith('project.') && (method !== 'project.status' || args.project !== undefined)
+        if ((scopedProject || namedProject) && (!projectAllowed(access, args.project) || !discoverProjects(ctx.workspaceRoot, true).has(args.project as string))) {
+          throw unknownProject(args.project)
         }
-        if (ticketScopeRequired(method) || mutation || method === 'ticket.list' && allowedProjects) {
+        const invokeContext = { relayHops: (ctx.relayHops ?? 0) + 1, wakeSource: ctx.wakeSource, enrichment: ctx.enrichment,
+          channelHumanInput: ctx.channelHumanInput, actor: `bot:${ctx.botId}`, signal: ctx.signal, allProjects: access === '*',
+          allowedProjects: allowedProjects && ((project: string) => projectAllowed(allowedProjects, project)) }
+        let remote: ReturnType<typeof remoteReadonlyInvoker>
+        if (isReadonlyTool(method)) {
+          if (method.startsWith('ticket.')) {
+            const key = requireString(args, 'key', 'A ticket key is required.')
+            const ticket = await deps.rpc.invoke('ticket.get', { key, scope: 'workspace' }, invokeContext) as TicketResults['ticket.get']
+            checkTicket(access, ticket)
+            if (ticket.env) remote = remoteReadonlyInvoker(deps, method, ticket.env)
+            // A Story can collect evidence owned by tickets outside the caller's grants.
+            if (remote && allowedProjects && method === 'ticket.attachments.view' && ticket.type === 'story' &&
+                !ticket.files.some(file => file.id === args.id || file.uri === args.id)) {
+              throw new Error('Select an attachment visible on this ticket.')
+            }
+          } else if (args.env !== undefined) {
+            const env = requireString(args, 'env', 'env must be a nonempty device name or nodeId.').trim()
+            delete args.env
+            remote = remoteReadonlyInvoker(deps, method, env)
+          }
+        } else if (ticketScopeRequired(method) || method === 'ticket.list' && allowedProjects) {
           // Dependency edits update both tickets, including links supplied on creation.
           const references = [args.key, args.parent, args.blocks, args.blocked_by].flat()
           for (const key of new Set(references)) {
             if (typeof key !== 'string') continue
             const ticket = await deps.rpc.invoke('ticket.get', { key }) as TicketView
             checkTicket(access, ticket)
-            if (method === 'ticket.transition' && args.to === 'in_progress' ||
-                method === 'ticket.reopen' && (args.to === undefined || args.to === 'in_progress')) syncProject = rootProjectOf(ticket.project)
-            if (mutation && ticket.meta?.escalation && (!channel || channel.ownerBotId !== ctx.botId || channel.rootProject !== rootProjectOf(ticket.project))) return failed('Only the root project channel owner can handle this escalation.')
           }
         }
         if (method === 'ticket.create') {
@@ -433,41 +404,21 @@ export function createAgentToolRunner(deps: { rpc: Pick<RpcRouter, 'invoke'> }):
         const { params } = methodRegistry[method]
         if (typeof params === 'object' && Object.hasOwn(params.properties ?? {}, 'actor')) args.actor = `bot:${ctx.botId}`
         if (method === 'ticket.comment') args.author = `bot:${ctx.botId}`
-        if (method === 'channel.card.post') {
-          const card = args.card as { kind?: string; ticketKey?: unknown; project?: unknown } | undefined
-          if (card?.kind === 'decision') return failed('channel_post_card cannot post a decision card. Only a project channel Bot can ask the user, with ask_question.')
-          if (allowedProjects && typeof card?.ticketKey === 'string') {
-            const ticket = await deps.rpc.invoke('ticket.get', { key: card.ticketKey }) as TicketView
-            checkTicket(access, ticket)
-            if (card.kind === 'ticket' && card.project !== ticket.project) return failed('The card project does not match its ticket.')
-          }
-          const target = await deps.rpc.invoke('channel.get', { channelId: args.channelId }) as { channel: ChannelRecord }
-          if (!projectAllowed(access, target.channel.rootProject)) return failed(`No channel ${String(args.channelId)}`)
-          if (ctx.triggerChannelId) {
-            if (args.channelId !== ctx.triggerChannelId) return failed('Post the trigger response to its configured channel.')
-            if (target.channel.ownerBotId !== ctx.botId) return failed('The channel owner has changed.')
-          }
-          args.authorKind = 'bot'
-          args.authorId = ctx.botId
-          if (args.channelId === ctx.channel?.channelId && ctx.channel?.threadRootId) args.threadRootId ??= ctx.channel.threadRootId
-          return done(await deps.rpc.invoke(method, args, { relayHops: (ctx.relayHops ?? 0) + 1, actor: `bot:${ctx.botId}` }))
+        if (method === 'ticket.attachments.view') {
+          const acceptsImages = !!call.acceptsImages
+          const blocks = remote ? await remote({ ...args, acceptsImages }) : await deps.rpc.invoke(method, args, { ...invokeContext, acceptsImages })
+          return blocks as TicketResults['ticket.attachments.view']
         }
-        const invokeContext = { relayHops: (ctx.relayHops ?? 0) + 1, wakeSource: ctx.wakeSource, enrichment: ctx.enrichment,
-          channelHumanInput: ctx.channelHumanInput, actor: `bot:${ctx.botId}`, signal: ctx.signal, syncProject,
-          allowedProjects: allowedProjects && ((project: string) => projectAllowed(allowedProjects, project)) }
-        const result = await deps.rpc.invoke(method, args, invokeContext)
-        let output = result
-        if (method === 'ticket.get') {
-          const ticket = result as TicketView
-          checkTicket(access, ticket)
-          if (call.name === 'evidence_inspect') output = { key: ticket.key, artifacts: ticket.meta?.acceptance_evidence ?? [], spec_tests: ticket.spec_tests }
+        const invoke = async (params: Record<string, unknown>) => {
+          const result = remote ? await remote(params) : await deps.rpc.invoke(method, params, invokeContext)
+          if (method === 'ticket.get') checkTicket(access, result as TicketView)
+          return result
         }
-        if (allowedProjects && method === 'project.list') return done((result as ProjectListResult).filter(project => projectAllowed(access, project.name)))
-        if (allowedProjects && method.startsWith('ticket.')) {
-          if (method === 'ticket.list') output = (result as TicketView[]).filter(ticket => projectAllowed(access, ticket.project))
-          return await scopedTicketResult(ctx.workspaceRoot, allowedProjects, output)
-        }
-        return done(output)
+        const output = readOptions[method] ? await botRead(method, args, ctx.workspaceRoot, invoke, invokeContext.allowedProjects) : await invoke(args)
+        const json = allowedProjects && method.startsWith('ticket.')
+          ? await TicketBoard.read(ctx.workspaceRoot, board => scopedTicketJson(board, allowedProjects, output))
+          : JSON.stringify(output, method.startsWith('ticket.') ? botTicketField : undefined)
+        return { status: 'done', result: boundedText(json, readOptions[method] ? args.resultCursor : null) }
       }
       switch (call.name) {
         case 'agent':
@@ -483,27 +434,10 @@ export function createAgentToolRunner(deps: { rpc: Pick<RpcRouter, 'invoke'> }):
           await ctx.notifyUser(alert)
           return done({ queued: true })
         }
-        case 'ask_question':
-          if (!ctx.askQuestion) return failed('ask_question is available only to the Bot of a project channel.')
-          return done(await ctx.askQuestion(readQuestion(args), call.id))
         case 'message': {
           const trigger = messageTrigger(args, await ctx.messageScope(), { runId: ctx.runId, callId: call.id })
-          await ctx.message(trigger)
-          return done({ id: trigger.id })
-        }
-        case 'reply_files': {
-          const paths = parseAttachmentPaths(args.paths)
-          if (!ctx.replyFiles) return failed('reply_files is available only in an external conversation.')
-          if (!paths.length) return failed('Supply at least one local attachment path.')
-          return done({ attachments: await ctx.replyFiles(paths) })
-        }
-        case 'reply_tickets': {
-          if (!ctx.replyTickets) return failed('reply_tickets is available only in an inherited external conversation.')
-          if (!Array.isArray(args.keys) || args.keys.length < 1 || args.keys.length > 5 ||
-              args.keys.some(key => typeof key !== 'string' || !key.trim())) {
-            return failed('Supply one to five existing ticket keys.')
-          }
-          return done({ cards: await ctx.replyTickets(args.keys as string[]) })
+          const delivered = await ctx.message(trigger, call.id)
+          return done(delivered ?? { id: trigger.id })
         }
         case 'memory':
           return await runMemoryTool(args, ctx)
@@ -525,7 +459,7 @@ function done(payload: unknown): ToolOutcome {
 }
 
 function failed(message: string): ToolOutcome {
-  return { status: 'failed', result: message }
+  return { status: 'failed', result: boundedText(message, null) }
 }
 
 function errorText(error: unknown): string {
@@ -570,12 +504,12 @@ async function runAgentTool(args: Record<string, unknown>, callId: string | unde
       const project = optionalString(args, 'project')
       if (access !== '*' && project === undefined) return failed('project is required for a Bot with a project scope.')
       if (project !== undefined && (!projectAllowed(access, project) || access !== '*' && !discoverProjects(ctx.workspaceRoot, true).has(project))) {
-        throw unknownProject('project.describe', project)
+        throw unknownProject(project)
       }
       return done(await ctx.startTask(callId, task, project, optionalString(args, 'node')))
     }
     case 'list':
-      return done(ctx.listTasks())
+      return done(await ctx.listTasks())
     case 'cancel':
       return done(await ctx.cancelTask(requireString(args, 'taskId', 'cancel requires taskId')))
     default:
@@ -775,6 +709,7 @@ async function runIdentityTool(args: Record<string, unknown>, ctx: AgentToolCont
   const next: BotAgentIdentity = {
     name: identityName,
     ...(icon === undefined ? {} : { icon }),
+    ...(current.avatar === undefined ? {} : { avatar: current.avatar }),
     ...(description === undefined ? {} : { description }),
     body,
   }

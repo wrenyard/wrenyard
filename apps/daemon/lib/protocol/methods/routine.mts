@@ -5,6 +5,8 @@ import type {
   RoutineCreateResult,
   RoutineDeleteParams,
   RoutineDeleteResult,
+  RoutineHistoryParams,
+  RoutineHistoryResult,
   RoutineListParams,
   RoutineListResult,
   RoutineRunParams,
@@ -21,11 +23,16 @@ export type {
   RoutineCreateResult,
   RoutineDeleteParams,
   RoutineDeleteResult,
+  RoutineHistoryParams,
+  RoutineHistoryResult,
   RoutineListParams,
   RoutineListResult,
   RoutineRecord,
   RoutineRunParams,
+  RoutineRunRecord,
   RoutineRunResult,
+  RoutineRunStatus,
+  RoutineRunTrigger,
   RoutineState,
   RoutineUpdateParams,
   RoutineUpdateResult,
@@ -142,4 +149,48 @@ export const routineDeleteResultSchema = {
   description: 'Confirms the routine was deleted.',
   type: 'object', required: ['deleted'], additionalProperties: false,
   properties: { deleted: { const: true } },
+} as const satisfies JsonSchema
+
+const routineRunStatusSchema = {
+  type: 'string',
+  enum: ['running', 'succeeded', 'failed', 'skipped'],
+} as const
+const routineRunTriggerSchema = {
+  type: 'string',
+  enum: ['schedule', 'manual'],
+} as const
+
+const routineRunRecordSchema = {
+  type: 'object',
+  required: ['runId', 'routineId', 'botId', 'trigger', 'status', 'startedAt'],
+  additionalProperties: false,
+  properties: {
+    runId: { type: 'string', minLength: 1 },
+    routineId: routineIdSchema,
+    botId: botIdSchema,
+    trigger: routineRunTriggerSchema,
+    status: routineRunStatusSchema,
+    startedAt: { type: 'string', minLength: 1 },
+    finishedAt: { type: 'string', minLength: 1 },
+    durationMs: { type: 'integer', minimum: 0 },
+    summary: { type: 'string', minLength: 1 },
+    error: { type: 'string', minLength: 1 },
+    skippedCount: { type: 'integer', minimum: 1 },
+  },
+} as const satisfies JsonSchema
+
+export const routineHistoryParamsSchema = {
+  description: 'Read recent run history of one routine, newest first.',
+  type: 'object', required: ['id'], additionalProperties: false,
+  properties: {
+    id: routineIdSchema,
+    limit: { type: 'integer', minimum: 1, maximum: 100 },
+  },
+} as const satisfies JsonSchema
+export const routineHistoryResultSchema = {
+  description: 'Recent run records of the routine, newest first (at most 100).',
+  type: 'object', required: ['runs'], additionalProperties: false,
+  properties: {
+    runs: { type: 'array', items: routineRunRecordSchema },
+  },
 } as const satisfies JsonSchema

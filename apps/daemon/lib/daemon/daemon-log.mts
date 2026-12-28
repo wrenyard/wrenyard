@@ -1,7 +1,7 @@
 import { appendFile, lstat, mkdir, readdir, rename, stat, unlink } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
 import { resolveWrenyardStateRoot } from '@wrenyard/paths'
-import { redactDiagnosticText, redactForLog } from './execution/redaction.mts'
+import { redactDiagnosticText, redactForLog } from './execution/index.mts'
 
 const MAX_LOG_BYTES = 10 * 1024 * 1024
 const MAX_ARCHIVES = 5

@@ -1,11 +1,20 @@
-import { isIPv4 } from 'node:net'
 import { isAbsolute, resolve } from 'node:path'
+import { normalizeAcpCustomClients } from '../daemon/execution/index.mts'
 import { isReasoningEffort } from '@wrenyard/models'
-import { MODEL_CONFIG_SLOTS, type LegacyBotSlot } from '@wrenyard/protocol'
+import {
+  MODEL_CONFIG_SLOTS,
+  isDefaultModelId,
+  parseModelId,
+  slotAllowsAcp,
+  slotAllowsClient,
+  type LegacyBotSlot,
+  type ModelConfigSlot,
+} from '@wrenyard/protocol'
 import { RELAY_MIN_TOKEN_LENGTH } from '@wrenyard/protocol/relay'
 import { MESH_DEFAULT_LAN_PORT, MESH_MIN_TOKEN_LENGTH, isExactHttpsOrigin } from '@wrenyard/protocol/mesh'
+import { parseBarkUrl } from '../daemon/services/bark.mts'
 import { normalizeWorktreeRootConfig } from './worktree-roots.mts'
-import { MIN_WORKSPACE_SYNC_INTERVAL_MS, type ConfigRecord, type MeshConfig, type ModelSlotConfig, type NodePeerConfig, type NodeRegistryConfig, type WrenyardEndpointConfig, type WrenyardModelsConfig, type WrenyardServiceConfig } from './types.mts'
+import { MIN_WORKSPACE_SYNC_INTERVAL_MS, type AcpConfig, type BotAlertsConfig, type ConfigRecord, type MeshConfig, type ModelSlotConfig, type NodePeerConfig, type NodeRegistryConfig, type WrenyardModelsConfig, type WrenyardServiceConfig } from './types.mts'
 
 export interface NormalizeWrenyardConfigOptions {
   configDir: string
@@ -22,26 +31,21 @@ export function normalizeWrenyardServiceConfig(
   const serviceIpc = normalizeServiceIpcConfig(record(service.ipc))
   const workspace = record(config.workspace)
   const workspaceRoot = resolveWorkspaceRoot(workspace.root, options.configDir, env)
-  const endpoint = normalizeWrenyardEndpointConfig(config.endpoint)
+  if (Object.hasOwn(config, 'endpoint')) options.warn?.('endpoint is deprecated and ignored. Configure models and authentication in Pi.')
   const router = record(config.router)
   const bounded = (value: unknown, max: number) => typeof value === 'number' && Number.isInteger(value) && value >= 1 && value <= max ? value : undefined
   const intervalMs = bounded(router.intervalMs, 2147483647)
   const workspaceSync = record(config.workspaceSync)
   const syncIntervalMs = bounded(workspaceSync.intervalMs, 2147483647)
   if (Object.hasOwn(router, 'concurrency')) options.warn?.('router.concurrency is ignored; admission is dynamic')
-  // `sessionTimeoutMs` is an alias of `workerTimeoutMs`: one limit for every external Pi session.
+  // `sessionTimeoutMs` is an alias of `workerTimeoutMs`: one limit for every agent run and session.
   const workerTimeoutMs = bounded(router.workerTimeoutMs ?? router.sessionTimeoutMs, 2147483647)
-  // A ticket channel Bot turn keeps its own limit. An invalid value reads back as absent, so the default applies.
-  const botTimeoutMs = bounded(router.botTimeoutMs, 2147483647)
-  if (Object.hasOwn(router, 'botTimeoutMs') && botTimeoutMs === undefined) options.warn?.('router.botTimeoutMs is invalid; the default ticket Bot turn timeout applies')
   const maxWorkerRounds = router.maxWorkerRounds === 0 ? 0 : bounded(router.maxWorkerRounds, Number.MAX_SAFE_INTEGER)
-  const reviewerMaxToolCalls = bounded(router.reviewerMaxToolCalls, Number.MAX_SAFE_INTEGER - 5)
-  const compactionThresholdTokens = bounded(router.compactionThresholdTokens, Number.MAX_SAFE_INTEGER)
-  if (Object.hasOwn(router, 'compactionThresholdTokens') && compactionThresholdTokens === undefined) options.warn?.('router.compactionThresholdTokens is invalid; the default compaction threshold applies')
+  const acpInitializeTimeoutMs = bounded(router.acpInitializeTimeoutMs, 2_147_483_647)
   const pauseGraceMs = bounded(router.pauseGraceMs, 2147483647)
-  const turnTimeoutMs = bounded(record(config.bots).turnTimeoutMs, 2147483647)
+  const minFreeDiskMb = router.minFreeDiskMb === 0 ? 0 : bounded(router.minFreeDiskMb, 2147483647)
   const alerts = record(config.botAlerts)
-  const bark = record(alerts.bark)
+  const bark = normalizeBarkConfig(alerts.bark)
   const drainMode = router.drainMode === 'turn' || router.drainMode === 'instant' ? router.drainMode : undefined
   const worktreeRoots = normalizeWorktreeRootConfig(router, options.warn)
   const web = record(config.web)
@@ -84,23 +88,21 @@ export function normalizeWrenyardServiceConfig(
     ...(config.web === undefined ? {} : { web: { allowedOrigins, cfAccess } }),
     ...(nodes === undefined ? {} : { nodes }),
     ...(manifestUrl ? { update: { manifestUrl, intervalMs: updateIntervalMs } } : {}),
-    ...(endpoint === undefined ? {} : { endpoint }),
     ...(envName ? { envName } : {}),
     ...(config.workspaceSync === undefined ? {} : { workspaceSync: {
       enabled: workspaceSync.enabled === true,
       ...(syncIntervalMs === undefined ? {} : { intervalMs: Math.max(MIN_WORKSPACE_SYNC_INTERVAL_MS, syncIntervalMs) }),
     } }),
     ...(models === undefined ? {} : { models }),
+    ...(config.acp === undefined ? {} : { acp: normalizeAcpConfig(config.acp, options.warn) }),
     ...(config.botAlerts === undefined ? {} : { botAlerts: {
       app: alerts.app !== false,
       connectors: Object.fromEntries(Object.entries(record(alerts.connectors)).map(([id, enabled]) => [id, enabled !== false])),
-      ...(typeof bark.url === 'string' && { bark: { enabled: bark.enabled === true, url: bark.url.trim(),
-        minSeverity: bark.minSeverity === 'info' || bark.minSeverity === 'critical' ? bark.minSeverity : 'warning' } }),
+      ...(bark === undefined ? {} : { bark }),
     } }),
-    ...(turnTimeoutMs === undefined ? {} : { bots: { turnTimeoutMs } }),
-    ...(intervalMs || workerTimeoutMs || botTimeoutMs || maxWorkerRounds !== undefined || reviewerMaxToolCalls || compactionThresholdTokens || pauseGraceMs || drainMode || worktreeRoots.worktreeRoot || worktreeRoots.worktreeRoots ? {
-      router: { intervalMs, workerTimeoutMs, ...(botTimeoutMs && { botTimeoutMs }), ...(maxWorkerRounds !== undefined && { maxWorkerRounds }),
-        ...(reviewerMaxToolCalls && { reviewerMaxToolCalls }), ...(compactionThresholdTokens && { compactionThresholdTokens }), ...(pauseGraceMs && { pauseGraceMs }), ...(drainMode && { drainMode }), ...worktreeRoots },
+    ...(intervalMs || workerTimeoutMs || maxWorkerRounds !== undefined || pauseGraceMs || drainMode || acpInitializeTimeoutMs || minFreeDiskMb !== undefined || worktreeRoots.worktreeRoot || worktreeRoots.worktreeRoots ? {
+      router: { ...(intervalMs && { intervalMs }), ...(workerTimeoutMs && { workerTimeoutMs }), ...(maxWorkerRounds !== undefined && { maxWorkerRounds }),
+        ...(pauseGraceMs && { pauseGraceMs }), ...(drainMode && { drainMode }), ...(acpInitializeTimeoutMs && { acpInitializeTimeoutMs }), ...(minFreeDiskMb !== undefined && { minFreeDiskMb }), ...worktreeRoots },
     } : {}),
     workspaceRoot,
     ...(!stringValue(workspace.root, '') && !env.WRENYARD_WORKSPACE?.trim() && { workspaceFallback: true }),
@@ -201,34 +203,37 @@ function exactOrigin(value: unknown, key: string): string | undefined {
   return value
 }
 
-export function parseModelEndpointUrl(value: string) {
-  const url = URL.parse(value)
-  if (!url || url.username || url.password || /[?#]/.test(value)) return undefined
-  const host = url.hostname
-  const loopback = host === 'localhost' || host === '[::1]' || (isIPv4(host) && host.startsWith('127.'))
-  if (url.protocol !== 'https:' && !(loopback && url.protocol === 'http:')) return undefined
-  return { url: url.href.replace(/\/+$/, ''), loopback }
-}
-
-export function normalizeWrenyardEndpointConfig(value: unknown): WrenyardEndpointConfig | undefined {
+/**
+ * Normalize the optional `acp` block. Invalid `acp.clients` entries are skipped with one warning naming no command.
+ * The result keeps the registry's map shape so discovery applies the same rule: a custom id replaces a builtin.
+ */
+export function normalizeAcpConfig(value: unknown, warn?: (message: string) => void): AcpConfig {
   const raw = record(value)
-  const base = parseModelEndpointUrl(stringValue(raw.url, ''))
-  const token = stringValue(raw.token, '')
-  if (!base || (!token && !base.loopback)) return undefined
-  return { url: base.url, token }
+  if (raw !== value) throw new Error('acp must be an object')
+  if (raw.clients === undefined) return {}
+  const clients: NonNullable<AcpConfig['clients']> = {}
+  for (const client of normalizeAcpCustomClients(raw.clients)) {
+    clients[client.id] = { command: client.command, args: [...client.args], displayName: client.displayName }
+  }
+  const requested = raw.clients && typeof raw.clients === 'object' ? Object.keys(raw.clients).length : 0
+  if (requested > Object.keys(clients).length) {
+    warn?.(`acp.clients: ${requested - Object.keys(clients).length} invalid ${requested - Object.keys(clients).length === 1 ? 'entry was' : 'entries were'} ignored`)
+  }
+  return { clients }
 }
 
 /**
- * Normalize the optional static model slots beside the endpoint.
+ * Normalize the optional static model slots.
  * A missing model id or an unknown reasoning level reads back as
  * absent, so an incomplete entry never becomes a callable route.
  * A `fallback` left in a slot by an older version is ignored.
+ * `fallbacks` is kept for the Worker and Reviewer, the slots with an ACP driver, and dropped elsewhere.
  */
 export function normalizeWrenyardModelsConfig(value: unknown, warn?: (message: string) => void): WrenyardModelsConfig | undefined {
   const raw = record(value)
   const models: WrenyardModelsConfig = {}
   for (const role of MODEL_CONFIG_SLOTS) {
-    const slot = normalizeDeterminedModelConfig(raw[role])
+    const slot = normalizeDeterminedModelConfig(raw[role], role)
     if (slot) models[role] = slot
   }
   // Merged on read: the file keeps its retired keys until the model settings are saved.
@@ -245,8 +250,8 @@ export function normalizeWrenyardModelsConfig(value: unknown, warn?: (message: s
  * without naming the models.
  */
 export function legacyBotSlot(raw: ConfigRecord, warn?: (message: string) => void): { role: LegacyBotSlot; slot: ModelSlotConfig } | undefined {
-  const channel = normalizeDeterminedModelConfig(raw.channelBot)
-  const ticket = normalizeDeterminedModelConfig(raw.ticketBot)
+  const channel = normalizeDeterminedModelConfig(raw.channelBot, 'bots')
+  const ticket = normalizeDeterminedModelConfig(raw.ticketBot, 'bots')
   if (channel?.model && ticket?.model && channel.model !== ticket.model) {
     warn?.('models.channelBot and models.ticketBot select different models; models.channelBot applies to every Bot until the model settings are saved')
   }
@@ -255,11 +260,49 @@ export function legacyBotSlot(raw: ConfigRecord, warn?: (message: string) => voi
   return undefined
 }
 
-function normalizeDeterminedModelConfig(value: unknown): ModelSlotConfig | undefined {
+function normalizeDeterminedModelConfig(value: unknown, role?: ModelConfigSlot): ModelSlotConfig | undefined {
   const raw = record(value)
-  const model = stringValue(raw.model, '')
-  if (!model || (raw.reasoningEffort !== undefined && !isReasoningEffort(raw.reasoningEffort))) return undefined
-  return { model, ...(isReasoningEffort(raw.reasoningEffort) ? { reasoningEffort: raw.reasoningEffort } : {}), ...(typeof raw.vision === 'boolean' ? { vision: raw.vision } : {}) }
+  const rawModel = stringValue(raw.model, '')
+  if (!rawModel || (raw.reasoningEffort !== undefined && !isReasoningEffort(raw.reasoningEffort))) return undefined
+  const parsed = parseModelId(rawModel)
+  if (!parsed || isDefaultModelId(parsed.id)) return undefined
+  if (role && !slotAllowsClient(role, parsed.client)) return undefined
+  const fallbacks = role && slotAllowsAcp(role) ? normalizedModelList(raw.fallbacks) : []
+  return {
+    model: parsed.id,
+    ...(isReasoningEffort(raw.reasoningEffort) ? { reasoningEffort: raw.reasoningEffort } : {}),
+    ...(typeof raw.vision === 'boolean' ? { vision: raw.vision } : {}),
+    ...(fallbacks.length ? { fallbacks } : {}),
+  }
+}
+
+/** Valid, non-default, deduplicated canonical model ids of an array; anything else is dropped. */
+function normalizedModelList(value: unknown): string[] {
+  if (!Array.isArray(value)) return []
+  const out: string[] = []
+  for (const item of value) {
+    if (typeof item !== 'string') continue
+    const parsed = parseModelId(item)
+    if (!parsed || isDefaultModelId(parsed.id) || out.includes(parsed.id)) continue
+    out.push(parsed.id)
+  }
+  return out
+}
+
+function normalizeBarkConfig(value: unknown): BotAlertsConfig['bark'] | undefined {
+  if (value === undefined) return undefined
+  const bark = record(value)
+  if (bark !== value) throw new Error('botAlerts.bark must be an object')
+  if (bark.url !== undefined && typeof bark.url !== 'string') {
+    throw new Error('Bark 推送地址格式无效，请填写不含认证信息的完整地址')
+  }
+  const url = typeof bark.url === 'string' ? bark.url.trim() : ''
+  if (url) parseBarkUrl(url)
+  return {
+    enabled: bark.enabled === true && !!url,
+    url,
+    minSeverity: bark.minSeverity === 'info' || bark.minSeverity === 'critical' ? bark.minSeverity : 'warning',
+  }
 }
 
 function normalizeServiceIpcConfig(raw: ConfigRecord): WrenyardServiceConfig['service']['ipc'] | undefined {

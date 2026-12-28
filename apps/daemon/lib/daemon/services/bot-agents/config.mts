@@ -20,11 +20,25 @@
  * and keeps the error visible.
  */
 
-import { BOT_ID_PATTERN, BOT_PERMISSIONS, type AgentPermissionUpdateParams, type BotPermission, type BotProjectScope } from '@wrenyard/protocol/agent'
-import { createHash, randomUUID } from 'node:crypto'
+import {
+  BOT_AVATAR_COLORS,
+  BOT_AVATAR_SHAPES,
+  BOT_ID_PATTERN,
+  BOT_PERMISSIONS,
+  MANUAL_BOT_ID_PATTERN,
+  type AgentPermissionUpdateParams,
+  type AgentUpdateParams,
+  type BotAvatarColor,
+  type BotAvatarConfig,
+  type BotAvatarShape,
+  type BotPermission,
+  type BotProjectScope,
+} from '@wrenyard/protocol/agent'
+import { isPortablePathSegment } from '@wrenyard/paths'
+import { createHash, randomBytes, randomUUID } from 'node:crypto'
 import type { Stats } from 'node:fs'
-import { lstat, mkdir, readdir, realpath, rename, rm, writeFile } from 'node:fs/promises'
-import { isAbsolute, join, relative, sep } from 'node:path'
+import { lstat, mkdir, readdir, realpath, rename, rm, rmdir, writeFile } from 'node:fs/promises'
+import { dirname, isAbsolute, join, relative, sep } from 'node:path'
 import { parse as parseYaml, stringify as stringifyYaml } from 'yaml'
 import { parseTicketTriggers, type TicketTrigger } from './ticket-triggers.mts'
 import { readRegularText } from '../../../core/workspace/file-io.mts'
@@ -41,6 +55,8 @@ const AGENTS_FILE = 'AGENTS.md'
 const MEMORY_INDEX_FILE = 'MEMORY.md'
 
 const RETIRED_PERMISSIONS = new Set(['ticket', 'docs', 'workspace', 'memory', 'routine', 'bash', 'todo'])
+const AVATAR_SHAPES: ReadonlySet<string> = new Set(BOT_AVATAR_SHAPES)
+const AVATAR_COLORS: ReadonlySet<string> = new Set(BOT_AVATAR_COLORS)
 
 /** Where a bot definition lives. */
 export type AgentBotLocation = 'workspace' | 'device'
@@ -60,11 +76,17 @@ export interface BotAgentRoots {
   device: string
 }
 
+/** Prefix for same-filesystem staging directories during atomic bot deletion. */
+const DELETING_DIR_PREFIX = '.deleting-'
+
 /** The only top-level keys `bot.json` may declare. */
-const CONFIG_KEYS = new Set(['primary', 'enabled', 'tools', 'triggers', 'projects'])
+const CONFIG_KEYS = new Set(['primary', 'enabled', 'pinned', 'notifications', 'tools', 'triggers', 'projects'])
 
 /** A path-safe directory name for a manual or project bot. */
 const ID_PATTERN = new RegExp(BOT_ID_PATTERN)
+/** A path-safe directory name for a manual bot. */
+const MANUAL_ID_PATTERN = new RegExp(MANUAL_BOT_ID_PATTERN)
+const MAX_BOT_ID_LENGTH = 32
 
 /** YAML front matter: `---` fenced metadata, then the body. */
 const FRONTMATTER = /^---\r?\n([\s\S]*?)\r?\n---[ \t]*(?:\r?\n|$)([\s\S]*)$/u
@@ -77,6 +99,10 @@ export interface BotAgentConfig {
   primary: boolean
   /** False puts the bot out of service without deleting its directory. */
   enabled: boolean
+  /** False suppresses proactive app push, Bark and external alerts for this bot; defaults to true. */
+  notifications: boolean
+  /** Keeps the bot pinned in the entry list. */
+  pinned: boolean
   /** Configurable permissions that are on. */
   tools: BotPermission[]
   /** Explicit project access; omitted scopes are resolved for each turn and tool call. */
@@ -90,6 +116,8 @@ export interface BotAgentIdentity {
   name: string
   /** Optional icon of at most two grapheme clusters. */
   icon?: string
+  /** Optional themed geometric avatar configuration. */
+  avatar?: BotAvatarConfig
   /** Optional one-line description used by the bot roster. */
   description?: string
   /** The role text, replacing the old instructions field. */
@@ -281,19 +309,52 @@ export function validateConfig(text: string): BotAgentConfig {
   if (primary !== undefined && typeof primary !== 'boolean') throw new Error('primary must be a boolean')
   const enabled = parsed.enabled
   if (enabled !== undefined && typeof enabled !== 'boolean') throw new Error('enabled must be a boolean')
+  const notifications = parsed.notifications
+  if (notifications !== undefined && typeof notifications !== 'boolean') throw new Error('notifications must be a boolean')
+  const pinned = parsed.pinned
+  if (pinned !== undefined && typeof pinned !== 'boolean') throw new Error('pinned must be a boolean')
   const projects = validateProjectScope(parsed.projects)
   return {
     primary: primary ?? false,
     enabled: enabled ?? true,
+    notifications: notifications ?? true,
+    pinned: pinned ?? false,
     tools: validateTools(parsed.tools),
     ...(projects === undefined ? {} : { projects }),
     ...(parsed.triggers === undefined ? {} : { triggers: parseTicketTriggers(parsed.triggers) }),
   }
 }
 
+async function writeConfigFile(configPath: string, text: string): Promise<void> {
+  const temporary = `${configPath}.${randomUUID()}.tmp`
+  try {
+    await writeFile(temporary, text, { encoding: 'utf-8', flag: 'wx', mode: 0o600 })
+    await rename(temporary, configPath)
+  } finally {
+    await rm(temporary, { force: true })
+  }
+}
+
 export async function readBotConfig(entry: BotAgentEntry): Promise<BotAgentConfig> {
   if (!await botDirectoryExists(entry.directory)) throw new Error('Bot unavailable.')
   return validateConfig(await readDefinitionFile(entry.directory, entry.configPath, 'bot.json'))
+}
+
+/** Atomically update mutable `bot.json` switches while preserving other fields. */
+export async function writeBotConfig(entry: BotAgentEntry, update: { pinned?: boolean }): Promise<void> {
+  const { directory, configPath } = entry
+  const current = await readDefinitionFile(directory, configPath, 'bot.json')
+  validateConfig(current)
+  const raw = JSON.parse(current) as Record<string, unknown>
+  if (update.pinned !== undefined) raw.pinned = update.pinned
+  const text = `${JSON.stringify(raw, null, 2)}\n`
+  const temporary = `${configPath}.${randomUUID()}.tmp`
+  try {
+    await writeFile(temporary, text, { encoding: 'utf-8', flag: 'wx', mode: 0o600 })
+    await rename(temporary, configPath)
+  } finally {
+    await rm(temporary, { force: true })
+  }
 }
 
 /** Normalize legacy grants on save while preserving other fields and tool options. */
@@ -306,13 +367,7 @@ export async function writeBotPermission(entry: BotAgentEntry, update: AgentPerm
   if ('projects' in update) raw.projects = validateProjectScope(update.projects)
   else if (!update.enabled || !tools[update.permission]) tools[update.permission] = update.enabled
   const text = `${JSON.stringify({ ...raw, tools }, null, 2)}\n`
-  const temporary = `${configPath}.${randomUUID()}.tmp`
-  try {
-    await writeFile(temporary, text, { encoding: 'utf-8', flag: 'wx', mode: 0o600 })
-    await rename(temporary, configPath)
-  } finally {
-    await rm(temporary, { force: true })
-  }
+  await writeConfigFile(configPath, text)
 }
 
 /** Count user-perceived characters, so an icon is one or two graphemes. */
@@ -323,7 +378,27 @@ function graphemeCount(value: string): number {
   return count
 }
 
-/** Validate one `IDENTITY.md`: required name, optional icon/description, body role. */
+/** Validate one `avatar` object: strict shape/color enums with no unknown keys. */
+export function parseAvatar(value: unknown): BotAvatarConfig {
+  if (!isPlainObject(value)) {
+    throw new Error(`${IDENTITY_FILE} avatar must be an object with shape and color`)
+  }
+  for (const key of Object.keys(value)) {
+    if (key !== 'shape' && key !== 'color') {
+      throw new Error(`${IDENTITY_FILE} avatar has unknown field: ${key}`)
+    }
+  }
+  const { shape, color } = value
+  if (typeof shape !== 'string' || !AVATAR_SHAPES.has(shape)) {
+    throw new Error(`${IDENTITY_FILE} avatar.shape must be one of: ${BOT_AVATAR_SHAPES.join(', ')}`)
+  }
+  if (typeof color !== 'string' || !AVATAR_COLORS.has(color)) {
+    throw new Error(`${IDENTITY_FILE} avatar.color must be one of: ${BOT_AVATAR_COLORS.join(', ')}`)
+  }
+  return { shape: shape as BotAvatarShape, color: color as BotAvatarColor }
+}
+
+/** Validate one `IDENTITY.md`: required name, optional icon/avatar/description, body role. */
 export function parseIdentity(text: string): BotAgentIdentity {
   const match = FRONTMATTER.exec(text)
   if (match === null) throw new Error(`${IDENTITY_FILE} has no YAML front matter`)
@@ -348,6 +423,7 @@ export function parseIdentity(text: string): BotAgentIdentity {
     }
     icon = data.icon.trim()
   }
+  const avatar = data.avatar === undefined ? undefined : parseAvatar(data.avatar)
   let description: string | undefined
   if (data.description !== undefined) {
     if (typeof data.description !== 'string' || data.description.trim() === '' || /[\r\n\0]/u.test(data.description)) {
@@ -358,6 +434,7 @@ export function parseIdentity(text: string): BotAgentIdentity {
   return {
     name: name.trim(),
     ...(icon === undefined ? {} : { icon }),
+    ...(avatar === undefined ? {} : { avatar }),
     ...(description === undefined ? {} : { description }),
     body: match[2]!.trim(),
   }
@@ -367,8 +444,205 @@ export function parseIdentity(text: string): BotAgentIdentity {
 export function formatIdentity(identity: BotAgentIdentity): string {
   const data: Record<string, unknown> = { name: identity.name }
   if (identity.icon !== undefined) data.icon = identity.icon
+  if (identity.avatar !== undefined) {
+    data.avatar = isPlainObject(identity.avatar)
+      ? { shape: identity.avatar.shape, color: identity.avatar.color }
+      : identity.avatar
+  }
   if (identity.description !== undefined) data.description = identity.description
   return `---\n${stringifyYaml(data).trimEnd()}\n---\n\n${identity.body.trim()}\n`
+}
+
+/**
+ * Verify that `<root>/<id>` is a real, non-symlink bot directory inside a real,
+ * non-symlink `<root>` whose realpath stays strictly inside `<root>` (and
+ * inside `workspaceRoot` when provided).
+ */
+export async function assertSafeBotDirectory(root: string, id: string, workspaceRoot?: string): Promise<string> {
+  if (!ID_PATTERN.test(id) || !isPortablePathSegment(id)) {
+    throw new Error(`unsafe bot id: ${id}`)
+  }
+  const directory = join(root, id)
+  if (!isContained(root, directory) || directory === root) {
+    throw new Error(`bot directory escapes root: ${directory}`)
+  }
+  if (!await botDirectoryExists(directory)) {
+    throw new Error(`bot directory is missing: ${directory}`)
+  }
+  if (workspaceRoot !== undefined) {
+    await assertRealInside(workspaceRoot, root)
+  }
+  const realRoot = await realpath(root)
+  const realDir = await realpath(directory)
+  if (!isContained(realRoot, realDir) || realDir === realRoot) {
+    throw new Error(`bot directory realpath escapes root: ${directory}`)
+  }
+  return directory
+}
+
+/**
+ * Atomically update `IDENTITY.md` (name / avatar / description, preserving body
+ * and all existing frontmatter fields) and/or `bot.json` (pinned / notifications).
+ * Refuses errored entries and symlink escapes before reading or writing any file.
+ * All inputs and resulting file payloads are validated before any file is written;
+ * if writing the second file fails, the first file is rolled back.
+ */
+export async function updateBotProfile(
+  entry: BotAgentEntry,
+  patch: Omit<AgentUpdateParams, 'id'>,
+  options?: { root?: string; workspaceRoot?: string },
+): Promise<void> {
+  if (entry.error !== undefined) throw new Error(entry.error)
+  const root = options?.root ?? dirname(entry.directory)
+  const safeDir = await assertSafeBotDirectory(root, entry.id, options?.workspaceRoot)
+  if (entry.directory !== safeDir) {
+    throw new Error(`bot directory mismatch: ${entry.directory}`)
+  }
+
+  const hasIdentityPatch = patch.name !== undefined || patch.avatar !== undefined || patch.description !== undefined
+  const hasConfigPatch = patch.pinned !== undefined || patch.notifications !== undefined
+  if (!hasIdentityPatch && !hasConfigPatch) return
+
+  let previousIdentityText: string | undefined
+  let nextIdentityText: string | undefined
+  if (hasIdentityPatch) {
+    const fileName = await resolveIdentityFile(entry.directory)
+    const filePath = join(entry.directory, fileName)
+    previousIdentityText = await readDefinitionFile(entry.directory, filePath, fileName)
+    const match = FRONTMATTER.exec(previousIdentityText)
+    if (match === null) throw new Error(`${IDENTITY_FILE} has no YAML front matter`)
+    let parsed: unknown
+    try {
+      parsed = parseYaml(match[1]!)
+    } catch (error) {
+      throw new Error(`${IDENTITY_FILE} has invalid YAML: ${errorText(error)}`)
+    }
+    if (!isPlainObject(parsed)) throw new Error(`${IDENTITY_FILE} front matter must be a mapping`)
+    const data: Record<string, unknown> = { ...parsed }
+    if (patch.name !== undefined) {
+      if (typeof patch.name !== 'string' || patch.name.trim() === '' || /[\r\n\0]/u.test(patch.name)) {
+        throw new Error(`${IDENTITY_FILE} needs a one-line name`)
+      }
+      data.name = patch.name.trim()
+    }
+    if (patch.avatar !== undefined) {
+      data.avatar = parseAvatar(patch.avatar)
+    }
+    if (patch.description !== undefined) {
+      if (patch.description === null || patch.description.trim() === '') {
+        delete data.description
+      } else {
+        if (/[\r\n\0]/u.test(patch.description)) {
+          throw new Error(`${IDENTITY_FILE} description must be one nonempty line`)
+        }
+        data.description = patch.description.trim()
+      }
+    }
+    const body = match[2]!.trim()
+    nextIdentityText = body === ''
+      ? `---\n${stringifyYaml(data).trimEnd()}\n---\n`
+      : `---\n${stringifyYaml(data).trimEnd()}\n---\n\n${body}\n`
+    parseIdentity(nextIdentityText)
+  }
+
+  let nextConfigText: string | undefined
+  if (hasConfigPatch) {
+    const currentConfig = await readDefinitionFile(entry.directory, entry.configPath, 'bot.json')
+    validateConfig(currentConfig)
+    const raw = JSON.parse(currentConfig) as Record<string, unknown>
+    if (patch.pinned !== undefined) {
+      if (typeof patch.pinned !== 'boolean') throw new Error('pinned must be a boolean')
+      raw.pinned = patch.pinned
+    }
+    if (patch.notifications !== undefined) {
+      if (typeof patch.notifications !== 'boolean') throw new Error('notifications must be a boolean')
+      raw.notifications = patch.notifications
+    }
+    nextConfigText = `${JSON.stringify(raw, null, 2)}\n`
+    validateConfig(nextConfigText)
+  }
+
+  if (nextIdentityText !== undefined) {
+    await writeIdentityFile(entry.directory, nextIdentityText)
+  }
+  if (nextConfigText !== undefined) {
+    try {
+      await writeConfigFile(entry.configPath, nextConfigText)
+    } catch (error) {
+      if (previousIdentityText !== undefined) {
+        await writeIdentityFile(entry.directory, previousIdentityText).catch(() => {})
+      }
+      throw error
+    }
+  }
+}
+
+/**
+ * Atomically detach one bot definition directory (`<root>/<id>`) by verifying
+ * path safety and renaming it on the same filesystem to a temporary `.deleting-*`
+ * sibling inside `<root>`. Returns the detached staging directory path.
+ */
+export async function stageBotDirectoryDeletion(root: string, id: string, workspaceRoot?: string): Promise<string> {
+  const directory = await assertSafeBotDirectory(root, id, workspaceRoot)
+  const staged = join(root, `${DELETING_DIR_PREFIX}${id}-${randomUUID()}`)
+  await rename(directory, staged)
+  return staged
+}
+
+/**
+ * Safely and atomically delete one bot definition directory (`<root>/<id>`):
+ * verifies path safety, renames the directory out of `<root>/<id>` on the same
+ * filesystem so an interrupted recursive delete can never leave a half-deleted
+ * bot directory, then recursively removes the detached directory.
+ */
+export async function deleteBotDirectory(root: string, id: string, workspaceRoot?: string): Promise<void> {
+  const staged = await stageBotDirectoryDeletion(root, id, workspaceRoot)
+  await rm(staged, { recursive: true, force: true })
+}
+
+/**
+ * Safely remove `<deviceRoot>/<id>/routines` (and the now-empty `<deviceRoot>/<id>`
+ * directory for a workspace bot that has no `bot.json` there).
+ */
+export async function removeBotRoutinesDirectory(deviceRoot: string, id: string): Promise<void> {
+  if (!ID_PATTERN.test(id) || !isPortablePathSegment(id)) return
+  const rootInfo = await lstat(deviceRoot).catch((error: NodeJS.ErrnoException) => {
+    if (error.code === 'ENOENT') return undefined
+    throw error
+  })
+  if (!rootInfo || rootInfo.isSymbolicLink() || !rootInfo.isDirectory()) return
+  const botDir = join(deviceRoot, id)
+  if (!isContained(deviceRoot, botDir) || botDir === deviceRoot) return
+  const botDirInfo = await lstat(botDir).catch((error: NodeJS.ErrnoException) => {
+    if (error.code === 'ENOENT') return undefined
+    throw error
+  })
+  if (!botDirInfo || botDirInfo.isSymbolicLink() || !botDirInfo.isDirectory()) return
+  const realRoot = await realpath(deviceRoot)
+  const realBotDir = await realpath(botDir)
+  if (!isContained(realRoot, realBotDir) || realBotDir === realRoot) return
+
+  const routinesDir = join(botDir, 'routines')
+  const routinesInfo = await lstat(routinesDir).catch((error: NodeJS.ErrnoException) => {
+    if (error.code === 'ENOENT') return undefined
+    throw error
+  })
+  if (routinesInfo) {
+    if (routinesInfo.isSymbolicLink() || !routinesInfo.isDirectory()) {
+      throw new Error(`routines directory is a symlink or not a directory: ${routinesDir}`)
+    }
+    const realRoutines = await realpath(routinesDir)
+    if (!isContained(realBotDir, realRoutines) || realRoutines === realBotDir) {
+      throw new Error(`routines directory escapes bot directory: ${routinesDir}`)
+    }
+    await rm(routinesDir, { recursive: true, force: false })
+  }
+
+  // For a workspace bot, `<deviceRoot>/<id>` only existed to hold `routines/`.
+  if (!(await exists(join(botDir, 'bot.json')))) {
+    const remaining = await readdir(botDir).catch(() => ['keep'])
+    if (remaining.length === 0) await rmdir(botDir).catch(() => {})
+  }
 }
 
 /** Read the memory directory listing. A missing directory is empty. */
@@ -599,6 +873,7 @@ async function scanRoot(
   const found: ScannedDirectory[] = []
   for (const entry of entries.sort((left, right) => left.name.localeCompare(right.name))) {
     if (!entry.isDirectory()) continue
+    if (entry.name.startsWith(DELETING_DIR_PREFIX)) continue
     if (!ID_PATTERN.test(entry.name)) {
       warnings.push(`ignored bot directory "${entry.name}": id must match ${ID_PATTERN.source}`)
       continue
@@ -666,6 +941,61 @@ export async function loadBotAgents(
     }
   }
   return { bots: visible, warnings }
+}
+
+/**
+ * Derive a legal manual bot id base slug from a display name, falling back to
+ * `bot-<6 lowercase hex>` when the name contains no ASCII alphanumerics.
+ */
+export function slugifyBotName(
+  name: string,
+  randomHex: (bytes: number) => string = bytes => randomBytes(bytes).toString('hex'),
+): string {
+  const slug = name
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/gu, '')
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/gu, '-')
+    .replace(/^-+|-+$/gu, '')
+    .slice(0, MAX_BOT_ID_LENGTH)
+    .replace(/-+$/gu, '')
+  return slug !== '' ? slug : `bot-${randomHex(3)}`
+}
+
+/** Append `-<4 lowercase hex>` while keeping the resulting id within 32 chars. */
+export function suffixedBotId(base: string, hex4: string): string {
+  const maxPrefix = MAX_BOT_ID_LENGTH - hex4.length - 1
+  const prefix = base.slice(0, maxPrefix).replace(/-+$/gu, '') || 'bot'
+  return `${prefix}-${hex4}`
+}
+
+/**
+ * Allocate a legal manual bot id from `name`, avoiding existing directories in
+ * both roots and any reserved namespace ids.
+ */
+export async function resolveAvailableBotId(
+  roots: BotAgentRoots,
+  name: string,
+  isReserved: (id: string) => boolean = () => false,
+  randomHex: (bytes: number) => string = bytes => randomBytes(bytes).toString('hex'),
+): Promise<string> {
+  const base = slugifyBotName(name, randomHex)
+  const isFree = async (candidate: string): Promise<boolean> => {
+    if (!MANUAL_ID_PATTERN.test(candidate) || isReserved(candidate)) return false
+    try {
+      await assertBotIdAvailable(roots, candidate)
+      return true
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'EEXIST') return false
+      throw error
+    }
+  }
+  if (await isFree(base)) return base
+  for (let attempt = 0; attempt < 64; attempt += 1) {
+    const candidate = suffixedBotId(base, randomHex(2))
+    if (await isFree(candidate)) return candidate
+  }
+  throw new Error('Could not allocate an available bot id')
 }
 
 /**

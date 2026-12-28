@@ -10,7 +10,6 @@ export function ticketActivity(tickets: readonly { ticket: Ticket; review: Ticke
   if (!Number.isFinite(cutoff)) throw new TicketError('invalid_argument', 'Activity since must be an ISO timestamp.')
   const items: ActivityItem[] = alerts.filter(alert => Date.parse(alert.at) >= cutoff)
   for (const { ticket, review } of tickets) {
-    if (ticket.type === 'epic') continue
     const fields = { ticketKey: ticket.key, ticketType: ticket.type, title: ticket.title }
     const awaiting = isAwaitingDecision(ticket)
     let entered: (typeof ticket.history)[number] | undefined
@@ -21,7 +20,7 @@ export function ticketActivity(tickets: readonly { ticket: Ticket; review: Ticke
       const closed = entry.resolution === 'wontfix' || entry.resolution === 'duplicate'
       items.push({ ...fields, id: `${ticket.key}:${entry.id}`, at: entry.timestamp, kind: 'done', detail: closed ? '已关闭' : '已完成' })
     }
-    if (!hasInboxDecision(review)) continue
+    if (ticket.type === 'epic' || !hasInboxDecision(review)) continue
     const at = entered?.timestamp ?? ticket.updated_at
     if (!(Date.parse(at) >= cutoff)) continue
     const card = review.decisionCard

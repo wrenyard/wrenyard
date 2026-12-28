@@ -110,8 +110,11 @@ it('shows no unread activity for a start and shows the ticket once it is complet
   expect(unread()).toBe(0);
 
   await act(async () => {
-    queryClient.setQueryData(queryKey, { items: [completed, started] });
-    await new Promise(resolve => setTimeout(resolve, 0));
+    vi.useFakeTimers();
+    try {
+      queryClient.setQueryData(queryKey, { items: [completed, started] });
+      await vi.advanceTimersByTimeAsync(0);
+    } finally { vi.useRealTimers(); }
   });
   expect(badge()).toBe('1');
   expect(panel()?.textContent).toContain('已完成');
@@ -138,8 +141,9 @@ it('leads with the event status and shows the ticket key and title on the second
   const rows = [...panel()!.querySelectorAll('li > button')];
   // Reviews pin first, then completions newest first; within each row the headline (child 2) precedes the time and the secondary line (child 4).
   const shown = [items[2]!, items[3]!, items[0]!, items[1]!];
-  expect(rows.map(row => row.children[2]!.textContent)).toEqual(['需要关注', '门禁未通过', '单据已完成', '单据已关闭']);
-  expect(rows.map(row => row.children[4]!.textContent)).toEqual(shown.map(item => `${item.ticketKey}${item.title}`));
+  expect(rows.map(row => row.children[2]!.textContent)).toEqual(['需要关注', '门禁未通过', '任务已完成', '缺陷已关闭']);
+  expect(rows.map(row => row.children[4]!.textContent)).toEqual(shown.map((item, i) => `${['', '', '任务单', '缺陷单'][i]}${item.ticketKey}${item.title}`));
+  expect(rows[3]!.children[1]!.className).toContain('text-muted-foreground');
   for (const [index, row] of rows.entries()) {
     expect(row.children[2]!.className).toContain('font-medium');
     expect(row.children[2]!.className).toContain('truncate');
@@ -147,6 +151,28 @@ it('leads with the event status and shows the ticket key and title on the second
     expect(row.children[3]!.tagName).toBe('TIME');
     expect(row.querySelector('span.font-mono')!.textContent).toBe(shown[index]!.ticketKey);
     expect(row.querySelector('span.truncate')!.textContent).toBe(row.children[2]!.textContent);
+  }
+});
+
+it('shows the completion, type label and distinct icon for each ticket type', async () => {
+  const cases = [
+    ['story', '用户故事已完成', '用户故事', 'bookmark'],
+    ['bug', '缺陷已修复', '缺陷单', 'bug'],
+    ['task', '任务已完成', '任务单', 'square-check'],
+    ['subtask', '任务已完成', '任务单', 'list-tree'],
+    ['epic', '史诗已完成', '史诗', 'zap'],
+  ] as const;
+  const at = new Date().toISOString();
+  items = cases.map(([ticketType], i) => ({ ticketType, kind: 'done', id: ticketType, ticketKey: `TKT-${i + 1}`, title: '报表', at }));
+  queryClient.setQueryData(queryKey, { items });
+  await renderShell();
+  await show();
+  const rows = panel()!.querySelectorAll('li > button');
+  for (const [index, [, title, label, icon]] of cases.entries()) {
+    const row = rows[index]!;
+    expect(row.querySelector('span.truncate')?.textContent).toBe(title);
+    expect(row.textContent).toContain(`${label}TKT-${index + 1}报表`);
+    expect(row.querySelector(`svg.lucide-${icon}`)).not.toBeNull();
   }
 });
 
@@ -260,4 +286,46 @@ it('toggles the notification popover from the bell and the command without closi
   await act(() => expect(executeCommand('feed.toggle')).toBe(true));
   expect(panel()).toBeNull();
   expect(getSidePanelState()).toMatchObject({ view: 'ticket', ticketKey: 'TKT-1' });
+});
+
+it('merges bot alerts into chronological date groups in reverse time order without a separate bot alert group', async () => {
+  vi.useFakeTimers({ toFake: ['Date'] });
+  try {
+    const base = new Date(2026, 11, 25, 18, 0, 0);
+    vi.setSystemTime(base);
+    const iso = (daysAgo: number, hoursAgo: number, minsAgo = 0) =>
+      new Date(base.getTime() - daysAgo * 86_400_000 - hoursAgo * 3_600_000 - minsAgo * 60_000).toISOString();
+
+    items = [
+      { id: 'alert:today-older', kind: 'bot.alert', botId: 'chief', title: 'PC3 巡检异常', detail: '工作区同步异常', severity: 'warning', at: iso(0, 4) },
+      { id: 'TKT-10:h1', kind: 'done', title: '重构项目页进度圆环布局', ticketKey: 'TKT-10', ticketType: 'task', at: iso(0, 0, 2) },
+      { id: 'alert:yesterday', kind: 'bot.alert', botId: 'proj-bot', title: '昨日构建告警', detail: '构建耗时偏高', severity: 'warning', at: iso(1, 2) },
+      { id: 'TKT-11:h1', kind: 'done', title: '更早完成的单据', ticketKey: 'TKT-11', ticketType: 'bug', at: iso(3, 1) },
+      { id: 'alert:today-newer', kind: 'bot.alert', botId: 'chief', title: '刚收到的巡检提醒', detail: '磁盘占用偏高', severity: 'info', at: iso(0, 0, 1) },
+      { id: 'TKT-12:review:h1', kind: 'review', title: '待验收单据', ticketKey: 'TKT-12', ticketType: 'story', at: iso(2, 0) },
+    ];
+    queryClient.setQueryData(queryKey, { items });
+    await renderShell();
+    await show();
+
+    const sections = [...panel()!.querySelectorAll('section')];
+    expect(sections.map(section => section.querySelector('h2')?.textContent)).toEqual([
+      '需要你处理 (1)',
+      '今天',
+      '昨天',
+      '12月22日',
+    ]);
+    expect(panel()?.textContent).not.toContain('Bot 主动提醒');
+
+    const todayHeadlines = [...sections[1]!.querySelectorAll('li > button')].map(row => row.children[2]!.textContent);
+    expect(todayHeadlines).toEqual(['刚收到的巡检提醒', '任务已完成', 'PC3 巡检异常']);
+
+    const yesterdayHeadlines = [...sections[2]!.querySelectorAll('li > button')].map(row => row.children[2]!.textContent);
+    expect(yesterdayHeadlines).toEqual(['昨日构建告警']);
+
+    const earlierHeadlines = [...sections[3]!.querySelectorAll('li > button')].map(row => row.children[2]!.textContent);
+    expect(earlierHeadlines).toEqual(['缺陷已修复']);
+  } finally {
+    vi.useRealTimers();
+  }
 });

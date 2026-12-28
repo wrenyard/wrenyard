@@ -37,17 +37,17 @@ function renderNav(page: 'channel' | 'dm') {
   return renderToStaticMarkup(createElement(ChannelDirectory, {
     page, selectedId: page === 'channel' ? 'ch-design' : 'designer',
     channels: [{ id: 'ch-design', name: 'design-tools', rootProject: 'design-tools', ownerBotId: 'design-tools-bot', memberBotIds: ['design-tools-bot'], createdAt: '' }],
-    bots: [{ id: 'designer', name: 'Designer', description: 'Design review', primary: false }],
-    botModel: 'example/design', channelsFailed: false, botsFailed: false,
+    bots: [{ id: 'designer', name: 'Designer', primary: false }],
+    channelsFailed: false, botsFailed: false,
     onSelect: vi.fn(),
   }));
 }
 
 describe('Web workspace navigation', () => {
-  it('defaults to Work and exposes Work and Projects alongside the channel directory', () => {
+  it('defaults to Work and exposes Work, Projects, Channel and Automation in primary navigation', () => {
     expect(DEFAULT_SHELL_PAGE).toBe('work');
-    expect(PRIMARY_NAV.map(({ id, label }) => [id, label])).toEqual([['work', '工作'], ['projects', '项目'], ['channel', '频道']]);
-    for (const page of ['work', 'projects', 'channel', 'dm']) expect(isShellPage(page)).toBe(true);
+    expect(PRIMARY_NAV.map(({ id, label }) => [id, label])).toEqual([['work', '工作'], ['projects', '项目'], ['channel', '频道'], ['automation', '自动化']]);
+    for (const page of ['work', 'projects', 'channel', 'automation', 'dm']) expect(isShellPage(page)).toBe(true);
     for (const page of [...RETIRED_SHELL_PAGES, 'needs-review', 'board', 'tasks']) expect(isShellPage(page)).toBe(false);
   });
 
@@ -81,7 +81,7 @@ describe('Web workspace navigation', () => {
     expect(hasInboxDecision(card)).toBe(true);
     expect(hasInboxDecision({ ...card, decisionCard: { card: { resolvedOptionId: 'yes' } } })).toBe(false);
     expect(hasInboxDecision({ ...held, needsHumanDecision: true })).toBe(true);
-    for (const gate of [{ spec_summary: { pending: 1 } }, { meta: { ...requested.meta, pending_instruction: {} } }]) {
+    for (const gate of [{ spec_summary: { pending: 1 } }, { meta: { ...requested.meta, review_required: true } }]) {
       expect(needsReview({ ...requested, ...gate })).toBe(false);
       expect(hasInboxDecision({ ...held, needsHumanDecision: true, ...gate })).toBe(false);
       // An unanswered question of the project Bot waits at every stage of an open ticket.
@@ -91,10 +91,12 @@ describe('Web workspace navigation', () => {
     for (const closed of ['done', 'cancelled']) expect(hasInboxDecision({ ...card, status: closed })).toBe(false);
   });
 
-  it.each(['channel', 'dm'] as const)('marks the selected %s and renders the bot role and model', page => {
+  it.each(['channel', 'dm'] as const)('marks the selected %s and renders clean bot rows without model tooltips', page => {
     const html = renderNav(page);
-    expect(html).toMatch(/aria-label="Channels"[^]*aria-label="DM"/);
-    expect(html).toContain('Design review · example/design');
+    expect(html).toMatch(/aria-label="Channels"[^]*aria-label="机器人"/);
+    expect(html).not.toContain('Design review');
+    expect(html).not.toContain('example/design');
+    expect(html).not.toContain('designer');
     const active = html.match(/<button[^>]*aria-current="page"[^>]*>[\s\S]*?<\/button>/g);
     expect(active).toHaveLength(1);
     expect(active![0]).toContain(page === 'dm' ? '>Designer<' : '>design-tools<');
@@ -154,7 +156,7 @@ describe('Web workspace bridge', () => {
       cache.clear();
       await api.ticket.transition({ key: other.key, to: 'cancelled', reason: 'Scope changed' });
       await expect(api.ticket.reopen({ key: other.key })).rejects.toThrow('Story 流转为强制单向');
-      await api.ticket.reopen({ key });
+      await api.ticket.rework({ key, text: 'Revise design' });
       expect((await api.ticket.list()).filter(needsReview)).toEqual([]);
       expect(await api.router.status()).toMatchObject({ active: 0, limit: 3, max: 8, controller: { open: true } });
       expect(await api.ticket.session.list({ key })).toEqual([]);

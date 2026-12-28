@@ -3,12 +3,12 @@ import { accessSync, constants, existsSync, statfsSync, statSync } from 'node:fs
 import { hostname } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { parseArgs } from 'node:util'
-import { inspectPi } from '@wrenyard/client-pi'
-import { effectiveEndpoint, loadWrenyardConfigData, loadWrenyardServiceConfig, type WrenyardServiceConfig } from '@wrenyard/daemon/config'
+import { discoverPiModels, inspectPi, matchPiModel } from '@wrenyard/daemon/daemon/execution'
+import { isAcpModel } from '@wrenyard/protocol'
+import { loadWrenyardConfigData, loadWrenyardServiceConfig, type WrenyardServiceConfig } from '@wrenyard/daemon/config'
 import { discoverProjects, resolveHostPath } from '@wrenyard/daemon/core/project/loader'
 import { checkEvidencePrograms } from '@wrenyard/daemon/core/router/evidence-programs'
 import { runGit } from '@wrenyard/daemon/core/vcs/git'
-import { fetchEndpointModels } from '@wrenyard/daemon/daemon/services/endpoint-models'
 import { runningFromBundle } from '@wrenyard/daemon/layout/suite-root'
 import { resolveWrenyardStateRoot } from '@wrenyard/paths'
 import { MIN_ADMISSION_DISK_GB } from '@wrenyard/protocol/workspace'
@@ -87,34 +87,21 @@ function checkDisk(stateRoot: string, configArg: string) {
   }
 }
 
-async function checkModels(config: WrenyardServiceConfig, configArg: string) {
-  const setup = `wrenyard init${configArg}`
-  const target = effectiveEndpoint(config)
-  let available: string[]
-  try {
-    const models = await fetchEndpointModels(target)
-    available = models.map(model => model.id).filter(id => !id.includes(target.token))
-  } catch (error) {
-    // Never echo credentials, provider response bodies or a URL with query parameters.
-    const status = /request failed with status (\d{3})/.exec(errorMessage(error))?.[1]
-    const invalid = error instanceof SyntaxError || errorMessage(error) === 'Invalid endpoint model list'
-    const message = status ? `HTTP ${status}` : invalid ? 'Invalid model response' : 'Cannot reach the model endpoint'
-    const fix = `Verify endpoint.url and endpoint.token in Settings > Models or run ${setup}`
-    return { endpoint: { ok: false, error: message, fix },
-      models: { ok: false, skipped: true, error: 'Model endpoint unavailable', fix } }
-  }
-  const endpoint = { ok: true }
+async function checkModels(config: WrenyardServiceConfig) {
+  const { models, status } = await discoverPiModels()
+  const available = models.map(model => model.id)
   if (!available.length) {
-    return { endpoint, models: { ok: false, available, error: 'No usable models returned',
-      fix: `Enable model access for the API key or run ${setup} to change endpoints` } }
+    const error = status === 'probe_failed' ? 'pi --list-models failed' : `No local Pi models available (${status})`
+    return { ok: false, available, error, fix: 'Run pi auth login or check ~/.pi/agent/models.json, then retry pi --list-models' }
   }
-  const missing = Object.entries(config.models ?? {}).filter(([, slot]) => !available.includes(slot.model)).map(([slot]) => slot)
+  const missing = Object.entries(config.models ?? {})
+    .filter(([, slot]) => !isAcpModel(slot.model) && !matchPiModel(models, slot.model))
+    .map(([slot]) => slot)
   if (missing.length) {
-    return { endpoint, models: { ok: false, available, error: `Unavailable model selections: ${missing.join(', ')}`,
-      fix: 'Choose a listed model for the affected slots in Settings > Models' } }
+    return { ok: false, available, error: `Unavailable model selections: ${missing.join(', ')}`,
+      fix: 'Choose a listed provider/model in Settings > Models. For missing providers, run pi auth login or check ~/.pi/agent/models.json' }
   }
-  return { endpoint, models: { ok: true, available, ...(!config.models && { warning: 'No model selected',
-    fix: `Choose a default in Settings > Models or run ${setup}` }) } }
+  return { ok: true, available }
 }
 
 export async function handleDoctor(args: string[] = []): Promise<number> {
@@ -200,12 +187,11 @@ export async function handleDoctor(args: string[] = []): Promise<number> {
       record('projects', 'Projects', { ok: false, error: errorMessage(error), fix: `Restore read access to ${join(root, 'projects')} and retry wrenyard doctor` })
     }
 
-    const { endpoint, models } = await checkModels(config, configArg)
-    record('endpoint', 'Model endpoint', endpoint)
-    const available = 'available' in models ? models.available : undefined
+    const models = await checkModels(config)
+    const { available } = models
     record('models', 'Models', models, available ? `${available.length} available${available.length ? `: ${available.slice(0, 3).join(', ')}` : ''}` : '')
   } else {
-    for (const key of ['workspace_check', 'daemon', 'projects', 'endpoint', 'models']) {
+    for (const key of ['workspace_check', 'daemon', 'projects', 'models']) {
       report[key] = { ok: false, skipped: true, reason: 'Invalid config', fix: `Correct the configuration with ${editor}` }
     }
     print('Workspace, daemon, projects and model checks skipped until the configuration is valid.')

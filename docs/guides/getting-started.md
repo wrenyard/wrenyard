@@ -20,11 +20,11 @@ session, run `wrenyard daemon run` and leave that terminal open. Open
    the daemon host and click **保存并切换** while the daemon is idle. This folder
    holds tickets, instructions and project registrations across repositories.
    Agents make code changes in separate Git worktrees.
-2. **Connect a model endpoint** (连接模型端点). In **Settings → Models**
-   (设置 → 模型), select the execution node and a [provider](../model-providers.md).
-   Check the Base URL and enter the Bearer Token. Click **测试连接** to fetch
-   the catalog, then **保存** to save the endpoint. Under **默认**, select a
-   chat model with tool support and click **保存模型配置**. Check **生效模型**.
+2. **Connect local Pi models** (连接本机 Pi 模型). Run `pi auth login` on the
+   execution node or [configure a custom provider](../model-providers.md) in
+   `~/.pi/agent/models.json`. In **Settings → Models** (设置 → 模型), select
+   that node and click **重新检测**. Follow Pi's default or select a model
+   with tool support under **默认** and click **保存模型配置**.
 3. **Add your first Git project** (添加第一个 Git 项目). On the device that
    holds your code, open a terminal in the Git checkout and run
    `wrenyard project add`. Repeat this command in each checkout you want to
@@ -38,10 +38,17 @@ a small change you want to keep. For the empty `aurora` repository, enter
 
 ## CLI setup
 
-In a terminal on the host, run `wrenyard init`. The wizard checks Node.js,
-Git and Pi. Accept `~/wrenyard-workspace` or choose another directory outside
-your repository. The wizard creates the workspace, prompts for a provider and
-key, then lists models. Choose a tool-capable chat model by number or ID.
+On the host, sign in with `pi auth login` or [configure a custom provider](../model-providers.md)
+in `~/.pi/agent/models.json`. Run `pi --list-models` to verify that Pi lists
+at least one model. Wrenyard uses this local profile directly. You can skip
+sign-in if Pi already lists the models you need.
+
+Run `wrenyard init`. The wizard checks Node.js (24.19 or later), Git and Pi,
+then lists the available models. Accept `~/wrenyard-workspace` or choose
+another directory outside your repository. Press Enter at the model prompt
+to follow Pi's default or select a tool-capable model by number or ID.
+For unattended setup, use `wrenyard init --yes` and optionally add
+`--model provider/model` with a [model ID](../model-providers.md#select-a-model).
 
 From the checkout you want agents to change, run the following commands.
 
@@ -53,10 +60,10 @@ wrenyard project list
 ```
 
 `wrenyard project add` defaults to the current checkout. You can also pass
-a path. It detects the host, branch, CI commands and cache directories.
+a path. It detects the host, branch, delivery checks and cache directories.
 To override detection when registering a project with a `test` script, use
 `wrenyard project add . --branch main --ci "pnpm test"` in place of the
-first command. Repeat `--ci` for additional checks.
+first command. Repeat `--ci` for additional checks in `delivery.checks`.
 
 ### Submit a task
 
@@ -83,7 +90,7 @@ limits](self-hosting.md#verification-and-troubleshooting).
 
 ## Advanced reference
 
-The wizard writes `workspace.root`, `endpoint` and `models.default` to
+The wizard writes `workspace.root` and an optional `models.default` to
 `~/.config/wrenyard/config.json`. Keep this file private and outside Git.
 Project registration writes `projects/<name>/<name>.wyproj` in the workspace
 and creates `projects/<name>/AGENTS.md` for project instructions.
@@ -91,4 +98,4 @@ and creates `projects/<name>/AGENTS.md` for project instructions.
 For manual changes, `hosts` maps each hostname to a checkout root and
 `git.default_branch` names the local target. Keep the `git` block even without
 a remote. See [project settings](self-hosting.md#project-settings) for cache
-and CI options. Verify the result with `wrenyard project describe <name>`.
+and delivery checks. Verify the result with `wrenyard project describe <name>`.

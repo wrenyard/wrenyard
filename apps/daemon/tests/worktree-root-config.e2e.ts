@@ -45,7 +45,7 @@ function deliveredTicket(id: string): string {
   return TicketBoard.run(workspaceRoot, false, board => {
     const { key } = board.create({ title: 'A delivered ledger item', project: 'app' })
     board.claim(key, { todo_id: id, worktree_id: id, branch: `wrenyard/${id}` })
-    return board.completeDelivery(key, {}, { commit: head, candidate: head, mergedBranch: 'main', pushed: false, released: true, evidence: [] }).key
+    return board.completeDelivery(key, {}, { commit: head, candidate: head, mergedBranch: 'main', released: true, evidence: [] }).key
   })
 }
 

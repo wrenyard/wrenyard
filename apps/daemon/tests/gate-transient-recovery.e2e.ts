@@ -11,6 +11,7 @@ import { TicketRouter, type TicketBotAgent } from '../lib/core/router/engine.mts
 import { workerFiles } from '../lib/core/router/state-store.mts'
 import type { RouterOptions, RuntimeTodoRecord } from '../lib/core/router/types.mts'
 import { reviewIntentHash } from '../lib/core/ticket/intent-tree.mts'
+import { recordMerge } from '../../../tests/spec/_ticket-delivery.ts'
 import { TicketBoard } from '../lib/core/ticket/store.mts'
 import { fixedBudget } from './resource-fixtures.ts'
 
@@ -80,7 +81,7 @@ function writeProjectConfig(ciCommands: { name?: string; command: string }[] = [
     description: 'Transient gate recovery fixture',
     hosts: { [hostname()]: checkout },
     git: { remote: checkout, default_branch: 'trunk' },
-    ...(ciCommands.length && { automation: { ci: ciCommands } }),
+    ...(ciCommands.length && { delivery: { checks: ciCommands } }),
   }))
   invalidateProjectCache()
 }
@@ -119,9 +120,6 @@ function attachStubBot(router: TicketRouter, autoApprove = true) {
     },
     wakeStalledCandidate() {},
     isActive() { return false },
-    acceptInstruction() {},
-    instructionProgress() {},
-    instructionDelivered() {},
   }
   router.ticketBot = bot
   return events
@@ -688,7 +686,7 @@ describe('Auto rebase and re-verification after blocked_by resolves (L2)', () =>
     // Complete only blocker1; blocker2 is still in_progress -> ticket stays blocked.
     TicketBoard.run(workspace, false, board => {
       board.move(blocker1.key, 'in_progress', 'local')
-      board.move(blocker1.key, 'done', 'local')
+      recordMerge(board, blocker1.key)
       board.move(blocker2.key, 'in_progress', 'local')
     })
     await router.tick(routerOptions)
@@ -696,7 +694,7 @@ describe('Auto rebase and re-verification after blocked_by resolves (L2)', () =>
 
     // Blocker2 lands the baseline fix on trunk and moves to done.
     const fixedTarget = commitFile(checkout, 'baseline.txt', 'fixed\n', 'fix: repair baseline')
-    TicketBoard.run(workspace, false, board => board.move(blocker2.key, 'done', 'local'))
+    TicketBoard.run(workspace, false, board => recordMerge(board, blocker2.key))
 
     // Next tick automatically unblocks, rebases cleanly onto fixedTarget, re-verifies gates and delivers.
     let delivered: string[] | undefined
@@ -744,7 +742,7 @@ describe('Auto rebase and re-verification after blocked_by resolves (L2)', () =>
     const conflictingTarget = commitFile(checkout, 'feature.txt', 'upstream conflicting change\n', 'fix: conflicting upstream change')
     TicketBoard.run(workspace, false, board => {
       board.move(blocker.key, 'in_progress', 'local')
-      board.move(blocker.key, 'done', 'local')
+      recordMerge(board, blocker.key)
     })
 
     await router.tick(routerOptions)
@@ -774,7 +772,7 @@ describe('Auto rebase and re-verification after blocked_by resolves (L2)', () =>
       board.links(key, { blocked_by: [blocker.key] }, false, 'local')
       board.handOffFailure(key, 'Blocked on baseline.')
       board.move(blocker.key, 'in_progress', 'local')
-      board.move(blocker.key, 'done', 'local')
+      recordMerge(board, blocker.key)
     })
 
     // Dirty the worktree so it is no longer intact.
@@ -799,7 +797,7 @@ describe('Auto rebase and re-verification after blocked_by resolves (L2)', () =>
     const preDoneBlocker = TicketBoard.run(workspace, false, board => {
       const created = board.create({ title: 'Already completed prerequisite', status: 'todo' })
       board.move(created.key, 'in_progress', 'local')
-      return board.move(created.key, 'done', 'local')
+      return recordMerge(board, created.key)
     })
     const { key, todoId } = createApprovedCandidate(router, {
       ciCommands: [{ name: 'project-ci', command: ciCmd }],
@@ -821,7 +819,7 @@ describe('Auto rebase and re-verification after blocked_by resolves (L2)', () =>
     TicketBoard.run(workspace, false, board => {
       board.links(key, { blocked_by: [newBlocker.key] }, false, 'local')
       board.move(newBlocker.key, 'in_progress', 'local')
-      board.move(newBlocker.key, 'done', 'local')
+      recordMerge(board, newBlocker.key)
     })
 
     // Run ticks until the single re-verification runs CI and fails deterministically again.

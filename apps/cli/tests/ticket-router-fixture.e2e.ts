@@ -33,8 +33,6 @@ export interface DeliveryMeta {
   candidate_commit: string | null
   commit: string | null
   merged_branch: string | null
-  remote_ref: string | null
-  pushed: boolean
   merged_at: string | null
   attempts: number
   last_failure?: { code: string; detail: string }
@@ -90,6 +88,7 @@ export function git(cwd: string, ...args: string[]): string {
 
 /** The Worker writes what it was called with and commits; the ticket Bot approves every verified candidate. */
 export const fakePi = `#!${process.execPath}
+if (process.argv[2] === '--list-models') process.exit(0)
 const fs = require('node:fs')
 const path = require('node:path')
 const { execFileSync } = require('node:child_process')
@@ -100,7 +99,7 @@ const id = path.basename(cwd)
 const prompt = process.argv.at(-1)
 if (prompt.startsWith('[ticket-trigger-batch ')) {
   const input = JSON.parse(prompt.split('\\n')[1])
-  if (!input.triggers.some(trigger => trigger.kind === 'worker.finished')) process.exit(0)
+  if (fs.existsSync(path.join(ctl, 'manual-delivery')) || !input.triggers.some(trigger => trigger.kind === 'worker.finished')) process.exit(0)
   const commits = input.factPack.sections.commits.content
   // A retained branch may contain multiple candidate commits. Report one subject within the review limit.
   const args = { whatChanged: commits.text.split('\\n')[0].slice(0, 120), whatVerified: 'Checked candidate ' + commits.candidate, reason: 'Candidate meets the requested checks.' }
@@ -113,7 +112,7 @@ if (prompt.startsWith('[ticket-trigger-batch ')) {
       // Like a model, call again when another ticket holds the board. A lost approval would wait for the Router's next wake, minutes later.
       if (!/retry/i.test(body)) process.exit(1)
       setTimeout(approve, 10, attempt + 1)
-    }).end(JSON.stringify({ id: 'approve-' + attempt, name: 'ticket_approve_done', arguments: JSON.stringify(args) }))
+    }).end(JSON.stringify({ id: 'approve-' + attempt, name: 'ticket_deliver', arguments: JSON.stringify(args) }))
   approve(1)
   return
 }
@@ -218,7 +217,6 @@ afterAll(() => {
 
 export interface ProjectOptions {
   defaultBranch?: string
-  autoPush?: boolean
   /** Commands of the project's integration gate. */
   ci?: string[]
 }
@@ -226,11 +224,11 @@ export interface ProjectOptions {
 // Durability of a throwaway repository has no observer. Everything else keeps Git's defaults.
 const GIT_CONFIG = '[core]\n\tfsync = none\n[gc]\n\tauto = 0\n[maintenance]\n\tauto = false\n'
 
-function projectDefinition(root: string, { defaultBranch = 'main', autoPush = false, ci = [] }: ProjectOptions): string {
+function projectDefinition(root: string, { defaultBranch = 'main', ci = [] }: ProjectOptions): string {
   return ['name: demo', 'description: Demo project', 'git:', `  remote: ${JSON.stringify(join(root, 'origin.git'))}`,
-    `  default_branch: ${defaultBranch}`, `  auto_push: ${autoPush}`,
+    `  default_branch: ${defaultBranch}`,
     'hosts:', `  ${JSON.stringify(hostname())}: ${JSON.stringify(join(root, 'project'))}`,
-    ...(ci.length ? [`automation: ${JSON.stringify({ ci: ci.map(command => ({ command })) })}`] : []), ''].join('\n')
+    ...(ci.length ? [`delivery: ${JSON.stringify({ checks: ci.map(command => ({ command })) })}`] : []), ''].join('\n')
 }
 
 /** A bare origin, a checkout that tracks it and a workspace that registers the project: built once per suite and branch. */
@@ -242,13 +240,13 @@ function template(defaultBranch: string): string {
   const origin = join(root, 'origin.git')
   const identify = (path: string) => { git(path, 'config', 'user.name', 'Spec Dev'); git(path, 'config', 'user.email', 'dev@example.com') }
   const commit = (path: string, message: string) => { git(path, 'add', '-A'); git(path, 'commit', '-q', '-m', message) }
-  git(root, 'init', '-q', '--bare', '--template=', '-b', defaultBranch, origin)
   git(root, 'init', '-q', '--template=', '-b', defaultBranch, join(root, 'project'))
   identify(join(root, 'project'))
   writeFileSync(join(root, 'project', 'README.md'), '# Demo project\n')
   commit(join(root, 'project'), 'chore: seed demo project')
-  git(join(root, 'project'), 'remote', 'add', 'origin', origin)
-  git(join(root, 'project'), 'push', '-q', '-u', 'origin', defaultBranch)
+  git(root, 'clone', '-q', '--bare', '--template=', join(root, 'project'), origin)
+  git(join(root, 'project'), 'remote', 'add', '-f', 'origin', origin)
+  git(join(root, 'project'), 'branch', '--set-upstream-to', `origin/${defaultBranch}`)
   const workspace = join(root, 'workspace')
   git(root, 'init', '-q', '--template=', '-b', 'main', workspace)
   identify(workspace)
@@ -301,12 +299,12 @@ async function startDaemon(config: string, onClose: (cleanup: Cleanup) => void):
 
 async function openSandbox({ models, routerConfig, ...project }: LoopSandboxOptions, onClose: (cleanup: Cleanup) => void) {
   const tmp = realpathSync(mkdtempSync(join(tmpdir(), 'wy-router-')))
-  onClose(() => rmSync(tmp, { recursive: true, force: true }))
+  onClose(() => rmSync(tmp, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 }))
   const ws = join(tmp, 'workspace')
   const stateRoot = join(tmp, 'state')
   const config = join(tmp, 'config', 'config.json')
   // A socket path has a short limit, which the temporary directory can exceed.
-  const socket = process.platform === 'win32' ? `\\\\.\\pipe\\wy-${randomUUID()}` : join('/tmp', `wy-${randomUUID()}.sock`)
+  const socket = process.platform === 'win32' ? `\\\\.\\pipe\\wy-${randomUUID()}` : join(tmpdir(), `wy-${randomUUID().slice(0, 12)}.sock`)
   const checkout = join(tmp, 'project')
   const origin = join(tmp, 'origin.git')
   const ctl = join(tmp, 'ctl')
@@ -358,7 +356,7 @@ async function openSandbox({ models, routerConfig, ...project }: LoopSandboxOpti
   }
 
   let finishedRuns = 0
-  onClose(daemon.piRuntime.subscribe(event => { if (event.type === 'finished') finishedRuns++ }))
+  onClose(daemon.executor.subscribe(event => { if (event.type === 'run.ended') finishedRuns++ }))
   const waitIdle = async (ms: number, until = () => false) => {
     for (const deadline = Date.now() + ms; !daemon.isIdle() && !until() && Date.now() < deadline;) await sleep(2)
   }

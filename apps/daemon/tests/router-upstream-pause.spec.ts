@@ -11,7 +11,7 @@ import { reviewIntentHash } from '../lib/core/ticket/intent-tree.mts'
 import { TicketBoard } from '../lib/core/ticket/store.mts'
 import { TicketError } from '../lib/core/ticket/types.mts'
 import { runGit } from '../lib/core/vcs/git.mts'
-import { PiRuntimeService, type PiLaunchSpec } from '../lib/daemon/execution/pi-runtime-service.mts'
+import { AgentExecutor, type AgentRunSpec } from '../lib/daemon/execution/index.mts'
 import { fixedBudget } from './resource-fixtures.ts'
 import { registerProject } from './worktree-git-fixture.ts'
 
@@ -58,7 +58,7 @@ async function setup(error: string) {
     return ticket.key
   })
   const view = () => TicketBoard.run(workspace, true, board => board.view(key))
-  const launches: PiLaunchSpec[] = []
+  const launches: AgentRunSpec[] = []
   vi.mocked(runGit).mockImplementation(async (cwd, args) => {
     let stdout = ''
     if (args[0] === 'branch') stdout = cwd === worktree ? branch : 'main'
@@ -74,15 +74,15 @@ async function setup(error: string) {
   const sessionDir = join(root, 'sessions', `--${worktree.replace(/^[/\\]+/, '').replace(/[/\\:]/g, '-')}--`)
   mkdirSync(sessionDir, { recursive: true })
   writeFileSync(join(sessionDir, `session_${piId}.jsonl`), JSON.stringify({ type: 'session', id: piId }) + '\n')
-  const start = async (budget?: ResourceBudgetManager) => {
-    const pi = new PiRuntimeService({ readConfig: () => ({}) })
-    vi.spyOn(pi, 'launch').mockImplementation(async (spec, launch) => {
+  const start = async (budget?: ResourceBudgetManager, log?: ConstructorParameters<typeof TicketRouter>[5]) => {
+    const pi = new AgentExecutor({ readConfig: () => ({}) })
+    vi.spyOn(pi, 'run').mockImplementation(async (spec, launch) => {
       await launch?.beforeSpawn?.()
       launches.push(spec)
-      writeFileSync(spec.resultFilePath, JSON.stringify({ run_id: spec.runId, exit_code: 0, pi_session_id: spec.resumeSessionId, model: options.model }))
-      return { runId: spec.runId, pid: 100, model: options.model, wait: vi.fn(), kill: vi.fn(), subscribe: vi.fn() }
+      writeFileSync(spec.meta.resultFilePath!, JSON.stringify({ run_id: spec.meta.runId, exit_code: 0, session_handle: spec.sessionHandle, model: options.model }))
+      return { runId: spec.meta.runId, pid: 100, model: options.model, result: Promise.resolve({ status: 'completed', finalText: '', exitCode: 0, model: options.model, outputStarted: true, timedOut: false, cancelled: false }), cancel: vi.fn(), subscribe: vi.fn() }
     })
-    return new TicketRouter(workspace, budget ?? await fixedBudget(), pi)
+    return new TicketRouter(workspace, budget ?? await fixedBudget(), pi, undefined, undefined, log)
   }
   const now = new Date().toISOString()
   const { result_file } = workerFiles(key, id, 1)
@@ -122,7 +122,7 @@ it.each([false, true])('resumes the same worker session at the deadline and comp
   vi.setSystemTime(due)
   await next.tick(options)
   expect(view().meta?.last_failure).toBeUndefined()
-  expect(launches).toMatchObject([{ resumeSessionId: piId }])
+  expect(launches).toMatchObject([{ sessionHandle: piId }])
   expect(next.state.readTodo(id).paused).toBeUndefined()
   if (restart) {
     const lock = join(gitDir, 'index.lock')
@@ -175,13 +175,20 @@ it('backs off on a retained Git lock across restarts and alerts the project only
 
 it('keeps a verified candidate and delivery intent when the shared checkout is occupied', async () => {
   const { router, view, launches, checkout, workspace, key } = await setup('interrupted')
-  const intent = TicketBoard.run(workspace, false, board => reviewIntentHash(board.handoff(key, candidate, [])))
+  const intent = TicketBoard.run(workspace, false, board => {
+    // Match completeHandoff: a verified candidate belongs to a finished Worker.
+    board.updateSession(key, { sessionId: `router-${id}-1`, status: 'completed' }, 'router')
+    return reviewIntentHash(board.handoff(key, candidate, []))
+  })
   await router.state.updateTodo(id, todo => Object.assign(todo, { status: 'ready', candidate_commit: candidate,
     verified_commit: candidate, verified_intent: intent, verified_evidence: [] }))
   const git = vi.mocked(runGit)
   const normal = git.getMockImplementation()!
   git.mockImplementation(async (cwd, args, opts) => {
     if (args[1] === 'HEAD') return { code: 0, stdout: candidate, stderr: '' }
+    if (args[0] === 'merge-base' && args[1] === '--is-ancestor' && args[2] === candidate && args[3] === base) {
+      return { code: 1, stdout: '', stderr: '' }
+    }
     if (cwd === checkout && args.includes('status')) return { code: 0, stdout: ' M shared.txt', stderr: '' }
     return normal(cwd, args, opts)
   })
@@ -281,6 +288,49 @@ it('retains a worker request while an infrastructure failure is deferred', async
   expect(lock).toHaveBeenCalledTimes(2)
   expect(view().meta?.worker_request).toEqual(request)
   expect(router.state.readTodo(id).infra_retry).toMatchObject({ attempts: 2, code: 'worktree_busy' })
+})
+
+it('hands a conflict to a single Worker under sustained event-loop delay after other work drains', async () => {
+  const { start, workspace, key, view, launches } = await setup('interrupted')
+  const budget = await fixedBudget()
+  const log = vi.fn()
+  const router = await start(budget, log)
+  queueWorkerRound(workspace, key)
+  await router.state.updateTodo(id, todo => { todo.candidate_commit = base })
+  const other = budget.tryAcquire('pi-worker', { class: 'worker' })!
+  const preflight = vi.spyOn(worktrees, 'preflightWorktree')
+  const conflict: worktrees.WorktreeRebaseOutcome = { status: 'conflict', branch: 'main', base, head: base,
+    target: candidate, behind: 1, ahead: 1, preserved: 0, conflicts: ['shared.txt'] }
+  const rebase = vi.spyOn(worktrees, 'autoRebaseWorktree').mockResolvedValue(conflict).mockImplementationOnce(async () => {
+    for (const sequence of [1, 2]) budget.observeEventLoop({ sequence, sampledAt: performance.now(), count: 100,
+      p99Ms: 250, maxMs: 800, elapsedMs: 5_000, lagMs: 0 })
+    return conflict
+  })
+  const comments = () => view().comments.filter(comment => comment.author === 'router' && comment.body.includes('shared.txt'))
+  await router.tick(options)
+  await router.tick(options)
+  expect(router.isQueued(key)).toBe(true)
+  expect(log.mock.calls.filter(([, message]) => message === 'Worker admission deferred')).toEqual([
+    ['info', 'Worker admission deferred', { key, reason: 'event_loop_delay' }],
+  ])
+  expect(budget.activePi).toBe(1)
+  expect(launches).toEqual([])
+  expect(comments()).toEqual([])
+  expect(preflight).toHaveBeenCalledOnce()
+  expect(rebase).toHaveBeenCalledOnce()
+  const waiting = router.state.readTodo(id)
+  expect(waiting.worker_round_id).toBeUndefined()
+  expect(existsSync(join(dirname(waiting.worker.result_file), 'worker-prompt-r1.md'))).toBe(false)
+
+  other.release()
+  await router.tick(options)
+  expect(launches).toHaveLength(1)
+  expect(launches[0].systemPrompt).toContain('shared.txt')
+  expect(comments()).toHaveLength(1)
+  expect(router.isQueued(key)).toBe(false)
+  expect(router.state.readTodo(id)).toMatchObject({ worker_round: 1, worker_round_id: 'round-rework' })
+  expect(budget.snapshot()).toMatchObject({ controller: { open: false }, eventLoop: { reason: 'event_loop_delay' } })
+  expect(budget.tryAcquire('pi-worker', { class: 'worker' })).toBeUndefined()
 })
 
 it('still records a worker failure for an ordinary assertion error', async () => {

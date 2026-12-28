@@ -1,6 +1,7 @@
 import { useEffect, useId, useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { BOT_PERMISSIONS, type AgentPermissionUpdateParams, type AgentPermissionsListResult, type BotPermission } from '@wrenyard/protocol/agent';
+import { BotAvatar } from '@/renderer/components/bot-avatar';
 import { QueryError } from '@/renderer/components/query-error';
 import { Timestamp } from '@/renderer/components/timestamp';
 import { Card, CardContent, CardHeader, CardTitle } from '@/renderer/components/ui/card';
@@ -54,16 +55,9 @@ function ProjectChoices({ selected, onChange }: { selected: string[]; onChange: 
   );
 }
 
-/** The icon of one bot: its identity icon, else the first character of its name. */
-function botIcon(bot: AgentBot): string {
-  const icon = bot.icon?.trim();
-  if (icon !== undefined && icon !== '') return icon;
-  return [...bot.name.trim()][0] ?? bot.id.slice(0, 1);
-}
-
-/** One picker line: icon, name, the 主 marker and where the definition lives. */
+/** One picker line: name, the 主 marker and where the definition lives. */
 function botOptionLabel(bot: AgentBot): string {
-  const parts = [botIcon(bot), bot.name];
+  const parts = [bot.name];
   if (bot.primary) parts.push('主');
   parts.push(bot.location === 'workspace' ? 'Workspace' : '本机');
   if (!bot.enabled) parts.push('已停用');
@@ -183,13 +177,25 @@ export function BotSettings(props: { focusBotId?: string | null }) {
         <span className="text-sm text-muted-foreground">机器人</span>
         <Select value={selected.bot.id} onValueChange={id => setSelectedId(id ?? undefined)}>
           <SelectTrigger className="w-64" aria-label="选择机器人">
-            <SelectValue>{() => selected.project === undefined ? botOptionLabel(selected.bot) : `#${selected.project}`}</SelectValue>
+            <SelectValue>
+              {() => selected.project === undefined ? (
+                <span className="inline-flex min-w-0 items-center gap-2">
+                  <BotAvatar bot={selected.bot} size="xs" />
+                  <span className="truncate">{botOptionLabel(selected.bot)}</span>
+                </span>
+              ) : `#${selected.project}`}
+            </SelectValue>
           </SelectTrigger>
           <SelectContent alignItemWithTrigger={false}>
             <SelectGroup>
               <SelectLabel>独立 Bot</SelectLabel>
               {bots.filter(entry => entry.project === undefined).map(({ bot }) => (
-                <SelectItem key={bot.id} value={bot.id}>{botOptionLabel(bot)}</SelectItem>
+                <SelectItem key={bot.id} value={bot.id}>
+                  <span className="inline-flex min-w-0 items-center gap-2">
+                    <BotAvatar bot={bot} size="xs" />
+                    <span className="truncate">{botOptionLabel(bot)}</span>
+                  </span>
+                </SelectItem>
               ))}
             </SelectGroup>
             <SelectGroup>
@@ -201,6 +207,28 @@ export function BotSettings(props: { focusBotId?: string | null }) {
           </SelectContent>
         </Select>
       </div>
+      {selected.project === undefined && (
+        <div
+          data-bot-settings-identity=""
+          className="flex min-w-0 items-center gap-3 rounded-lg bg-surface-container-low px-3.5 py-3"
+        >
+          <BotAvatar bot={selected.bot} size="lg" />
+          <div className="flex min-w-0 flex-1 flex-col gap-0.5">
+            <div className="flex min-w-0 items-center gap-2">
+              <span className="truncate text-sm font-semibold text-foreground">{selected.bot.name}</span>
+              <span className="truncate text-xs text-muted-foreground">{`@${selected.bot.id}`}</span>
+              {selected.bot.primary && (
+                <span className="shrink-0 rounded-sm bg-primary/12 px-1 text-[10px] font-semibold leading-4 text-primary">
+                  主
+                </span>
+              )}
+            </div>
+            {selected.bot.description && (
+              <p className="truncate text-xs text-muted-foreground">{selected.bot.description}</p>
+            )}
+          </div>
+        </div>
+      )}
       <Card>
         <CardHeader>
           <CardTitle>权限</CardTitle>

@@ -1,8 +1,19 @@
 import { readEventStream } from '../../event-stream';
 import { isExactHttpsOrigin, isNodeId, MESH_DIRECTORY_MAX_AGE_MS, type MeshHealth, type MeshHealthNode } from '@wrenyard/protocol/mesh';
 import type { ActivityReadState, DaemonStatusResult } from '@wrenyard/protocol/daemon';
+import type {
+  AgentBotRuntimeNode,
+  AgentBotSummary,
+  AgentGetResult,
+  AgentListResult,
+  ConnectorListResult,
+  ConnectorRecord,
+  ConnectorSaveResult,
+  ConnectorSetEnabledResult,
+} from '@wrenyard/protocol/agent';
 import { matchesTicketSearch, needsTicketAttention, ticketQueueRow, type TicketFilter, type TicketQueueRow, type TicketSummaryFilter, type TicketSummaryResult, type TicketView, type WorkspaceVcsStatusResult } from '@wrenyard/protocol/workspace';
 import type { ChannelMessage } from '@wrenyard/protocol/channel';
+import type { PipelineListResult, PipelineRunsResult, PipelineSummary, PipelineToggleResult, PipelineTriggerResult } from '@wrenyard/protocol/pipeline';
 import { ListSnapshots, type ListNotice } from './list-snapshots';
 import { currentTicketData, statusesWithRetired } from './legacy-ticket-status';
 import { detailWithReceipt, matchesTicket, mergeMessages, optimisticTicket, patchTree, receiptWins, ticketOrder, ticketSummary, type TicketReceipt } from './workspace-writes';
@@ -104,8 +115,8 @@ const EXECUTION_TYPES = new Set(['task', 'bug', 'subtask']);
 const PLANNING_TYPES = new Set(['epic', 'story']);
 /** Reads and writes of one node's live state: an execution ticket's owner, or the node that listed a channel. */
 const OWNER_METHODS = new Set([
-  'ticket.runtime.get', 'ticket.ci.log', 'ticket.file.read', 'ticket.changes', 'ticket.diff', 'ticket.session.start', 'ticket.session.send', 'ticket.session.list', 'ticket.session.events',
-  'ticket.session.interrupt', 'ticket.chat.list', 'ticket.chat.send', 'ticket.instruct', 'ticket.botReply', 'ticket.deliver', 'ticket.retryDelivery', 'ticket.reopen', 'ticket.transition',
+  'ticket.runtime.get', 'ticket.ci.log', 'ticket.file.read', 'ticket.attachments.view', 'ticket.changes', 'ticket.diff', 'ticket.session.start', 'ticket.session.send', 'ticket.session.list', 'ticket.session.events',
+  'ticket.session.interrupt', 'ticket.chat.list', 'ticket.chat.send', 'ticket.start', 'ticket.close', 'ticket.botReply', 'ticket.deliver', 'ticket.rework', 'ticket.reopen', 'ticket.transition',
   'ticket.update', 'ticket.comment',
 ]);
 const CHANNEL_METHOD = /^channel\.(get$|update$|message\.|thread\.|card\.|read\.|attachment\.)/;
@@ -177,6 +188,10 @@ export function createNodeTransport() {
   const tickets = new Map<string, TicketRef>();
   const ticketLookups = new Map<string, Promise<TicketRef>>();
   const todoNodes = new Map<string, string>();
+  const pipelines = new Map<string, { env: string; owner?: string }>();
+  const pipelineRuns = new Map<string, { project: string; pipelineId: string; env: string; owner?: string }>();
+  const connectorOwners = new Map<string, string>();
+  const botOwners = new Map<string, string>();
   const channels = new Map<string, string>();
   const removedChannels = new Map<string, string>();
   const ticketLists = new Map<string, ListSnapshots<TicketRow[]>>();
@@ -212,6 +227,7 @@ export function createNodeTransport() {
   let confirmTimer: ReturnType<typeof setTimeout> | undefined;
   let bounceCheck: Promise<boolean> | undefined;
   let bouncing = false;
+  let hadOnlineNode = false;
 
   // ─── Candidates and probes ─────────────────────────────────────────
 
@@ -371,6 +387,18 @@ export function createNodeTransport() {
       if (probe.nodeId) remember(probe.nodeId, { name: probe.name, version: probe.version, route: probe.candidate.route, base: probe.candidate.base, seenAt: now });
     }
     forgetUnseen(now);
+    // A public address belongs to one device: under one address the device seen there last stays, a device that
+    // answered there this round above all. A cached device seen there earlier was a temporary process of it, and
+    // leaves the cache and the list. Of two seen at the same moment the one remembered last stays: the newest
+    // entry is the one this round added.
+    const latest = new Map<string, { nodeId: string; seenAt: number }>();
+    const contest = (url: string, nodeId: string, seenAt: number) => {
+      const current = latest.get(url);
+      if (!current || seenAt >= current.seenAt) latest.set(url, { nodeId, seenAt });
+    };
+    for (const probe of probes) if (probe.ok && probe.nodeId && isExactHttpsOrigin(probe.candidate.base)) contest(probe.candidate.base, probe.nodeId, now);
+    for (const [nodeId, cached] of Object.entries(cache)) if (cached.publicUrl) contest(cached.publicUrl, nodeId, cached.seenAt);
+    for (const [nodeId, cached] of Object.entries(cache)) if (cached.publicUrl && latest.get(cached.publicUrl)!.nodeId !== nodeId) delete cache[nodeId];
     const held = new Map<string, NodeState>();
     for (const node of nodes) {
       const key = nodeKey(node);
@@ -388,6 +416,8 @@ export function createNodeTransport() {
       for (const key of snapshots.sources.keys()) if (!key.startsWith('fallback:') && !known.has(key)) snapshots.sources.delete(key);
     }
     for (const key of hostProjects.keys()) if (!known.has(key)) hostProjects.delete(key);
+    for (const [id, owner] of connectorOwners) if (!known.has(owner)) connectorOwners.delete(id);
+    for (const [id, owner] of botOwners) if (!known.has(owner)) botOwners.delete(id);
     for (const key of workspaceBindings.keys()) {
       if (key.startsWith('fallback:') || known.has(key)) continue;
       workspaceBindings.delete(key);
@@ -401,6 +431,7 @@ export function createNodeTransport() {
     const first = !settled;
     const meshWasEnabled = meshEnabled;
     settled = true;
+    if (next.some(node => node.online)) hadOnlineNode = true;
     meshEnabled = probes.some(probe => probe.ok && probe.mesh !== undefined);
     if (same && !first && meshEnabled === meshWasEnabled) return;
     if (!same) nodes = next;
@@ -452,8 +483,12 @@ export function createNodeTransport() {
       }
       apply(probes);
       scheduleConfirm();
-      // Public probes precede the legacy relay probes. Only one origin can redirect in this document.
-      for (const hit of probes) if (!hit.ok && !hit.identityMismatch && await maybeBounce(hit.candidate)) break;
+      // Only redirect to Access login while no node has come online yet; background probes and secondary
+      // public routes must never kick the user out of an active page.
+      if (!hadOnlineNode && !primary()) {
+        // Public probes precede the legacy relay probes. Only one origin can redirect in this document.
+        for (const hit of probes) if (!hit.ok && !hit.identityMismatch && await maybeBounce(hit.candidate)) break;
+      }
       return nodes;
     })().finally(() => { probing = undefined; });
     return probing;
@@ -476,9 +511,9 @@ export function createNodeTransport() {
     });
   }
 
-  /** Complete Access login on the public origin. Its mesh paths already share that cookie. */
+  /** Complete Access login on the public origin before any node is reachable. Never interrupt an active session. */
   function maybeBounce(candidate: Pick<Target, 'base' | 'route' | 'legacyRelay'>): Promise<boolean> {
-    if (bouncing || typeof document === 'undefined') return Promise.resolve(false);
+    if (bouncing || hadOnlineNode || primary() || typeof document === 'undefined') return Promise.resolve(false);
     if (candidate.route !== 'direct' && !candidate.legacyRelay) return Promise.resolve(false);
     let loginBase: string;
     try { loginBase = candidate.legacyRelay ? new URL(candidate.base).origin : candidate.base; } catch { return Promise.resolve(false); }
@@ -568,10 +603,10 @@ export function createNodeTransport() {
     signal?.throwIfAborted();
     const headers = new Headers({ 'Content-Type': 'application/json' });
     if (target.token) headers.set('Authorization', `Bearer ${target.token}`);
-    if (method.startsWith('config.models.endpoint.') || method === 'agent.alerts.set' || method === 'agent.alerts.testBark') {
+    if (method === 'agent.alerts.set' || method === 'agent.alerts.testBark') {
       const node = new URL(target.base);
       if (node.protocol !== 'https:' && !(node.protocol === 'http:' && isLoopback(node.hostname))) {
-        throw new Error('配置模型端点或推送密钥需要通过 HTTPS 或本机回环地址连接节点。');
+        throw new Error('配置推送密钥需要通过 HTTPS 或本机回环地址连接节点。');
       }
     }
     const payload = JSON.stringify({ method, params });
@@ -654,6 +689,7 @@ export function createNodeTransport() {
 
   function resetWorkspace() {
     summaryCache.clear(); ticketLists.clear(); channelLists.clear(); tickets.clear(); ticketLookups.clear(); todoNodes.clear();
+    pipelines.clear(); pipelineRuns.clear(); connectorOwners.clear(); botOwners.clear();
     channels.clear(); removedChannels.clear(); details.clear(); channelFeeds.clear(); ticketReceipts.clear(); pendingTickets.clear(); messageReceipts.clear();
     catalogLoads.clear(); hostProjects.clear(); stagedUploads.clear(); pushedReadState.clear();
     lastPrimaryKey = '';
@@ -962,9 +998,9 @@ export function createNodeTransport() {
     return { view, source, error };
   }
 
-  async function ticketEvidence(params: Params, signal?: AbortSignal): Promise<WorkspaceResult<'ticket.evidence'>> {
+  async function ticketAttachments(params: Params, signal?: AbortSignal): Promise<WorkspaceResult<'ticket.attachments.list'>> {
     const read = ++order;
-    const { view, source, error } = await readOwnedTicket<WorkspaceResult<'ticket.evidence'>>('ticket.evidence', ticketReadParams(params), signal);
+    const { view, source, error } = await readOwnedTicket<WorkspaceResult<'ticket.attachments.list'>>('ticket.attachments.list', ticketReadParams(params), signal);
     if (!view) throw error;
     rememberTicket(view, source.node && owns(source.node, view) ? source.key : undefined, read);
     return view;
@@ -1011,7 +1047,8 @@ export function createNodeTransport() {
     const source = [...targets].find(([, active]) => active === target)?.[0] ?? `fallback:${target.base}`;
     await verifyTarget(target, scope);
     if (method !== 'ticket.create' && typeof params.key === 'string') {
-      pendingTickets.set(started, { key: params.key, patch: optimisticTicket(method, params) });
+      const type = tickets.get(params.key.toUpperCase())?.type;
+      pendingTickets.set(started, { key: params.key, patch: optimisticTicket(method, params, type !== undefined && PLANNING_TYPES.has(type)) });
       publishTicketWrite();
     }
     try {
@@ -1107,7 +1144,7 @@ export function createNodeTransport() {
       rememberTicket(row, owner, read);
       const node = executionTicket(row) && ownerByName(nodes, row.env!);
       if (node && (!node.online || snapshots.sources.get(nodeKey(node))?.failed)) {
-        row = { ...row, activeSessions: 0, activeKind: undefined, activeStage: undefined, automation: undefined, run_state: undefined, reviewNeeded: undefined, decision: undefined, inboxVisible: false };
+        row = { ...row, activeSessions: 0, activeKind: undefined, activeStage: undefined, automation: undefined, run_state: undefined, waitingReason: undefined, waitingDetail: undefined, reviewNeeded: undefined, decision: undefined, inboxVisible: false };
       }
       const patch = pendingPatch(row.key);
       if (patch) row = { ...row, title: patch.title ?? row.title, priority: patch.priority ?? row.priority,
@@ -1406,7 +1443,9 @@ export function createNodeTransport() {
     }
     if (scope !== generation) throw new Error('工作区已切换');
     target ??= shared();
-    if (method === 'ticket.update' || method === 'ticket.transition') return writeTicket(target, method, params, signal);
+    if (method === 'ticket.update' || method === 'ticket.transition' || method === 'ticket.close' || method === 'ticket.reopen') {
+      return writeTicket(target, method, params, signal);
+    }
     await verifyTarget(target, scope);
     return withUploads(target, method, params, signal);
   }
@@ -1420,6 +1459,493 @@ export function createNodeTransport() {
     return { token, id: Array.from(digest, byte => byte.toString(16).padStart(2, '0')).join('') };
   }
 
+  const pipelineKey = (project: string, pipelineId: string) => `${project}\0${pipelineId}`;
+
+  function rememberPipeline(summary: PipelineSummary, owner?: string) {
+    const key = pipelineKey(summary.project, summary.config.id);
+    const existing = pipelines.get(key);
+    const resolvedOwner = owner ?? (existing && keyOf(existing.env) === keyOf(summary.config.env) ? existing.owner : undefined);
+    pipelines.set(key, { env: summary.config.env, owner: resolvedOwner });
+    if (summary.lastRun) {
+      pipelineRuns.set(summary.lastRun.runId, {
+        project: summary.project,
+        pipelineId: summary.config.id,
+        env: summary.config.env,
+        owner: resolvedOwner,
+      });
+    }
+  }
+
+  function pipelineOwnerNode(env: string, ownerKey?: string): NodeState | undefined {
+    const byKey = ownerKey ? nodeByKey(ownerKey) : undefined;
+    if (byKey?.online && keyOf(byKey.name) === keyOf(env)) return byKey;
+    const byName = ownerByName(nodes, env);
+    return byName?.online ? byName : undefined;
+  }
+
+  function pipelineTargetForEnv(env: string, ownerKey?: string): Target {
+    const node = pipelineOwnerNode(env, ownerKey);
+    if (node) return targetOf(node);
+    if (settled || nodes.length > 0) throw new NodeOfflineError(env);
+    return shared();
+  }
+
+  async function pipelineList(params: Params, signal?: AbortSignal): Promise<PipelineListResult> {
+    const scope = generation;
+    const online = onlineNodes().map(sourceFor);
+    const sources = online.length ? online : [sourceFor()];
+    const main = primaryKey();
+    const baseQuery: Params = {
+      ...(typeof params.project === 'string' ? { project: params.project } : {}),
+      ...(typeof params.env === 'string' ? { env: params.env } : {}),
+      includeDisabled: true,
+    };
+    const merged = new Map<string, { summary: PipelineSummary; authoritative: boolean }>();
+    const settledResults = await Promise.all(sources.map(async source => {
+      try {
+        if (!await sourceInWorkspace(source, scope)) return { ok: true as const, skipped: true as const };
+        const timeout = AbortSignal.timeout(listTimeoutMs);
+        // Secondary nodes only return their own env when the browser is already fanning out across all online nodes,
+        // avoiding redundant cross-device Mesh fanouts on every daemon.
+        const query: Params = baseQuery.env === undefined && sources.length > 1 && source.key !== main && source.node?.name
+          ? { ...baseQuery, env: source.node.name }
+          : baseQuery;
+        const result = await rpc<PipelineListResult>(source.target, 'pipeline.list', query, signal ? AbortSignal.any([timeout, signal]) : timeout);
+        return { ok: true as const, skipped: false as const, source, result };
+      } catch (error) {
+        return { ok: false as const, error };
+      }
+    }));
+    signal?.throwIfAborted();
+    if (scope !== generation) throw new Error('工作区已切换');
+
+    let succeeded = 0;
+    let firstError: unknown;
+    for (const entry of settledResults) {
+      if (!entry.ok) {
+        firstError ??= entry.error;
+        continue;
+      }
+      if (entry.skipped) continue;
+      succeeded += 1;
+      const { source, result } = entry;
+      for (const summary of result.pipelines ?? []) {
+        const owned = Boolean(source.node && (summary.local || keyOf(source.node.name) === keyOf(summary.config.env)));
+        const normalized: PipelineSummary = source.node
+          ? { ...summary, local: Boolean(source.node.isSelf && owned) }
+          : summary;
+        const key = pipelineKey(normalized.project, normalized.config.id);
+        const existing = merged.get(key);
+        if (!existing || owned || (!existing.authoritative && normalized.lastRun && !existing.summary.lastRun)) {
+          merged.set(key, { summary: normalized, authoritative: owned || Boolean(existing?.authoritative) });
+        }
+        rememberPipeline(normalized, owned ? source.key : undefined);
+      }
+    }
+    if (succeeded === 0 && firstError) throw firstError;
+
+    const includeDisabled = params.includeDisabled ?? true;
+    const envFilter = typeof params.env === 'string' ? keyOf(params.env) : undefined;
+    const projectFilter = typeof params.project === 'string' ? params.project : undefined;
+    const list = [...merged.values()]
+      .map(entry => entry.summary)
+      .filter(summary => {
+        if (!includeDisabled && !summary.enabled) return false;
+        if (projectFilter !== undefined && summary.project !== projectFilter) return false;
+        if (envFilter !== undefined && keyOf(summary.config.env) !== envFilter) return false;
+        return true;
+      })
+      .sort((a, b) => a.project.localeCompare(b.project) || a.config.id.localeCompare(b.config.id));
+
+    return { pipelines: list };
+  }
+
+  async function resolvePipelineRef(project: string, pipelineId: string, signal?: AbortSignal) {
+    const key = pipelineKey(project, pipelineId);
+    const known = pipelines.get(key);
+    if (known) return known;
+    await pipelineList({}, signal).catch(() => undefined);
+    return pipelines.get(key);
+  }
+
+  async function pipelineRunsCall(params: Params, signal?: AbortSignal): Promise<PipelineRunsResult> {
+    const scope = generation;
+    if (typeof params.project === 'string' && typeof params.pipelineId === 'string') {
+      const ref = await resolvePipelineRef(params.project, params.pipelineId, signal);
+      if (scope !== generation) throw new Error('工作区已切换');
+      if (ref) {
+        const target = pipelineTargetForEnv(ref.env, ref.owner);
+        await verifyTarget(target, scope);
+        const result = await rpc<PipelineRunsResult>(target, 'pipeline.runs', params, signal);
+        const owner = pipelineOwnerNode(ref.env, ref.owner);
+        for (const run of result.runs) {
+          pipelineRuns.set(run.runId, { project: run.project, pipelineId: run.pipelineId, env: run.env, owner: owner ? nodeKey(owner) : ref.owner });
+        }
+        return result;
+      }
+    }
+
+    const online = onlineNodes().map(sourceFor);
+    const sources = online.length ? online : [sourceFor()];
+    const settledResults = await Promise.all(sources.map(async source => {
+      try {
+        if (!await sourceInWorkspace(source, scope)) return { ok: true as const, skipped: true as const };
+        const timeout = AbortSignal.timeout(listTimeoutMs);
+        const result = await rpc<PipelineRunsResult>(source.target, 'pipeline.runs', params, signal ? AbortSignal.any([timeout, signal]) : timeout);
+        return { ok: true as const, skipped: false as const, source, result };
+      } catch (error) {
+        return { ok: false as const, error };
+      }
+    }));
+    signal?.throwIfAborted();
+    if (scope !== generation) throw new Error('工作区已切换');
+
+    const runsById = new Map<string, PipelineRunsResult['runs'][number]>();
+    let succeeded = 0;
+    let anyHasMore = false;
+    let firstError: unknown;
+    for (const entry of settledResults) {
+      if (!entry.ok) { firstError ??= entry.error; continue; }
+      if (entry.skipped) continue;
+      succeeded += 1;
+      if (entry.result.hasMore) anyHasMore = true;
+      for (const run of entry.result.runs ?? []) {
+        if (!runsById.has(run.runId)) runsById.set(run.runId, run);
+        const owned = entry.source.node && keyOf(entry.source.node.name) === keyOf(run.env);
+        pipelineRuns.set(run.runId, { project: run.project, pipelineId: run.pipelineId, env: run.env, owner: owned ? entry.source.key : undefined });
+      }
+    }
+    if (succeeded === 0 && firstError) throw firstError;
+
+    const sorted = [...runsById.values()].sort(
+      (a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt) || a.runId.localeCompare(b.runId),
+    );
+    const limit = typeof params.limit === 'number' && Number.isFinite(params.limit) ? Math.max(1, Math.floor(params.limit)) : 50;
+    return { runs: sorted.slice(0, limit), hasMore: sorted.length > limit || anyHasMore };
+  }
+
+  async function pipelineOwnedCall<T>(method: 'pipeline.logs' | 'pipeline.trigger' | 'pipeline.stop' | 'pipeline.toggle', params: Params, signal?: AbortSignal): Promise<T> {
+    const scope = generation;
+    let ref: { env: string; owner?: string } | undefined;
+    if (typeof params.runId === 'string') {
+      ref = pipelineRuns.get(params.runId);
+    }
+    if (!ref && typeof params.project === 'string' && typeof params.pipelineId === 'string') {
+      ref = await resolvePipelineRef(params.project, params.pipelineId, signal);
+    }
+    if (scope !== generation) throw new Error('工作区已切换');
+    const target = ref ? pipelineTargetForEnv(ref.env, ref.owner) : shared();
+    await verifyTarget(target, scope);
+    const result = await rpc<T>(target, method, params, signal);
+    if (method === 'pipeline.trigger') {
+      const triggered = result as unknown as PipelineTriggerResult;
+      if (triggered?.run) {
+        const owner = pipelineOwnerNode(triggered.run.env, ref?.owner);
+        pipelineRuns.set(triggered.run.runId, {
+          project: triggered.run.project,
+          pipelineId: triggered.run.pipelineId,
+          env: triggered.run.env,
+          owner: owner ? nodeKey(owner) : ref?.owner,
+        });
+      }
+    } else if (method === 'pipeline.toggle') {
+      const toggled = result as unknown as PipelineToggleResult;
+      if (toggled?.pipeline) {
+        const owner = pipelineOwnerNode(toggled.pipeline.config.env, ref?.owner);
+        rememberPipeline(toggled.pipeline, owner ? nodeKey(owner) : ref?.owner);
+      }
+    }
+    return result;
+  }
+
+  function botRuntimeScore(bot: AgentBotSummary): [number, number, number] {
+    const activity = bot.status === 'running' ? 3 : bot.queued > 0 ? 2 : bot.enabled && bot.status !== 'error' ? 1 : 0;
+    const lastWake = bot.lastWakeAt ? Date.parse(bot.lastWakeAt) : Number.NaN;
+    const wakeTs = Number.isFinite(lastWake) ? lastWake : -1;
+    const enabledRank = bot.enabled ? 1 : 0;
+    return [activity, wakeTs, enabledRank];
+  }
+
+  function isBetterBotRuntime(candidate: AgentBotSummary, current: AgentBotSummary): boolean {
+    const a = botRuntimeScore(candidate);
+    const b = botRuntimeScore(current);
+    for (let index = 0; index < a.length; index++) {
+      if (a[index]! !== b[index]!) return a[index]! > b[index]!;
+    }
+    return false;
+  }
+
+  /** Fan out `agent.list` across all online nodes in the current workspace and annotate each bot with its runtime host(s). */
+  async function agentList(params: Params, signal?: AbortSignal): Promise<AgentListResult> {
+    const scope = generation;
+    const online = onlineNodes().map(sourceFor);
+    const sources = online.length ? online : [sourceFor()];
+    const settledResults = await Promise.all(sources.map(async source => {
+      try {
+        if (!await sourceInWorkspace(source, scope)) return { ok: true as const, skipped: true as const };
+        const timeout = AbortSignal.timeout(listTimeoutMs);
+        const result = await rpc<AgentListResult>(
+          source.target,
+          'agent.list',
+          params,
+          signal ? AbortSignal.any([timeout, signal]) : timeout,
+        );
+        return { ok: true as const, skipped: false as const, source, result };
+      } catch (error) {
+        return { ok: false as const, error };
+      }
+    }));
+    signal?.throwIfAborted();
+    if (scope !== generation) throw new Error('工作区已切换');
+
+    let succeeded = 0;
+    let firstError: unknown;
+    const answeringKeys = new Set<string>();
+    const merged = new Map<string, {
+      best: AgentBotSummary;
+      bestSource: ListSource;
+      runtimeNodes: Map<string, AgentBotRuntimeNode>;
+    }>();
+
+    for (const entry of settledResults) {
+      if (!entry.ok) {
+        firstError ??= entry.error;
+        continue;
+      }
+      if (entry.skipped) continue;
+      succeeded += 1;
+      const { source, result } = entry;
+      if (source.node) answeringKeys.add(source.key);
+      for (const bot of result.bots ?? []) {
+        const runtimeNode: AgentBotRuntimeNode | undefined = source.node
+          ? {
+              nodeKey: source.key,
+              nodeName: source.node.name,
+              status: bot.status,
+              isSelf: source.node.isSelf,
+            }
+          : undefined;
+        const existing = merged.get(bot.id);
+        if (!existing) {
+          const runtimeNodes = new Map<string, AgentBotRuntimeNode>();
+          if (runtimeNode) runtimeNodes.set(runtimeNode.nodeKey, runtimeNode);
+          merged.set(bot.id, { best: bot, bestSource: source, runtimeNodes });
+        } else {
+          if (runtimeNode && !existing.runtimeNodes.has(runtimeNode.nodeKey)) {
+            existing.runtimeNodes.set(runtimeNode.nodeKey, runtimeNode);
+          }
+          if (isBetterBotRuntime(bot, existing.best)) {
+            existing.best = bot;
+            existing.bestSource = source;
+          }
+        }
+      }
+    }
+    if (succeeded === 0 && firstError) throw firstError;
+
+    for (const [id, owner] of botOwners) {
+      if (answeringKeys.has(owner)) botOwners.delete(id);
+    }
+
+    const bots: AgentBotSummary[] = [];
+    for (const { best, bestSource, runtimeNodes } of merged.values()) {
+      const orderedRuntimeNodes = [...runtimeNodes.values()].sort((left, right) => {
+        if (bestSource.node) {
+          if (left.nodeKey === bestSource.key) return -1;
+          if (right.nodeKey === bestSource.key) return 1;
+        }
+        return 0;
+      });
+      const annotated: AgentBotSummary = bestSource.node
+        ? {
+            ...best,
+            nodeKey: bestSource.key,
+            nodeName: bestSource.node.name,
+            runtimeNodes: orderedRuntimeNodes,
+          }
+        : best;
+      if (bestSource.node) botOwners.set(best.id, bestSource.key);
+      bots.push(annotated);
+    }
+
+    bots.sort((left, right) =>
+      left.primary === right.primary
+        ? left.id.localeCompare(right.id)
+        : left.primary ? -1 : 1,
+    );
+    return { bots };
+  }
+
+  /** Route `agent.get` to the bot's known host node when indexed (with peer fallback on `agent_not_found`). */
+  async function agentGet(params: Params, signal?: AbortSignal): Promise<AgentGetResult> {
+    const scope = generation;
+    const id = typeof params.id === 'string' ? params.id : '';
+    const indexedOwner = id ? botOwners.get(id) : undefined;
+    const indexedNode = indexedOwner ? nodeByKey(indexedOwner) : undefined;
+    const initialNode = indexedNode?.online && indexedOwner && inWorkspace(indexedOwner) ? indexedNode : primary();
+    const initialSource = sourceFor(initialNode);
+    await verifyTarget(initialSource.target, scope);
+    try {
+      const result = await rpc<AgentGetResult>(initialSource.target, 'agent.get', params, signal);
+      if (initialSource.node && result?.bot) {
+        botOwners.set(result.bot.id, initialSource.key);
+        return {
+          ...result,
+          bot: { ...result.bot, nodeKey: initialSource.key, nodeName: initialSource.node.name },
+        };
+      }
+      return result;
+    } catch (error) {
+      if ((error as { code?: string })?.code !== 'agent_not_found' || !id) throw error;
+      const peers = onlineNodes().filter(node => nodeKey(node) !== initialSource.key);
+      for (const peer of peers) {
+        const peerSource = sourceFor(peer);
+        try {
+          if (!await sourceInWorkspace(peerSource, scope)) continue;
+          const result = await rpc<AgentGetResult>(peerSource.target, 'agent.get', params, signal);
+          if (result?.bot) {
+            botOwners.set(result.bot.id, peerSource.key);
+            return {
+              ...result,
+              bot: { ...result.bot, nodeKey: peerSource.key, nodeName: peer.name },
+            };
+          }
+          return result;
+        } catch {
+          // Continue probing remaining online nodes.
+        }
+      }
+      throw error;
+    }
+  }
+
+  /** Fan out `connector.list` across all online nodes in the current workspace and annotate each record with host node ownership. */
+  async function connectorList(params: Params, signal?: AbortSignal): Promise<ConnectorListResult> {
+    const scope = generation;
+    const online = onlineNodes().map(sourceFor);
+    const sources = online.length ? online : [sourceFor()];
+    const settledResults = await Promise.all(sources.map(async source => {
+      try {
+        if (!await sourceInWorkspace(source, scope)) return { ok: true as const, skipped: true as const };
+        const timeout = AbortSignal.timeout(listTimeoutMs);
+        const result = await rpc<ConnectorListResult>(
+          source.target,
+          'connector.list',
+          params,
+          signal ? AbortSignal.any([timeout, signal]) : timeout,
+        );
+        return { ok: true as const, skipped: false as const, source, result };
+      } catch (error) {
+        return { ok: false as const, error };
+      }
+    }));
+    signal?.throwIfAborted();
+    if (scope !== generation) throw new Error('工作区已切换');
+
+    let succeeded = 0;
+    let firstError: unknown;
+    const answeringKeys = new Set<string>();
+    const seen = new Set<string>();
+    const connectors: ConnectorRecord[] = [];
+
+    for (const entry of settledResults) {
+      if (!entry.ok) {
+        firstError ??= entry.error;
+        continue;
+      }
+      if (entry.skipped) continue;
+      succeeded += 1;
+      const { source, result } = entry;
+      if (source.node) answeringKeys.add(source.key);
+      for (const record of result.connectors ?? []) {
+        const compositeKey = `${source.node ? source.key : ''}\0${record.id}`;
+        if (seen.has(compositeKey)) continue;
+        seen.add(compositeKey);
+        const annotated: ConnectorRecord = source.node
+          ? { ...record, nodeKey: source.key, nodeName: source.node.name }
+          : record;
+        connectors.push(annotated);
+      }
+    }
+    if (succeeded === 0 && firstError) throw firstError;
+
+    for (const [id, owner] of connectorOwners) {
+      if (answeringKeys.has(owner)) connectorOwners.delete(id);
+    }
+    for (const record of connectors) {
+      if (record.nodeKey) connectorOwners.set(record.id, record.nodeKey);
+    }
+    return { connectors };
+  }
+
+  /** Route `connector.save/setEnabled/delete/test` to the owning host node by explicit `nodeKey` or indexed ownership, stripping `nodeKey` on the wire. */
+  async function connectorCall<T>(
+    method: 'connector.save' | 'connector.setEnabled' | 'connector.delete' | 'connector.test',
+    params: Params,
+    signal?: AbortSignal,
+  ): Promise<T> {
+    const scope = generation;
+    const { nodeKey: explicitKey, ...payload } = params;
+    let targetNode: NodeState | undefined;
+    let target: Target;
+
+    if (typeof explicitKey === 'string' && explicitKey.trim() !== '') {
+      const requested = explicitKey.trim();
+      const node = nodeByKey(requested) ?? ownerByName(nodes, requested);
+      if (!node?.online) throw new NodeOfflineError(node?.name ?? offlineName(requested));
+      targetNode = node;
+      target = targetOf(node);
+    } else if (typeof payload.id === 'string' && payload.id !== '') {
+      let owner = connectorOwners.get(payload.id);
+      if (!owner && onlineNodes().length > 1) {
+        await connectorList({}, signal).catch(() => undefined);
+        if (scope !== generation) throw new Error('工作区已切换');
+        owner = connectorOwners.get(payload.id);
+      }
+      if (owner) {
+        const node = nodeByKey(owner);
+        if (!node?.online) throw new NodeOfflineError(offlineName(owner));
+        targetNode = node;
+        target = targetOf(node);
+      } else {
+        targetNode = primary();
+        target = shared();
+      }
+    } else if (typeof payload.botId === 'string' && payload.botId !== '') {
+      const botOwner = botOwners.get(payload.botId);
+      const node = botOwner ? nodeByKey(botOwner) : undefined;
+      if (node?.online && botOwner && inWorkspace(botOwner)) {
+        targetNode = node;
+        target = targetOf(node);
+      } else {
+        targetNode = primary();
+        target = shared();
+      }
+    } else {
+      targetNode = primary();
+      target = shared();
+    }
+
+    await verifyTarget(target, scope);
+    const result = await rpc<T>(target, method, payload, signal);
+    const resolvedKey = targetNode ? nodeKey(targetNode) : undefined;
+    if ((method === 'connector.save' || method === 'connector.setEnabled') && targetNode && resolvedKey) {
+      const wrapped = result as unknown as ConnectorSaveResult | ConnectorSetEnabledResult;
+      if (wrapped?.connector) {
+        connectorOwners.set(wrapped.connector.id, resolvedKey);
+        return {
+          ...wrapped,
+          connector: { ...wrapped.connector, nodeKey: resolvedKey, nodeName: targetNode.name },
+        } as unknown as T;
+      }
+    } else if (method === 'connector.delete' && typeof payload.id === 'string') {
+      if (!resolvedKey || connectorOwners.get(payload.id) === resolvedKey) {
+        connectorOwners.delete(payload.id);
+      }
+    }
+    return result;
+  }
+
   /**
    * Route one RPC by method (spec 4.3): workspace-scope reads and untargeted settings to the primary node, an execution
    * ticket's live state and writes to its owning device, channel operations to the node that listed the channel.
@@ -1427,17 +1953,33 @@ export function createNodeTransport() {
   async function invoke<T>(method: string, input?: object, signal?: AbortSignal): Promise<T> {
     const params = (input ?? {}) as Params;
     const scope = generation;
-    if (workspace && /^(ticket|channel|project|workspace\.doc)\./.test(method)) {
+    if (workspace && /^(ticket|channel|project|pipeline|workspace\.doc|agent|connector)\./.test(method)) {
       await workspaceStatus();
       if (scope !== generation) throw new Error('工作区已切换');
     }
     switch (true) {
-      case method.startsWith('config.models.'): {
+      case method === 'agent.list': return agentList(params, signal) as Promise<T>;
+      case method === 'agent.get': return agentGet(params, signal) as Promise<T>;
+      case method === 'connector.list': return connectorList(params, signal) as Promise<T>;
+      case method === 'connector.save':
+      case method === 'connector.setEnabled':
+      case method === 'connector.delete':
+      case method === 'connector.test':
+        return connectorCall<T>(method, params, signal);
+      case method === 'pipeline.list': return pipelineList(params, signal) as Promise<T>;
+      case method === 'pipeline.runs': return pipelineRunsCall(params, signal) as Promise<T>;
+      case method === 'pipeline.logs':
+      case method === 'pipeline.trigger':
+      case method === 'pipeline.stop':
+      case method === 'pipeline.toggle':
+        return pipelineOwnedCall<T>(method, params, signal);
+      case method === 'config.models.get':
+      case method === 'config.models.set': {
         const { nodeKey: key, ...payload } = params;
         if (key === undefined) return rpc<T>(shared(), method, payload, signal);
         const node = typeof key === 'string' ? nodeByKey(key) : undefined;
         // A read can retry a failed route. Never redirect a targeted write to the primary.
-        if (!node?.online || (node.rpcUnreachable && !method.endsWith('.get'))) {
+        if (!node?.online || (node.rpcUnreachable && method === 'config.models.set')) {
           throw new NodeOfflineError(node?.name ?? String(key));
         }
         return rpc<T>(targetOf(node), method, payload, signal);
@@ -1445,14 +1987,14 @@ export function createNodeTransport() {
       case method === 'ticket.list': return ticketList(params, signal) as Promise<T>;
       case method === 'ticket.get': return ticketGet(params, signal) as Promise<T>;
       case method === 'ticket.summaries': return ticketSummaries(params, signal) as Promise<T>;
-      case method === 'ticket.evidence': return ticketEvidence(params, signal) as Promise<T>;
+      case method === 'ticket.attachments.list': return ticketAttachments(params, signal) as Promise<T>;
       case method === 'ticket.activity': return ticketActivity(params) as Promise<T>;
       case method === 'ticket.activity.markRead': return markActivityRead(params) as Promise<T>;
       case method === 'channel.list': return channelList(params, signal) as Promise<T>;
       case method === 'ticket.create': return ticketCreate(params) as Promise<T>;
       case method === 'workspace.doc.list':
-      case method === 'ticket.transition' && params.to === 'in_progress':
-      case method === 'ticket.reopen' && (params.to === undefined || params.to === 'in_progress'): {
+      case method === 'ticket.start':
+      case method === 'ticket.transition' && params.to === 'in_progress': {
         if (!settled) await probing;
         const routedTransition = method !== 'workspace.doc.list';
         let known = typeof params.key === 'string' ? tickets.get(String(params.key).toUpperCase()) : undefined;
@@ -1513,13 +2055,8 @@ export function createNodeTransport() {
     if (channelMediaPath.test(path) || evidencePath.test(path)) await verifyTarget(target, scope);
     const headers = new Headers(options.headers);
     if (target.token) headers.set('Authorization', `Bearer ${target.token}`);
-    try {
-      return await fetch(target.base + path, { ...options, headers, mode: 'cors', redirect: 'error',
-        credentials: options.credentials ?? credentialsFor(target.route) });
-    } catch (error) {
-      if (!options.signal?.aborted) void maybeBounce(target);
-      throw error;
-    }
+    return await fetch(target.base + path, { ...options, headers, mode: 'cors', redirect: 'error',
+      credentials: options.credentials ?? credentialsFor(target.route) });
   }
   /**
    * Where a media path is served as far as the indexes know, without any request, so a same-origin target renders at
@@ -1534,9 +2071,17 @@ export function createNodeTransport() {
       return { target: indexedTarget(key, channelId) };
     } catch (error) { if (error instanceof NodeOfflineError) return { offline: true }; throw error; }
   }
-  /** Settle a pending media path; absent while the owning node is offline. */
+  /** Settle and verify a media path against the current workspace and generation; absent while the owning node is offline. */
   async function resolveMedia(path: string): Promise<Target | undefined> {
-    try { return await pathTarget(path); } catch (error) { if (error instanceof NodeOfflineError) return undefined; throw error; }
+    const scope = generation;
+    try {
+      const target = await pathTarget(path);
+      if (channelMediaPath.test(path) || evidencePath.test(path)) await verifyTarget(target, scope);
+      return target;
+    } catch (error) {
+      if (error instanceof NodeOfflineError) return undefined;
+      throw error;
+    }
   }
 
   // ─── Event streams ─────────────────────────────────────────────────

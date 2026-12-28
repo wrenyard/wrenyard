@@ -1,4 +1,5 @@
 // Story orchestration: only execution tickets run workers.
+import { recordMerge } from '../../../tests/spec/_ticket-delivery.ts'
 import { openPlanner } from './planner-fixture.ts'
 import { mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -9,8 +10,8 @@ import { intentHash } from '../lib/core/ticket/intent-tree.mts'
 import { CHANNEL_EVENTS_FILE } from '../lib/core/ticket/persistence.mts'
 import { pendingChannelEvents } from '../lib/core/ticket/channel-events.mts'
 import { TicketBoard } from '../lib/core/ticket/store.mts'
-import type { TicketView } from '../lib/core/ticket/types.mts'
-import { PiRuntimeService } from '../lib/daemon/execution/pi-runtime-service.mts'
+import type { Ticket, TicketView } from '../lib/core/ticket/types.mts'
+import { AgentExecutor } from "../lib/daemon/execution/index.mts"
 import { projectBotId } from '@wrenyard/protocol/channel'
 import { createBotAgentKernel, type BotAgentKernel } from '../lib/daemon/services/bot-agents/kernel.mts'
 import { agentToolSpecs, createAgentToolRunner, type AgentToolContext } from '../lib/daemon/services/bot-agents/tools.mts'
@@ -25,7 +26,7 @@ import { registerProjectHandlers } from '../lib/server/handlers/project.mts'
 import { RpcRouter } from '../lib/server/rpc-router.mts'
 import { installFakePi } from './fake-pi.ts'
 
-let root: string, rpc: RpcRouter, runtime: PiRuntimeService, service: TicketRouterService, channels: ChannelStore, bridge: ChannelTicketBridge, sessions: TicketSessionService
+let root: string, rpc: RpcRouter, runtime: AgentExecutor, service: TicketRouterService, channels: ChannelStore, bridge: ChannelTicketBridge, sessions: TicketSessionService
 let owner: BotAgentKernel | undefined
 const board = <T,>(fn: (b: TicketBoard) => T) => TicketBoard.run(root, false, fn)
 const make = (type: TicketView['type'], parent?: string, project = 'reports') => board(b => b.create({ title: `Export ${type}`, project, type, parent, status: 'todo', labels: ['export'] }))
@@ -38,7 +39,7 @@ beforeEach(async () => {
   const readConfig = () => normalizeWrenyardServiceConfig({ models: { reviewer: role, bots: role, default: role, worker: role } }, { configDir: root })
   const executable = installFakePi(root)
   const budget = await fixedBudget(4)
-  runtime = new PiRuntimeService({ readConfig, budget, resolveExecutable: async () => executable })
+  runtime = new AgentExecutor({ readConfig, budget, resolveExecutable: async () => executable })
   channels = new ChannelStore({ workspaceRoot: root, stateRoot: join(root, 'state') })
   bridge = new ChannelTicketBridge(root, channels, error => { throw error })
   service = new TicketRouterService(root, readConfig, budget, runtime, bridge)
@@ -79,7 +80,8 @@ async function startPlanner(key: string) {
   const ticket = await rpc.invoke('ticket.get', { key }) as TicketView
   const planner = ticket.sessions?.find(ref => ref.kind === 'planner' && ref.status === 'queued') ?? ticket.sessions?.find(ref => ref.kind === 'planner')
   if (!planner) throw new Error(`No planner session for ${key}`)
-  return { sessionId: planner.sessionId, stories: planner.planner?.stories ?? [], channelId: ticket.sync_thread?.channel_id, threadRootId: ticket.sync_thread?.thread_root_id }
+  expect(ticket.sync_thread).toBeUndefined()
+  return { sessionId: planner.sessionId, stories: planner.planner?.stories ?? [] }
 }
 
 it('SOB_1a never makes an Epic or a Story the execution unit of anything', () => {
@@ -89,18 +91,18 @@ it('SOB_1a never makes an Epic or a Story the execution unit of anything', () =>
   expect(board(b => b.view(inner.key).story_tasks?.map(t => t.key).sort())).toEqual([task.key, leaf.key, bug.key].sort())
 })
 
-it('starts planning through ticket_transition with project scope alone', async () => {
+it('starts planning through ticket_start with project scope alone', async () => {
   const story = make('story'), other = make('story', undefined, 'other')
   await startProjectOwner('reports')
   await sessions.planners.pause()
   const channel = (await channels.getChannelByRootProject('reports'))!
   const names = agentToolSpecs([]).map(tool => tool.name)
   expect(names).not.toContain('intent_sync_start')
-  expect(names).toContain('ticket_transition')
+  expect(names).toContain('ticket_start')
   const run = createAgentToolRunner({ rpc })
   const ctx = { botId: channel.ownerBotId, workspaceRoot: root, currentProjectScope: async (): ReturnType<AgentToolContext['currentProjectScope']> => new Set(['reports']),
     channel: { channelId: channel.id }, currentPermissions: async (): ReturnType<AgentToolContext['currentPermissions']> => [] } as AgentToolContext
-  const start = (key: string) => run({ name: 'ticket_transition', arguments: JSON.stringify({ key, to: 'in_progress' }) }, ctx)
+  const start = (key: string) => run({ name: 'ticket_start', arguments: JSON.stringify({ key }) }, ctx)
   expect((await start(other.key)).status).toBe('failed')
   expect((await start(story.key)).status).toBe('done')
   expect(board(b => b.view(story.key)).sessions).toMatchObject([{ kind: 'planner', origin: { by: 'bot', id: channel.ownerBotId } }])
@@ -194,14 +196,54 @@ it('places planned work at any depth within the synced Story and rejects parents
   const filed = await rpc.invoke('ticket.list', { type: ['task', 'bug'] })
   expect(filed).toHaveLength(tasks.length)
   expect(filed).toEqual(expect.arrayContaining([
-    expect.objectContaining({ title: tasks[0].title, type: 'task', parent: parent.key, status: 'todo', delivery_target: { branch: 'main', push: false, isDefault: true } }),
+    expect.objectContaining({ title: tasks[0].title, type: 'task', parent: parent.key, status: 'todo', delivery_target: { branch: 'main', isDefault: true } }),
     expect.objectContaining({ title: tasks[1].title, type: 'bug', parent: middle.key, project: middle.project, status: 'todo' }),
     expect.objectContaining({ title: tasks[2].title, type: 'task', parent: leaf.key, status: 'todo' }),
   ]))
 })
 
+it('closes only open descendants in one confirmed transaction, including work below archived tickets', async () => {
+  const epic = make('epic'), story = make('story', epic.key), child = make('story', story.key)
+  const task = make('task', child.key), subtask = make('subtask', task.key), blocker = make('bug', epic.key)
+  const cancelled = make('story', epic.key), nested = make('task', cancelled.key), done = make('story', epic.key)
+  const external = make('task')
+  board(b => {
+    b.move(done.key, 'done', 'local')
+    b.move(cancelled.key, 'cancelled', 'local', 'Removed')
+    b.move(task.key, 'blocked', 'local')
+    b.links(task.key, { blocked_by: [blocker.key] }, false, 'local')
+    b.links(epic.key, { blocked_by: [external.key] }, false, 'local')
+  })
+  const stored = (key: string): Ticket => JSON.parse(readFileSync(join(root, 'tickets', `${key}.json`), 'utf8'))
+  const read = () => board(b => Object.fromEntries(b.list().map(({ key }) => [key, stored(key)])))
+  const before = read()
+  const close = (recursive?: boolean) => rpc.invoke('ticket.close', { key: epic.key, recursive })
+  await expect(close()).rejects.toMatchObject({ data: { code: 'open_child_stories' } })
+  await expect(close(true)).rejects.toMatchObject({ data: { code: 'delivery_gate_unmet' } })
+  expect(read()).toEqual(before)
+  board(b => {
+    for (const { key } of [blocker, subtask, task, nested]) {
+      b.move(key, 'in_progress', 'local')
+      recordMerge(b, key)
+    }
+  })
+  const reviewed = read()
+  await expect(close(true)).rejects.toMatchObject({ data: { code: 'unresolved_blockers' } })
+  expect(read()).toEqual(reviewed)
+  board(b => b.links(epic.key, { blocked_by: [external.key] }, true, 'local'))
+  await expect(close(true)).resolves.toMatchObject({ status: 'done' })
+  const after = read()
+  for (const { key } of [epic, story, child, task, subtask, blocker, nested]) {
+    expect(after[key]).toMatchObject({ status: 'done', resolution: 'done' })
+  }
+  for (const { key } of [done, cancelled]) {
+    expect(after[key]).toEqual(before[key])
+  }
+  expect(after[external.key].status).toBe('todo')
+})
+
 // Source: Story lifecycle specification, single-shot Planner sync.
-it('syncs each Story on its own plan and requires people to close Stories after work finishes', async () => {
+it('syncs each Story independently and auto-closes the parent when the last task finishes', async () => {
   await channels.reconcileProjectChannels(['reports'])
   const parent = make('story'), child = make('story', parent.key), leaf = make('story', child.key), sibling = make('story', parent.key)
   const caller = board(b => openPlanner(b, parent.key))
@@ -228,14 +270,14 @@ it('syncs each Story on its own plan and requires people to close Stories after 
   expect((await get(sibling.key)).syncState).toBe('syncing')
   await expect(plan(sibling.key)).resolves.toMatchObject({ status: 'in_progress', syncState: undefined })
   await expect(get(parent.key)).resolves.toMatchObject({ status: 'in_progress', syncState: undefined })
-  // Synced child Stories still count as open until a person closes them.
+  // Planning alone does not complete child Stories without finished work.
   await expect(rpc.invoke('ticket.transition', { key: parent.key, to: 'done' })).rejects.toMatchObject({ data: { code: 'open_child_stories' } })
   board(b => { b.move(leaf.key, 'done', 'local'); b.move(child.key, 'done', 'local'); b.move(sibling.key, 'done', 'local') })
   await expect(rpc.invoke('ticket.transition', { key: parent.key, to: 'done' })).rejects.toMatchObject({ data: { code: 'open_child_tasks' } })
-  for (const to of ['in_progress', 'done']) await rpc.invoke('ticket.transition', { key: task.key, to })
-  await expect(get(parent.key)).resolves.toMatchObject({ status: 'in_progress', syncState: undefined, progress: { completed: 1, total: 1 },
-    history: planned.history })
-  await expect(rpc.invoke('ticket.transition', { key: parent.key, to: 'done' })).resolves.toMatchObject({ status: 'done' })
+  await rpc.invoke('ticket.transition', { key: task.key, to: 'in_progress' })
+  await service.engine.verifyStoryAc!(board(b => recordMerge(b, task.key)))
+  await expect(get(parent.key)).resolves.toMatchObject({ status: 'done', resolution: 'done', syncState: undefined, progress: { completed: 1, total: 1 },
+    history: [...planned.history, { action: 'transition', actor: 'system', from_status: 'in_progress', to_status: 'done', reason: '全部子单已完成，自动关闭' }] })
 })
 
 // Source: sync audit and runtime alignment report, default local trunk delivery.
@@ -263,7 +305,7 @@ it('rejects a duplicate plan atomically and records the covering task in the rev
   const completed = board(b => b.create({ type: 'task', title: newTask.title, project: 'reports', parent: leaf.key }))
   board(b => {
     b.move(completed.key, 'in_progress', 'local')
-    b.move(completed.key, 'done', 'local')
+    recordMerge(b, completed.key)
   })
   const caller = board(b => openPlanner(b, parent.key))
   const plan = { key: parent.key, summary: '导出需要补齐。' }

@@ -6,7 +6,8 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { normalizeWrenyardServiceConfig } from '../lib/config/normalize.mts'
-import { PiRuntimeService, piArgs, type PiLaunchSpec } from '../lib/daemon/execution/pi-runtime-service.mts'
+import { AgentExecutor, type AgentRunSpec } from '../lib/daemon/execution/index.mts'
+import { buildPiArgs } from '../lib/daemon/execution/drivers/pi/pi-args.mts'
 import { createBotDirectory } from '../lib/daemon/services/bot-agents/config.mts'
 import { createBotAgentKernel, type BotAgentKernel } from '../lib/daemon/services/bot-agents/kernel.mts'
 import { ChannelStore } from '../lib/daemon/services/channel-store.mts'
@@ -18,8 +19,8 @@ import { registerRoutineHandlers } from '../lib/server/handlers/routine.mts'
 import { RpcRouter } from '../lib/server/rpc-router.mts'
 
 let root: string, rpc: RpcRouter, channels: ChannelStore, kernel: BotAgentKernel, scheduler: Scheduler
-let launches: PiLaunchSpec[], errors: string[]
-let beforeReply: (spec: PiLaunchSpec) => void | Promise<void>
+let launches: AgentRunSpec[], errors: string[]
+let beforeReply: (spec: AgentRunSpec) => void | Promise<void>
 const ipc = { transport: 'ipc' }
 
 beforeEach(async () => {
@@ -31,20 +32,19 @@ beforeEach(async () => {
   await createBotDirectory(join(workspaceBotsDir, 'helper'), { name: 'Helper', body: '' }, true)
   await createBotDirectory(join(workspaceBotsDir, 'other'), { name: 'Other', body: '' })
   const readConfig = () => normalizeWrenyardServiceConfig({ workspace: { root }, models: { default: { model: 'fixture/bot' } } }, { configDir: root })
-  const runtime = new PiRuntimeService({ readConfig })
+  const runtime = new AgentExecutor({ readConfig })
   launches = []
   errors = []
   beforeReply = () => {}
-  vi.spyOn(runtime, 'launch').mockImplementation(async (spec, options) => {
+  vi.spyOn(runtime, 'run').mockImplementation(async (spec, options) => {
     launches.push(spec)
     await beforeReply(spec)
+    const replyText = `Reply to ${current(spec)}`
     // Echo the current input so the next wake can prove the actual reply was read from its ledger.
-    options?.onEvent?.({ type: 'record', runId: spec.runId, attempt: 0, record: {
-      type: 'message_end', message: { role: 'assistant', content: [{ type: 'text', text: `Reply to ${current(spec)}` }] },
-    } })
+    options?.onEvent?.({ type: 'turn.finished', runId: spec.meta.runId, attempt: 0, ts: Date.now(), finalText: replyText })
     const model = 'fixture/bot'
-    return { runId: spec.runId, pid: 0, model, subscribe: () => () => {}, kill: async () => {},
-      wait: async () => ({ exitCode: 0, model, reasoningEffort: 'default', outputStarted: true, timedOut: false, cancelled: false }) }
+    return { runId: spec.meta.runId, pid: 0, model, subscribe: () => () => {}, cancel: async () => {},
+      result: Promise.resolve({ status: 'completed' as const, finalText: replyText, exitCode: 0, model, reasoningEffort: 'default', outputStarted: true, timedOut: false, cancelled: false }) }
   })
   channels = new ChannelStore({ workspaceRoot: root, stateRoot })
   rpc = new RpcRouter()
@@ -67,19 +67,19 @@ afterEach(async () => {
   vi.unstubAllEnvs()
 })
 
-const current = ({ prompt }: PiLaunchSpec) => {
+const current = ({ prompt }: AgentRunSpec) => {
   const marker = '\nCurrent message: '
   const start = prompt.indexOf(marker)
   return start === -1 ? prompt : prompt.slice(start + marker.length)
 }
-const history = ({ prompt }: PiLaunchSpec): { text: string }[] => {
+const history = ({ prompt }: AgentRunSpec): { text: string }[] => {
   const json = prompt.split('\n').find(line => line.startsWith('Recent messages: '))?.slice('Recent messages: '.length)
   return json ? JSON.parse(json) : []
 }
 const latest = () => launches.at(-1)!
 
 async function idle() {
-  await expect.poll(() => kernel.busy || kernel.list().some(bot => bot.queued)).toBe(false)
+  await expect.poll(() => scheduler.ticking || kernel.busy || kernel.list().some(bot => bot.queued)).toBe(false)
   expect(errors).toEqual([])
 }
 
@@ -111,7 +111,7 @@ it('starts fresh channel and thread turns with their own prior messages even aft
   await idle()
   const firstLaunch = launches[0]
   expect(history(latest()).map(message => message.text)).toEqual(['Keep the blue label', expect.stringContaining('Reply to')])
-  expect(latest().bot?.sessionDir).not.toBe(firstLaunch.bot?.sessionDir)
+  expect(latest().session?.storageDir).not.toBe(firstLaunch.session?.storageDir)
   expect(latest().prompt).not.toContain('Unrelated decision')
   await post(main.id, 'Discuss the label placement', 'user', first.id)
   await idle()
@@ -119,8 +119,8 @@ it('starts fresh channel and thread turns with their own prior messages even aft
   await idle()
   expect(history(latest()).map(message => message.text)).toEqual(['Keep the blue label', 'Discuss the label placement', expect.stringContaining('Reply to')])
   expect(latest().prompt).not.toContain('Which label did we choose?')
-  expect(new Set(launches.map(spec => spec.bot?.sessionDir)).size).toBe(launches.length)
-  for (const spec of launches) expect(piArgs({ ...spec, model: 'fixture/bot', reasoningEffort: 'default' })).not.toContain('--continue')
+  expect(new Set(launches.map(spec => spec.session?.storageDir)).size).toBe(launches.length)
+  for (const spec of launches) expect(buildPiArgs({ spec, candidate: { model: 'fixture/bot', reasoningEffort: 'default' }, prompt: spec.prompt, systemPrompt: spec.systemPrompt, sessionDir: spec.session?.storageDir })).not.toContain('--continue')
 })
 
 it('reads private and group ledgers separately and gives each routine the history of its destination', async () => {
@@ -138,7 +138,7 @@ it('reads private and group ledgers separately and gives each routine the histor
   await rpc.invoke('agent.wake', { id: 'helper', text: 'What did we discuss privately?' }, ipc)
   await idle()
   expect(history(latest()).map(message => message.text)).toEqual(['Private label', 'Reply to [wake:user] Private label'])
-  expect(latest().bot?.sessionDir).not.toBe(first.bot?.sessionDir)
+  expect(latest().session?.storageDir).not.toBe(first.session?.storageDir)
   const named = await routine('helper', 'Review the private label')
   expect(current(named)).toMatch(/\[wake:routine .*\] Review the private label/)
   expect(history(named).map(message => message.text)).toEqual([

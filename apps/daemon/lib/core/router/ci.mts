@@ -4,7 +4,7 @@ import { join } from 'node:path'
 import { resolveWrenyardEvidenceDir } from '@wrenyard/paths'
 import { canPlanTicket } from '@wrenyard/protocol/common'
 import type { CiLogPage } from '@wrenyard/protocol/workspace'
-import { ownerAlive, processIdentity } from '../../daemon/execution/run-registry.mts'
+import { ownerAlive, processIdentity } from '../../daemon/execution/index.mts'
 import { publishTicketBoardChanged } from '../../events/event-bus.mts'
 import { projectCommandEnv } from '../project/env.mts'
 import { discoverProjects } from '../project/loader.mts'
@@ -104,8 +104,8 @@ export function observeBaselineCi(workspace: string, key: string, item: CiItem, 
   }
 }
 
-export function projectCi(workspace: string, project: string | null) {
-  return project ? discoverProjects(workspace).get(project)?.config.automation?.ci ?? [] : []
+export function deliveryChecks(workspace: string, project: string | null) {
+  return project ? discoverProjects(workspace).get(project)?.config.delivery?.checks ?? [] : []
 }
 
 const summarize = (item: CiItem): CiItem => ({ source: item.source, command: portableTicketText(item.command),
@@ -242,7 +242,7 @@ export async function ticketCiView(workspace: string, ticket: TicketView, curren
     (current && await ownerAlive({ daemon: current.owner }) ? current : undefined)
   const definitions: CiItem[] = [
     ...ticket.spec_tests.filter(test => test.command?.trim()).map(test => ({ source: 'ticket' as const, command: test.command! })),
-    ...projectCi(workspace, ticket.project).map(({ command, name }) => ({ source: 'project' as const, command, name })),
+    ...deliveryChecks(workspace, ticket.project).map(({ command, name }) => ({ source: 'project' as const, command, name })),
   ]
   const seen = new Map<string, number>()
   const sourceIndex = { ticket: 0, project: 0 }

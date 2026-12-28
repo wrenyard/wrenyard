@@ -4,7 +4,7 @@ import { join } from 'node:path'
 import { describe, expect, it } from 'vitest'
 import { checkoutIdentity } from '../lib/core/router/worktree-recovery.mts'
 import { resumableStop } from '../lib/daemon/services/ticket-session-service.mts'
-import { completedWorkerTurn } from '../lib/daemon/execution/session-repair.mts'
+import { completedWorkerTurn } from '../lib/daemon/execution/drivers/pi/session-repair.mts'
 
 // Durable cutover and cleanup contracts. No process or installed Pi session is involved.
 describe('cutover receipts', () => {

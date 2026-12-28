@@ -25,7 +25,7 @@ export function checkEnrichmentUpdate(ticket: Ticket, request: EnrichmentRequest
     return
   }
   if (!input.title?.trim() || !input.description?.trim() ||
-      Object.keys(input).some(field => !['key', 'title', 'description', 'priority', 'e2e'].includes(field))) {
-    throw new TicketError('invalid_argument', 'Supply title and description together, with optional priority and execution E2E items only.')
+      Object.keys(input).some(field => !['key', 'title', 'description', 'priority', 'ac'].includes(field))) {
+    throw new TicketError('invalid_argument', 'Supply title and description together, with optional priority and execution AC items only.')
   }
 }

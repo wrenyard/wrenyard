@@ -11,13 +11,12 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { resolveWrenyardRouterDir } from '@wrenyard/paths'
 import { normalizeWrenyardServiceConfig } from '../lib/config/normalize.mts'
 import { ResourceBudgetManager, groupExists } from '../lib/core/resources/budget-manager.mts'
-import { writeManagedBashExtension } from '../lib/core/resources/managed-bash/extension.mts'
 import { BASH_TOKEN, BASH_URL, ManagedBashGateway } from '../lib/core/resources/managed-bash/gateway.mts'
 import { initialMachine } from '../lib/core/resources/sampler.mts'
 import { resultRunMs, workerRunResult } from '../lib/core/router/worker-runner.mts'
 import { TicketBoard } from '../lib/core/ticket/store.mts'
 import type { SpecInput } from '../lib/core/ticket/types.mts'
-import { PiRuntimeService, type PiRuntimeEvent } from '../lib/daemon/execution/pi-runtime-service.mts'
+import { AgentExecutor, type AgentEvent } from '../lib/daemon/execution/index.mts'
 import { RunRegistry } from '../lib/daemon/execution/run-registry.mts'
 import { ToolEffects } from '../lib/daemon/execution/tool-effects.mts'
 import { TicketRouterService } from '../lib/daemon/services/ticket-router-service.mts'
@@ -49,13 +48,13 @@ describe.skipIf(process.platform === 'win32')('Router managed bash', () => {
   let checkout: string
   let routerDir: string
   let budget: ResourceBudgetManager
-  let runtime: PiRuntimeService
+  let runtime: AgentExecutor
   let service: TicketRouterService
   let scriptServer: Server
   let gateway: ManagedBashGateway | undefined
   let requests: ScriptRequest[]
   let calls: (request: ScriptRequest) => BashCall[]
-  let events: PiRuntimeEvent[]
+  let events: AgentEvent[]
   let argv: Map<string, string>
   let children: ChildProcess[]
 
@@ -99,11 +98,11 @@ describe.skipIf(process.platform === 'win32')('Router managed bash', () => {
     writeFileSync(executable, `#!${process.execPath}\nimport(${JSON.stringify(fixture.href)});\n`, { mode: 0o700 })
     const readConfig = () => normalizeWrenyardServiceConfig({ workspace: { root: workspace }, router: { drainMode: 'turn', pauseGraceMs: 30_000 },
       models: { default: { model, reasoningEffort: 'none' } } }, { configDir: root })
-    runtime = new PiRuntimeService({ readConfig, budget, env: { ...process.env, HOME: root, USERPROFILE: root,
+    runtime = new AgentExecutor({ readConfig, budget, env: { ...process.env, HOME: root, USERPROFILE: root,
       PI_CODING_AGENT_DIR: join(root, 'pi-agent'), WRENYARD_PI_BIN: executable, MANAGED_BASH_FIXTURE_URL: url } })
     runtime.subscribe(event => {
       events.push(event)
-      if (event.type === 'attempt.started') argv.set(event.runId, execFileSync('ps', ['-ww', '-o', 'command=', '-p', String(event.pid)], { encoding: 'utf8' }))
+      if (event.type === 'run.started' && event.pid) argv.set(event.runId, execFileSync('ps', ['-ww', '-o', 'command=', '-p', String(event.pid)], { encoding: 'utf8' }))
     })
     service = new TicketRouterService(workspace, readConfig, budget, runtime)
   })
@@ -132,11 +131,11 @@ describe.skipIf(process.platform === 'win32')('Router managed bash', () => {
   }
   const view = (key: string) => TicketBoard.run(workspace, true, board => board.view(key))
   const pool = () => budget.snapshot().pools.bash
-  const records = (id: string) => events.flatMap(event => event.type === 'record' && event.runId === id ? [event.record] : [])
-  const results = (id: string) => records(id).filter(record => record.type === 'tool_execution_end').map(record => record.result)
+  const runEvents = (id: string) => events.filter(event => event.runId === id)
+  const results = (id: string) => runEvents(id).flatMap(event => event.type === 'tool.finished' && event.details ? [event.details] : [])
   function worker(key: string) {
     const todo = service.engine.state.listTodos().find(entry => entry.ticket_key === key)!
-    return { todo, id: todo.worker.run_id!, done: runtime.get(todo.worker.run_id!)!.wait() }
+    return { todo, id: todo.worker.run_id!, done: runtime.get(todo.worker.run_id!)!.result }
   }
   async function bridge() {
     const registry = new RunRegistry()
@@ -164,7 +163,7 @@ describe.skipIf(process.platform === 'win32')('Router managed bash', () => {
     await service.operations['router.tick']({})
     const run = worker(key)
     expect(await run.done).toMatchObject({ exitCode: 0, outputStarted: true })
-    expect(argv.get(run.id)).toContain('--extension ' + join(dirname(run.todo.worker.result_file), 'managed-bash.mjs'))
+    expect(argv.get(run.id)).toMatch(/--extension \S+managed-bash\.mjs/)
     // The coding Worker also carries the `instruction` tool of the daemon-written instructions extension.
     const workerTools = [...lightTools, 'instruction', 'evidence']
     expect(argv.get(run.id)).toContain('--tools ' + workerTools.join(','))
@@ -220,7 +219,7 @@ describe.skipIf(process.platform === 'win32')('Router managed bash', () => {
     await expect.poll(() => pool().queued, poll).toBe(1)
     await delay(3_050)
     expect(runtime.get(run.id)).toBeDefined()
-    expect(records(run.id).map(record => record.type)).not.toContain('tool_execution_update')
+    expect(runEvents(run.id).map(event => event.type)).not.toContain('tool.updated')
     expect(requests).toHaveLength(1)
     held.release()
     expect(await run.done).toMatchObject({ exitCode: 0, timedOut: false })
@@ -234,8 +233,6 @@ describe.skipIf(process.platform === 'win32')('Router managed bash', () => {
 
   // DRC_2c, DRC_2g: the terminal timeout frame decides the result even if HTTP ends early.
   it('preserves the tool timeout when the connection closes after the timeout frame', async () => {
-    const extension = join(root, 'managed-bash.mjs')
-    writeManagedBashExtension(extension)
     const transport = createServer((_req, res) => {
       const socket = res.socket!
       res.writeHead(200, { 'Content-Type': 'application/x-ndjson' })
@@ -247,11 +244,15 @@ describe.skipIf(process.platform === 'win32')('Router managed bash', () => {
     await once(transport, 'listening')
     try {
       calls = () => [{ command: 'printf started; sleep 60', timeout: 0.25 }]
-      const run = await runtime.launch({ runId: 'bash-disconnect', role: 'worker', cwd: checkout, prompt: 'Bash timeout fixture',
-        bot: { extension, tools: ['bash'], system: 'Bash timeout fixture', sessionDir: join(root, 'bash-session') },
+      const run = await runtime.run({
+        modelChain: [`pi:${model}`], cwd: checkout, prompt: 'Bash timeout fixture',
+        systemPrompt: 'Bash timeout fixture', systemPromptMode: 'replace',
+        tools: { builtinTools: ['bash'], managedShell: { owner: {}, externalGateway: true }, disableDefaultExtensions: true, disableMcp: true, disableContextFiles: true, disableSkills: true, isolateToolEnv: true },
+        session: { storageDir: join(root, 'bash-session'), storageMode: 'direct' },
         env: { [BASH_URL]: `http://127.0.0.1:${(transport.address() as AddressInfo).port}/bash`, [BASH_TOKEN]: 'fixture' },
-        resultFilePath: join(root, 'bash-result') })
-      expect(await run.wait()).toMatchObject({ exitCode: 0, timedOut: false })
+        meta: { runId: 'bash-disconnect', resultFilePath: join(root, 'bash-result') },
+      })
+      expect(await run.result).toMatchObject({ exitCode: 0, timedOut: false })
       expect(results(run.runId)).toEqual([expect.objectContaining({
         stdout: 'started', error: 'timeout:0.25',
       })])
@@ -267,23 +268,6 @@ describe.skipIf(process.platform === 'win32')('Router managed bash', () => {
     { phase: 'after', terminalFrame: '{"t":"x","timeout":true}\n', expected: 'timeout:0.25' },
     { phase: 'before', terminalFrame: '', expected: 'aborted' },
   ])('reports $expected when the signal aborts $phase the timeout frame', async ({ terminalFrame, expected }) => {
-    writeManagedBashExtension(join(root, 'managed-bash.mjs'))
-    const extension = join(root, 'abort-on-output.mjs')
-    writeFileSync(extension, `
-import register from './managed-bash.mjs'
-
-export default function (pi) {
-  register({ registerTool(tool) {
-    pi.registerTool({ ...tool, execute(id, params, signal, onUpdate, ctx) {
-      const controller = new AbortController()
-      return tool.execute(id, params, controller.signal, update => {
-        if (update.content.some(item => item.type === 'text' && item.text === 'started')) controller.abort()
-        onUpdate?.(update)
-      }, ctx)
-    } })
-  } })
-}
-`)
     const transport = createServer((_req, res) => {
       res.writeHead(200, { 'Content-Type': 'application/x-ndjson' })
       const output = JSON.stringify({ t: 'o', d: Buffer.from('started').toString('base64') })
@@ -294,11 +278,15 @@ export default function (pi) {
     await once(transport, 'listening')
     try {
       calls = () => [{ command: 'printf started', timeout: 0.25 }]
-      const run = await runtime.launch({ runId: 'bash-abort', role: 'worker', cwd: checkout, prompt: 'Bash abort fixture',
-        bot: { extension, tools: ['bash'], system: 'Bash abort fixture', sessionDir: join(root, 'bash-session') },
-        env: { [BASH_URL]: `http://127.0.0.1:${(transport.address() as AddressInfo).port}/bash`, [BASH_TOKEN]: 'fixture' },
-        resultFilePath: join(root, 'bash-result') })
-      expect(await run.wait()).toMatchObject({ exitCode: 0, timedOut: false })
+      const run = await runtime.run({
+        modelChain: [`pi:${model}`], cwd: checkout, prompt: 'Bash abort fixture',
+        systemPrompt: 'Bash abort fixture', systemPromptMode: 'replace',
+        tools: { builtinTools: ['bash'], managedShell: { owner: {}, externalGateway: true }, disableDefaultExtensions: true, disableMcp: true, disableContextFiles: true, disableSkills: true, isolateToolEnv: true },
+        session: { storageDir: join(root, 'bash-session'), storageMode: 'direct' },
+        env: { [BASH_URL]: `http://127.0.0.1:${(transport.address() as AddressInfo).port}/bash`, [BASH_TOKEN]: 'fixture', MANAGED_BASH_ABORT_ON_OUTPUT: '1' },
+        meta: { runId: 'bash-abort', resultFilePath: join(root, 'bash-result') },
+      })
+      expect(await run.result).toMatchObject({ exitCode: 0, timedOut: false })
       expect(results(run.runId)).toEqual([expect.objectContaining({
         stdout: 'started', error: expected,
       })])
@@ -372,11 +360,11 @@ export default function (pi) {
       expect(performance.now() - started).toBeLessThan(3_000)
       expect(pool()).toMatchObject({ active: 1, queued: 0 })
       expect(runtime.get(running.id)).toBeDefined()
-      expect(records(running.id).map(record => record.type)).not.toContain('turn_end')
+      expect(runEvents(running.id).map(event => event.type)).not.toContain('turn.finished')
     } finally { await unlock() }
     writeFileSync(join(running.todo.worktree_path!, 'finish'), '')
     expect(await running.done).toMatchObject({ cancelled: true, cancelReason: 'pause', pauseForced: false })
-    expect(records(running.id).map(record => record.type)).toContain('turn_end')
+    expect(runEvents(running.id).map(event => event.type)).toContain('turn.finished')
     expect(existsSync(join(queued.todo.worktree_path!, 'must-not-start'))).toBe(false)
     await service.operations['router.tick']({})
     expect(service.engine.state.listSlots()).toMatchObject([{ paused: true }, { paused: true }])

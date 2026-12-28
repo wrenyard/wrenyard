@@ -8,7 +8,7 @@ import { normalizeWrenyardServiceConfig } from '../lib/config/normalize.mts'
 import { TicketBoard } from '../lib/core/ticket/store.mts'
 import type { TicketActivityResult } from '@wrenyard/protocol/daemon'
 import type { TicketSummary, TicketView } from '../lib/core/ticket/types.mts'
-import { PiRuntimeService } from '../lib/daemon/execution/pi-runtime-service.mts'
+import { AgentExecutor } from "../lib/daemon/execution/index.mts"
 import { publishWrenyardEvent } from '../lib/events/event-bus.mts'
 import { TicketRouterService } from '../lib/daemon/services/ticket-router-service.mts'
 import { registerTicketHandlers } from '../lib/server/handlers/ticket.mts'
@@ -67,7 +67,7 @@ beforeEach(async () => {
   vi.stubEnv('WRENYARD_STATE_HOME', join(root, 'state'))
   const config = () => normalizeWrenyardServiceConfig({ workspace: { root: workspace }, envName: 'local-device' }, { configDir: workspace })
   const budget = await fixedBudget()
-  const runtime = new PiRuntimeService({ readConfig: config })
+  const runtime = new AgentExecutor({ readConfig: config })
   const service = new TicketRouterService(workspace, config, budget, runtime)
   rpc = new RpcRouter()
   registerTicketHandlers(rpc, service, runtime, config)

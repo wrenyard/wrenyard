@@ -1,5 +1,6 @@
 import { queryOptions, useQuery, type QueryClient, type QueryKey } from '@tanstack/react-query';
 import type { TicketSummaryFilter } from '@wrenyard/protocol/workspace';
+import { attachmentEvidence } from '../../ticket-evidence';
 import type { WorkspaceBridge } from '../../workspace-bridge';
 
 const eventBatchMs = 80;
@@ -33,7 +34,7 @@ export function ticketDetailQuery(api: WorkspaceBridge['ticket'], generation: nu
 
 export function ticketEvidenceQuery(api: WorkspaceBridge['ticket'] | undefined, generation: number, key: string, enabled: boolean) {
   return queryOptions({ ...onDemand, queryKey: ['workspace', generation, 'ticket-evidence-record', key],
-    queryFn: ({ signal }) => api!.evidence({ key }, signal), enabled: enabled && Boolean(api), retry: false });
+    queryFn: ({ signal }) => api!.attachments.list({ key }, signal).then(attachmentEvidence), enabled: enabled && Boolean(api), retry: false });
 }
 
 export function ticketTreeQuery(api: WorkspaceBridge['ticket'], generation: number, includeArchived: boolean) {

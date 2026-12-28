@@ -155,7 +155,7 @@ function ToolEvidence({ source, uri, hasPreview }: { source: TranscriptTarget; u
   const key = /^state:\/\/evidence\/([^/]+)\//.exec(uri)?.[1] ?? ticketKey;
   const ticket = useQuery(ticketDetailQuery(api.ticket, generation, key));
   const file = ticket.data?.files?.find(item => item.uri === uri || item.id === uri);
-  const { artifacts, loading } = useTicketArtifacts(id => api.ticket.runtime.get({ id }), generation, ticket.data, !file);
+  const { artifacts, loading } = useTicketArtifacts(api.ticket, generation, ticket.data, !file);
   const artifact = artifacts.find(item => item.uri === uri) ?? ticket.data?.comments?.flatMap(comment => comment.evidence ?? []).find(item => item.uri === uri);
   const sha256 = file?.sha256 ?? artifact?.sha256;
   const video = file ? file.mime.startsWith('video/') : artifact?.kind === 'video';
@@ -198,7 +198,7 @@ const ToolRow = memo(function ToolRow({ step, compact, live }: { step: TraceStep
   const source = useContext(TranscriptSource);
   const Icon = toolIcons.get(step.name) ?? Wrench;
   const failed = step.status === 'error';
-  const path = step.fileArgs?.path ?? step.fileArgs?.file_path;
+  const path = step.fileArgs?.path ?? step.fileArgs?.file_path ?? step.fileArgs?.filePath ?? step.fileArgs?.FilePath ?? step.fileArgs?.Path ?? step.fileArgs?.TargetFile;
   const detail = fileDetail(step);
   return <Collapsible>
     <CollapsibleTrigger className={cn(disclosure, rowLayout(compact), 'w-full')}>
@@ -266,6 +266,12 @@ interface TurnProps { block: TranscriptBlock; compact: boolean; newTime: boolean
 
 export const TranscriptTurn = memo(function TranscriptTurn({ block, compact, newTime, live }: TurnProps) {
   const { timestamp } = block;
+  if (block.kind === 'interrupted') {
+    const label = block.resumed || live ? '会话已中断并续跑' : '会话已停止';
+    return <li data-slot="interrupted" data-message-offset={block.key} className="min-w-0">
+      <div role="status"><TranscriptDivider>{label}</TranscriptDivider></div>
+    </li>;
+  }
   return <li data-slot={block.kind === 'tools' ? 'tool-run' : 'message'} data-message-offset={block.key} className="min-w-0 space-y-2">
     {newTime && timestamp !== undefined && <TranscriptDivider><TranscriptTime timestamp={timestamp} /></TranscriptDivider>}
     {block.kind === 'tools' ? <article aria-label="工具调用" className="min-w-0 space-y-2">

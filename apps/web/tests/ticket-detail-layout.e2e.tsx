@@ -63,7 +63,7 @@ beforeEach(async () => {
   await writeFile(join(workspace, 'projects', 'sample', 'sample.fmproj'), JSON.stringify({
     name: 'sample', description: 'Detail layout fixture', hosts: { [hostname()]: checkout, Atlas: checkout },
     git: { remote: checkout, default_branch: 'main' },
-    automation: { ci: [{ command: 'pnpm run verify:project', name: '项目全量检查' }] },
+    delivery: { checks: [{ command: 'pnpm run verify:project', name: '项目全量检查' }] },
   }));
   await mkdir(join(workspace, 'docs'), { recursive: true });
   await writeFile(join(workspace, 'docs', 'detail.md'), '# Detail requirements\n\nThe preview remains readable.\n');
@@ -125,7 +125,7 @@ async function bindWorktree(key: string) {
 }
 
 async function addEvidence(key: string, todo = '1234abcd') {
-  const directory = join(workspace, 'evidence', key, todo, 'e2e', 'e1');
+  const directory = join(workspace, 'evidence', key, todo, 'ac', 'ac1');
   await mkdir(directory, { recursive: true });
   const image = join(directory, 'shot.png');
   const video = join(directory, 'clip.webm');
@@ -133,7 +133,7 @@ async function addEvidence(key: string, todo = '1234abcd') {
   await Promise.all([copyFile(screenshot, image), copyFile(recording, video),
     copyFile(join(import.meta.dirname, '../../../docs/images/mobile/390x844-light.png'), overviewImage)]);
   const now = Date.now();
-  const captures = [[image, 'e2e/e1/shot.png'], [video, 'e2e/e1/clip.webm'], [overviewImage, 'overview.png']];
+  const captures = [[image, 'ac/ac1/shot.png'], [video, 'ac/ac1/clip.webm'], [overviewImage, 'overview.png']];
   await Promise.all(captures.map(([path], index) => {
     const time = new Date(now - index * 1000);
     return utimes(path, time, time);
@@ -154,25 +154,27 @@ async function richTicket() {
   const upload = await api.ticket.attachment.upload({ name: 'notes.md', data: Buffer.from('# Uploaded notes\nFull text').toString('base64') });
   const created = await api.ticket.create({ title: 'Repair the detail layout', description: '## Goal\nKeep every action reachable.', project: 'sample', parent: story.key,
     priority: 'high', labels: ['v2', 'ui'], spec_paths: ['docs/detail.md'], uploads: [upload.token],
-    e2e: [{ title: 'Wide preview', description: 'The complete preview is visible.' }, { title: 'Empty state', description: 'No item shows the empty label.' }],
+    ac: [{ title: 'Wide preview', description: 'The complete preview is visible.' }, { title: 'Empty state', description: 'No item shows the empty label.' }],
     spec_tests: [
       { id: 'ST-SECRET', feature: 'Hidden feature', rule: 'Hidden rule', example: 'Hidden example', kind: 'example', status: 'passed', command: 'printf "passed output\\n"' },
       { id: 'ST-FAILED', feature: 'Other feature', rule: 'Other rule', example: 'Other example', kind: 'example', status: 'passed', command: 'printf "stdout chunk\\n"; printf "stderr chunk\\n" >&2; exit 1' },
     ] });
   const tree = await bindWorktree(created.key);
+  await writeFile(join(tree.path, 'detail.txt'), 'detail');
+  execFileSync('git', ['add', 'detail.txt'], { cwd: tree.path });
+  execFileSync('git', ['commit', '-qm', 'fix: adjust detail layout'], { cwd: tree.path });
   const head = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: tree.path, encoding: 'utf8' }).trim();
   TicketBoard.run(workspace, false, board => {
     board.claim(created.key, { todo_id: tree.worktree_id, worktree_id: tree.worktree_id, branch: tree.branch });
     const candidate = board.handoff(created.key, head);
     board.recordReview(created.key, head, reviewIntentHash(candidate),
       { whatChanged: 'Updated the detail layout.', whatVerified: 'Prepared the review.', decisionNeeded: true, reason: 'Confirm the change.' }, []);
-    board.instruct(created.key, { kind: 'approve' }, 'local');
   });
-  await expect(api.ticket.deliver({ key: created.key, actor: 'router' })).rejects.toMatchObject({ data: { code: 'integration_ci_failed' } });
+  await expect(rpc.invoke('ticket.deliver', { key: created.key }, { actor: 'bot:sample-bot' })).rejects.toMatchObject({ data: { code: 'failed_spec_tests' } });
   await addEvidence(created.key, tree.worktree_id);
   await api.ticket.create({ title: 'Confirm the details', type: 'subtask', parent: created.key, project: 'sample' });
   TicketBoard.run(workspace, false, board => {
-    board.markE2E(created.key, 'e1', 'passed', 'Both media files are readable.');
+    board.markAc(created.key, 'ac1', 'passed', 'Both media files are readable.', 'ticket-bot');
   });
   return { story, created, tree };
 }
@@ -204,8 +206,8 @@ describe('Ticket detail properties and tabs', () => {
     expect(delivery.title).toContain(`工作分支 ${tree.branch} → main`);
     expect(panel.querySelector('[aria-label="讨论"]')?.textContent).toContain('Wide preview');
     const change = () => panel.querySelector<HTMLElement>('[data-section="变更"]');
-    await act(async () => vi.waitFor(() => expect(change()?.textContent).toContain('工作树干净')));
-    expect(change()?.querySelector('button')).toBeNull();
+    await act(async () => vi.waitFor(() => expect(change()?.textContent).toContain('detail.txt')));
+    expect(change()?.querySelector('button')?.textContent).toBe('+1');
     expect(Array.from(panel.querySelectorAll('[role="complementary"] [data-section]'), section => section.getAttribute('aria-label'))).toEqual([
       '变更', '自动化测试', '附件', '相关单据',
     ]);
@@ -235,7 +237,7 @@ describe('Ticket detail properties and tabs', () => {
     expect(output.querySelector('[class="text-foreground/85"]')?.textContent).toContain('stdout chunk');
   }, 30_000);
 
-  it('renders compact E2E rows without bordered cards', async () => {
+  it('renders compact AC rows without bordered cards', async () => {
     const { created } = await richTicket();
     const panel = await openTicket(created.key, 'regular', true, true);
     const cards = panel.querySelectorAll('[aria-label="验收条目"] article');
@@ -249,11 +251,12 @@ describe('Ticket detail properties and tabs', () => {
     expect(description.textContent).toContain('The complete preview is visible.');
     expect(description.classList).not.toContain('line-clamp-2');
     expect(cards[0].querySelector('[data-lightbox-root] img')).toBeTruthy();
-    expect(cards[0].querySelector('[data-lightbox-root] video')).toBeTruthy();
-    expect(panel.querySelectorAll('img[alt="shot.png"], [aria-label="附件文件"] img')).toHaveLength(1);
+    expect(cards[0].querySelector('[data-lightbox-root] video')).toBeNull();
+    expect(cards[0].querySelector('[data-lightbox-root] button[aria-label="播放视频 · clip.webm"]')).toBeTruthy();
+    expect(cards[0].querySelectorAll('img[alt="shot.png"]')).toHaveLength(1);
     expect(cards[0].querySelector('[data-lightbox-root]')?.classList).toContain('grid-cols-4');
-    expect(cards[1].textContent).toContain('等待证据');
-    expect(cards[0].textContent).not.toContain('e1');
+    expect(cards[1].textContent).toContain('待验收');
+    expect(cards[0].textContent).not.toContain('ac1');
     expect(panel.querySelector('[aria-label="完整描述"]')).toBeNull();
   }, 30_000);
 
@@ -302,7 +305,7 @@ describe('Ticket detail properties and tabs', () => {
     await api.ticket.create({ title: 'Second child', parent: story.key, project: 'sample' });
     TicketBoard.run(workspace, false, board => {
       board.move(first.key, 'in_progress', 'local');
-      board.completeDelivery(first.key, { actor: 'local' }, { commit: null, candidate: null, pushed: false, released: true, evidence: [] });
+      board.completeDelivery(first.key, { actor: 'local' }, { commit: null, candidate: null, released: true, evidence: [] });
     });
     const panel = await openTicket(story.key, 'regular', true, true);
     expect(panel.querySelector('[aria-label="属性"], [role="tablist"], [aria-label="Thread"]')).toBeNull();
@@ -316,7 +319,14 @@ describe('Ticket detail properties and tabs', () => {
     expect(panel.querySelector('[aria-label="相关单据"]')?.textContent).toContain('First child');
     const compact = await openTicket(story.key, 'compact');
     expect(compact.querySelector('header button[aria-label="编辑标题"]')).toBeNull();
-    expect(compact.textContent).toContain('进行中或已关闭的 Story 已锁定需求内容');
+    expect(compact.textContent).not.toContain('进行中或已关闭的 Story 已锁定需求内容');
+    expect(compact.textContent).not.toContain('需求已锁定');
+    const lockedEdit = compact.querySelector<HTMLButtonElement>('button[aria-label="编辑"]')!;
+    expect(lockedEdit).toBeTruthy();
+    expect(lockedEdit.dataset.locked).toBe('true');
+    await click(lockedEdit);
+    await act(async () => vi.waitFor(() => expect(document.querySelector('[data-slot="popover-content"][data-open][aria-label="需求已锁定"]')?.textContent).toContain('supersedes')));
+    expect(compact.querySelector('form[aria-label="编辑 Story"]')).toBeNull();
   });
 
   // Source: ticket detail discussion and sessions tabs spec, sections 1 and 4.
@@ -369,9 +379,10 @@ describe('Ticket detail properties and tabs', () => {
     const rows = Array.from(panel.querySelectorAll('[aria-label="会话记录"] button'));
     expect(rows).toHaveLength(2);
     expect(rows[0].textContent).toContain('代码评审');
+    expect(rows[0].textContent).toContain('评审员');
     expect(rows[0].querySelector('[aria-label="运行中"]')).toBeTruthy();
-    expect(rows[0].getAttribute('title')).toContain('fixture/reviewer');
-    expect(rows[1].textContent).toContain('Worker');
+    expect(rows[0].getAttribute('title')).toContain('Pi · Reviewer');
+    expect(rows[1].textContent).toContain('执行员');
     expect(rows[1].querySelector('[aria-label="空闲"]')).toBeTruthy();
     expect(rows[1].querySelector('[aria-label="已完成"]')).toBeNull();
     for (const [index, sessionId] of ['review-new', 'worker-old'].entries()) {
@@ -434,7 +445,7 @@ describe('Ticket detail properties and tabs', () => {
     TicketBoard.run(workspace, false, board => {
       board.claim(delivered.key, { todo_id: '5678abcd', worktree_id: '5678abcd', branch: 'detail' });
       board.handoff(delivered.key, sha);
-      board.completeDelivery(delivered.key, { actor: 'local' }, { commit: sha, candidate: sha, mergedBranch: 'main', pushed: false, released: true, evidence: [] });
+      board.completeDelivery(delivered.key, { actor: 'local' }, { commit: sha, candidate: sha, mergedBranch: 'main', released: true, evidence: [] });
     });
     const panel = await openTicket(delivered.key);
     expect(panel.querySelector('[data-property="delivery"]')?.textContent).toBe('已合入：main');

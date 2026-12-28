@@ -1,34 +1,32 @@
 import type { UpdateStatusParams, UpdateStatusResult } from '@wrenyard/protocol/daemon';
 import type { ChannelMethods } from '@wrenyard/protocol/channel';
 import type { ModelSettingsMethods } from '@wrenyard/protocol';
+import type { PipelineMethods } from '@wrenyard/protocol/pipeline';
 import type { ProjectMethods } from '@wrenyard/protocol/project';
 import type { TicketParams, TicketQueueRow, TicketResults, TicketSessionParams, TicketSessionResults, TicketSummaryResult, WorkspaceMethods } from '@wrenyard/protocol/workspace';
 
 // Only wire types cross the application boundary. The daemon owns validation and execution.
-type SharedMethods = ChannelMethods & ModelSettingsMethods & Pick<WorkspaceMethods, 'workspace.doc.list'> & Pick<ProjectMethods, 'project.catalog' | 'project.deliverySettings'>;
+type SharedMethods = ChannelMethods & ModelSettingsMethods & PipelineMethods & Pick<WorkspaceMethods, 'workspace.doc.list'> & Pick<ProjectMethods, 'project.catalog' | 'project.deliverySettings'>;
 type Params = TicketParams & TicketSessionParams & {
   [M in Exclude<keyof SharedMethods, keyof ModelSettingsMethods>]: SharedMethods[M]['params']
 } & {
   'update.status': UpdateStatusParams;
   // The Web transport consumes the node key before sending the daemon RPC.
-  'config.models.endpoint.get': { nodeKey: string };
-  'config.models.endpoint.test': ModelSettingsMethods['config.models.endpoint.test']['params'] & { nodeKey: string };
-  'config.models.endpoint.set': ModelSettingsMethods['config.models.endpoint.set']['params'] & { nodeKey: string };
-  'config.models.get': { nodeKey?: string };
+  'config.models.get': ModelSettingsMethods['config.models.get']['params'] & { nodeKey?: string };
   'config.models.set': ModelSettingsMethods['config.models.set']['params'] & { nodeKey?: string };
 };
 type Results = Omit<TicketResults, 'ticket.summaries'> & { 'ticket.summaries': TicketQueueRow[] } & TicketSessionResults & { 'update.status': UpdateStatusResult } & { [M in keyof SharedMethods]: SharedMethods[M]['result'] };
 
 export const WORKSPACE_METHODS = [
-  'config.models.endpoint.get', 'config.models.endpoint.test', 'config.models.endpoint.set',
   'config.models.get', 'config.models.set', 'project.catalog', 'project.deliverySettings', 'workspace.doc.list',
   'channel.create', 'channel.list', 'channel.get', 'channel.update', 'channel.read.mark',
   'channel.attachment.upload', 'channel.message.post', 'channel.message.list', 'channel.thread.reply', 'channel.thread.list',
   'channel.card.post', 'channel.card.action',
-  'ticket.tree', 'ticket.storyAc.mark', 'ticket.botReply', 'ticket.instruct', 'ticket.list', 'ticket.summaries', 'ticket.get', 'ticket.evidence', 'ticket.create', 'ticket.comment', 'ticket.update', 'ticket.transition', 'ticket.reopen', 'ticket.deliver', 'ticket.retryDelivery',
+  'ticket.tree', 'ticket.botReply', 'ticket.start', 'ticket.close', 'ticket.list', 'ticket.summaries', 'ticket.get', 'ticket.attachments.list', 'ticket.attachments.view', 'ticket.create', 'ticket.comment', 'ticket.update', 'ticket.transition', 'ticket.reopen', 'ticket.deliver', 'ticket.rework',
   'ticket.runtime.get', 'ticket.ci.log', 'ticket.file.read', 'ticket.changes', 'ticket.diff', 'ticket.attachment.upload', 'router.status', 'ticket.activity', 'ticket.activity.markRead', 'update.status',
   'ticket.chat.list', 'ticket.chat.send',
   'ticket.session.start', 'ticket.session.send', 'ticket.session.list', 'ticket.session.events', 'ticket.session.interrupt',
+  'pipeline.list', 'pipeline.runs', 'pipeline.logs', 'pipeline.trigger', 'pipeline.stop', 'pipeline.toggle',
 ] as const satisfies readonly (keyof Params & keyof Results)[];
 
 export type WorkspaceMethod = typeof WORKSPACE_METHODS[number];
@@ -46,9 +44,6 @@ export function createWorkspaceBridge(invoke: <M extends WorkspaceMethod>(method
   return {
     config: { models: {
       get: bind('config.models.get'), set: bind('config.models.set'),
-      endpoint: {
-        get: bind('config.models.endpoint.get'), test: bind('config.models.endpoint.test'), set: bind('config.models.endpoint.set'),
-      },
     } },
     workspace: { doc: { list: bind('workspace.doc.list') } },
     project: { catalog: bind('project.catalog'), deliverySettings: bind('project.deliverySettings') },
@@ -62,7 +57,7 @@ export function createWorkspaceBridge(invoke: <M extends WorkspaceMethod>(method
       card: { post: bind('channel.card.post'), action: bind('channel.card.action') },
     },
     ticket: {
-      tree: bind('ticket.tree'), storyAc: { mark: bind('ticket.storyAc.mark') }, botReply: bind('ticket.botReply'), instruct: bind('ticket.instruct'),
+      tree: bind('ticket.tree'), botReply: bind('ticket.botReply'), start: bind('ticket.start'), close: bind('ticket.close'),
       activity,
       list: (params?: Params['ticket.list'], signal?: AbortSignal) => read('ticket.list', params, signal),
       summaries: async (params?: Omit<Params['ticket.summaries'], 'revision' | 'ownerOnly'>, signal?: AbortSignal) => {
@@ -70,9 +65,12 @@ export function createWorkspaceBridge(invoke: <M extends WorkspaceMethod>(method
         return Array.isArray(result) ? result : result.rows ?? [];
       },
       get: (params: Params['ticket.get'], signal?: AbortSignal) => read('ticket.get', params, signal),
-      evidence: (params: Params['ticket.evidence'], signal?: AbortSignal) => read('ticket.evidence', params, signal),
+      attachments: {
+        list: (params: Params['ticket.attachments.list'], signal?: AbortSignal) => read('ticket.attachments.list', params, signal),
+        view: bind('ticket.attachments.view'),
+      },
       create: bind('ticket.create'), comment: bind('ticket.comment'), update: bind('ticket.update'),
-      transition: bind('ticket.transition'), reopen: bind('ticket.reopen'), deliver: bind('ticket.deliver'), retryDelivery: bind('ticket.retryDelivery'), runtime: { get: bind('ticket.runtime.get') },
+      transition: bind('ticket.transition'), reopen: bind('ticket.reopen'), deliver: bind('ticket.deliver'), rework: bind('ticket.rework'), runtime: { get: bind('ticket.runtime.get') },
       ci: { log: bind('ticket.ci.log') }, file: { read: bind('ticket.file.read') },
       changes: (params: Params['ticket.changes'], signal?: AbortSignal) => read('ticket.changes', params, signal),
       diff: (params: Params['ticket.diff'], signal?: AbortSignal) => read('ticket.diff', params, signal),
@@ -85,6 +83,14 @@ export function createWorkspaceBridge(invoke: <M extends WorkspaceMethod>(method
     },
     router: { status: bind('router.status') },
     update: { status: bind('update.status') },
+    pipeline: {
+      list: (params?: Params['pipeline.list'], signal?: AbortSignal) => read('pipeline.list', params, signal),
+      runs: (params?: Params['pipeline.runs'], signal?: AbortSignal) => read('pipeline.runs', params, signal),
+      logs: (params: Params['pipeline.logs'], signal?: AbortSignal) => read('pipeline.logs', params, signal),
+      trigger: bind('pipeline.trigger'),
+      stop: bind('pipeline.stop'),
+      toggle: bind('pipeline.toggle'),
+    },
   };
 }
 

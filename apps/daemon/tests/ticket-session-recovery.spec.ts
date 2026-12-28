@@ -5,7 +5,7 @@ import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { normalizeWrenyardServiceConfig } from '../lib/config/normalize.mts'
 import { TicketBoard } from '../lib/core/ticket/store.mts'
-import { PiRuntimeService, type PiLaunchSpec, type PiRunResult, type PiRuntimeHandle } from '../lib/daemon/execution/pi-runtime-service.mts'
+import { AgentExecutor, type AgentRunHandle, type AgentRunOutcome, type AgentRunSpec } from '../lib/daemon/execution/index.mts'
 import { TicketChatService } from '../lib/daemon/services/ticket-chat-service.mts'
 import { TicketRouterService } from '../lib/daemon/services/ticket-router-service.mts'
 import { sessionInterruptReason, TicketSessionService } from '../lib/daemon/services/ticket-session-service.mts'
@@ -20,60 +20,72 @@ describe('external session cancellation policy', () => {
   it.each(['shutdown', 'pause'])('records a %s as a restart', reason => {
     expect(sessionInterruptReason(reason)).toBe('daemon_restart')
   })
-  it.each(['user', 'system', 'reviewer_budget', undefined])('leaves %s terminal', reason => {
+  it.each(['user', 'system', undefined])('leaves %s terminal', reason => {
     expect(sessionInterruptReason(reason)).toBeUndefined()
   })
 })
 
 describe('ticket session cutover', () => {
   let root: string, workspace: string, key: string
-  let router: TicketRouterService, chat: TicketChatService, sessions: TicketSessionService, runtime: PiRuntimeService
+  let router: TicketRouterService, chat: TicketChatService, sessions: TicketSessionService, runtime: AgentExecutor
   let role: 'worker' | 'reviewer'
-  let launches: PiLaunchSpec[], prompts: string[]
-  /** The Bot's scripted pi_session call when a test expects its refusal, and the refusal it received. */
+  let launches: AgentRunSpec[], prompts: string[]
+  /** The Bot's scripted agent_session call when a test expects its refusal, and the refusal it received. */
   let refusedCall: Record<string, unknown> | undefined, refusal: { status: number; text: string } | undefined
-  let finish: (result?: Partial<PiRunResult>) => void
+  let finish: (result?: Partial<AgentRunOutcome>) => void
   const ticket = () => TicketBoard.readLatest(workspace, board => board.view(key))
   const idle = () => vi.waitFor(() => expect(chat.isActive(key)).toBe(false))
   const running = () => vi.waitFor(async () => expect((await ticket()).sessions).toMatchObject([{ status: 'running' }]))
 
   async function delegate() {
-    const { ticket: requested, instruction } = TicketBoard.run(workspace, false, board => board.instruct(key, { kind: 'follow_up', text: 'Check the change.' }, 'local'))
-    chat.acceptInstruction(requested, instruction!)
+    await chat.receiveHumanMessage(key, 'follow-up', 'Check the change.')
     await idle()
     await running()
     expect(launches).toHaveLength(1)
-    return instruction!.id
   }
 
   async function boot() {
     const readConfig = () => normalizeWrenyardServiceConfig({ models: { default: { model: 'fixture/model' } } }, { configDir: root })
-    runtime = new PiRuntimeService({ readConfig })
+    runtime = new AgentExecutor({ readConfig })
     router = new TicketRouterService(workspace, readConfig, await fixedBudget(), runtime)
     vi.spyOn(router.engine.projects, 'resolveWorktreePath').mockResolvedValue(root)
     sessions = new TicketSessionService(workspace, router.engine.projects, runtime, readConfig)
     chat = new TicketChatService(router, runtime, sessions)
     router.chat = chat
     router.ticketSessions = sessions
-    let active: PiRuntimeHandle | undefined
+    let active: AgentRunHandle | undefined
     vi.spyOn(runtime, 'get').mockImplementation(id => active?.runId === id ? active : undefined)
     vi.spyOn(runtime, 'has').mockImplementation(id => active?.runId === id)
-    vi.spyOn(runtime, 'cancel').mockImplementation(async (id, reason) => { await runtime.get(id)?.kill(reason) })
-    // The runtime verifies the interrupted conversation before a coding session resumes it.
-    vi.spyOn(runtime, 'repairSession').mockImplementation(async (_workspace, _runId, _cwd, session) => ({ sessionId: session.id, canTruncate: true, notes: [] }))
-    vi.spyOn(runtime, 'launch').mockImplementation(async (spec, options) => {
-      const { runId } = spec
-      const result: PiRunResult = { exitCode: 0, model: 'fixture/model', reasoningEffort: 'default',
-        timedOut: false, cancelled: false, outputStarted: true }
-      let settle!: (result: PiRunResult) => void
-      const run = new Promise<PiRunResult>(resolve => { settle = resolve })
-      const handle: PiRuntimeHandle = { runId, model: result.model, pid: process.pid, subscribe: () => () => {}, wait: () => run,
-        kill: async reason => finish({ cancelled: true, cancelReason: reason }) }
-      if (spec.role === 'bots') {
-        prompts.push(spec.prompt!)
+    vi.spyOn(runtime, 'cancel').mockImplementation(async (id, reason) => { await runtime.get(id)?.cancel(reason) })
+    // The executor verifies the interrupted conversation before a coding session resumes it.
+    vi.spyOn(runtime, 'prepareResume').mockImplementation(async (opts) => ({ sessionHandle: opts.sessionHandle, canTruncate: true, notes: [] }))
+    vi.spyOn(runtime, 'run').mockImplementation(async (spec) => {
+      const { runId } = spec.meta
+      const result: AgentRunOutcome = {
+        status: 'completed',
+        finalText: '',
+        exitCode: 0,
+        model: 'fixture/model',
+        reasoningEffort: 'default',
+        timedOut: false,
+        cancelled: false,
+        outputStarted: true,
+      }
+      let settle!: (result: AgentRunOutcome) => void
+      const run = new Promise<AgentRunOutcome>(resolve => { settle = resolve })
+      const handle: AgentRunHandle = {
+        runId,
+        model: result.model,
+        pid: process.pid,
+        subscribe: () => () => {},
+        result: run,
+        cancel: async reason => finish({ status: 'interrupted', cancelled: true, cancelReason: reason }),
+      }
+      if (spec.meta.owner?.kind === 'ticket-bot') {
+        prompts.push(spec.prompt)
         if (prompts.length === 1) {
           const response = await fetch(spec.env!.WRENYARD_BOT_TOOL_URL!, { method: 'POST', headers: { authorization: spec.env!.WRENYARD_BOT_TOOL_TOKEN! },
-            body: JSON.stringify({ id: 'request', name: 'pi_session', arguments: JSON.stringify(refusedCall ?? { op: 'start', role, prompt: 'Check the change.',
+            body: JSON.stringify({ id: 'request', name: 'agent_session', arguments: JSON.stringify(refusedCall ?? { op: 'start', role, prompt: 'Check the change.',
               ...(role === 'reviewer' && { focus: 'code' }) }) }) })
           if (refusedCall) refusal = { status: response.status, text: await response.text() }
           else if (!response.ok) throw new Error(await response.text())
@@ -84,12 +96,24 @@ describe('ticket session cutover', () => {
         active = handle
         finish = (overrides = {}) => {
           active = undefined
-          const settled = { ...result, piSessionId: 'original', ...overrides }
-          // Like the runtime, a finished or stopped run leaves its receipt beside the session.
-          writeFileSync(spec.resultFilePath, JSON.stringify({ run_id: runId, cancelled: settled.cancelled, cancel_reason: settled.cancelReason ?? null,
-            pi_session_id: settled.piSessionId, exit_code: settled.exitCode, error: settled.error ?? null, timed_out: settled.timedOut, model: settled.model }))
-          if (spec.readOnly && !overrides.cancelled) options?.onEvent?.({ type: 'record', runId, attempt: 0,
-            record: { type: 'message_end', message: { role: 'assistant', content: 'Review completed.' } } })
+          const isReviewer = spec.meta.owner?.kind === 'reviewer'
+          const settled: AgentRunOutcome = {
+            ...result,
+            sessionHandle: 'original',
+            ...(isReviewer && !overrides.cancelled ? { finalText: 'Review completed.' } : {}),
+            ...overrides,
+          }
+          // Like the executor, a finished or stopped run leaves its receipt beside the session.
+          writeFileSync(spec.meta.resultFilePath!, JSON.stringify({
+            run_id: runId,
+            cancelled: settled.cancelled,
+            cancel_reason: settled.cancelReason ?? null,
+            session_handle: settled.sessionHandle,
+            exit_code: settled.exitCode,
+            error: settled.error ?? null,
+            timed_out: settled.timedOut,
+            model: settled.model,
+          }))
           settle(settled)
         }
       }
@@ -133,9 +157,9 @@ describe('ticket session cutover', () => {
     rmSync(root, { recursive: true, force: true })
   })
 
-  it.each(['worker', 'reviewer'] as const)('continues a delegated %s across two drains and finishes the instruction only after its result turn', async kind => {
+  it.each(['worker', 'reviewer'] as const)('continues a delegated %s across two drains and reports its result once', async kind => {
     role = kind
-    const instructionId = await delegate()
+    await delegate()
     const rounds = (await ticket()).meta!.worker_rounds
     expect(rounds ?? 0).toBe(kind === 'worker' ? 1 : 0)
     for (const count of [1, 2]) {
@@ -149,13 +173,16 @@ describe('ticket session cutover', () => {
       await running()
       await sessions.reconcileLocal(hostname())
       expect(launches).toHaveLength(count + 1)
-      expect(launches.at(-1)).toMatchObject({ role: kind, resumeSessionId: 'original', runId: launches[0].runId })
+      expect(launches.at(-1)).toMatchObject({
+        sessionHandle: 'original',
+        meta: { runId: launches[0].meta.runId },
+      })
+      expect(launches.at(-1)).not.toHaveProperty('role')
       expect((await ticket()).sessions).toMatchObject([{ status: 'running', restart_count: count }])
-      expect((await ticket()).meta?.pending_instruction?.id).toBe(instructionId)
       expect(prompts).toHaveLength(1)
     }
     finish()
-    await vi.waitFor(async () => expect((await ticket()).meta?.pending_instruction).toBeUndefined())
+    await vi.waitFor(() => expect(prompts).toHaveLength(2))
     await idle()
     expect(prompts[1]).toContain(kind === 'worker' ? 'session.finished' : 'reviewer.reported')
     expect((await ticket()).sessions).toMatchObject([{ status: 'completed', piSessionId: 'original' }])
@@ -177,11 +204,10 @@ describe('ticket session cutover', () => {
       return key
     })
     refusedCall = call
-    const { ticket: requested, instruction } = TicketBoard.run(workspace, false, board => board.instruct(key, { kind: 'follow_up', text: 'Fix it.' }, 'local'))
-    chat.acceptInstruction(requested, instruction!)
+    await chat.receiveHumanMessage(key, 'fix', 'Fix it.')
     await vi.waitFor(() => expect(refusal).toBeDefined())
     await idle()
-    expect(refusal).toMatchObject({ status: 400, text: expect.stringContaining('pi_session op "resume" without a sessionId') })
+    expect(refusal).toMatchObject({ status: 400, text: expect.stringContaining('agent_session op "resume" without a sessionId') })
     expect(launches).toEqual([])
     expect((await ticket()).sessions).toMatchObject([{ sessionId: 'outside', status: 'completed' }])
     expect((await ticket()).meta?.worker_rounds ?? 0).toBe(0)
@@ -193,16 +219,16 @@ describe('ticket session cutover', () => {
     await shutdown()
     // Restore the checkpoint between writing the runtime result and settling the board.
     TicketBoard.run(workspace, false, board => board.updateSession(key, { sessionId, status: 'running' }, 'session'))
-    writeFileSync(launches[0].resultFilePath, JSON.stringify({ run_id: launches[0].runId, cancelled: true, cancel_reason: 'pause', pi_session_id: 'original' }))
+    writeFileSync(launches[0].meta.resultFilePath!, JSON.stringify({ run_id: launches[0].meta.runId, cancelled: true, cancel_reason: 'pause', session_handle: 'original' }))
     await boot()
     await sessions.reconcileAll()
     expect((await ticket()).sessions).toMatchObject([{ status: 'interrupted', interrupt_reason: 'daemon_restart' }])
     await Promise.all([sessions.reconcileLocal(hostname()), sessions.reconcileLocal(hostname())])
     await running()
     expect(launches).toHaveLength(2)
-    expect(launches[1]).toMatchObject({ resumeSessionId: 'original', runId: launches[0].runId })
+    expect(launches[1]).toMatchObject({ sessionHandle: 'original', meta: { runId: launches[0].meta.runId } })
     finish({ exitCode: 1, error: 'Provider unavailable' })
-    await vi.waitFor(async () => expect((await ticket()).meta?.pending_instruction).toBeUndefined())
+    await vi.waitFor(() => expect(prompts).toHaveLength(2))
     await idle()
     await sessions.reconcileLocal(hostname())
     expect(launches).toHaveLength(2)
@@ -217,7 +243,7 @@ describe('ticket session cutover', () => {
     TicketBoard.run(workspace, false, board => board.updateSession(key, { sessionId, restart_count: 8 }, 'session'))
     await boot()
     await sessions.reconcileLocal(hostname())
-    await vi.waitFor(async () => expect((await ticket()).meta?.pending_instruction).toBeUndefined())
+    await vi.waitFor(() => expect(prompts).toHaveLength(2))
     await idle()
     expect(launches).toHaveLength(1)
     expect((await ticket()).sessions).toMatchObject([{ status: 'failed', restart_count: 8 }])

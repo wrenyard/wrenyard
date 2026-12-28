@@ -14,7 +14,7 @@ import { WORKTREE_METADATA_DIR } from '../lib/core/storage/legacy-state.mts'
 import { TicketBoard } from '../lib/core/ticket/store.mts'
 import { TicketError } from '../lib/core/ticket/types.mts'
 import { createIpcServer, type IpcServer } from '../lib/control/ipc-server.mts'
-import { PiRuntimeService } from '../lib/daemon/execution/pi-runtime-service.mts'
+import { AgentExecutor } from "../lib/daemon/execution/index.mts"
 import { registerProjectHandlers } from '../lib/server/handlers/project.mts'
 import { readProcessIdentity } from '../lib/server/handlers/core.mts'
 import { RpcRouter } from '../lib/server/rpc-router.mts'
@@ -35,7 +35,7 @@ let workspace: string
 let checkout: string
 let state: string
 let router: TicketRouter
-let runtime: PiRuntimeService
+let runtime: AgentExecutor
 let rpc: RpcRouter
 let ipc: IpcServer | undefined
 let worktreeConfig: WorktreeRootConfig | undefined
@@ -50,7 +50,7 @@ beforeEach(async () => {
   vi.stubEnv('WRENYARD_STATE_HOME', state)
   useLocalSubmodules()
   const executable = installFakePi(root)
-  runtime = new PiRuntimeService({
+  runtime = new AgentExecutor({
     readConfig: () => ({ models: { default: role, worker: role } }),
     env: { ...process.env, PI_CODING_AGENT_DIR: join(root, 'pi'), FAKE_PI_ARGV_LOG: join(root, 'worker-args') },
     resolveExecutable: async () => executable,
@@ -95,7 +95,7 @@ function age(id: string, days = 8) {
 async function close(key: string) {
   board(board => {
     if (board.view(key).status === 'in_progress') board.move(key, 'blocked', 'local', 'Stop work before closing')
-    board.move(key, 'done', 'local', undefined, 'wontfix', true)
+    board.move(key, 'cancelled', 'local', undefined, 'wontfix', true)
   })
   await tick()
   expect(view(key).meta?.worktree_id).toBeNull()
@@ -482,7 +482,7 @@ it('lends, delivers and manages worktrees of a local-only Git repository while a
   writeFileSync(join(path, 'output.txt'), 'local delivery\n')
   const candidate = commit(path, 'feat: deliver locally', 'output.txt')
   const worker = router.state.readTodo(todoId).worker
-  await runtime.get(worker.run_id!)?.wait()
+  await runtime.get(worker.run_id!)?.result
   expect(existsSync(worker.result_file)).toBe(true)
   // The handoff and the delivery each take a tick that runs dozens of real Git commands.
   await vi.waitFor(async () => {

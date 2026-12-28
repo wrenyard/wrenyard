@@ -27,7 +27,7 @@ export function useIntentMutation(generation: number, key: string) {
   return useMutation({
     mutationFn: (run: () => Promise<unknown>) => run(), retry: false,
     onError: async error => (await import('../../lib/notify')).toast(error.message, { level: 'error' }),
-    onSettled: () => Promise.all([['intent-tree'], ['ticket', key], ['messages'], ['tickets'], ['channels']].map(suffix =>
+    onSettled: () => Promise.all([['intent-tree'], ['ticket', key], ['ticket-evidence-record', key], ['messages'], ['tickets'], ['channels']].map(suffix =>
       cache.invalidateQueries({ queryKey: ['workspace', generation, ...suffix], exact: suffix[0] === 'ticket' }))),
   });
 }

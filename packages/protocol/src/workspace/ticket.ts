@@ -3,8 +3,8 @@ import type { ReadScope } from '../common/scope.ts'
 import type { ActivityReadState, TicketActivityMarkReadParams, TicketActivityParams, TicketActivityResult } from '../daemon/index.ts'
 import type { AdmissionView, ResourceSnapshot } from './router-resources.ts'
 import type { CiLogPage, RouterOptions, RuntimeTodoRecord, SlotLease, TickResult } from './ticket-router.ts'
-import type { CreateInput, DeliveryInput, IntentTree, ReopenTarget, StoryAcMarkInput, SyncWorkInput,
-  TicketCiView, TicketFile, TicketFileRead, TicketFilter, TicketInstructionInput, TicketLinks, TicketMessageAttachments, TicketDeliveryMeta, TicketQueueRow, TicketResolution,
+import type { CreateInput, DeliveryInput, IntentTree, ReopenTarget, TicketAcMarkInput, SyncWorkInput,
+  TicketCiView, TicketFile, TicketFileRead, TicketFilter, TicketLinks, TicketMessageAttachments, TicketQueueRow, TicketResolution,
   TicketSessionInput, TicketSummary, TicketSummaryFilter, TicketSummaryResult, TicketUpload, TicketUploadRefs, TicketView, UpdateInput } from './ticket-types.ts'
 import type { TicketChangesParams, TicketChangesResult, TicketDiffParams, TicketDiffResult } from './ticket-changes.ts'
 
@@ -18,15 +18,16 @@ interface Actor { actor?: string }
 interface Inputs {
   'ticket.tree': Pick<TicketFilter, 'project' | 'includeArchived'> & { rootProject?: string; scope?: ReadScope }
   'ticket.syncPlanned': Key & Actor & { summary: string; tasks?: SyncWorkInput[]; questions?: string[] }
-  'ticket.storyAc.mark': StoryAcMarkInput & Actor
+  'ticket.ac.mark': TicketAcMarkInput
   'ticket.botReply': Key & Actor & { text: string }
-  'ticket.instruct': Key & Actor & TicketInstructionInput & TicketUploadRefs
+  'ticket.start': Key & Actor & { reason?: string }
   'ticket.activity': TicketActivityParams
   'ticket.activity.markRead': TicketActivityMarkReadParams
   'ticket.list': TicketFilter & { scope?: ReadScope }
   'ticket.summaries': TicketSummaryFilter & { scope?: ReadScope; revision?: string }
   'ticket.get': Key & { scope?: ReadScope }
-  'ticket.evidence': Key & { scope?: ReadScope }
+  'ticket.attachments.list': Key & { scope?: ReadScope }
+  'ticket.attachments.view': Key & { id: string; frame?: number; atSeconds?: number }
   'ticket.ci.log': Key & { uri: string; cursor?: number }
   'ticket.changes': TicketChangesParams
   'ticket.diff': TicketDiffParams
@@ -34,11 +35,11 @@ interface Inputs {
   'ticket.create': CreateInput & Actor & TicketUploadRefs
   'ticket.update': Key & UpdateInput & Actor & TicketUploadRefs
   'ticket.attachment.upload': TicketUpload
-  'ticket.transition': Key & Actor & { to: TicketStatus; reason?: string; resolution?: TicketResolution; close?: boolean }
+  'ticket.transition': Key & Actor & { to: TicketStatus; reason?: string; resolution?: TicketResolution; close?: boolean; recursive?: boolean }
   'ticket.reopen': Key & Actor & { to?: ReopenTarget; reason?: string }
-  'ticket.retryDelivery': Key & Actor
-  'ticket.deliver': Key & DeliveryInput
-  'ticket.close': Key & Actor & { reason?: string; resolution?: TicketResolution }
+  'ticket.rework': Key & Actor & { text: string }
+  'ticket.deliver': Key & Omit<DeliveryInput, 'evidence'>
+  'ticket.close': Key & Actor & { status?: 'done' | 'cancelled'; reason?: string; resolution?: TicketResolution; recursive?: boolean }
   'ticket.link': Key & Actor & TicketLinks & { parent?: string }
   'ticket.unlink': Key & Actor & TicketLinks & { parent?: null }
   'ticket.spec': Key & Actor & Pick<UpdateInput, 'specs'>
@@ -60,15 +61,17 @@ export type RouterStatus = { draining: boolean; heartbeat: string | null; active
 export interface BotReplyResult { botId: string; channelId: string; threadRootId: string; messageId: string }
 interface Results {
   'ticket.tree': IntentTree
-  'ticket.storyAc.mark': TicketView
+  'ticket.ac.mark': TicketView
   'ticket.botReply': BotReplyResult
   'ticket.activity': TicketActivityResult
   'ticket.activity.markRead': ActivityReadState
   'ticket.list': TicketSummary[]
   'ticket.summaries': TicketSummaryResult
-  'ticket.get': TicketView & { ci: TicketCiView; files: TicketFile[] }
-  'ticket.evidence': Pick<TicketView, 'key' | 'type' | 'env'> & {
-    meta: Pick<TicketDeliveryMeta, 'acceptance_evidence' | 'todo_id' | 'candidate_commit'> | null
+  'ticket.get': TicketView & { ci: TicketCiView; files: TicketFile[]; open_descendant_count?: number }
+  'ticket.attachments.list': Pick<TicketView, 'key' | 'type' | 'env'> & { attachments: TicketFile[] }
+  'ticket.attachments.view': {
+    status: 'done'
+    result: ({ type: 'text'; text: string } | { type: 'image'; data: string; mimeType: string })[]
   }
   'ticket.ci.log': CiLogPage
   'ticket.changes': TicketChangesResult

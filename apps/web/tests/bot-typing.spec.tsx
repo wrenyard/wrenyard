@@ -10,7 +10,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { AgentBot } from '../src/shell-contract';
 import type { WorkspaceBridge, WorkspaceResult } from '../src/workspace-bridge';
 import { LayoutProvider } from '../src/renderer/lib/layout';
-import { PrivateView } from '../src/renderer/pages/agents/AgentsPage';
+import { BotConversationPage } from '../src/renderer/pages/bots/BotConversationPage';
 import { ChannelConversation } from '../src/renderer/pages/channels/ChannelConversation';
 import { BotActivityRow } from '../src/renderer/pages/channels/ChannelReplyStatus';
 import { TicketThread } from '../src/renderer/pages/tickets/TicketThread';
@@ -82,6 +82,7 @@ function makeBot(status: AgentBot['status'] = 'running'): AgentBot {
     status,
     location: 'workspace',
     primary: true,
+    pinned: false,
     directory: '/bots/helper',
     tools: [],
     queued: status === 'running' ? 1 : 0,
@@ -224,7 +225,7 @@ describe('Unified Bot typing indicator', () => {
       root.render(
         <QueryClientProvider client={cache}>
           <LayoutProvider value="regular">
-            <PrivateView bot={bot} column botNames={new Map([[bot.id, bot.name]])} draft="" onDraftChange={() => {}} />
+            <BotConversationPage bot={bot} bots={[bot]} column botNames={new Map([[bot.id, bot.name]])} draft="" onDraftChange={() => {}} />
           </LayoutProvider>
         </QueryClientProvider>,
       );

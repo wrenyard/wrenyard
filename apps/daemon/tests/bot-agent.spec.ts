@@ -11,8 +11,8 @@ it('defines a bot agent with the configured tools', () => {
   const names = agent.tools.map(tool => tool.name)
   expect(names).toEqual(expect.arrayContaining(['agent', 'message', 'memory', 'routine']))
   expect(agent.tools.find(tool => tool.name === 'message')?.parameters).toMatchObject({
-    required: ['to'], additionalProperties: false,
-    properties: { to: { type: 'string' }, thread: { type: 'string' }, attachments: { type: 'array', items: { type: 'string' } } },
+    required: ['text'], additionalProperties: false,
+    properties: { text: { type: 'string' }, to: { type: 'string' }, thread: { type: 'string' }, cards: { type: 'array' }, attachments: { type: 'array', items: { type: 'string' } } },
   })
   expect(names.filter(name => name.startsWith('workspace_vcs_'))).toEqual([
     'workspace_vcs_status', 'workspace_vcs_diff', 'workspace_vcs_commit', 'workspace_vcs_push', 'workspace_vcs_pull',
@@ -53,7 +53,7 @@ function botEntry(tools: BotPermission[]): BotAgentEntry {
     configText: '',
     identityText: '',
     agentsText: '',
-    config: { primary: false, enabled: true, tools },
+    config: { primary: false, enabled: true, notifications: true, pinned: false, tools },
     identity: { name: 'Helper', body: '' },
   }
 }

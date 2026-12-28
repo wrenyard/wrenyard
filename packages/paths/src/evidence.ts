@@ -25,11 +25,22 @@ export function ticketAttachmentPath(workspace: string, key: string, relativePat
   } catch { return null; }
 }
 
-export async function evidencePath(root: string, key: string, uri: string) {
+function evidenceParts(key: string, uri: string) {
   const prefix = `state://evidence/${key}/`;
   if (!uri.startsWith(prefix) || !/^[A-Z][A-Z0-9]+-\d+$/.test(key)) return null;
   const parts = uri.slice(prefix.length).split('/');
   if (parts.some(part => !part || part === '.' || part === '..' || /[\\:\0]/.test(part))) return null;
+  return parts;
+}
+
+export function evidencePathSync(root: string, key: string, uri: string) {
+  const parts = evidenceParts(key, uri);
+  return parts && realFileBelow(root, 'evidence', key, ...parts);
+}
+
+export async function evidencePath(root: string, key: string, uri: string) {
+  const parts = evidenceParts(key, uri);
+  if (!parts) return null;
   const path = join(await realpath(root), 'evidence', key, ...parts);
   if (await realpath(path) !== path || !(await stat(path)).isFile()) return null;
   return path;

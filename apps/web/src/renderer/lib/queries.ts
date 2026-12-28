@@ -12,9 +12,13 @@ import { listen } from './window-events';
  * invalidates the same keys on push events (see `app/query-client`), so the app
  * and pages consume these options instead of re-declaring the bridge call.
  */
+/** Model catalog cache freshness in the renderer (5 minutes); daemon pushes `config.models.updated` on background refresh. */
+export const MODEL_SETTINGS_STALE_TIME_MS = 5 * 60_000;
+
 export const modelSettingsQuery = queryOptions({
   queryKey: ['config', 'models'] as const,
   queryFn: () => shell.config.models.get(),
+  staleTime: MODEL_SETTINGS_STALE_TIME_MS,
 });
 
 export function projectCatalogQuery(project: WorkspaceBridge['project'], generation: number) {

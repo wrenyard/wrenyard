@@ -1,4 +1,4 @@
-import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { createServer, type Socket } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -7,7 +7,7 @@ import { beforeEach, expect, it, vi } from 'vitest'
 import { normalizeWrenyardServiceConfig } from '../lib/config/normalize.mts'
 import { autoRebaseWorktree } from '../lib/core/project/worktree-driver.mts'
 import * as gitProcess from '../lib/core/vcs/git.mts'
-import { PiRuntimeService } from '../lib/daemon/execution/pi-runtime-service.mts'
+import { AgentExecutor } from "../lib/daemon/execution/index.mts"
 import { TicketRouterService } from '../lib/daemon/services/ticket-router-service.mts'
 import { registerTicketHandlers } from '../lib/server/handlers/ticket.mts'
 import { RpcRouter } from '../lib/server/rpc-router.mts'
@@ -31,9 +31,9 @@ beforeEach(async ({ onTestFinished }) => {
   checkout = initRepo(fixture, 'checkout')
   registerProject(workspace, project, checkout, { git: { default_branch: 'main' } })
   vi.stubEnv('WRENYARD_STATE_HOME', join(fixture, 'state'))
-  const config = () => normalizeWrenyardServiceConfig({ workspace: { root: workspace }, envName: 'fixture' }, { configDir: workspace })
+  const config = () => normalizeWrenyardServiceConfig({ workspace: { root: workspace } }, { configDir: workspace })
   const budget = await fixedBudget()
-  const runtime = new PiRuntimeService({ readConfig: config })
+  const runtime = new AgentExecutor({ readConfig: config })
   service = new TicketRouterService(workspace, config, budget, runtime, undefined, undefined, undefined, () => {})
   rpc = new RpcRouter()
   registerTicketHandlers(rpc, service, runtime, config)
@@ -74,7 +74,7 @@ it('restores a dirty diverged worktree and leaves its changes available after cl
   writeFileSync(join(tree.path, 'tracked.txt'), 'working draft\n')
   writeFileSync(join(tree.path, 'notes.txt'), 'untracked draft\n')
   const before = git(tree.path, 'status', '--porcelain', '-uall')
-  await expect(call('ticket.deliver', { key, commit: candidate })).rejects.toMatchObject({ data: { code: 'candidate_changed' } })
+  await expect(call('ticket.deliver', { key })).rejects.toMatchObject({ data: { code: 'dirty_worktree' } })
 
   const lock = await service.engine.state.acquireDeliveryLock(project)
   try {
@@ -83,7 +83,6 @@ it('restores a dirty diverged worktree and leaves its changes available after cl
     })
   } finally { await lock.release() }
 
-  await call('ticket.close', { key, resolution: 'wontfix' })
   expect(git(tree.path, 'status', '--porcelain', '-uall')).toBe(before)
   expect(git(tree.path, 'show', ':tracked.txt')).toBe('staged draft')
   expect(readFileSync(join(tree.path, 'tracked.txt'), 'utf8')).toBe('working draft\n')
@@ -91,6 +90,15 @@ it('restores a dirty diverged worktree and leaves its changes available after cl
   expect(git(checkout, 'rev-parse', tree.branch)).toBe(candidate)
   expect(git(checkout, 'rev-parse', 'main')).toBe(upstream)
   expect(existsSync(join(git(tree.path, 'rev-parse', '--absolute-git-dir'), 'rebase-merge'))).toBe(false)
+  const closed = await call('ticket.close', { key, resolution: 'wontfix' })
+  expect(closed.meta).toMatchObject({ worktree_id: null })
+  expect(existsSync(tree.path)).toBe(false)
+  const saved = join(service.engine.state.routerDir, 'retained', tree.worktree_id)
+  const snapshot = join(saved, readdirSync(saved)[0])
+  expect(readFileSync(join(snapshot, 'index.patch'), 'utf8')).toContain('+staged draft')
+  expect(readFileSync(join(snapshot, 'files', 'tracked.txt'), 'utf8')).toBe('working draft\n')
+  expect(readFileSync(join(snapshot, 'files', 'notes.txt'), 'utf8')).toBe('untracked draft\n')
+  expect(git(checkout, 'rev-parse', tree.branch)).toBe(candidate)
   await expectProjectUnlocked()
 })
 
@@ -106,7 +114,7 @@ it.skipIf(process.platform === 'win32')('answers requests during a real Git reba
   const hook = join(checkout, '.git', 'hooks', 'pre-rebase')
   writeFileSync(hook, `#!${process.execPath}\nconst socket = require('node:net').connect(${address.port}, '127.0.0.1');\nsocket.resume();\n`, { mode: 0o700 })
   const arrived = once(server, 'connection') as Promise<[Socket]>
-  const delivery = call('ticket.deliver', { key, commit: candidate }).catch(error => error)
+  const delivery = call('ticket.deliver', { key }).catch(error => error)
   try {
     const [socket] = await Promise.race([arrived, delivery.then(result => { throw new Error('Delivery finished before reaching Git rebase.', { cause: result }) })])
     try {
@@ -124,7 +132,7 @@ it.skipIf(process.platform === 'win32')('answers requests during a real Git reba
   expect(git(tree.path, 'rev-parse', 'HEAD')).toBe(candidate)
   expect(git(checkout, 'rev-parse', 'main')).toBe(upstream)
   await expectProjectUnlocked()
-  const retries = await Promise.allSettled([call('ticket.deliver', { key, commit: candidate }), call('ticket.deliver', { key, commit: candidate })])
+  const retries = await Promise.allSettled([call('ticket.deliver', { key }), call('ticket.deliver', { key })])
   expect(retries.filter(result => result.status === 'fulfilled')).toHaveLength(1)
   const delivered = await call('ticket.get', { key })
   expect(delivered).toMatchObject({ status: 'done', description: 'Review the adjusted requirements.', meta: { worktree_id: null } })
@@ -148,7 +156,7 @@ it('retains a managed branch that advances after cleanup checks its ancestry', a
     }
     return run(cwd, args, options)
   })
-  const delivery = call('ticket.deliver', { key, commit: candidate })
+  const delivery = call('ticket.deliver', { key })
   let advanced: string
   try {
     await Promise.race([entered, delivery.then(() => { throw new Error('Delivery completed without checking the managed ref.') })])

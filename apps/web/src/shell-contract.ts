@@ -9,9 +9,12 @@ import type {
 import type { StorageUsageResult as StorageUsageSnapshot } from '@wrenyard/protocol/storage';
 import type {
   AgentBotLocation,
+  AgentBotRuntimeNode,
   AgentBotSummary,
   AgentCreateParams,
   AgentCreateResult,
+  AgentDeleteParams,
+  AgentDeleteResult,
   AgentEventsParams,
   AgentEventsResult,
   AgentGetParams,
@@ -25,21 +28,43 @@ import type {
   AgentMemoryListParams,
   AgentMemoryListResult,
   AgentMethods,
+  AgentSearchMessageMatch,
+  AgentSearchMessagesParams,
+  AgentSearchMessagesResult,
+  AgentUpdateParams,
+  AgentUpdateResult,
   AgentWakeParams,
   AgentWakeResult,
+  BotAvatarColor,
+  BotAvatarConfig,
+  BotAvatarShape,
+  ConnectorDeleteParams,
+  ConnectorDeleteResult,
+  ConnectorSaveParams,
+  ConnectorSaveResult,
+  ConnectorSetEnabledParams,
+  ConnectorSetEnabledResult,
+  ConnectorTestParams,
+  ConnectorTestResult,
   GroupMessage,
 } from '@wrenyard/protocol/agent';
+import type { RpcMethod } from '@wrenyard/protocol/common';
 import type {
   RoutineCreateParams,
   RoutineCreateResult,
   RoutineDeleteParams,
   RoutineDeleteResult,
+  RoutineHistoryParams,
+  RoutineHistoryResult,
   RoutineListParams,
   RoutineListResult,
   RoutineMethods,
   RoutineRecord,
   RoutineRunParams,
+  RoutineRunRecord,
   RoutineRunResult,
+  RoutineRunStatus,
+  RoutineRunTrigger,
   RoutineUpdateParams,
   RoutineUpdateResult,
 } from '@wrenyard/protocol/routine';
@@ -61,7 +86,7 @@ export interface WorkspaceConfigurationSnapshot {
   readOnly: boolean;
 }
 
-export const SHELL_PAGES = ['work', 'projects', 'channel', 'dm', 'agents', 'routines', 'settings'] as const;
+export const SHELL_PAGES = ['work', 'projects', 'channel', 'automation', 'dm', 'agents', 'routines', 'settings'] as const;
 export type ShellPage = typeof SHELL_PAGES[number];
 
 /** The page shown when the URL does not specify one. */
@@ -279,7 +304,7 @@ export type AgentStatus = 'idle' | 'running' | 'error' | 'disabled';
 export type { AgentBotLocation };
 
 /** One file of a bot's memory directory, as listed read-only. */
-export type { AgentMemoryFile };
+export type { AgentBotRuntimeNode, AgentMemoryFile };
 
 export type AgentBot = AgentBotSummary;
 
@@ -287,7 +312,20 @@ export type RoutineState = 'active' | 'paused';
 
 export type Routine = RoutineRecord;
 
-export type AgentMethodMap = AgentMethods & RoutineMethods;
+/** Connector RPC params augmented with optional Web transport node routing key (stripped before daemon RPC). */
+export type RoutedConnectorSaveParams = ConnectorSaveParams & { nodeKey?: string };
+export type RoutedConnectorSetEnabledParams = ConnectorSetEnabledParams & { nodeKey?: string };
+export type RoutedConnectorDeleteParams = ConnectorDeleteParams & { nodeKey?: string };
+export type RoutedConnectorTestParams = ConnectorTestParams & { nodeKey?: string };
+
+type RoutedConnectorMethods = {
+  'connector.save': RpcMethod<RoutedConnectorSaveParams, ConnectorSaveResult>;
+  'connector.setEnabled': RpcMethod<RoutedConnectorSetEnabledParams, ConnectorSetEnabledResult>;
+  'connector.delete': RpcMethod<RoutedConnectorDeleteParams, ConnectorDeleteResult>;
+  'connector.test': RpcMethod<RoutedConnectorTestParams, ConnectorTestResult>;
+};
+
+export type AgentMethodMap = Omit<AgentMethods, keyof RoutedConnectorMethods> & RoutedConnectorMethods & RoutineMethods;
 export type AgentMethod = keyof AgentMethodMap;
 
 export type {
@@ -296,12 +334,22 @@ export type {
   AgentGetResult,
   AgentCreateParams,
   AgentCreateResult,
+  AgentUpdateParams,
+  AgentUpdateResult,
+  AgentDeleteParams,
+  AgentDeleteResult,
   AgentMemoryListParams,
   AgentMemoryListResult,
   AgentEventsParams,
   AgentEventsResult,
+  AgentSearchMessageMatch,
+  AgentSearchMessagesParams,
+  AgentSearchMessagesResult,
   AgentWakeParams,
   AgentWakeResult,
+  BotAvatarColor,
+  BotAvatarConfig,
+  BotAvatarShape,
 };
 
 /**
@@ -325,8 +373,13 @@ export type {
   RoutineUpdateResult,
   RoutineRunParams,
   RoutineRunResult,
+  RoutineRunStatus,
+  RoutineRunTrigger,
+  RoutineRunRecord,
   RoutineDeleteParams,
   RoutineDeleteResult,
+  RoutineHistoryParams,
+  RoutineHistoryResult,
 };
 
 

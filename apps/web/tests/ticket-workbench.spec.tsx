@@ -11,7 +11,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   PiRuntimeService,
   RpcRouter,
-  TicketBoard,
+  TicketBoard, recordTestDelivery,
   TicketRouterService,
   fixedBudget,
   normalizeWrenyardServiceConfig,
@@ -161,10 +161,7 @@ describe('Ticket workbench', () => {
     const task = await api.ticket.create({ title: 'Verify CSV export' });
     await api.ticket.transition({ key: task.key, to: 'in_progress' });
     const review = await workbench(task.key);
-    const options = review.match(/<div aria-label="Bot 选项"[^>]*>(.*?)<\/div>/s)?.[1];
-    expect(options).toContain('批准交付');
-    expect(options).toContain('打回返工');
-    expect(review).not.toMatch(/批准 → Todo|通过 → Done|流转状态/);
+    expect(review).not.toMatch(/批准交付|打回返工|重试交付|批准 → Todo|通过 → Done|流转状态/);
   });
 
   // Source: project Bot owns Epic and Story spec, section 3.2.
@@ -209,17 +206,22 @@ describe('Ticket workbench', () => {
     await mkdir(folder, { recursive: true });
     const evidence = ['before', 'after'].map(name => join(folder, `${name}.png`));
     await Promise.all(evidence.map(async (file, index) => writeFile(file, await renderTerminalPng([`Chart ${index}`]))));
-    const ticket = await api.ticket.deliver({ key, evidence });
+    const ticket = await recordTestDelivery(dir, key, evidence);
     const detail = await workbench(key);
     expect(detail).not.toMatch(/验收证据 ·|打回返工|FF-Merge|清理 Worktree/);
     // Source: three-column workbench spec §7.2. The overview and discussion gallery resolve the same delivered files.
     expect(detail).toContain('aria-label="验收条目"');
+    const overview = detail.match(/<section[^>]*aria-label="验收条目"[^>]*>(.*?)<\/section>/s)?.[1] ?? '';
+    const thread = detail.match(/<section[^>]*aria-label="Thread"[^>]*>(.*?)<\/section>/s)?.[1] ?? '';
+    expect(thread).toContain('data-card-thumbnail=""');
+    expect(thread).toContain('data-thumbnail-count="2"');
     const delivered = (await api.ticket.chat.list({ key })).messages.find(message => message.cards?.some(card => card.kind === 'evidence'))!;
     const gallery = render(renderPanelContent({ view: 'evidence', generation, card: delivered.cards![0] as Extract<typeof delivered.cards[number], { kind: 'evidence' }> }, api, null));
     for (const [index, artifact] of ticket.meta!.acceptance_evidence.entries()) {
       const url = ticketEvidenceCard(ticket, ticket.meta!.acceptance_evidence).artifacts[index].uri;
       expect(gallery).toContain(`src="${url}?w=1080"`);
-      expect(detail.split(`src="${url}?w=320"`)).toHaveLength(2);
+      expect(overview.split(`src="${url}?w=320"`)).toHaveLength(2);
+      expect(thread.split(`src="${url}?w=320"`)).toHaveLength(index === 0 ? 2 : 1);
       const preview = await resolveWebEvidence(url, () => dir);
       expect(await readFile(preview!.path)).toEqual(await readFile(evidence[index]));
       expect(preview?.isCurrent()).toBe(true);
@@ -239,7 +241,7 @@ describe('Ticket workbench', () => {
     const html = await workbench(key);
     // Source: thread activity and system timeline redesign spec, sections 5.2 and 6.
     const thread = html.match(/<section aria-label="Thread"[^>]*>(.*?)<\/section>/s)?.[1] ?? '';
-    for (const text of ['系统派发了', '编码实施', 'Worker · 运行中 · worker', '工作会话 · 运行中 · reviewer']) expect(thread).toContain(text);
+    for (const text of ['系统派发了', '编码实施', '执行员 · 运行中 · Pi · Worker', '工作会话 · 运行中 · Pi · Reviewer']) expect(thread).toContain(text);
     expect(thread.match(/aria-label="工作会话 · 运行中"/g)).toHaveLength(1);
     expect(thread).not.toContain('data-card-kind="live-run"');
     expect(thread).not.toMatch(/在 Thread 中回复/);
@@ -247,7 +249,7 @@ describe('Ticket workbench', () => {
     expect(projectOnly).not.toContain(sessionId);
     await expect(api.ticket.session.start({ key: other.key, message: 'Start export' })).rejects.toThrow(/worktree/i);
     TicketBoard.run(dir, false, board => board.handOffFailure(key, 'The report needs a decision.'));
-    expect((await api.ticket.reopen({ key, actor: 'bot:fixture' })).meta?.worktree_id).toBe('export-tree');
+    expect((await api.ticket.rework({ key, text: 'Revise the report' })).meta?.worktree_id).toBe('export-tree');
   });
 
   it('renders streamed messages once, with Markdown and independently collapsed reasoning and trace', async () => {

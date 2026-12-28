@@ -38,7 +38,7 @@ function ReviewCard({ title, description, media, choices, refresh, reply, detail
     {choices.length > 0 && <div className="flex flex-wrap gap-2">{choices.map(choice => <button type="button" key={choice.id} disabled={action.isPending || !!offline}
       title={offline ? DEVICE_OFFLINE_NOTICE : undefined}
       className="min-w-0 rounded-lg bg-surface-container px-3 py-2 font-medium wrap-anywhere hover:bg-surface-container-high disabled:opacity-60" onClick={() => action.mutate(choice.run)}>{choice.label}</button>)}</div>}
-    {action.isPending && <p role="status" className="text-xs text-muted-foreground">正在发送指令…</p>}
+    {action.isPending && <p role="status" className="text-xs text-muted-foreground">正在提交决策…</p>}
     {action.error && <p role="alert" data-surface="inset" className="rounded-lg bg-surface-container-low px-3 py-1.5 wrap-anywhere text-destructive">{requestFailure(action.error, '操作失败：')}</p>}
     {reply && <BotReply singleLine send={reply} refresh={refresh} offline={offline} />}
     {details}
@@ -74,10 +74,10 @@ export function TicketReviewCard(props: TicketReviewProps) {
 
 function DeliveryReviewCard({ ticket, api, generation, refresh, inWorkbench, offline }: TicketReviewProps & { offline?: OfflineOwner }) {
   // The held evidence is the device's own record and is not asked for while the device is offline.
-  const { artifacts } = useTicketArtifacts(id => api.ticket.runtime.get({ id }), generation, ticket, !offline);
+  const { artifacts } = useTicketArtifacts(api.ticket, generation, ticket, !offline);
   const { key, decisionCard, meta } = ticket;
   const media = ticketReviewMedia(ticket, artifacts);
-  // A posted channel decision brings its own question and options; the default review choices only stand in without one.
+  // Historical review summaries remain visible, but only channel cards carry actionable choices.
   const defaultReview = !decisionCard && ticket.projectChannelAvailable !== true && acceptsVerdict(ticket);
   if (defaultReview) return <TicketDecisionCard ticket={ticket} api={api} generation={generation} refresh={refresh}
     inWorkbench={inWorkbench} media={media} offline={offline} />;

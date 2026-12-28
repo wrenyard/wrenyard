@@ -11,6 +11,7 @@ export type {
 export type {
   GatewayConnection,
   GatewayModel,
+  GatewayModelDirectory,
   GatewayModelPricing,
   GatewayProtocol,
 } from './gateway.ts';

@@ -3,18 +3,33 @@ import { createHash } from 'node:crypto'
 import { readFile } from 'node:fs/promises'
 import type { TicketAttachment } from '@wrenyard/protocol/common'
 import { ticketAttachmentPath } from '@wrenyard/paths/evidence'
-import type { AcceptanceArtifactMeta } from '../ticket/types.mts'
-import { evidenceFileId } from '../ticket/e2e.mts'
+import type { AcceptanceArtifactMeta, TicketView } from '../ticket/types.mts'
+import { readTicketFile, ticketEvidenceSources } from '../ticket/files.mts'
+import { evidenceFileId } from '../ticket/ac.mts'
 import { clampVideoTimestamp, describeEvidence, evidenceImage, evidenceVideoFrame, uploadedEvidenceImage, uploadedEvidenceVideo,
   type UploadedVideoEvidence, type VideoFrameEvidence } from './evidence-derivatives.mts'
 
 export const evidenceViewTool: ToolSpec = {
-  name: 'evidence_view',
+  name: 'ticket_attachments_view',
   description: 'View verified ticket evidence by its evidence URI or ev: file id. Returns metadata and the Worker description. Image-capable models also receive the normalized image or video contact sheet. For a video, set frame (1-8) for a pre-sliced frame or atSeconds (>= 0) to extract a frame at that timestamp (mutually exclusive).',
   parameters: { type: 'object', additionalProperties: false, required: ['id'], properties: {
-    id: { type: 'string' }, ticketKey: { type: 'string' }, frame: { type: 'integer', minimum: 1, maximum: 8 },
+    id: { type: 'string' }, frame: { type: 'integer', minimum: 1, maximum: 8 },
     atSeconds: { type: 'number', minimum: 0 },
   } },
+}
+
+export async function viewTicketAttachment(workspace: string, ticket: TicketView, artifacts: AcceptanceArtifactMeta[],
+  args: { id: string; frame?: number; atSeconds?: number }, acceptsImages = true, signal = new AbortController().signal) {
+  const upload = ticket.attachments?.find(item => item.id === args.id)
+  if (upload?.mime.startsWith('text/')) {
+    parseVideoSelection(args, false)
+    const file = await readTicketFile(workspace, ticket, upload.id)
+    return { status: 'done' as const, result: [{ type: 'text' as const, text: JSON.stringify(file) }] }
+  }
+  if (upload) return viewEvidenceUpload(upload, workspace, ticket.key, args, acceptsImages, signal)
+  const sources = ticketEvidenceSources(ticket, artifacts)
+  const source = sources.find(({ artifact }) => artifact.uri === args.id || evidenceFileId(artifact.uri) === args.id)
+  return viewEvidence(source?.key ?? ticket.key, source ? [source.artifact] : artifacts, args, acceptsImages, signal)
 }
 
 function parseVideoSelection(args: { frame?: unknown; atSeconds?: unknown }, isVideo: boolean) {

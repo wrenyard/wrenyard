@@ -7,7 +7,7 @@ import type { TicketView } from '@wrenyard/protocol/workspace'
 import { normalizeWrenyardServiceConfig } from '../lib/config/normalize.mts'
 import type { TickResult } from '../lib/core/router/types.mts'
 import { TicketBoard } from '../lib/core/ticket/store.mts'
-import { PiRuntimeService } from '../lib/daemon/execution/pi-runtime-service.mts'
+import { AgentExecutor } from "../lib/daemon/execution/index.mts"
 import { ChannelStore } from '../lib/daemon/services/channel-store.mts'
 import { ChannelTicketBridge } from '../lib/daemon/services/channel-ticket-bridge.mts'
 import { openPlannerTools } from '../lib/daemon/services/planner-tools.mts'
@@ -21,7 +21,7 @@ async function setup(cleanup: (fn: () => Promise<void>) => void, hosts = ['Atlas
   const workspace = join(root, 'workspace')
   const stateRoot = join(root, 'state')
   const services: TicketRouterService[] = []
-  const runtimes: PiRuntimeService[] = []
+  const runtimes: AgentExecutor[] = []
   cleanup(async () => {
     await Promise.all(services.map(service => service.stop()))
     await Promise.all(runtimes.map(runtime => runtime.shutdown()))
@@ -40,7 +40,7 @@ async function setup(cleanup: (fn: () => Promise<void>) => void, hosts = ['Atlas
     const readConfig = () => normalizeWrenyardServiceConfig({ envName, workspace: { root: workspace },
       models: { default: { model: 'fixture/model' } } }, { configDir: root })
     const budget = await fixedBudget(6)
-    const runtime = new PiRuntimeService({ readConfig, budget })
+    const runtime = new AgentExecutor({ readConfig, budget })
     runtimes.push(runtime)
     const service = new TicketRouterService(workspace, readConfig, budget, runtime, withChannel ? bridge : undefined)
     services.push(service)
@@ -167,7 +167,7 @@ it('accepts only registered projects under the Story root in intent_sync_plan', 
   const sessionId = started.sessions?.find(session => session.kind === 'planner')?.sessionId
   if (!sessionId) throw new Error(`No planner session for ${key}`)
   TicketBoard.run(workspace, false, board => board.updateSession(key, { sessionId, status: 'running' }, 'session'))
-  const tools = await openPlannerTools(rpc, join(workspace, 'tools'), workspace, project!, key, sessionId)
+  const tools = await openPlannerTools(rpc, workspace, project!, key, sessionId)
   onTestFinished(tools.close)
   const plan = (target: string, env = 'boreal.local') => fetch(tools.env.WRENYARD_BOT_TOOL_URL, { method: 'POST', headers: { authorization: tools.env.WRENYARD_BOT_TOOL_TOKEN },
     body: JSON.stringify({ name: 'intent_sync_plan', arguments: JSON.stringify({ key, summary: 'Implement exports.', tasks: [

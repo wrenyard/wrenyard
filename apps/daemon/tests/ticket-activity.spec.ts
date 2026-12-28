@@ -1,3 +1,4 @@
+import { recordMerge } from '../../../tests/spec/_ticket-delivery.ts'
 import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -5,7 +6,7 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import type { TicketActivityParams, TicketActivityResult } from '@wrenyard/protocol/daemon'
 import { normalizeWrenyardServiceConfig } from '../lib/config/normalize.mts'
 import { TicketBoard } from '../lib/core/ticket/store.mts'
-import { PiRuntimeService } from '../lib/daemon/execution/pi-runtime-service.mts'
+import { AgentExecutor } from "../lib/daemon/execution/index.mts"
 import { ChannelStore } from '../lib/daemon/services/channel-store.mts'
 import { ChannelTicketBridge } from '../lib/daemon/services/channel-ticket-bridge.mts'
 import { TicketRouterService } from '../lib/daemon/services/ticket-router-service.mts'
@@ -16,7 +17,7 @@ import { fixedBudget } from './resource-fixtures.ts'
 let workspace: string
 let rpc: RpcRouter
 let budget: Awaited<ReturnType<typeof fixedBudget>>
-let runtime: PiRuntimeService
+let runtime: AgentExecutor
 let service: TicketRouterService
 let channels: ChannelStore
 let decision: { channelId: string; messageId: string };
@@ -35,7 +36,7 @@ beforeEach(async () => {
   await channels.reconcileProjectChannels(['design'])
   const bridge = new ChannelTicketBridge(workspace, channels, error => { throw error })
   budget = await fixedBudget()
-  runtime = new PiRuntimeService({ readConfig: config })
+  runtime = new AgentExecutor({ readConfig: config })
   service = new TicketRouterService(workspace, config, budget, runtime, bridge)
   rpc = new RpcRouter()
   registerTicketHandlers(rpc, service, runtime, config)
@@ -58,10 +59,10 @@ beforeEach(async () => {
     board.move(keys.rework, 'in_progress', 'local')
   })
   mutate(12, board => {
-    board.move(keys.completed, 'done', 'local')
+    recordMerge(board, keys.completed)
   })
   mutate(13, board => board.move(keys.review, 'in_progress', 'local'))
-  mutate(15, board => board.move(keys.closed, 'done', 'local', 'Duplicate', 'duplicate', true))
+  mutate(15, board => board.move(keys.closed, 'cancelled', 'local', 'Duplicate', 'duplicate', true))
   const channel = (await channels.getChannelByRootProject('design'))!
   const message = await channels.postCard({ channelId: channel.id, authorId: channel.ownerBotId, authorKind: 'bot',
     card: { kind: 'decision', ticketKey: keys.review, decisionId: 'design', prompt: 'Approve design?', options: [{ id: 'ok', label: 'Approve' }] } })
@@ -81,20 +82,39 @@ afterEach(async () => {
 it('projects completions and current human reviews without historical starts', async () => {
   const { items } = await activity({ workspace })
   expect(items.map(item => [item.ticketKey, item.kind, item.at])).toEqual([
-    [keys.closed, 'done', at(15).toISOString()],
     [keys.review, 'review', at(13).toISOString()],
     [keys.completed, 'done', at(12).toISOString()],
   ])
-  expect(items[0]?.detail).toBe('已关闭')
   expect(items.find(item => item.kind === 'review')).toMatchObject({ title: 'Review design', ticketType: 'story', detail: '待验收' })
   expect(await activity()).toEqual({ items, readState: { lastReadAt: new Date(0).toISOString(), readIds: [] } })
 })
 
+it('projects all five completion types including a manually completed Epic', async () => {
+  vi.setSystemTime(at(16))
+  TicketBoard.run(workspace, false, board => {
+    const epic = board.create({ type: 'epic', title: 'Reports' })
+    const story = board.create({ type: 'story', parent: epic.key, title: 'Export' })
+    const task = board.create({ type: 'task', parent: story.key, title: 'CSV export' })
+    const subtask = board.create({ type: 'subtask', parent: task.key, title: 'Columns' })
+    const bug = board.create({ type: 'bug', parent: story.key, title: 'Encoding' })
+    expect(() => board.completeBranch(epic.key, 'local')).toThrow('ticket.deliver')
+    for (const { key } of [subtask, task, bug]) {
+      board.move(key, 'in_progress', 'local')
+      expect(() => board.move(key, 'done', 'local')).toThrow('ticket.deliver')
+      recordMerge(board, key)
+    }
+    board.completeBranch(epic.key, 'local')
+  })
+  const { items } = await activity({ since: at(16).toISOString() })
+  expect(items.map(item => item.ticketType).sort()).toEqual(['bug', 'epic', 'story', 'subtask', 'task'])
+  expect(items.every(item => item.kind === 'done' && item.detail === '已完成')).toBe(true)
+})
+
 // Activity feed specification ACT_1b.
 it('applies the cutoff and limit and removes reviews that no longer need a decision', async () => {
-  expect((await activity({ since: at(12).toISOString() })).items).toHaveLength(3)
-  expect((await activity({ since: at(12).toISOString(), limit: 1 })).items.map(item => item.ticketKey)).toEqual([keys.closed])
+  expect((await activity({ since: at(12).toISOString() })).items).toHaveLength(2)
+  expect((await activity({ since: at(12).toISOString(), limit: 1 })).items.map(item => item.ticketKey)).toEqual([keys.review])
   await channels.answerDecision(decision.channelId, decision.messageId, 0, 'ok')
-  expect((await activity({ since: at(12).toISOString() })).items.map(item => item.kind)).toEqual(['done', 'done'])
+  expect((await activity({ since: at(12).toISOString() })).items.map(item => item.kind)).toEqual(['done'])
   await expect(activity({ since: 'invalid' })).rejects.toMatchObject({ code: -32602 })
 })

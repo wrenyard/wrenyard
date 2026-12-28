@@ -70,13 +70,13 @@ console.log(JSON.stringify({ type: 'agent_end', messages: [] }));
   });
 });
 
-async function mount(cleanup: (fn: () => Promise<void>) => void, { options, screenshot = false, autoPush = false, review }: {
-  options?: TicketReviewSummary['options']; screenshot?: boolean; autoPush?: boolean; review?: Partial<TicketReviewSummary>;
+async function mount(cleanup: (fn: () => Promise<void>) => void, { options, screenshot = false, branch, review }: {
+  options?: TicketReviewSummary['options']; screenshot?: boolean; branch?: string; review?: Partial<TicketReviewSummary>;
 } = {}) {
-  if (autoPush) {
+  if (branch) {
     const project = join(workspace, 'projects', 'sample');
     await mkdir(project, { recursive: true });
-    await writeFile(join(project, 'sample.fmproj'), 'name: sample\ndescription: Sample project\ngit:\n  default_branch: release\n  auto_push: true\n');
+    await writeFile(join(project, 'sample.fmproj'), `name: sample\ndescription: Sample project\ngit:\n  default_branch: ${branch}\n`);
   }
   const { key } = await api.ticket.create({ title: 'Verify the canvas', project: 'sample',
     spec_tests: [{ feature: 'Preview', rule: 'Scale', example: 'Canvas fits', kind: 'example', status: 'passed' }] });
@@ -105,7 +105,7 @@ describe('Inbox decision card', () => {
   it('shows the complete review title and question, evidence and decision controls in order', async ({ onTestFinished }) => {
     const { card, key } = await mount(onTestFinished, { screenshot: true });
     expect(Array.from(card.children).map(node => node.getAttribute('aria-label') ?? node.tagName)).toEqual([
-      'HEADER', '验收问题', '验收证据', 'Bot 选项', 'FORM',
+      'HEADER', '验收问题', '验收证据', 'FORM',
     ]);
     expect(card.querySelector('h3 button > span:last-child')?.textContent).toBe(`${key} · ${verdict.headline}`);
     expect(card.querySelector('[aria-label="验收问题"]')?.textContent).toBe(verdict.question);
@@ -125,8 +125,8 @@ describe('Inbox decision card', () => {
   });
 
   // Source: Self-contained minimal decision card spec §3.4.
-  it('omits the delivery target even when its project default pushes automatically', async ({ onTestFinished }) => {
-    const { card } = await mount(onTestFinished, { autoPush: true });
+  it('omits the delivery target with a custom project default', async ({ onTestFinished }) => {
+    const { card } = await mount(onTestFinished, { branch: 'release' });
     expect(card.textContent).not.toMatch(/交付到|自动推送|release/);
     expect(card.querySelector('select')).toBeNull();
   });
@@ -139,20 +139,18 @@ describe('Inbox decision card', () => {
     expect(card.querySelector('textarea')).toBeNull();
   });
 
-  it('IDC_1c uses the default choices only when the Bot supplies none', async ({ onTestFinished }) => {
-    const { options } = await mount(onTestFinished);
-    expect(options().map(button => button.textContent)).toEqual(['批准交付', '打回返工']);
+  it('IDC_1c omits manual delivery and rework choices', async ({ onTestFinished }) => {
+    const { card } = await mount(onTestFinished);
+    expect(card.textContent).not.toMatch(/批准交付|打回返工|重试交付/);
   });
 
-  it('IDC_1c routes a custom Bot option to its ticket instruction', async ({ onTestFinished }) => {
-    const { key, options } = await mount(onTestFinished, { options: [
+  it('IDC_1c leaves historical Bot options inactive', async ({ onTestFinished }) => {
+    const { card, options } = await mount(onTestFinished, { options: [
       { id: 'see', label: '解释尺寸', kind: 'option' }, { id: 'accept', label: '接受画布', kind: 'approve' },
       { id: 'redo', label: '调整画布', kind: 'rework' }, { id: 'context', label: '查看对比', kind: 'option' },
     ] });
-    expect(options().map(button => button.textContent)).toEqual(['解释尺寸', '接受画布', '调整画布', '查看对比']);
-    await actOnMutation(cache, () => { options()[0].click(); });
-    expect(invoke).toHaveBeenCalledWith('ticket.instruct', { key, kind: 'option', optionId: 'see', text: '解释尺寸' });
-    expect((await api.ticket.chat.list({ key })).messages.find(message => message.authorKind === 'user')).toMatchObject({ text: '解释尺寸' });
+    expect(options()).toHaveLength(0);
+    expect(card.textContent).not.toMatch(/解释尺寸|接受画布|调整画布|查看对比/);
   });
 
   it('IDC_1d sends Enter as a follow-up to the ticket Bot', async ({ onTestFinished }) => {
@@ -163,9 +161,9 @@ describe('Inbox decision card', () => {
       input.dispatchEvent(new Event('input', { bubbles: true }));
     });
     await act(() => { input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true, isComposing: true })); });
-    expect(invoke.mock.calls.map(([method]) => method)).not.toContain('ticket.instruct');
+    expect(invoke.mock.calls.map(([method]) => method)).not.toContain('ticket.comment');
     await actOnMutation(cache, () => { input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true })); });
-    expect(invoke).toHaveBeenCalledWith('ticket.instruct', { key, kind: 'follow_up', text: 'What scale did you verify?' });
+    expect(invoke).toHaveBeenCalledWith('ticket.comment', { key, body: 'What scale did you verify?' });
     expect(invoke.mock.calls.map(([method]) => method)).not.toContain('ticket.botReply');
   });
 });

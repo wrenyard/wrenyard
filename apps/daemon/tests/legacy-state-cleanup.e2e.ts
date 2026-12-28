@@ -10,6 +10,7 @@ import { WrenyardIpcClient } from '@wrenyard/control'
 import type { TicketActivityResult } from '@wrenyard/protocol/daemon'
 import type { CleanupPreviewResult, CleanupRunResult } from '@wrenyard/protocol/storage'
 import { loadWrenyardServiceConfig } from '../lib/config/reader.mts'
+import { recordMerge } from '../../../tests/spec/_ticket-delivery.ts'
 import { TicketBoard } from '../lib/core/ticket/store.mts'
 import { performStorageUsageScan } from '../lib/core/storage/usage.mts'
 import { applyLegacyEntry, collectLegacyEntries } from '../lib/core/storage/legacy-state.mts'
@@ -82,7 +83,7 @@ afterEach(async () => {
     daemon = undefined
     vi.unstubAllEnvs()
     if (process.platform !== 'win32') rmSync(socket, { force: true })
-    rmSync(root, { recursive: true, force: true })
+    rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 })
   }
 })
 
@@ -222,7 +223,7 @@ it('removes allowlisted startup state, migrates the old ledger, reclaims its pag
   const key = TicketBoard.run(workspace, false, board => {
     const ticket = board.create({ title: 'Existing activity', type: 'task', status: 'todo' })
     board.move(ticket.key, 'in_progress', 'local')
-    board.move(ticket.key, 'done', 'local')
+    recordMerge(board, ticket.key)
     return ticket.key
   })
 

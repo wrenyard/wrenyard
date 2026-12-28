@@ -25,8 +25,8 @@
     "./control/ipc-server": "./lib/control/ipc-server.mts",
     "./db/connection": "./lib/db/connection.mts",
     "./daemon/instance-lock": "./lib/daemon/instance-lock.mts",
-    "./daemon/services/endpoint-models": "./lib/daemon/services/endpoint-models.mts",
     "./daemon/launch": "./lib/daemon/launch.mts",
+    "./daemon/execution": "./lib/daemon/execution/index.mts",
     "./core/ticket/store": "./lib/core/ticket/store.mts",
     "./core/ticket/types": "./lib/core/ticket/types.mts",
     "./core/ticket/spec-items": "./lib/core/ticket/spec-items.mts",
@@ -41,7 +41,7 @@
     "./core/vcs/git": "./lib/core/vcs/git.mts"
   },
   "scripts": {
-    "test": "vitest run --root ../.. apps/daemon/tests",
+    "test": "node ../../tools/test-package.mjs",
     "build": "node tools/build.mjs",
     "dev": "node scripts/dev.ts"
   },
@@ -51,6 +51,7 @@
   "dependencies": {
     "@cf-wasm/photon": "0.4.1",
     "@wrenyard/client-pi": "workspace:*",
+    "@wrenyard/client-acp": "workspace:*",
     "@wrenyard/ai": "workspace:*",
     "@wrenyard/ai-protocol": "workspace:*",
     "@wrenyard/models": "workspace:*",

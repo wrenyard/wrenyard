@@ -40,6 +40,7 @@ export function MobileStackView({ stack, renderEntry, titleForEntry = tab => det
       const exiting = tab === leaving;
       const title = titleForEntry(tab);
       const topBarTitle = topBarTitleForEntry?.(tab) ?? title;
+      const view = (tab.channelPanel ?? tab.target).view;
       return <Activity key={`${index}:${tab.id}`} mode={active || exiting ? 'visible' : 'hidden'}><section aria-label={title} aria-hidden={!active} inert={!active}
         data-slide={exiting ? 'out' : active && tab.id === enteringId ? 'in' : undefined}
         onAnimationEnd={event => {
@@ -49,7 +50,7 @@ export function MobileStackView({ stack, renderEntry, titleForEntry = tab => det
         }}
         className="mobile-stack-layer absolute inset-0 flex min-w-0 flex-col bg-surface-canvas pl-(--safe-left) pr-(--safe-right) aria-[hidden=false]:pointer-events-auto">
         <MobileTopBar title={topBarTitle} action={topBarActionForEntry?.(tab)} canBack onBack={backSidePanel} slots={false} />
-        <div className={cn('min-h-0 flex-1 overflow-auto', (tab.channelPanel ?? tab.target).view === 'ticket' && 'overscroll-none')}>{renderEntry(tab)}</div>
+        <div className={cn('min-h-0 flex-1', view === 'bot-profile' ? 'overflow-x-hidden overflow-y-auto' : 'overflow-auto', view === 'ticket' && 'overscroll-none')}>{renderEntry(tab)}</div>
       </section></Activity>;
     })}
   </div>;

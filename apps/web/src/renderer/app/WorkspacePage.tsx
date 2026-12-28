@@ -1,7 +1,6 @@
-import { useState } from 'react';
+import { useMemo, useState, type ReactNode } from 'react';
 import { Page, PageContent, PageHeader, PageTitle } from '@/renderer/components/page';
-import { PrivateView } from '@/renderer/pages/agents/AgentsPage';
-import type { ReactNode } from 'react';
+import { BotConversationPage } from '@/renderer/pages/bots/BotConversationPage';
 import type { Workspace } from './useWorkspace';
 
 export type WorkspacePageId = 'projects' | 'dm';
@@ -10,12 +9,31 @@ export function WorkspacePage({ page, workspace, children, actions }: { page: Wo
   const { tickets, bots, selectedId, location } = workspace;
   const id = location?.page === page ? selectedId : undefined;
   const [drafts, setDrafts] = useState<Record<string, string>>({});
+  const prefill = useMemo(
+    () => (
+      workspace.selectedDraft !== undefined
+        ? { text: workspace.selectedDraft, key: workspace.selectedDraftKey, conflict: 'confirm' as const }
+        : undefined
+    ),
+    [workspace.selectedDraft, workspace.selectedDraftKey],
+  );
   if (page === 'dm') {
-    const bot = bots.data?.bots.find(entry => entry.id === id);
+    const botList = bots.data?.bots ?? [];
+    const bot = botList.find(entry => entry.id === id);
     return <Page data-page={page}>
-      {bot ? <PrivateView key={bot.id} bot={bot} column actions={actions} generation={workspace.generation}
-        botNames={new Map(bots.data?.bots.map(entry => [entry.id, entry.name]))}
-        draft={drafts[bot.id] ?? ''} onDraftChange={text => setDrafts(previous => ({ ...previous, [bot.id]: text }))} /> : <>
+      {bot ? <BotConversationPage
+        key={bot.id}
+        bot={bot}
+        bots={botList}
+        column
+        actions={actions}
+        generation={workspace.generation}
+        messageId={workspace.selectedMessageId}
+        jumpKey={workspace.selectedJumpKey}
+        prefill={prefill}
+        draft={drafts[bot.id] ?? ''}
+        onDraftChange={text => setDrafts(previous => ({ ...previous, [bot.id]: text }))}
+      /> : <>
         <PageHeader><PageTitle>私聊</PageTitle>{actions && <div className="ml-auto shrink-0">{actions}</div>}</PageHeader>
         <PageContent>{bots.isError ? '机器人列表暂不可用' : '请选择机器人开始私聊'}</PageContent>
       </>}

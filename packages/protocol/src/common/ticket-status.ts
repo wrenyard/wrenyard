@@ -6,6 +6,15 @@ export const TICKET_STATUS_LABELS = {
 } as const satisfies Record<TicketStatus, string>
 
 export type TicketType = typeof TICKET_TYPES[number]
+
+const taskOutcome = { label: '任务单', done: '任务已完成', closed: '任务已关闭' }
+export const ticketOutcomeLabels = {
+  story: { label: '用户故事', done: '用户故事已完成', closed: '用户故事已关闭' },
+  bug: { label: '缺陷单', done: '缺陷已修复', closed: '缺陷已关闭' },
+  task: taskOutcome,
+  subtask: taskOutcome,
+  epic: { label: '史诗', done: '史诗已完成', closed: '史诗已关闭' },
+} as const satisfies Record<TicketType, { label: string; done: string; closed: string }>
 export type TicketStatus = typeof TICKET_STATUSES[number]
 export type TicketCreationStatus = typeof TICKET_CREATION_STATUSES[number]
 

@@ -48,14 +48,6 @@ function projectCheckout(projects: Map<string, ProjectNode>, project: string) {
   return { checkout: resolve(checkout), defaultBranch: node.config.git?.default_branch ?? 'main', bootstrap: node.config.worktree?.bootstrap, prewarm: node.config.worktree?.prewarm }
 }
 
-async function configureIdentity(checkout: string, path: string): Promise<void> {
-  const email = await git(checkout, 'config', '--default', '', '--get', 'user.email')
-  if (/@users\.noreply\.github\.com$|^noreply@github\.com$/i.test(email)) return
-  await git(checkout, 'config', '--local', 'extensions.worktreeConfig', 'true')
-  await git(path, 'config', '--worktree', 'user.name', 'Wrenyard')
-  await git(path, 'config', '--worktree', 'user.email', 'noreply@github.com')
-}
-
 function assertInside(root: string, path: string): void {
   const name = relative(root, path)
   if (isAbsolute(name) || name === '..' || name.startsWith(`..${sep}`)) {
@@ -184,7 +176,6 @@ export async function prepareWorktree(manager: ProjectManager, project: string, 
       })
       // The Git status check precedes bootstrap, which may legitimately create untracked files or links.
       await bootstrapWorktree(checkout, registration.path, bootstrap)
-      await configureIdentity(checkout, registration.path)
       prepared = { path: registration.path, branch, base_sha, created: false }
     } catch (error) {
       if (error instanceof GitCommandError && error.transient && !error.message.includes('The Git index is corrupt.') ||
@@ -213,7 +204,6 @@ export async function prepareWorktree(manager: ProjectManager, project: string, 
       const probe = await probeCow(commonDir, dirname(path), manager.cow.platform)
       await prewarmCaches(manager.cow, probe, { checkout, worktreePath: path, prewarm, reused: true })
     }
-    await configureIdentity(checkout, path)
     // Uncommitted work in a retained worktree belongs to the Worker that continues there.
     return { path, branch, base_sha: rebasing?.head ?? await worktreeHead(path), created }
   } catch (error) {
@@ -296,7 +286,6 @@ export async function preflightWorktree(manager: ProjectManager, todo: RuntimeTo
   await git(checkout, 'worktree', 'add', ...(registered ? ['--force'] : []), ...(tip ? [path, branch] : ['-b', branch, path, candidate]))
   await manager.updateWorktreeSubmodules(path)
   await bootstrapWorktree(checkout, path, bootstrap)
-  await configureIdentity(checkout, path)
   await assertCandidate(path, candidate, branch)
   console.info('Rebuilt the managed worktree at its recovery commit', { id, candidate })
 }
@@ -306,16 +295,21 @@ export async function repairWorktreeStatus(worktree: string) {
   catch { return undefined } // The assistant can still diagnose a broken git checkout.
 }
 
+export async function inspectPatchPrivacy(worktree: string, range: string, privateRoots: CommitMessageRules['privateRoots']) {
+  // Every worker commit travels with the branch, including text removed by a later commit.
+  const diff = await git(worktree, 'log', '--format=', '--patch', '--diff-merges=first-parent', '--no-ext-diff', '--no-color', '--unified=0', '--output-indicator-new=>', range, '--')
+  if (diff.split('\n').some(line => line.startsWith('>') && privatePathToken(line, privateRoots))) {
+    return { ok: false, code: 'private_path_leak', detail: 'Added text contains a private path.' } as const
+  }
+}
+
 export async function inspectHandoff(worktree: string, baseSha: string, targetBranch: string, rules: CommitMessageRules, allowUnchanged = false) {
   const { head: target } = await requireLocalBranchAsync(worktree, targetBranch)
   if (await dirty(worktree)) return { ok: false, code: 'dirty_worktree', detail: 'Uncommitted work remains.' } as const
   const head = await worktreeHead(worktree)
   const range = `${target}..${head}`
-  // Every worker commit travels with the branch, including text removed by a later commit.
-  const diff = await git(worktree, 'log', '--format=', '--patch', '--diff-merges=first-parent', '--no-ext-diff', '--no-color', '--unified=0', '--output-indicator-new=>', range, '--')
-  if (diff.split('\n').some(line => line.startsWith('>') && privatePathToken(line, rules.privateRoots))) {
-    return { ok: false, code: 'private_path_leak', detail: 'Added text contains a private path.' } as const
-  }
+  const leak = await inspectPatchPrivacy(worktree, range, rules.privateRoots)
+  if (leak) return leak
   const hygiene = await commitHygiene(worktree, head, targetBranch, rules)
   if (hygiene.length) return { ok: false, code: 'commit_hygiene', detail: describeCommitHygiene(hygiene) } as const
   if (!(allowUnchanged && head === baseSha) && await git(worktree, 'rev-list', '--count', range) === '0') {
@@ -326,6 +320,15 @@ export async function inspectHandoff(worktree: string, baseSha: string, targetBr
 
 function dirty(worktree: string): Promise<string> {
   return git(worktree, '--no-optional-locks', 'status', '--porcelain', '-unormal', '--ignore-submodules=none')
+}
+
+export async function deliveryHead(worktree: string, target: string, branch?: string): Promise<string> {
+  const hint = 'Use ticket_rework to fix the worktree or ticket_close to cancel.'
+  if (await dirty(worktree)) throw new TicketError('dirty_worktree', `Uncommitted work remains. ${hint}`)
+  if (branch && await managedBranch(worktree) !== branch) throw new TicketError('candidate_changed', 'The worktree is on another branch.')
+  const head = await worktreeHead(worktree)
+  if (await commitIsMerged(worktree, target, head)) throw new TicketError('no_commits', `No new commits relative to ${target}. ${hint}`)
+  return head
 }
 
 export async function assertCandidate(worktree: string, candidate: string, branch?: string): Promise<void> {
@@ -759,12 +762,12 @@ export function worktreeRebaseEvent(rebase: WorktreeRebaseOutcome): string {
     const parts = [
       ...(marked.length ? [`${listed(marked)} 存在冲突标记`] : []),
       ...(binary.length ? [`${listed(binary)} 无法按文本合并，工作区为目标版本`] : []),
-      `${rebase.copies ? '变更前副本已保留，' : ''}待本轮 Worker 处理`,
+      `${rebase.copies ? '变更前副本已保留，' : ''}待本轮执行员处理`,
     ]
     return `已自动变基至 ${target}（同步 ${rebase.behind} 个新提交${kept}），${parts.join('，')}`
   }
   const cause = rebase.conflicts.length ? `检测到 ${listed(rebase.conflicts)} 冲突` : `自动变基未完成${rebase.detail ? `：${rebase.detail}` : ''}`
-  return `目标分支 ${target} 已前进 ${rebase.behind} 个提交，${cause}，工作区改动已原样保留，已交由本轮 Worker 合并处理`
+  return `目标分支 ${target} 已前进 ${rebase.behind} 个提交，${cause}，工作区改动已原样保留，已交由本轮执行员合并处理`
 }
 
 /** The one-line thread event for a rebase that stayed in progress and was aborted before the attempt. */
@@ -1059,13 +1062,24 @@ export async function commitIsMerged(checkout: string, branch: string, commit: s
 }
 
 export async function cleanupWorktree(manager: ProjectManager, project: string, id: string,
-  expected: { branch?: string; head?: string; mergedBranch?: string; discard?: true; recovery?: { kind: 'registered' | 'leftover'; path: string } }): Promise<string | null> {
+  expected: { branch?: string; head?: string; mergedBranch?: string; discard?: true; retainChangesAt?: string; recovery?: { kind: 'registered' | 'leftover'; path: string } }): Promise<string | null> {
   const { checkout, bootstrap } = await resolveProjectAsync(manager.workspaceRoot, project)
   const { head, mergedBranch } = expected
   const slot = await manager.readPoolSlotAsync(id)
-  const generatedOnly = (path: string) => onlyBootstrapChanges(checkout, path, bootstrap)
+  const safeToRemove = async (path: string) => {
+    if (await onlyBootstrapChanges(checkout, path, bootstrap)) return true
+    if (!expected.retainChangesAt || head) return false
+    // Direct close releases the checkout, but preserves staged, unstaged and untracked work.
+    const changes = await uncommittedPaths(path)
+    if (!changes.length) return false
+    const dir = join(expected.retainChangesAt, randomUUID())
+    const base = await worktreeHead(path)
+    const entries = await takeSnapshot(path, dir, changes)
+    await persistAsync(dir, { 'state.json': { head: base, entries, savedIndex: true } })
+    return await worktreeHead(path) === base && await managedBranch(path) === expected.branch
+  }
   if (!slot) {
-    const branch = await manager.removeTicketWorktree(project, id, expected.branch, head, expected.recovery, bootstrap ? generatedOnly : undefined)
+    const branch = await manager.removeTicketWorktree(project, id, expected.branch, head, expected.recovery, bootstrap || expected.retainChangesAt ? safeToRemove : undefined)
     return retainWorktreeBranch(checkout, branch, mergedBranch, head)
   }
   const branch = expected.branch
@@ -1082,7 +1096,7 @@ export async function cleanupWorktree(manager: ProjectManager, project: string, 
     throw new TicketError('worktree_mismatch', 'The pool slot branch changed before cleanup.')
   }
   if (head) await assertCandidate(path, head, registeredBranch)
-  else if (!await generatedOnly(path)) throw new TicketError('dirty_worktree', 'Uncommitted work remains in the pool checkout.')
+  else if (!await safeToRemove(path)) throw new TicketError('dirty_worktree', 'Uncommitted work remains in the pool checkout.')
   if (slot.occupied_by) {
     await resetPoolCheckout(path)
     await git(path, 'checkout', '--detach')

@@ -12,15 +12,12 @@ export interface GatewayEffectiveConnection {
   token: string;
 }
 
-/**
- * Persisted gateway access settings plus the effective connection. The saved
- * port choice is what the next bind will use; `effective` is what the running
- * daemon serves right now. `tokenSaved` reports whether a token is persisted
- * without returning its value, and the pending flags say whether a saved port
- * or token change has not yet taken effect.
- */
+/** Read-only settings still used with local Pi. */
 export interface GatewaySettings {
   defaultWorkerModel?: string;
+}
+
+interface LegacyGatewaySettings {
   savedPortMode: GatewayPortMode;
   savedPort?: number;
   tokenSaved: boolean;
@@ -48,7 +45,7 @@ export interface GatewaySettingsSaveInput {
   confirmTokenReplacement?: boolean;
 }
 
-export interface GatewaySettingsSaveResult extends GatewaySettings {
+export interface GatewaySettingsSaveResult extends LegacyGatewaySettings {
   ok: true;
   /**
    * Present when a token replacement was persisted: the running gateway keeps

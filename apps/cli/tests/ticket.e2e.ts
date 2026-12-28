@@ -830,26 +830,39 @@ defineSpecSuite('wrenyard ticket CLI specification', TICKET_SPEC, {
   // --- kanban_state_machine ---
   async verify_walks_happy_path_and_reopen_transitions_with_history(_d, tag) {
     const h = await createWorkspaceHarness()
+    const checkout = join(h.root, 'checkout')
+    execFileSync('git', ['init', '-qb', 'main', checkout])
+    execFileSync('git', ['-c', 'user.name=Fixture', '-c', 'user.email=noreply@example.org', 'commit', '--allow-empty', '-qm', 'init'], { cwd: checkout })
+    const register = await runCli(['project', 'register', 'wy', '--checkout', checkout, '--remote', checkout, '--description', 'WY project', '--config', h.config])
+    expect(register.code, register.stderr).toBe(0)
+    const worktree = await runCli(['project', 'worktree', 'create', 'wy', 'c1d2e3f4', '--config', h.config, '--json'])
+    expect(worktree.code, worktree.stderr).toBe(0)
     const t = await h.ticketJson('create', '--project', 'wy', '--type', 'task', '--title', 'End-to-end flow')
     expect(t.status, tag).toBe('todo')
 
+    await h.ticketJson('update', t.key, '--worktree', 'c1d2e3f4')
     await h.ticketJson('move', t.key, 'in_progress', '--actor', 'pi:astra')
-    const done = await h.ticketJson('close', t.key, '--actor', 'carbon', '--reason', 'All spec tests verified')
+    execFileSync('git', ['-c', 'user.name=Fixture', '-c', 'user.email=noreply@example.org', 'commit', '--allow-empty', '-qm', 'feat: complete end-to-end flow'], { cwd: worktree.json<{ path: string }>().path })
+    const done = await h.ticketJson('deliver', t.key, '--actor', 'carbon')
 
     expect(done.status, tag).toBe('done')
     expect(done.resolution, tag).toBe('done')
 
-    const reopened = await h.ticketJson('transition', t.key, 'in_progress', '--actor', 'carbon', '--reason', 'Follow-up tweak')
-    expect(reopened.status, tag).toBe('in_progress')
+    const reopened = await h.ticketJson('reopen', t.key, '--actor', 'carbon', '--reason', 'Follow-up tweak')
+    expect(reopened.status, tag).toBe('todo')
     expect(reopened.resolution, tag).toBeNull()
 
-    const transitions = reopened.history
+    const resumed = await h.ticketJson('transition', t.key, 'in_progress', '--actor', 'carbon')
+    expect(resumed.status, tag).toBe('in_progress')
+
+    const transitions = resumed.history
       .filter((e: { action: string }) => e.action === 'transition')
       .map((e: { from_status: string; to_status: string }) => `${e.from_status}->${e.to_status}`)
     expect(transitions, tag).toEqual([
       'todo->in_progress',
       'in_progress->done',
-      'done->in_progress',
+      'done->todo',
+      'todo->in_progress',
     ])
   },
 
@@ -931,7 +944,7 @@ defineSpecSuite('wrenyard ticket CLI specification', TICKET_SPEC, {
     const wontfix = await h.ticketJson('create', '--project', 'wy', '--title', 'Out of scope idea')
     await h.ticketJson('transition', wontfix.key, 'blocked', '--reason', 'Incompatible')
     const closedWontfix = await h.ticketJson('close', wontfix.key, '--resolution', 'wontfix', '--reason', 'Dropped by PM')
-    expect(closedWontfix.status, tag).toBe('done')
+    expect(closedWontfix.status, tag).toBe('cancelled')
     expect(closedWontfix.resolution, tag).toBe('wontfix')
     expect(closedWontfix.blocked_reason, tag).toBeNull()
   },
@@ -1003,22 +1016,24 @@ defineSpecSuite('wrenyard ticket CLI specification', TICKET_SPEC, {
     execFileSync('git', ['-c', 'user.name=Fixture', '-c', 'user.email=noreply@example.org', 'commit', '--allow-empty', '-qm', 'init'], { cwd: checkout })
     const register = await runCli(['project', 'register', 'demo', '--checkout', checkout, '--remote', checkout, '--description', 'Demo project', '--config', h.config])
     expect(register.code, register.stderr).toBe(0)
-    const worktree = await runCli(['project', 'worktree', 'create', 'demo', 'wt-rewrk', '--config', h.config, '--json'])
+    const worktree = await runCli(['project', 'worktree', 'create', 'demo', 'a1b2c3d4', '--config', h.config, '--json'])
     expect(worktree.code, worktree.stderr).toBe(0)
     const t = await h.ticketJson('create', '--project', 'demo', '--status', 'todo', '--title', 'Rework in place')
-    await h.ticketJson('update', t.key, '--worktree', 'wt-rewrk')
+    await h.ticketJson('update', t.key, '--worktree', 'a1b2c3d4')
     await h.ticketJson('transition', t.key, 'in_progress')
 
     const early = await h.ticket('reopen', t.key, '--to', 'in_progress')
     expect(early.code, `${tag} (in_progress source)`).toBe(1)
     expect(early.stderr, tag).toContain('invalid_transition')
 
-    const reworked = await h.ticketJson('reopen', t.key, '--to', 'todo', '--reason', 'Reviewer asked for changes', '--actor', 'carbon')
+    const reworked = await h.ticketJson('rework', t.key, '--text', 'Reviewer asked for changes', '--actor', 'carbon')
     expect(reworked.status, tag).toBe('todo')
-    expect(reworked.meta.worktree_id, tag).toBe('wt-rewrk')
+    expect(reworked.meta.worktree_id, tag).toBe('a1b2c3d4')
 
     await h.ticketJson('transition', t.key, 'in_progress')
-    const done = await h.ticketJson('close', t.key)
+    execFileSync('git', ['-c', 'user.name=Fixture', '-c', 'user.email=noreply@example.org', 'commit', '--allow-empty', '-qm', 'feat: deliver rework'], { cwd: worktree.json<{ path: string }>().path })
+    const done = await h.ticketJson('deliver', t.key)
+    expect(done.status, tag).toBe('done')
     expect(done.resolution, tag).toBe('done')
     const toBacklog = await h.ticket('reopen', t.key, '--to', 'backlog')
     expect(toBacklog.code, tag).toBe(1)
@@ -1028,19 +1043,19 @@ defineSpecSuite('wrenyard ticket CLI specification', TICKET_SPEC, {
     expect(fromDone.resolution, tag).toBeNull()
     expect(fromDone.meta.worktree_id, tag).toBeNull()
 
-    const fresh = await runCli(['project', 'worktree', 'create', 'demo', 'wt-fresh', '--config', h.config, '--json'])
+    const fresh = await runCli(['project', 'worktree', 'create', 'demo', 'b2c3d4e5', '--config', h.config, '--json'])
     expect(fresh.code, fresh.stderr).toBe(0)
-    await h.ticketJson('update', t.key, '--worktree', 'wt-fresh')
+    await h.ticketJson('update', t.key, '--worktree', 'b2c3d4e5')
     await h.ticketJson('transition', t.key, 'blocked', '--reason', 'Waiting on design')
-    const fromBlocked = await h.ticketJson('reopen', t.key)
+    const fromBlocked = await h.ticketJson('rework', t.key, '--text', 'Design ready')
     expect(fromBlocked.status, tag).toBe('todo')
     expect(fromBlocked.blocked_reason, tag).toBeNull()
-    expect(fromBlocked.meta.worktree_id, tag).toBe('wt-fresh')
+    expect(fromBlocked.meta.worktree_id, tag).toBe('b2c3d4e5')
 
-    const reopened = fromBlocked.history.filter((e: { summary: string }) => e.summary.endsWith('(reopened)'))
-    expect(reopened.map((e: { from_status: string; to_status: string }) => `${e.from_status}->${e.to_status}`), tag)
+    const toTodo = fromBlocked.history.filter((e: { action: string; to_status?: string }) => e.action === 'transition' && e.to_status === 'todo')
+    expect(toTodo.map((e: { from_status: string; to_status: string }) => `${e.from_status}->${e.to_status}`), tag)
       .toEqual(['in_progress->todo', 'done->todo', 'blocked->todo'])
-    expect(reopened[0], tag).toMatchObject({ actor: 'carbon', reason: 'Reviewer asked for changes' })
+    expect(toTodo[0], tag).toMatchObject({ actor: 'carbon', reason: 'Reviewer asked for changes' })
 
     expect((await h.ticket('reopen', t.key)).code, `${tag} (todo source)`).toBe(1)
     await h.ticketJson('transition', t.key, 'blocked', '--reason', 'Again')

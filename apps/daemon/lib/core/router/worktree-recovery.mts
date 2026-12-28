@@ -249,7 +249,7 @@ export class WorktreeRecovery {
 
   /** Reserve the binding until the board records the cleanup. */
   private async reclaim(key: string, project: string, id: string, branch: string | undefined, todo: RuntimeTodoRecord | undefined,
-    reportClose: boolean, recovery?: { kind: 'registered' | 'leftover'; path: string }) {
+    reportClose: boolean, recovery?: { kind: 'registered' | 'leftover'; path: string }, synchronous = false) {
     const lock = await this.lockProject(project)
     if (!lock) return
     this.removing.add(id)
@@ -268,7 +268,10 @@ export class WorktreeRecovery {
             !!ticket.meta?.close_cleanup_requested !== reportClose ||
             reportClose && !!ticket.meta?.branch && ticket.meta.branch !== branch ||
             ticket.meta?.worktree_id !== id && (reportClose || !todo || ticket.meta?.todo_id !== todo.id))) return
-        if (this.active(key, todo) || ticket?.sessions?.some(session => session.status === 'running')) return
+        if (this.active(key, todo) || ticket?.sessions?.some(session => session.status === 'running')) {
+          if (synchronous) throw new TicketError('session_running', 'A running session still holds the ticket worktree.')
+          return
+        }
         return { ticket }
       }, undefined, undefined, undefined, true, reservation.token)
       if (!prepared) return
@@ -276,7 +279,8 @@ export class WorktreeRecovery {
       const preserve = ticket && (closedWithoutDelivery(ticket) || ticket.meta?.commit === null && ticket.meta.worktree_id === null)
       const mergedBranch = preserve ? undefined : (ticket?.meta?.merged_branch ?? ticket?.delivery_target?.branch ?? this.projects.getProject(project).defaultBranch ?? 'main')
       const head = ticket?.meta?.merged_branch ? ticket.meta.commit ?? undefined : undefined
-      const retained = await cleanupWorktree(this.projects, project, id, { branch, head, mergedBranch, recovery })
+      const retainChangesAt = reportClose && ticket?.status === 'cancelled' ? join(this.state.routerDir, 'retained', id) : undefined
+      const retained = await cleanupWorktree(this.projects, project, id, { branch, head, mergedBranch, recovery, retainChangesAt })
       if (ticket?.meta?.worktree_id === id) {
         await TicketBoard.mutateAsync(workspace, board => {
           const current = board.view(key)
@@ -297,7 +301,7 @@ export class WorktreeRecovery {
     }
   }
 
-  async reclaimClosed(ticket: Pick<TicketSummary, 'key' | 'project' | 'meta'>, env: string | undefined): Promise<void> {
+  async reclaimClosed(ticket: Pick<TicketSummary, 'key' | 'project' | 'meta'>, env: string | undefined, synchronous = false): Promise<void> {
     const { key, project } = ticket
     const meta = ticket.meta
     if (!meta?.close_cleanup_requested || !project || !meta.worktree_id || this.busyWorktree(meta.worktree_id) || !matchesTicketEnv(env, this.envName())) return
@@ -315,7 +319,7 @@ export class WorktreeRecovery {
       const path = checkout?.path
       const directory = path && await stat(path).then(info => info.isDirectory(), () => false)
       condition = JSON.stringify([binding, path, directory && await checkoutIdentity(path!)])
-      if (inBackoff(condition)) return
+      if (!synchronous && inBackoff(condition)) return
       if (!path || checkout.noWorktree || !directory) {
         throw new TicketError('missing_checkout', `No accessible Git checkout for '${project}' on this host.`)
       }
@@ -335,7 +339,7 @@ export class WorktreeRecovery {
       const status = registration && await runGit(registration.path, ['--no-optional-locks', 'status', '--porcelain=v2', '--branch', '--no-ahead-behind', '-z'], { work: 'git' })
       condition = JSON.stringify([condition, registrations, slot, recordedPath, localTodoPath, status?.code, status?.stdout,
         await Promise.all([registration?.path, recordedPath, localTodoPath].map(candidate => candidate && fileIdentityAsync(candidate)))])
-      if (inBackoff(condition)) return
+      if (!synchronous && inBackoff(condition)) return
       const ownsSlot = slot && slot.project === project && recordedPath &&
         (!slot.occupied_by || slot.occupied_by.ticket === key && slot.occupied_by.branch === branch)
       const ownsTree = registrations.length === 1 ? registration : registrations.length === 0 && (recordedPath || localTodoPath)
@@ -343,9 +347,10 @@ export class WorktreeRecovery {
         throw new TicketError('worktree_mismatch', `No matching local worktree binding for '${project}'.`)
       }
       const recovery = !slot && registration ? { kind: 'registered' as const, path: registration.path } : undefined
-      if (await this.reclaim(key, project, id, branch, record, true, recovery) && previous) await rm(join(dir, file), { force: true })
+      if (await this.reclaim(key, project, id, branch, record, true, recovery, synchronous) && previous) await rm(join(dir, file), { force: true })
     } catch (error) {
       if (error instanceof TicketError && error.code === 'board_locked') return
+      if (synchronous) throw error
       const reason = error instanceof Error ? error.message : String(error)
       const same = previous?.condition === hash(condition) && previous.reason === hash(reason)
       if (!same) this.reportOnce(id, `${hash(condition)}:${reason}`, `Could not reclaim closed ticket worktree ${id}`, error)

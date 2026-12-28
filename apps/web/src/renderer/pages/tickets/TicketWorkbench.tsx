@@ -3,7 +3,7 @@ import type { ChannelCardActionParams } from '@wrenyard/protocol/channel';
 import { Activity, Fragment, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
 import { copyToClipboard } from '../channels/shell-actions';
 import { Pencil, User } from 'lucide-react';
-import { acceptsVerdict, canPlanTicket, isAwaitingDecision } from '@wrenyard/protocol/common';
+import { canPlanTicket } from '@wrenyard/protocol/common';
 import { cn } from 'cn';
 import { uploadTicketFiles } from './TicketFilePicker';
 import type { WorkspaceBridge, WorkspaceResult } from '../../../workspace-bridge';
@@ -27,6 +27,8 @@ import { isNodeOffline, offlineOwner, requestFailure } from '../../lib/offline-o
 import { workspaceChannelsKey } from '../../lib/channel-read';
 import { useShellLayout } from '../../lib/layout';
 import { isMissingTicket, ticketDetailQuery, useTicketSummaries } from '../../lib/ticket-queries';
+import { ticketMentions } from '../../lib/ticket-refs';
+import { EvidenceCardThumbnail, TicketEvidenceThumbnail } from './EvidenceGallery';
 import { ticketViewState, type DetailTab } from './workbench-state';
 
 type Ticket = WorkspaceResult<'ticket.get'>;
@@ -98,10 +100,11 @@ export function TicketWorkbench({ api, generation, ticketKey, target, children }
 }
 
 function TicketTitle({ api, generation, ticket }: Omit<Props, 'ticketKey'> & { ticket: Ticket }) {
+  const compact = useShellLayout() === 'compact';
   const [draft, setDraft] = useState<string | null>(null);
   const rename = useIntentMutation(generation, ticket.key);
   if (draft === null) return <><h3 className="min-w-0 flex-1 select-text text-xl leading-7 font-semibold tracking-tight text-foreground">{ticket.title}</h3>
-    {!(ticket.type === 'story' && ticket.status !== 'backlog') && canPlanTicket(ticket.type) && <Button type="button" variant="ghost" size="icon-sm" aria-label="编辑标题" className="text-muted-foreground" onClick={() => setDraft(ticket.title)}><Pencil /></Button>}</>;
+    {!(ticket.type === 'story' && ticket.status !== 'backlog') && canPlanTicket(ticket.type) && <Button type="button" variant="ghost" size="icon-sm" aria-label="编辑标题" className={cn('text-muted-foreground', compact && '-my-2')} onClick={() => setDraft(ticket.title)}><Pencil /></Button>}</>;
   const title = draft.trim();
   return <form className="flex min-w-0 flex-1 items-center gap-1" onSubmit={event => {
     event.preventDefault();
@@ -215,18 +218,13 @@ function WorkbenchContent({ api, ticket, generation, target, children }: Omit<Pr
   const activity = offline ? undefined : chat.data?.activeRuns[0];
   const stage = offline ? undefined : ticket.live_stage;
   const showDiscussion = !storyKey && !planning;
-  // Without a project channel, a person settles the work the Router does not manage.
-  const manualReview = !storyKey && ticket.projectChannelAvailable !== true && acceptsVerdict(ticket) && !meta?.todo_id && !ticket.spec_summary.pending && !ticket.spec_summary.failed;
-  const showDecision = !meta?.pending_instruction && !meta?.review_required && (needsReview(ticket) || hasInboxDecision(ticket) || manualReview);
+  const showDecision = !meta?.review_required && (needsReview(ticket) || hasInboxDecision(ticket));
   const refresh = () => Promise.all([
     cache.invalidateQueries({ queryKey: ticketQueryKey, exact: true }), cache.invalidateQueries({ queryKey: ['workspace', generation, 'tickets'] }),
+    cache.invalidateQueries({ queryKey: ['workspace', generation, 'ticket-evidence-record', key] }),
     cache.invalidateQueries({ queryKey: workspaceChannelsKey(generation) }), cache.invalidateQueries({ queryKey: chatKey, exact: true }),
     cache.invalidateQueries({ queryKey: listKey, exact: true }), cache.invalidateQueries({ queryKey: [...ticketQueryKey, 'file'] }),
   ]);
-  const canRetry = !planning && meta?.todo_id && meta.worktree_id && !meta.pending_cleanup &&
-    (isAwaitingDecision(ticket) || (meta.last_failure && ['blocked', 'in_progress'].includes(ticket.status))) &&
-    (meta.candidate_commit || meta.last_failure) && (!meta.pending_instruction || (meta.last_failure && meta.pending_instruction.kind === 'approve'));
-  const retryDelivery = useMutation({ mutationFn: () => api.ticket.retryDelivery({ key }), retry: false, onSettled: refresh });
   const act = async (params: ChannelCardActionParams) => { await api.channel.card.action(params); await refresh(); };
   useLayoutEffect(() => {
     if (offline || !sessionReveal || opened.current === sessionReveal.nonce || (!wide && current !== 'sessions')) return;
@@ -240,11 +238,18 @@ function WorkbenchContent({ api, ticket, generation, target, children }: Omit<Pr
     pushSidePanel({ view: 'transcript', ticketKey: key, sessionId: sessionReveal.sessionId, generation });
   }, [sessionReveal, sessions, list.isFetching, generation, key, wide, current, offline]);
   useEffect(() => { if (!highlighted) return; const timeout = setTimeout(() => setHighlighted(undefined), 1800); return () => clearTimeout(timeout); }, [highlighted]);
-  const syncKeys = [...new Set(messages.flatMap(message => [...message.created_tasks ?? [], ...message.covered_tasks ?? []]))];
-  const syncTasks = useTicketSummaries(api.ticket, generation, { keys: syncKeys }, syncKeys.length > 0);
-  const discussion = showDiscussion && <TicketThread ticket={ticket} messages={messages} syncTasks={syncTasks.data} attachments={ticket.attachments} generation={generation}
+  const referencedKeys = [...new Set(messages.flatMap(message => [
+    ...(message.created_tasks ?? []),
+    ...(message.covered_tasks ?? []),
+    ...(message.cards?.flatMap(card => card.ticketKey ? [card.ticketKey.toUpperCase()] : []) ?? []),
+    ...ticketMentions(message.text),
+  ]).filter(item => item !== key))].sort();
+  const syncTasks = useTicketSummaries(api.ticket, generation, { keys: referencedKeys }, referencedKeys.length > 0);
+  const discussion = showDiscussion && <TicketThread ticket={ticket} sessions={sessions} messages={messages} syncTasks={syncTasks.data} attachments={ticket.attachments} generation={generation}
     activity={activity} pending={chatLive && chat.isPending} error={chatLive && chat.isError ? requestFailure(chat.error, '读取讨论串失败：') : undefined} offline={offline}
     hasMore={discussionHasMore} totalCount={discussionTotalCount} olderPending={olderPending} olderError={olderError} onLoadOlder={loadOlder}
+    renderTicketThumbnail={(ticketKey, meta) => <TicketEvidenceThumbnail api={api.ticket} generation={generation} ticket={{ key: ticketKey, meta }} />}
+    renderEvidenceThumbnail={(card, cardMeta) => <EvidenceCardThumbnail api={api.ticket} generation={generation} card={card} meta={cardMeta} />}
     onRevealCi={target => { if (!wide) setCurrent('verification'); setReveal({ ...target }); }}
     onRevealSession={sessionId => {
       if (!sessions.some(session => session.sessionId === sessionId)) void list.refetch();
@@ -256,8 +261,7 @@ function WorkbenchContent({ api, ticket, generation, target, children }: Omit<Pr
       initialDraft={view.draft} onDraft={draft => { view.draft = draft; }} send={async (message, files) => {
       const uploads = await uploadTicketFiles(api.ticket, files);
       try {
-        if (ticket.project) await api.ticket.comment({ key, body: message, ...(uploads && { uploads }) });
-        else await api.ticket.instruct({ key, kind: 'follow_up', text: message, ...(uploads && { uploads }) });
+        await api.ticket.comment({ key, body: message, ...(uploads && { uploads }) });
       } finally { await refresh(); }
     }} />;
   const parentLink = storyKey && <button type="button" className="min-h-11 text-primary hover:underline"
@@ -269,18 +273,12 @@ function WorkbenchContent({ api, ticket, generation, target, children }: Omit<Pr
   const content =
     <div className={cn(columns, 'min-h-full pt-6')}>
       <div className={cn('flex min-w-0 flex-col', tabs && showDiscussionPanel && 'flex-1')}>
-        <header className="flex flex-wrap items-start gap-2">
+        <header className="flex items-start gap-2">
           <TicketTitle api={api} generation={generation} ticket={ticket} />
-          {canRetry && <Button type="button" size="sm" variant="outline" disabled={!!offline || retryDelivery.isPending}
-            title="保留候选提交，重验门禁并交付，不启动 Worker" onClick={() => retryDelivery.mutate()}>重试交付</Button>}
           {planning && ticket.status !== 'cancelled' &&
-            <CreateTicketShortcut api={api} generation={generation} parent={ticket} project={ticket.project} />}
+            <CreateTicketShortcut api={api} generation={generation} parent={ticket} project={ticket.project} className={compact ? '-my-2 -mr-2' : undefined} />}
         </header>
-        {retryDelivery.error && <p role="alert" className="text-sm text-destructive">{requestFailure(retryDelivery.error, '重试交付失败：')}</p>}
         <TicketSubtitle ticket={ticket} api={api} generation={generation} />
-        {ticket.type === 'story' && ticket.status !== 'backlog' && <p role="status" className="mt-3 rounded-lg border border-border/70 bg-surface-container-low px-3 py-2 text-xs text-muted-foreground">
-          进行中或已关闭的 Story 已锁定需求内容，仅未启动状态可编辑。如需变更，请新建 Story 并使用 supersedes 取代。
-        </p>}
         {ticket.human_input && ticket.type !== 'epic' && <TicketHumanInput api={api} generation={generation} ticketKey={key} words={ticket.human_input} offline={!!offline}
           locked={ticket.type === 'story' && ticket.status !== 'backlog'} />}
         {offline && <div className="mt-4"><OfflineOwnerNotice owner={offline} /></div>}
@@ -306,7 +304,7 @@ function WorkbenchContent({ api, ticket, generation, target, children }: Omit<Pr
         {tabs && current === 'sessions' && parentLink || <TicketInspector ticket={ticket} api={api} generation={generation} reveal={reveal} view={view}
           tab={tabs ? current : undefined} sessions={sessions} sessionsPending={live && list.isPending}
           sessionsError={live && list.isError ? requestFailure(list.error, '读取会话列表失败：') : undefined}
-          highlighted={highlighted} offline={offline} showDecision={showDecision} />}
+          highlighted={highlighted} offline={offline} />}
       </div>}
     </div>;
   return <article ref={article} data-ticket-canvas="" className={cn('@container/ticket flex h-full min-h-0 w-full min-w-0 flex-col wrap-anywhere text-sm', compact && '[&_button]:min-h-11 [&_button]:min-w-11 [&_label]:min-h-11 [&_summary]:min-h-11 [&_a]:min-h-11')}>

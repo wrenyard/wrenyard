@@ -2,6 +2,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { WorkspaceBridge } from '../src/workspace-bridge';
 import { queryClient, shouldInvalidateChannelQuery, shouldInvalidateRouterQuery } from '../src/renderer/app/query-client';
+import { MODEL_SETTINGS_STALE_TIME_MS, modelSettingsQuery } from '../src/renderer/lib/queries';
 import { ticketTreeQuery } from '../src/renderer/lib/ticket-queries';
 import { routeWorkspaceEvent } from '../src/renderer/lib/web-bridge';
 import { emit } from '../src/renderer/lib/window-events';
@@ -68,6 +69,40 @@ describe('workspace event query invalidation', () => {
     expect(invalidated(external)).toBe(true);
     expect(invalidated(router)).toBe(true);
     expect(shouldInvalidateRouterQuery(router)).toBe(true);
+  });
+
+  it('routes bot.alert events to channel invalidation or DM refresh', async () => {
+    const directory = key('channels');
+    const feed = key('messages', 'ch_alert');
+    seed(directory, feed);
+
+    const dmEvents: unknown[] = [];
+    const listener = (event: Event) => { dmEvents.push((event as CustomEvent).detail); };
+    window.addEventListener('agent-events-changed', listener);
+    try {
+      routeWorkspaceEvent('bot.alert', { botId: 'proj-bot', channelId: 'ch_alert' }, 'bot');
+      await vi.waitFor(() => expect(invalidated(feed)).toBe(true));
+      expect(invalidated(directory)).toBe(true);
+      expect(dmEvents).toEqual([]);
+
+      routeWorkspaceEvent('bot.alert', { botId: 'chief' }, 'bot');
+      expect(dmEvents).toEqual([{ botId: 'chief' }]);
+    } finally {
+      window.removeEventListener('agent-events-changed', listener);
+    }
+  });
+
+  it('invalidates model settings queries on config.models.updated events and caches them for 5 minutes', async () => {
+    const primary = modelSettingsQuery.queryKey;
+    const scoped = [...modelSettingsQuery.queryKey, 'local'] as const;
+    seed([...primary], [...scoped]);
+
+    expect(modelSettingsQuery.staleTime).toBe(MODEL_SETTINGS_STALE_TIME_MS);
+    expect(MODEL_SETTINGS_STALE_TIME_MS).toBe(300_000);
+
+    routeWorkspaceEvent('config.models.updated', undefined, 'model-directory');
+    await vi.waitFor(() => expect(invalidated(primary)).toBe(true));
+    expect(invalidated(scoped)).toBe(true);
   });
 });
 

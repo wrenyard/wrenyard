@@ -11,7 +11,7 @@ import { workerFiles } from '../lib/core/router/state-store.mts'
 import type { RuntimeTodoRecord } from '../lib/core/router/types.mts'
 import { reviewIntentHash } from '../lib/core/ticket/intent-tree.mts'
 import { TicketBoard } from '../lib/core/ticket/store.mts'
-import { PiRuntimeService } from '../lib/daemon/execution/pi-runtime-service.mts'
+import { AgentExecutor } from "../lib/daemon/execution/index.mts"
 import { processIdentity, RunRegistry } from '../lib/daemon/execution/run-registry.mts'
 import { TicketRouterService } from '../lib/daemon/services/ticket-router-service.mts'
 import { registerTicketHandlers } from '../lib/server/handlers/ticket.mts'
@@ -23,7 +23,7 @@ import { fixedBudget } from './resource-fixtures.ts'
 
 let root: string
 let workspace: string
-let runtime: PiRuntimeService
+let runtime: AgentExecutor
 let service: TicketRouterService
 
 const git = (cwd: string, ...args: string[]) => execFileSync('git', args, { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim()
@@ -49,7 +49,7 @@ beforeEach(async () => {
   vi.stubEnv('WRENYARD_STATE_HOME', join(root, 'state'))
   vi.stubEnv('PI_CODING_AGENT_DIR', join(root, 'pi-agent'))
   // The daemon's own wiring: the Router service, the ticket handlers and the session service they register.
-  runtime = new PiRuntimeService({ readConfig, env: { ...process.env, PI_CODING_AGENT_DIR: join(root, 'pi-agent') }, resolveExecutable: async () => fakePi })
+  runtime = new AgentExecutor({ readConfig, env: { ...process.env, PI_CODING_AGENT_DIR: join(root, 'pi-agent') }, resolveExecutable: async () => fakePi })
   service = new TicketRouterService(workspace, readConfig, await fixedBudget(), runtime)
   registerTicketHandlers(new RpcRouter(), service, runtime, readConfig)
 })

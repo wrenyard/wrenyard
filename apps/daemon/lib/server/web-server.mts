@@ -14,14 +14,14 @@ import { isNodeId, MESH_CALL_PATH, type MeshHealth, type MeshReach } from '@wren
 import { MESH_CONNECT_PATH, MESH_REQUEST_HOST } from '@wrenyard/protocol/relay'
 import type { DaemonStatusResult } from '../protocol/methods/daemon.mts'
 import { getWrenyardEventBus } from '../events/event-bus.mts'
-import type { NodeRegistryConfig, WebConfig } from '../config/types.mts'
+import type { BotAlertsConfig, NodeRegistryConfig, WebConfig } from '../config/types.mts'
 import { assertRealInside } from '../daemon/services/bot-agents/config.mts'
 import { parseChannelAttachmentUrl } from '../daemon/services/channel-attachments.mts'
 import type { ChannelStore } from '../daemon/services/channel-store.mts'
 import { MESH_CALL_MAX_BYTES, MESH_CALL_VERSION, MESH_CALL_VERSION_HEADER, type MeshCalls } from '../mesh/call.mts'
 import type { MeshLan } from '../mesh/lan.mts'
 import { allowsMeshCall, isLoopbackWebHost, webAccess } from './web-access.mts'
-import { WebPushStore, endpointHost, parseDevice, eventNotification, pushErrorCode } from './web-push.mts'
+import { WebPushStore, endpointHost, parseDevice, eventNotification, pushErrorCode, sendOutcomeBark } from './web-push.mts'
 import { bundledSuiteRoot, bundledSuiteVersion, runningFromBundle } from '../layout/suite-root.mts'
 import { resolveEnvName } from '../config/env-name.mts'
 import { isProjectVisible, resolveHostVisibleProjects } from '../core/project/visibility.mts'
@@ -156,6 +156,7 @@ export async function resolveWebEvidence(url: string, currentWorkspace: () => st
 export async function startWebServer(options: { web?: WebConfig; nodes?: NodeRegistryConfig; nodeId: string; mesh?: WebMesh; envName?: string; ipcPath: string; workspace: () => string;
   channels?: () => Pick<ChannelStore, 'resolveAttachment'>; warn: (error: unknown) => void;
   currentEnvName?: () => string;
+  bark?: () => BotAlertsConfig['bark'];
   logPush?: Parameters<typeof WebPushStore.open>[1] }) {
   const logPush: Parameters<typeof WebPushStore.open>[1] = options.logPush ?? ((level, message, fields) => {
     if (level === 'warn') options.warn(new Error(`${message} ${JSON.stringify(fields)}`))
@@ -338,7 +339,7 @@ export async function startWebServer(options: { web?: WebConfig; nodes?: NodeReg
       const body = await jsonBody(req, res, 16 * 1024 * 1024, true)
       if (res.writableEnded) return
       if (typeof body?.method !== 'string') { json(res, 400, { error: INVALID_REQUEST }); return }
-      // These legacy IPC replies include the runtime credential. Web settings only use the endpoint summary.
+      // Keep the legacy methods IPC-only. Web clients read config.models.get.
       if (body.method === 'gateway.connection' || body.method === 'gateway.settings') {
         json(res, 403, { error: 'ipc_only' }); return
       }
@@ -446,6 +447,9 @@ export async function startWebServer(options: { web?: WebConfig; nodes?: NodeReg
     broadcast(event)
     const notification = eventNotification(event, options.currentEnvName?.() ?? envName)
     if (notification) {
+      if (event.kind === 'ticket.status_changed' && event.data?.status === 'done') {
+        void sendOutcomeBark(notification, event.data.resolution, options.bark?.(), logPush)
+      }
       broadcast({ kind: 'web.notification', data: notification })
       const online = new Set([...clients].filter(([client]) => !client.destroyed).map(([, device]) => device))
       return ensurePush().then(push => { if (!pushClosed) return push?.dispatch(notification, online) })

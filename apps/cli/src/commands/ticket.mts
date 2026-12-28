@@ -1,7 +1,7 @@
 import { closeSync, constants, fstatSync, openSync, readFileSync, readSync } from 'node:fs'
 import { basename } from 'node:path'
 import { parseArgs, type ParseArgsOptionsConfig } from 'node:util'
-import { currentTicketStatus, isRetiredTicketTarget, MAX_TICKET_ATTACHMENT_BYTES, MAX_TICKET_ATTACHMENTS_PER_UPLOAD, retiredTicketTargetMessage } from '@wrenyard/protocol/common'
+import { currentTicketStatus, isNonLocalBranch, isRetiredTicketTarget, MAX_TICKET_ATTACHMENT_BYTES, MAX_TICKET_ATTACHMENTS_PER_UPLOAD, retiredTicketTargetMessage } from '@wrenyard/protocol/common'
 import { RUNTIME_TODO_STATUSES } from '../router/types.mts'
 import { TICKET_AUTHORING_TEMPLATE } from '@wrenyard/protocol/workspace'
 import { boardColumns, formatBoard, formatDetail, formatList, formatMutation, formatSessions, formatSpecs } from '../ticket/format.mts'
@@ -9,7 +9,7 @@ import { importSpecs, inlineSpec, specInput } from '@wrenyard/daemon/core/ticket
 import { normalizeKey } from '../ticket/store.mts'
 import {
   assertSessionTarget, ACCEPTANCE_MODES, choice, priority, REOPEN_TARGETS, SPEC_TEST_STATUSES, TICKET_RESOLUTIONS, TICKET_SESSION_KINDS, TICKET_SESSION_STATUSES, TICKET_STATUSES, TICKET_TYPES, TicketError,
-  type SpecEdits, type SpecTestStatus, type TicketAcceptanceSpec, type TicketE2EInput, type TicketSessionInput, type TicketView,
+  type SpecEdits, type SpecTestStatus, type TicketAcceptanceSpec, type TicketACInput, type TicketSessionInput, type TicketView,
 } from '../ticket/types.mts'
 import { managedAgentActor } from '@wrenyard/control/transport'
 import { ticketRequest } from '../ticket/client.mts'
@@ -22,7 +22,7 @@ const flag = { type: 'boolean' } as const
 const common = { workspace: text, config: text, json: flag, help: { ...flag, short: 'h' } } as const
 const acceptanceFlags = { 'acceptance-mode': text, 'acceptance-cmd': text, 'expect-output': many }
 const structuredFlags = { background: text, goals: text, 'in-scope': text, 'out-of-scope': text, milestones: text, 'user-value': text, ac: many, notes: text }
-const editable = { ...acceptanceFlags, ...structuredFlags, type: text, env: text, 'deliver-to': text, supersedes: text, title: text, 'human-input': text, description: text, 'description-file': text, attach: many, priority: text, assignee: text, parent: text, 'spec-tests-file': text, e2e: many }
+const editable = { ...acceptanceFlags, ...structuredFlags, type: text, env: text, 'deliver-to': text, supersedes: text, title: text, 'human-input': text, description: text, 'description-file': text, attach: many, priority: text, assignee: text, parent: text, 'spec-tests-file': text }
 const dependencies = { blocks: many, 'blocked-by': many }
 const filters = { status: many, type: many, priority: many, project: text, 'include-archived': flag, label: many, parent: text, assignee: text, search: text }
 const movement = { resolution: text, reason: text, actor: text }
@@ -36,8 +36,9 @@ const options = {
   update: { ...editable, actor: text, unassign: flag, worktree: text, 'release-worktree': flag, 'enrichment-done': flag, labels: text, 'add-label': many, 'remove-label': many, 'add-spec': many, 'remove-spec': many,
     'replace-spec-tests': flag, 'add-spec-test': many, 'check-spec-test': many, 'uncheck-spec-test': many, 'fail-spec-test': many, 'skip-spec-test': many,
     'spec-test-evidence': many, 'spec-test-status': many, 'remove-spec-test': many },
-  deliver: { retry: flag, commit: text, todo: text, evidence: many, 'evidence-summary': text, actor: text },
-  tree: { project: text, 'include-archived': flag }, list: filters, board: filters, show: {}, transition: movement, close: movement, reopen: { to: text, reason: text, actor: text },
+  deliver: { 'ignore-checks': flag, 'evidence-summary': text, reason: text, actor: text }, start: { reason: text, actor: text }, rework: { text, actor: text },
+  attachments: {}, tree: { project: text, 'include-archived': flag }, list: filters, board: filters, show: {}, transition: movement,
+  close: { ...movement, status: text, recursive: flag }, reopen: { to: text, reason: text, actor: text },
   comment: { author: text, body: { ...text, short: 'm' }, text, attach: many },
   link: { ...dependencies, parent: text, actor: text }, unlink: { ...dependencies, parent: flag, actor: text },
   spec: { ...specAdd, ...specMark },
@@ -47,7 +48,7 @@ const options = {
 type Command = keyof typeof options
 const syntax: Record<Command, string> = {
   tree: '[--project <project>] [--include-archived]', create: '[--title <title>] [--human-input <text>]', update: '<key>', list: '', board: '', show: '<key>', transition: '<key> <status>', close: '<key>',
-  deliver: '<key> [--retry]', reopen: '<key> [--to <todo|backlog|in_progress>]',
+  attachments: 'list <key>', deliver: '<key> [--ignore-checks]', start: '<key>', rework: '<key> --text <changes>', reopen: '<key> [--to <todo|backlog|in_progress>]',
   comment: '<key> [--body <text>] [--attach <file>]', link: '<key>', unlink: '<key>', spec: '<key> <add|check|uncheck|fail|skip|remove|list> [test-id]',
   session: '<key> <add|update|list> [session-id]', runtime: 'list [--project <project>] [--status <status>] | show <id>',
 }
@@ -59,23 +60,25 @@ function commandHelp(command: Command): string {
   const help = [`Usage: wrenyard ticket ${command} ${syntax[command]} [options]`, ...Object.entries(flags).map(([name, option]) =>
     `  --${name}${option.short ? `, -${option.short}` : ''}${name === 'deliver-to' ? ' <branch>' : name === 'env' ? ' <name>' : option.type === 'string' ? ' <value>' : ''}${option.multiple ? ' (repeatable)' : ''}`)].join('\n')
   if (command === 'list' || command === 'board') return `${help}\n  --no-include-archived  Hide completed and cancelled Epics and Stories.`
-  if (command === 'transition' || command === 'reopen') return `${help}\n  Story 只能按未启动 → 进行中 → 已完成或已取消单向流转，不能退回或重新打开；需要变更需求请新建 Story 并使用 supersedes 取代旧 Story。\n  Moving a project-bound Story to in_progress starts a planner session that breaks it into Tasks; repeating it while a planner is queued or running starts no second session.`
+  if (command === 'deliver') return `${help}\n  Deliver all commits in the worktree. Repeat to retry. Only the project Bot may use --ignore-checks to bypass CI and spec checks.`
+  if (command === 'close') return `${help}\n  Cancels execution tickets. Planning tickets accept --status done|cancelled and --recursive for completion.`
+  if (command === 'transition' || command === 'start' || command === 'reopen') return `${help}\n  Story 只能按未启动 → 进行中 → 已完成或已取消单向流转，不能退回或重新打开；需要变更需求请新建 Story 并使用 supersedes 取代旧 Story。\n  Moving a project-bound Story to in_progress starts a planner session that breaks it into Tasks; repeating it while a planner is queued or running starts no second session.`
   if (command !== 'create' && command !== 'update') return help
   const lifecycle = command === 'create' ? '\n\nTask, Bug and Subtask start in todo. Story and Epic start in backlog (未启动); only a person or the root project channel Bot moves them to done or cancelled.' : '\n\n进行中或已关闭的 Story 只读锁定，仅未启动状态可编辑。需要调整需求请新建 Story 并使用 --supersedes 取代旧 Story。'
   const target = 'Use --deliver-to <branch> to integrate into an existing local branch. Set a non-default branch on the execution device with the project checkout. The branch is locked once work starts or a worktree is bound.'
-  const e2e = 'Use --e2e "<title>[::<description>]" to declare E2E acceptance items. Repeat the flag for multiple items; update replaces the whole list. Declarations lock once the candidate is under review.'
+  const ac = 'Use --ac "<title>[::<description>]" for Task, Bug and Subtask AC items, or --ac "<given>::<when>::<then>" for Story structured AC. Repeat the flag for multiple items; update replaces the whole list. Execution AC declarations lock once the candidate is under review.'
   const supersedes = 'Use --supersedes <KEY|none> to replace a Story. Saving this relation cancels the unfinished old Story and its todo execution tickets.'
   const reset = command === 'update' ? ' Use --deliver-to default to reset the target.' : ''
   const device = 'Execution tickets require a device. Use --env <name> to assign one. New execution tickets default to the local device.'
-  const words = 'Use --human-input <text> for the person’s own plain-text words; they are shown verbatim and stay separate from the AI-supplied detail in --title, --description, --spec and --e2e. Supply both at once to file a complete ticket. Supply --human-input alone and the ticket takes a placeholder title from its first sentence and waits for the project channel Bot to complete it.'
-  return `${help}${lifecycle}\n\n${words}\n\n${device}\n\n${target}${reset}\n\n${supersedes}\n\n${e2e}\n\n${TICKET_AUTHORING_TEMPLATE}`
+  const words = 'Use --human-input <text> for the person’s own plain-text words; they are shown verbatim and stay separate from the AI-supplied detail in --title, --description, --spec and --ac. Supply both at once to file a complete ticket. Supply --human-input alone and the ticket takes a placeholder title from its first sentence and waits for the project channel Bot to complete it.'
+  return `${help}${lifecycle}\n\n${words}\n\n${device}\n\n${target}${reset}\n\n${supersedes}\n\n${ac}\n\n${TICKET_AUTHORING_TEMPLATE}`
 }
 
 function parse<const T extends ParseArgsOptionsConfig>(args: string[], schema: T, count: number, command: Command) {
   const { values, positionals } = parseArgs({ args, options: { ...common, ...schema }, allowPositionals: true, strict: true,
     allowNegative: command === 'list' || command === 'board' })
   if (positionals.length !== count) throw new Error(`Usage: wrenyard ticket ${command} ${syntax[command]} [options]`)
-  if ('deliver-to' in values && typeof values['deliver-to'] === 'string' && values['deliver-to'].startsWith('origin/')) {
+  if ('deliver-to' in values && typeof values['deliver-to'] === 'string' && isNonLocalBranch(values['deliver-to'])) {
     throw new TicketError('unsupported_delivery_target', '--deliver-to requires a local branch.')
   }
   return { values, positionals }
@@ -93,11 +96,15 @@ function description(value?: string, file?: string): string | undefined {
 type StructuredCreateFields = { epic_fields?: EpicFields; story_fields?: StoryFieldsInput }
 type StructuredUpdateFields = { epic_fields?: Partial<EpicFields>; story_fields?: StoryFieldsPatch }
 
+function isStoryAcContext(flags: Record<string, unknown>, type: string | undefined): boolean {
+  return type === 'story' || flags['user-value'] !== undefined || flags.notes !== undefined
+}
+
 function structuredFields(flags: Record<string, unknown>, type: string | undefined, descriptionSupplied: boolean, creating: true): StructuredCreateFields
 function structuredFields(flags: Record<string, unknown>, type: string | undefined, descriptionSupplied: boolean, creating: false): StructuredUpdateFields
 function structuredFields(flags: Record<string, unknown>, type: string | undefined, descriptionSupplied: boolean, creating: boolean): StructuredCreateFields | StructuredUpdateFields {
   const epicKeys = ['background', 'goals', 'in-scope', 'out-of-scope', 'milestones']
-  const storyKeys = ['user-value', 'ac', 'notes']
+  const storyKeys = isStoryAcContext(flags, type) ? ['user-value', 'ac', 'notes'] : ['user-value', 'notes']
   const hasEpic = epicKeys.some(key => flags[key] !== undefined)
   const hasStory = storyKeys.some(key => flags[key] !== undefined)
   if (hasEpic && hasStory) throw new Error('Choose either Epic or Story structured fields.')
@@ -165,10 +172,10 @@ function acceptance(flags: { 'acceptance-mode'?: string; 'acceptance-cmd'?: stri
 function csv(values?: string[]): string[] | undefined {
   return values?.flatMap(value => value.split(',').map(part => required(part, 'list item')))
 }
-function e2eItems(values?: string[]): TicketE2EInput[] | undefined {
+function acItems(values?: string[]): TicketACInput[] | undefined {
   return values?.map(value => {
     const split = value.indexOf('::')
-    const title = required(split < 0 ? value : value.slice(0, split), '--e2e title')
+    const title = required(split < 0 ? value : value.slice(0, split), '--ac title')
     return { title, ...(split >= 0 && value.slice(split + 2).trim() ? { description: value.slice(split + 2).trim() } : {}) }
   })
 }
@@ -245,7 +252,7 @@ async function dispatch(command: Command, args: string[]): Promise<void> {
         human_input: v['human-input'], enrich: v.enrich === true ? true : undefined, ...structured,
         env: v.env, deliver_to: v['deliver-to'], supersedes: supersedesKey(v.supersedes, true) as string | undefined,
         acceptance: acceptance(v), reporter: v.reporter, assignee: v.assignee, parent: v.parent === undefined ? undefined : normalizeKey(v.parent),
-        blocks: v.blocks, blocked_by: v['blocked-by'], labels: csv(v.label), spec_paths: v.spec, spec_tests: additions(v['spec-tests-file'], v['spec-test']), e2e: e2eItems(v.e2e),
+        blocks: v.blocks, blocked_by: v['blocked-by'], labels: csv(v.label), spec_paths: v.spec, spec_tests: additions(v['spec-tests-file'], v['spec-test']), ac: isStoryAcContext(v, type) ? undefined : acItems(v.ac),
         sourceChannelId: v['source-channel'], sourceThreadId: v['source-thread'], uploads: await uploadAttachments(v, v.attach),
       })
     }
@@ -301,39 +308,58 @@ async function dispatch(command: Command, args: string[]): Promise<void> {
         changes.push({ id, evidence })
       }
       const descriptionValue = description(v.description, v['description-file'])
-      const structured = structuredFields(v, v.type === undefined ? undefined : choice(TICKET_TYPES, v.type, 'type'), descriptionValue !== undefined && !!descriptionValue.trim(), false)
+      const explicitType = v.type === undefined ? undefined : choice(TICKET_TYPES, v.type, 'type')
+      const targetType = explicitType ?? (v.ac !== undefined && v['user-value'] === undefined && v.notes === undefined
+        ? (await ticketRequest(v, 'ticket.get', { key })).type
+        : undefined)
+      const structured = structuredFields(v, targetType, descriptionValue !== undefined && !!descriptionValue.trim(), false)
       return mutate(v, 'Updated', 'ticket.update', { key,
-        title: v.title === undefined ? undefined : required(v.title, '--title'), type: v.type === undefined ? undefined : choice(TICKET_TYPES, v.type, 'type'),
+        title: v.title === undefined ? undefined : required(v.title, '--title'), type: explicitType,
         human_input: v['human-input'], enrichment_done: v['enrichment-done'] === true ? true : undefined, ...structured,
         env: v.env, deliver_to: v['deliver-to'] === 'default' ? null : v['deliver-to'], supersedes: supersedesKey(v.supersedes, false),
         description: descriptionValue, priority: v.priority === undefined ? undefined : priority(v.priority),
         parent: parentKey(v.parent), assignee: v.unassign ? null : v.assignee,
         worktree_id: v['release-worktree'] ? null : v.worktree === undefined ? undefined : required(v.worktree, '--worktree'), labels: v.labels === undefined ? undefined : csv(v.labels ? [v.labels] : []),
         acceptance: acceptance(v), addLabels: csv(v['add-label']), removeLabels: csv(v['remove-label']), addPaths: v['add-spec'], removePaths: v['remove-spec'],
-        specs: { replace: v['replace-spec-tests'], add: additions(v['spec-tests-file'], v['add-spec-test']), changes, remove: v['remove-spec-test'] }, e2e: e2eItems(v.e2e),
+        specs: { replace: v['replace-spec-tests'], add: additions(v['spec-tests-file'], v['add-spec-test']), changes, remove: v['remove-spec-test'] },
+        ac: isStoryAcContext(v, targetType) ? undefined : acItems(v.ac),
         actor: v.actor, uploads: await uploadAttachments(v, v.attach) })
+    }
+    case 'attachments': {
+      const { values, positionals: [action, key] } = parse(args, options.attachments, 2, command)
+      if (action !== 'list') throw new Error(`Usage: wrenyard ticket attachments ${syntax.attachments}`)
+      return run(values, 'ticket.attachments.list', { key }, ({ attachments }) => attachments.length
+        ? attachments.map(file => `${file.id}  ${file.kind}  ${file.name}  ${file.uri}`).join('\n') : 'No attachments.')
     }
     case 'deliver': {
       const { values: v, positionals: [key] } = parse(args, options.deliver, 1, command)
-      if (v.retry) {
-        if (v.commit || v.todo || v.evidence || v['evidence-summary']) throw new Error('--retry uses the existing candidate and evidence.')
-        return mutate(v, 'Requested delivery retry for', 'ticket.retryDelivery', { key, actor: v.actor })
-      }
-      return mutate(v, 'Delivered', 'ticket.deliver', { key,
-        commit: v.commit, todo_id: v.todo, evidence: v.evidence, evidence_summary: v['evidence-summary'], actor: v.actor ?? 'local',
-      })
+      return mutate(v, 'Delivered', 'ticket.deliver', { key, ignore_checks: v['ignore-checks'], reason: v.reason, evidence_summary: v['evidence-summary'], actor: v.actor })
     }
-    case 'transition': case 'close': {
-      const { values: v, positionals: [key, dest] } = parse(args, movement, command === 'close' ? 1 : 2, command)
-      const target = dest?.trim().toLowerCase() ?? 'done'
+    case 'start': {
+      const { values: v, positionals: [key] } = parse(args, options.start, 1, command)
+      return mutate(v, 'Started', 'ticket.start', { key, reason: v.reason, actor: v.actor })
+    }
+    case 'rework': {
+      const { values: v, positionals: [key] } = parse(args, options.rework, 1, command)
+      return mutate(v, 'Queued rework for', 'ticket.rework', { key, text: required(v.text, '--text'), actor: v.actor })
+    }
+    case 'close': {
+      const { values: v, positionals: [key] } = parse(args, options.close, 1, command)
+      const status = v.status === undefined ? undefined : choice(['done', 'cancelled'] as const, v.status, 'status')
+      const resolution = v.resolution === undefined ? undefined : choice(TICKET_RESOLUTIONS, v.resolution, 'resolution')
+      return mutate(v, 'Closed', 'ticket.close', { key, status, actor: v.actor, reason: v.reason, resolution, recursive: v.recursive })
+    }
+    case 'transition': {
+      const { values: v, positionals: [key, dest] } = parse(args, movement, 2, command)
+      const target = dest.trim().toLowerCase()
       if (isRetiredTicketTarget(target)) throw new TicketError('invalid_transition', retiredTicketTargetMessage(target))
       const status = choice(TICKET_STATUSES, target, 'status')
       const resolution = v.resolution === undefined ? undefined : choice(TICKET_RESOLUTIONS, v.resolution, 'resolution')
-      return mutate(v, command === 'close' ? 'Closed' : 'Moved', 'ticket.transition', { key, to: status, actor: v.actor, reason: v.reason, resolution, close: command === 'close' })
+      return mutate(v, 'Moved', 'ticket.transition', { key, to: status, actor: v.actor, reason: v.reason, resolution })
     }
     case 'reopen': {
       const { values: v, positionals: [key] } = parse(args, options.reopen, 1, command)
-      // Without --to the daemon picks the target by ticket type: in_progress for an Epic or Story, todo for execution tickets.
+      // The daemon defaults to in_progress for Epics and todo for execution tickets.
       const to = v.to === undefined ? undefined : choice(REOPEN_TARGETS, v.to, 'reopen status')
       return mutate(v, 'Reopened', 'ticket.reopen', { key, to, actor: v.actor, reason: v.reason })
     }

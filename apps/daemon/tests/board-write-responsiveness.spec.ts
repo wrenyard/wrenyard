@@ -8,7 +8,7 @@ import { pendingChannelEvents } from '../lib/core/ticket/channel-events.mts'
 import { channelEventsPath } from '../lib/core/ticket/persistence.mts'
 import { TicketBoard } from '../lib/core/ticket/store.mts'
 import { runGit } from '../lib/core/vcs/git.mts'
-import { PiRuntimeService } from '../lib/daemon/execution/pi-runtime-service.mts'
+import { AgentExecutor } from "../lib/daemon/execution/index.mts"
 import { TicketRouterService } from '../lib/daemon/services/ticket-router-service.mts'
 import { getWrenyardEventBus } from '../lib/events/event-bus.mts'
 import { registerTicketHandlers } from '../lib/server/handlers/ticket.mts'
@@ -39,7 +39,7 @@ beforeEach(async () => {
   vi.stubEnv('WRENYARD_STATE_HOME', join(workspace, 'state'))
   const config = () => normalizeWrenyardServiceConfig({ workspace: { root: workspace }, envName: 'fixture', workspaceSync: { enabled: true } }, { configDir: workspace })
   const budget = await fixedBudget()
-  const runtime = new PiRuntimeService({ readConfig: config })
+  const runtime = new AgentExecutor({ readConfig: config })
   service = new TicketRouterService(workspace, config, budget, runtime)
   rpc = new RpcRouter()
   registerTicketHandlers(rpc, service, runtime, config)
@@ -109,7 +109,7 @@ it('serves the last committed version while a ticket write retries and notifies 
   await vi.waitFor(() => expect(notices).toEqual(['blocked']))
 })
 
-it('replays an interrupted multi-ticket write before exposing the new revision and its channel event', async () => {
+it('replays an interrupted multi-ticket write before exposing the new revision without queuing a channel event', async () => {
   const first = await call('ticket.create', { title: 'Existing dependency' })
   const before = await call('ticket.summaries', {})
   const replay = gate()
@@ -140,8 +140,7 @@ it('replays an interrupted multi-ticket write before exposing the new revision a
     { key: first.key, blockedBy: [second] }, { key: second, title: 'Linked ticket' },
   ] })
   expect(await call('ticket.get', { key: second })).toHaveProperty('blocks', [first.key])
-  const events = await pendingChannelEvents(workspace)
-  expect(events).toEqual([expect.objectContaining({ ticket: expect.objectContaining({ ticketKey: second }) })])
+  expect(await pendingChannelEvents(workspace)).toEqual([])
   await expect(lstat(journal)).rejects.toMatchObject({ code: 'ENOENT' })
 })
 

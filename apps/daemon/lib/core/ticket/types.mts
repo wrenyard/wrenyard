@@ -1,24 +1,28 @@
-import { TICKET_PRIORITIES, type Ticket, type TicketPriority, type TicketSessionRef, type TicketView } from '@wrenyard/protocol/workspace'
+import { TICKET_PRIORITIES, type DeliveryInput as DeliveryRequest, type Ticket, type TicketPriority, type TicketSessionRef, type TicketView } from '@wrenyard/protocol/workspace'
 
-export { TICKET_E2E_STATUSES, TICKET_REVIEW_FOCUSES, TICKET_STATUSES, TICKET_TYPES,
-  type TicketE2EInput, type TicketE2EItem, type TicketE2EStatus, type TicketReviewFocus, type TicketStatus, type TicketType } from '@wrenyard/protocol/common'
+/** Set only by the daemon, never accepted as a ticket.deliver parameter. */
+export type DeliveryInput = DeliveryRequest & { authorizedProject?: string }
+
+export { isTicketReviewFocusSelection, normalizeTicketReviewFocus, TICKET_AC_STATUSES, TICKET_REVIEW_FOCUSES, TICKET_STATUSES, TICKET_TYPES,
+  ticketReviewFocusLabel, ticketReviewFocusList,
+  type TicketAcDecision, type TicketACInput, type TicketACItem, type TicketAcStatus, type TicketReviewFocus, type TicketReviewFocusSelection, type TicketStatus, type TicketType } from '@wrenyard/protocol/common'
 export { TICKET_PRIORITIES, TICKET_RESOLUTIONS, SPEC_TEST_STATUSES, TICKET_SESSION_KINDS, TICKET_ENRICHMENT_STATUSES,
-  TICKET_SESSION_STATUSES, EXTERNAL_SESSION_ROLES, REOPEN_TARGETS, SYNC_WORK_TYPES, ACCEPTANCE_MODES, TICKET_INSTRUCTION_KINDS } from '@wrenyard/protocol/workspace'
+  TICKET_SESSION_STATUSES, EXTERNAL_SESSION_ROLES, REOPEN_TARGETS, SYNC_WORK_TYPES, ACCEPTANCE_MODES, TICKET_WAITING_REASONS } from '@wrenyard/protocol/workspace'
 export type {
-  AcceptanceArtifactMeta, CiItem, CiPhase, CreateInput, DeliveryInput, DeliveryResult, EscalationInput, EpicFields,
+  AcceptanceArtifactMeta, CiItem, CiPhase, CreateInput, DeliveryResult, EscalationInput, EpicFields,
   ExternalSessionRole, IntegrationFailure, IntentChangeProposal, IntentChanges,
   PendingDeliveryCleanup, ProposalSpec, ReopenTarget, ReworkVerification, SpecEdits, SpecInput,
   SpecSummary, SpecTestItem, SpecTestStatus, StorySyncState, SyncIssue, SyncThread, SyncWorkInput, Ticket,
-  TicketAcceptanceSpec, TicketApproval, TicketCiResult, TicketCiRun, TicketCiView, TicketComment, TicketDeliveryMeta,
+  TicketAcceptanceSpec, TicketCiResult, TicketCiRun, TicketCiView, TicketComment, TicketDeliveryMeta,
   TicketEnrichment, TicketEnrichmentStatus,
-  TicketEscalation, TicketFailure, TicketFile, TicketFilter, TicketHistoryEntry, TicketInstruction,
-  TicketInstructionInput, TicketLinks, TicketPriority, TicketResolution, TicketReviewOption,
+  TicketEscalation, TicketFailure, TicketFile, TicketFilter, TicketHistoryEntry,
+  TicketLinks, TicketPriority, TicketResolution, TicketReviewOption,
   TicketReviewSummary, TicketSessionContinuation, TicketSessionInput, TicketSessionKind, TicketSessionOrigin, TicketSessionRef, TicketSessionStatus, TicketSummary,
-  TicketSyncRound, TicketView, UpdateInput, StoryAcceptanceCriterion, StoryFields,
+  TicketSyncRound, TicketView, TicketWaitingDetail, TicketWaitingReason, UpdateInput, StoryAcceptanceCriterion, StoryFields,
 } from '@wrenyard/protocol/workspace'
 
 /** Statuses a reopen may leave from. */
-export const REOPEN_SOURCES = ['done', 'blocked', 'cancelled'] as const
+export const REOPEN_SOURCES = ['done', 'cancelled'] as const
 /** Key prefix for tickets created without a project or an explicit prefix. */
 export const DEFAULT_TICKET_PREFIX = 'TKT'
 

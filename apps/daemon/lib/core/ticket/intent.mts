@@ -1,5 +1,5 @@
 import { projectBotId, rootProjectOf } from '@wrenyard/protocol/channel'
-import { TicketError, type Ticket } from './types.mts'
+import { TicketError, type DeliveryInput, type Ticket } from './types.mts'
 
 type Node = Pick<Ticket, 'key' | 'type' | 'parent'>
 
@@ -19,15 +19,31 @@ export function isProjectBot(project: string | null, actor: string): boolean {
   return root !== undefined && actor === `bot:${projectBotId(root)}`
 }
 
+export interface BotProjectScope {
+  actor?: string
+  allProjects?: boolean
+  allowedProjects?: (project: string) => boolean
+}
+
+/** Live tool grants override the root owner's default, including an explicitly empty scope. */
+export function isAuthorizedBot(project: string | null, actor: string, scope?: BotProjectScope, registered?: (id: string) => boolean): boolean {
+  if (!project || !actor.startsWith('bot:')) return false
+  const owner = isProjectBot(project, actor)
+  if (!scope) return owner
+  if (scope.actor !== actor || !(registered?.(actor.slice(4)) ?? owner)) return false
+  return scope.allowedProjects?.(project) ?? scope.allProjects ?? owner
+}
+
+/** Replay the project authorized at admission when delivery resumes from a saved intent. */
+export function isBotDelivery(project: string | null, input: DeliveryInput): boolean {
+  if (!project || !input.actor?.startsWith('bot:')) return false
+  return input.authorizedProject === undefined ? isProjectBot(project, input.actor) : input.authorizedProject === project
+}
+
 export function guardIntent(ticket: Ticket, actor: string, isRegisteredBot?: (id: string) => boolean) {
   if (isHumanActor(actor, isRegisteredBot)) return
   if (ticket.type === 'epic') throw new TicketError('epic_requires_human', 'Epic 必须由人亲自编辑')
-  if (ticket.type === 'story') throw new TicketError('forbidden_actor', 'Story 需求只能由人修改；本项目的频道 Bot 可修改未启动 Story 的标题、结构化字段和验收定义。')
-}
-
-/** Who sent an instruction, as recorded in the ticket history. */
-export function instructionActor(ticket: Pick<Ticket, 'history'>, id: string): string | undefined {
-  return ticket.history.findLast(entry => entry.instruction?.id === id)?.actor
+  if (ticket.type === 'story') throw new TicketError('forbidden_actor', 'Story 需求只能由人修改；获授权的 Bot 可修改未启动 Story 的标题、结构化字段和验收定义。')
 }
 
 /** Only tasks, subtasks and bugs execute. A subtask runs inside its nearest task or bug. Epics and Stories never execute. */

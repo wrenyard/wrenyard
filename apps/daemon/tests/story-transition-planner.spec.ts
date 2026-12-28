@@ -5,7 +5,7 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { normalizeWrenyardServiceConfig } from '../lib/config/normalize.mts'
 import { TicketBoard } from '../lib/core/ticket/store.mts'
 import type { TicketView } from '../lib/core/ticket/types.mts'
-import { PiRuntimeService } from '../lib/daemon/execution/pi-runtime-service.mts'
+import { AgentExecutor } from "../lib/daemon/execution/index.mts"
 import { createBotAgentKernel, type BotAgentKernel } from '../lib/daemon/services/bot-agents/kernel.mts'
 import { agentToolSpecs, createAgentToolRunner, type AgentToolContext } from '../lib/daemon/services/bot-agents/tools.mts'
 import { ChannelStore } from '../lib/daemon/services/channel-store.mts'
@@ -20,7 +20,7 @@ import { RpcRouter } from '../lib/server/rpc-router.mts'
 
 let root: string
 let rpc: RpcRouter
-let runtime: PiRuntimeService
+let runtime: AgentExecutor
 let service: TicketRouterService
 let channels: ChannelStore
 let bridge: ChannelTicketBridge
@@ -39,7 +39,7 @@ beforeEach(async () => {
   const readConfig = () => normalizeWrenyardServiceConfig({ models: { default: role, worker: role, planner: role, reviewer: role, bots: role } }, { configDir: root })
   const executable = installFakePi(root)
   const budget = await fixedBudget(4)
-  runtime = new PiRuntimeService({ readConfig, budget, resolveExecutable: async () => executable })
+  runtime = new AgentExecutor({ readConfig, budget, resolveExecutable: async () => executable })
   channels = new ChannelStore({ workspaceRoot: root, stateRoot: join(root, 'state') })
   bridge = new ChannelTicketBridge(root, channels, error => { throw error })
   service = new TicketRouterService(root, readConfig, budget, runtime, bridge)
@@ -62,12 +62,16 @@ afterEach(async () => {
 const transition = (key: string, actor?: string, reason?: string) => rpc.invoke('ticket.transition', { key, to: 'in_progress', ...(actor && { actor }), ...(reason && { reason }) }) as Promise<TicketView>
 const plannerSessions = (key: string) => view(key).sessions?.filter(session => session.kind === 'planner') ?? []
 
-it('ST-1 starts one planner for a human Story transition and records reopen reasons', async () => {
+it('ST-1 starts one planner for a human Story transition silently and records reopen reasons', async () => {
+  await channels.reconcileProjectChannels(['reports'])
+  const channel = (await channels.getChannelByRootProject('reports'))!
   const fresh = create('story')
   const started = await transition(fresh, undefined, '开始拆分')
   expect(started).toMatchObject({ status: 'in_progress', sync_round: { requested_by: 'local' }, sessions: [
     { kind: 'planner', status: 'queued', origin: { by: 'user' }, planner: { request: { reason: '开始拆分' } } },
   ] })
+  expect(started.sync_thread).toBeUndefined()
+  expect((await channels.listMessages({ channelId: channel.id })).messages).toEqual([])
 
   const completed = create('story')
   const completedStart = await transition(completed)
@@ -95,10 +99,12 @@ it('ST-2 starts a planner for a runnable project channel Bot', async () => {
   const run = createAgentToolRunner({ rpc })
   const ctx = { botId: channel.ownerBotId, workspaceRoot: root, channel: { channelId: channel.id },
     currentProjectScope: async () => new Set(['reports']), currentPermissions: async () => [] } as unknown as AgentToolContext
-  const outcome = await run({ name: 'ticket_transition', arguments: JSON.stringify({ key, to: 'in_progress' }) }, ctx)
+  const outcome = await run({ name: 'ticket_start', arguments: JSON.stringify({ key }) }, ctx)
   expect(outcome.status).toBe('done')
   expect(plannerSessions(key)).toMatchObject([{ status: 'queued', origin: { by: 'bot', id: channel.ownerBotId } }])
-  expect(agentToolSpecs([]).map(tool => tool.name)).toContain('ticket_transition')
+  expect(view(key).sync_thread).toBeUndefined()
+  expect((await channels.listMessages({ channelId: channel.id })).messages).toEqual([])
+  expect(agentToolSpecs([]).map(tool => tool.name)).toContain('ticket_start')
 })
 
 it('ST-3 makes repeated and concurrent Story starts idempotent', async () => {

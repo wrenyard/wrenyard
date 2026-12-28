@@ -12,6 +12,37 @@
 /** Lifecycle of one routine. */
 export type RoutineState = 'active' | 'paused'
 
+/** Terminal or in-flight status of one routine run. */
+export type RoutineRunStatus = 'running' | 'succeeded' | 'failed' | 'skipped'
+
+/** How a routine run was triggered. */
+export type RoutineRunTrigger = 'schedule' | 'manual'
+
+export interface RoutineRunRecord {
+  /** Unique identifier of this run. */
+  runId: string
+  /** 8 lowercase hex characters; owning routine id. */
+  routineId: string
+  /** The bot woken by this routine run. */
+  botId: string
+  /** Whether this run fired on schedule or via manual trigger. */
+  trigger: RoutineRunTrigger
+  /** Current or final status of this run. */
+  status: RoutineRunStatus
+  /** ISO timestamp when this run started (or when consecutive skips began). */
+  startedAt: string
+  /** ISO timestamp when this run reached a terminal status. */
+  finishedAt?: string
+  /** Elapsed duration in milliseconds between startedAt and finishedAt. */
+  durationMs?: number
+  /** Concise redacted summary of a succeeded run or skip reason. */
+  summary?: string
+  /** Redacted error message when status is 'failed'. */
+  error?: string
+  /** Number of consecutive busy skips coalesced into this skipped record. */
+  skippedCount?: number
+}
+
 /** Exactly one of intervalMinutes, at and cron. Times use the device's local time zone. */
 export interface RoutineSchedule {
   /** Whole minutes between runs, 1..10080 (7 days). */
@@ -64,3 +95,9 @@ export interface RoutineRunParams { id: string }
 export interface RoutineRunResult { routine: RoutineRecord }
 export interface RoutineDeleteParams { id: string }
 export interface RoutineDeleteResult { deleted: true }
+export interface RoutineHistoryParams {
+  id: string
+  /** Maximum number of recent runs to return (1..100). */
+  limit?: number
+}
+export interface RoutineHistoryResult { runs: RoutineRunRecord[] }

@@ -122,7 +122,8 @@ describe('Ticket first screen', () => {
     // Self-contained minimal decision card spec §3.4 also applies to the reused card.
     expect(card.querySelector('[aria-label="验收门禁"]')).toBeNull();
     expect(panel.querySelector('[role="tab"][aria-selected="true"]')?.textContent).toMatch(/^讨论/);
-    expect(card.querySelector('[aria-label="Bot 选项"]')?.textContent).toBe(inboxCard.querySelector('[aria-label="Bot 选项"]')?.textContent);
+    expect(card.querySelector('[aria-label="Bot 选项"]')).toBeNull();
+    expect(inboxCard.textContent).not.toMatch(/接受画布|调整画布/);
     // The thread carries the report's evidence as a card that opens the same verified screenshot.
     await act(() => panel.querySelector<HTMLButtonElement>('[role="tab"][id$="-discussion"]')!.click());
     const thread = panel.querySelector('[aria-label="Thread"]')!;
@@ -167,13 +168,12 @@ describe('Ticket first screen', () => {
     expect(section.querySelectorAll('li')).toHaveLength(lines);
   });
 
-  it.each([false, true])('shows only the read-only default branch with legacy auto_push=%s', async auto_push => {
+  it.each([hostname(), `${hostname()}.unmapped.invalid`])('shows only the read-only default branch for host %s', async host => {
     const directory = join(workspace, 'projects', 'sample');
     await mkdir(directory, { recursive: true });
     const branch = 'release/stable';
-    const host = auto_push ? `${hostname()}.unmapped.invalid` : hostname();
     await writeFile(join(directory, 'sample.fmproj'), JSON.stringify({ name: 'sample', description: 'Sample',
-      hosts: { [host]: workspace }, git: { default_branch: branch, auto_push } }));
+      hosts: { [host]: workspace }, git: { default_branch: branch } }));
     const { key } = await api.ticket.create({ title: 'Inspect the preview', project: 'sample' });
     const panel = await openTicket(key);
     const delivery = panel.querySelector('[data-property="delivery"]')!;

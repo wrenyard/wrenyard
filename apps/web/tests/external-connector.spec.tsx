@@ -96,7 +96,7 @@ describe('ST-4: external conversation read-only UI and bot connection settings',
     );
 
     const channelsSection = container.querySelector('section[aria-label="Channels"]')!;
-    const dmSection = container.querySelector('section[aria-label="DM"]')!;
+    const dmSection = container.querySelector('section[aria-label="机器人"]')!;
     expect(channelsSection.textContent).toContain('demo');
     expect(container.textContent).not.toContain('Alice');
     expect(container.textContent).not.toContain('需求讨论群');

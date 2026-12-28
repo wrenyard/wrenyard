@@ -2,8 +2,8 @@ import { currentTicket, currentTicketStatus, shownTransition, ticketEventText, t
 import type { IntentNode, IntentTree, TicketFilter, TicketSummaryResult, TicketThreadMessage, TicketView } from '@wrenyard/protocol/workspace';
 
 /** Methods that answer with one full ticket. */
-const VIEW_METHODS = new Set(['ticket.get', 'ticket.create', 'ticket.update', 'ticket.transition', 'ticket.close', 'ticket.reopen', 'ticket.instruct',
-  'ticket.comment', 'ticket.deliver', 'ticket.retryDelivery']);
+const VIEW_METHODS = new Set(['ticket.get', 'ticket.create', 'ticket.update', 'ticket.transition', 'ticket.close', 'ticket.reopen', 'ticket.start',
+  'ticket.comment', 'ticket.deliver', 'ticket.rework']);
 
 function currentView(view: TicketView): TicketView {
   const ticket = currentTicket(view);

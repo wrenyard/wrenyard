@@ -190,7 +190,7 @@ async function postReviewCards() {
   await api.channel.message.post({ ...postAddress(), cards: [
     { ...decision, ticketKey: key },
     { kind: 'evidence', ticketKey: key, summary: 'Export preview', artifacts: [{ uri: `data:image/png;base64,${preview.toString('base64')}`, mediaType: 'image' }] },
-    { kind: 'diff-tbd', ticketKey: key, commitCount: 1, summary: 'Export changes' },
+    { kind: 'diff', ticketKey: key, commitCount: 1, summary: 'Export changes' },
   ] });
   await api.channel.card.post({ ...postAddress(), card: { ...decision, decisionId: 'story-choice', ticketKey: storyKey } });
 }
@@ -252,7 +252,10 @@ defineSpecSuite({ name: 'Web App single surface', requireItemIds: true, features
     assertSingleSurface(page, page.querySelector(intentTree)!);
     await act(() => document.querySelector<HTMLButtonElement>('header button[aria-label="全部展开"]')!.click());
     expect(page.querySelector(`button[aria-label="同步 ${storyKey}"]`)).toBeNull();
-    expect(page.querySelector(`button[aria-label^="状态 ${storyKey}："]`)).not.toBeNull();
+    expect(page.querySelector(`button[aria-label^="状态 ${storyKey}："]`)).toBeNull();
+    expect(page.querySelector('[data-intent-row] [role="progressbar"]')).toBeNull();
+    expect(page.querySelector('[data-intent-row] [data-progress-ring]')).not.toBeNull();
+    expect(page.querySelector(`button[aria-label="开工 ${storyKey}"]`)).not.toBeNull();
     expect(page.querySelector('[role="status"]')).toBeNull();
   },
   async verify_WAS_1f() {
@@ -316,7 +319,7 @@ defineSpecSuite({ name: 'Web App single surface', requireItemIds: true, features
     expect(properties.textContent).not.toContain(sha);
     expect(inspector.textContent).not.toContain('技术细节');
     expect(inspector.querySelector('[aria-label="交付记录"]')).toBeNull();
-    expect(inspector.querySelector('[aria-label="Thread"] button[aria-label="编码实施 · 运行中"]')?.getAttribute('title')).toContain('Worker · 运行中 · reviewer');
+    expect(inspector.querySelector('[aria-label="Thread"] button[aria-label="编码实施 · 运行中"]')?.getAttribute('title')).toContain('执行员 · 运行中 · Pi · Reviewer');
     // Source: three-column workbench spec §7.2.
     await act(() => inspector.querySelector<HTMLButtonElement>('[role="tab"][id$="-verification"]')!.click());
     expect(inspector.querySelector('section[aria-label="自动化测试"] h3')).toBeTruthy();
@@ -338,14 +341,10 @@ defineSpecSuite({ name: 'Web App single surface', requireItemIds: true, features
     const inspector = renderPanelContent({ view: 'ticket', generation, ticketKey: key }, api, null);
     const page = await render(<><div id="inspector">{inspector}</div><ChannelSurface /></>, 'compact');
     await waitFor(() => {
-      expect(page.querySelector('#inspector [aria-label="单据决策"]')).toBeTruthy();
+      expect(page.querySelector('#inspector [aria-label="单据详情分页"]')).toBeTruthy();
       expect(page.querySelector('[data-card-kind="decision"] a')).toBeTruthy();
     });
-    const ticketDecision = page.querySelector('#inspector [aria-label="单据决策"]')!;
-    assertInset(ticketDecision);
-    assertNoFramedDescendants(ticketDecision);
-    const overview = page.querySelector('#inspector [aria-label="单据详情分页"]')!;
-    expect(ticketDecision.compareDocumentPosition(overview) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(page.querySelector('#inspector [aria-label="单据决策"]')).toBeNull();
     expect(page.querySelector('#inspector [data-surface="card"]')).toBeNull();
 
     await act(() => page.querySelector<HTMLAnchorElement>('[data-card-kind="decision"] a')!.click());

@@ -36,7 +36,7 @@ function writeProjectConfig(ciCommands: { name?: string; command: string }[] = [
     description: 'Gate verification retry fixture',
     hosts: { [hostname()]: checkout },
     git: { remote: checkout, default_branch: 'trunk' },
-    ...(ciCommands.length && { automation: { ci: ciCommands } }),
+    ...(ciCommands.length && { delivery: { checks: ciCommands } }),
   }))
 }
 
@@ -142,9 +142,6 @@ function attachApprovingBot() {
     },
     wakeStalledCandidate() {},
     isActive() { return false },
-    acceptInstruction() {},
-    instructionProgress() {},
-    instructionDelivered() {},
   }
   router.ticketBot = bot
   return events

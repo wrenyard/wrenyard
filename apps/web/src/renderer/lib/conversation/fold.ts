@@ -396,9 +396,11 @@ function buildTurn(
 
   const model: TurnModel = {
     id: turnId,
+    ...(started?.id === undefined ? {} : { wakeId: started.id }),
     user: {
       text: started?.text ?? '',
       at: startedAt,
+      ...(started?.seq === undefined ? {} : { seq: started.seq }),
       ...(attachments.length === 0 ? {} : { attachments }),
       ...(started?.sender === undefined ? {} : { sender: started.sender }),
       ...(started?.origin === undefined ? {} : { origin: started.origin }),
@@ -454,6 +456,7 @@ function replyModel(event: ReplySentEvent, kind: 'progress' | 'final'): ReplyMod
   return {
     text: event.text,
     at: event.at,
+    seq: event.seq,
     ...(event.step === undefined ? {} : { cycle: event.step }),
     kind,
   };

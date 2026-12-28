@@ -6,9 +6,9 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { normalizeWrenyardServiceConfig } from '../lib/config/normalize.mts'
 import { workerEventsCopy } from '../lib/core/router/state-store.mts'
 import { TicketBoard } from '../lib/core/ticket/store.mts'
-import { PiRuntimeService } from '../lib/daemon/execution/pi-runtime-service.mts'
+import { AgentExecutor } from "../lib/daemon/execution/index.mts"
 import { runDirectory, runFileName } from '../lib/daemon/execution/run-registry.mts'
-import { repairSessionTail } from '../lib/daemon/execution/session-repair.mts'
+import { repairSessionTail } from '../lib/daemon/execution/drivers/pi/session-repair.mts'
 import { ToolEffects } from '../lib/daemon/execution/tool-effects.mts'
 import { FileStore } from '../lib/daemon/services/session-files.mts'
 import { TicketChannel, readChannelJournal } from '../lib/daemon/services/ticket-channel.mts'
@@ -45,7 +45,7 @@ describe('Session I/O responsiveness', () => {
   let workspace: string
   let state: string
   let tickets: TicketRouterService
-  let runtime: PiRuntimeService
+  let runtime: AgentExecutor
   let rpc: RpcRouter
   let release: (() => void) | undefined
   const invoke = <T,>(method: string, params: object) => rpc.invoke(method, params) as Promise<T>
@@ -70,7 +70,7 @@ describe('Session I/O responsiveness', () => {
     vi.stubEnv('WRENYARD_STATE_HOME', state)
     await mkdir(workspace)
     const readConfig = () => normalizeWrenyardServiceConfig({ workspace: { root: workspace } }, { configDir: root })
-    runtime = new PiRuntimeService({ readConfig })
+    runtime = new AgentExecutor({ readConfig })
     tickets = new TicketRouterService(workspace, readConfig, await fixedBudget(), runtime)
     rpc = new RpcRouter()
     registerTicketHandlers(rpc, tickets, runtime, readConfig)

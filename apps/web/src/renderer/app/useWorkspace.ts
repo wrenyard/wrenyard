@@ -10,17 +10,22 @@ import { emit, listen, transport } from '../lib/web-transport';
 import { shell } from '@/renderer/lib/desktop';
 import { useNowPast } from '@/renderer/hooks/use-now';
 import { navigate, useCurrentLocation } from '@/renderer/lib/navigation';
-import { modelSettingsQuery, projectCatalogQuery, settingsQuery, useDevices } from '@/renderer/lib/queries';
+import { MODEL_SETTINGS_STALE_TIME_MS, modelSettingsQuery, projectCatalogQuery, settingsQuery, useDevices } from '@/renderer/lib/queries';
 import { useAgentsQuery } from '@/renderer/pages/agents/queries';
+import { automationNavStatus, pipelineListQuery } from '@/renderer/pages/automation';
 import { workspaceChannelsKey } from '../lib/channel-read';
 import { groupWork, idleDeadlines, workDecisionKey } from '../pages/board/model';
 import { ticketDetailQuery, useTicketSummaries } from '../lib/ticket-queries';
 
+let jumpSequence = 0;
+
 export function openWorkspaceDeepLink(generation: number, compact = false, type?: TicketType) {
   if (history.state?.wyLocation?.generation === generation) return;
-  const { page, fullscreen, ticketKey, decisionKey, id, thread, message } = readWorkspaceRoute(normalizeWorkspaceAddress());
+  const { page, fullscreen, ticketKey, decisionKey, id, thread, message, draft } = readWorkspaceRoute(normalizeWorkspaceAddress());
   const destination = fullscreen && type && canPlanTicket(type) ? 'projects' : page;
-  const conversation = id && (page === 'channel' || page === 'dm') ? { page, id } : undefined;
+  const conversation = id && (page === 'channel' || page === 'dm')
+    ? { page, id, ...(!thread && message ? { messageId: message } : {}), ...(page === 'dm' && draft ? { draft } : {}) }
+    : undefined;
   const stack: DetailEntry[] = [];
   if (conversation?.page === 'channel' && thread) {
     stack.push(makeDetailEntry({ channelPanel: { view: 'thread', generation, channelId: conversation.id, threadRootId: thread, messageId: message } }));
@@ -31,7 +36,12 @@ export function openWorkspaceDeepLink(generation: number, compact = false, type?
     seedDetailHistory(generation, destination, { stack, fullscreen, standalone: fullscreen }, conversation, compact && Boolean(conversation));
     if (destination !== page) emit('web-page', destination);
   }
-  if (conversation) void navigate(page, { id: conversation.id, generation: String(generation) });
+  if (conversation) void navigate(page, {
+    id: conversation.id,
+    generation: String(generation),
+    ...(conversation.messageId ? { messageId: conversation.messageId } : {}),
+    ...(conversation.draft ? { draft: conversation.draft, draftKey: String(++jumpSequence) } : {}),
+  });
 }
 
 const subscribeWorkspace = (change: () => void) => listen('web-workspace-identity', change);
@@ -74,14 +84,28 @@ export function useWorkspace(enabled: boolean) {
   // Every primary page keeps the lightweight summaries, so the Work entry counts unfinished tasks everywhere.
   const tickets = useTicketSummaries(shell.ticket, generation, {}, enabled);
   const router = useQuery({ ...polling, queryKey: [...root, 'router'], queryFn: () => shell.router.status() });
+  const pipelines = useQuery({
+    ...pipelineListQuery(shell.pipeline, generation),
+    enabled: polling.enabled && Boolean(shell.pipeline),
+  });
+  const automationStatus = automationNavStatus(pipelines.data?.pipelines);
   const workspaceStatus = settings.data?.service.workspace.status;
   const projects = useQuery({ ...projectCatalogQuery(shell.project, generation), enabled: enabled && generation > 0 && !!shell.project });
-  const models = useQuery({ ...modelSettingsQuery, enabled: enabled && Boolean(shell.config), refetchInterval: 15000 });
+  const models = useQuery({ ...modelSettingsQuery, enabled: enabled && Boolean(shell.config), refetchInterval: MODEL_SETTINGS_STALE_TIME_MS });
   const bots = useAgentsQuery(enabled);
   const location = useCurrentLocation();
   const selectedId = location?.state?.generation === String(generation) ? location.state.id : undefined;
+  const selectedMessageId = location?.state?.generation === String(generation) ? location.state.messageId : undefined;
+  const selectedJumpKey = location?.state?.generation === String(generation) ? location.state.jump : undefined;
+  const selectedDraft = location?.state?.generation === String(generation) ? location.state.draft : undefined;
+  const selectedDraftKey = location?.state?.generation === String(generation) ? location.state.draftKey : undefined;
   function select(target: ConversationLocation) {
-    return navigate(target.page, { id: target.id, generation: String(generation) });
+    return navigate(target.page, {
+      id: target.id,
+      generation: String(generation),
+      ...(target.messageId ? { messageId: target.messageId, jump: String(++jumpSequence) } : {}),
+      ...(target.draft !== undefined ? { draft: target.draft, draftKey: String(++jumpSequence) } : {}),
+    });
   }
   const devices = useDevices();
   const decisions = channels.data?.decisions ?? [];
@@ -102,8 +126,8 @@ export function useWorkspace(enabled: boolean) {
   }
   return { work, workReady, devices, reviewCount: work.attention.length,
     // The question of a queued ticket is not another ticket.
-    unfinishedWorkCount: work.attention.filter(item => !('question' in item)).length + work.working.length + work.queued.length, enabled, generation, path, location, selectedId,
-    channels, tickets, router, bots, models, workspaceStatus, projects, select, openTicket };
+    unfinishedWorkCount: work.attention.filter(item => !('question' in item)).length + work.working.length + work.queued.length, enabled, generation, path, location, selectedId, selectedMessageId, selectedJumpKey, selectedDraft, selectedDraftKey,
+    channels, tickets, router, pipelines, automationStatus, bots, models, workspaceStatus, projects, select, openTicket };
 }
 
 export type Workspace = ReturnType<typeof useWorkspace>;

@@ -1,12 +1,13 @@
 import { shownTransition, ticketEventText } from '@wrenyard/protocol/common';
 import type { TicketComment, TicketHistoryEntry, TicketThreadMessage } from '@wrenyard/protocol/workspace';
+import { actorRoleLabel } from '../../lib/role-labels';
 
 function commentAuthor(author: string): { authorId: string; authorName: string } {
   if (author === 'ticket-bot' || author.startsWith('story-bot:')) return { authorId: 'ticket-bot', authorName: '单据助手' };
   const project = /^bot:(.+)-bot$/.exec(author);
   if (project) return { authorId: `#${project[1]}`, authorName: `#${project[1]}` };
-  if (author.startsWith('planner:')) return { authorId: author, authorName: '规划员' };
-  if (/^(?:bot|worker):/.test(author)) return { authorId: author, authorName: author };
+  if (/^(?:planner|worker|reviewer):/.test(author)) return { authorId: author, authorName: actorRoleLabel(author) };
+  if (author.startsWith('bot:')) return { authorId: author, authorName: author };
   return { authorId: 'user', authorName: '你' };
 }
 

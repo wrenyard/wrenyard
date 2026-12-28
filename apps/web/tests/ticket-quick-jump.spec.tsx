@@ -226,19 +226,19 @@ describe('Quick jump in the Web shell', () => {
 
   it('selects desktop entries in rail order with Ctrl+number and closes detail on reselection', async () => {
     await renderShell();
-    for (const [key, path] of [['1', '/work'], ['2', '/projects'], ['3', '/channel']]) {
+    for (const [key, path] of [['1', '/work'], ['2', '/projects'], ['3', '/channel'], ['4', '/automation']]) {
       expect((await press(window, key, { ctrlKey: true })).defaultPrevented).toBe(true);
       expect(location.pathname).toBe(path);
     }
     await act(() => openSidePanel({ view: 'ticket', generation, ticketKey: csv.key }));
     expect(getSidePanelState().stack).toHaveLength(1);
-    expect((await press(window, '3', { ctrlKey: true })).defaultPrevented).toBe(true);
+    expect((await press(window, '4', { ctrlKey: true })).defaultPrevented).toBe(true);
     expect(getSidePanelState().stack).toHaveLength(0);
   });
 
   it('leaves unmapped numbers, other modifiers, repeats and IME input alone', async () => {
     await renderShell();
-    for (const key of ['0', '4', '5', '6', '7', '8', '9']) {
+    for (const key of ['0', '5', '6', '7', '8', '9']) {
       expect((await press(window, key, { ctrlKey: true })).defaultPrevented).toBe(false);
     }
     for (const init of [{ ctrlKey: false }, { metaKey: true }, { altKey: true }, { shiftKey: true }, { repeat: true }, { isComposing: true }]) {
@@ -381,7 +381,7 @@ describe('Quick jump in the Web shell', () => {
     expect(locate).toBeTruthy();
     await act(() => locate!.click());
     expect(location.pathname).toBe('/projects');
-    expect(host.querySelector('[aria-label="显示已归档"]')?.getAttribute('aria-pressed')).toBe('true');
+    expect(host.querySelector('[aria-label="显示全部"]')?.getAttribute('aria-pressed')).toBe('true');
   });
 
   it('expands and scrolls to the root group for a subproject', async () => {
@@ -568,7 +568,7 @@ describe('Quick jump in the Web shell', () => {
     await expectOpen();
     expect(popup()?.textContent).toContain('最近访问');
     expect(popup()?.textContent).toContain('活跃单据');
-    expect(options().map(option => option.dataset.value)).toEqual([preview.key, csv.key, 'page:work', 'page:projects', 'page:channel', 'page:settings']);
+    expect(options().map(option => option.dataset.value)).toEqual([preview.key, csv.key, 'page:work', 'page:projects', 'page:channel', 'page:automation', 'page:settings']);
     const headings = [...popup()!.querySelectorAll('[cmdk-group-heading]')].map(heading => heading.textContent);
     expect(headings).toEqual(['最近访问', '活跃单据', '前往']);
     await typeQuery('nothing matches');
@@ -608,7 +608,7 @@ describe('Quick jump in the Web shell', () => {
     await expectClosed();
     expect(getSidePanelState()).toMatchObject({ view: 'ticket', ticketKey: archived.key });
     expect(readRecentTicketKeys()).toEqual([archived.key]);
-    expect(host.querySelector('[aria-label="显示已归档"]')?.getAttribute('aria-pressed')).toBe('true');
+    expect(host.querySelector('[aria-label="显示全部"]')?.getAttribute('aria-pressed')).toBe('true');
     expect(host.querySelector('[data-highlighted="true"]')?.textContent).toContain(archived.title);
     expect(getTicket).toHaveBeenCalledExactlyOnceWith({ key: archived.key });
     expect(cache.getQueryData(['workspace', generation, 'ticket', archived.key])).toMatchObject({ title: archived.title });

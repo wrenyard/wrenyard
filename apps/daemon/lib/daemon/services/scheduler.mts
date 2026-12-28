@@ -1,14 +1,34 @@
-import { randomBytes, randomUUID } from 'node:crypto'
+import { createHash, randomBytes, randomUUID } from 'node:crypto'
 import { mkdir, readFile, rename, unlink, writeFile } from 'node:fs/promises'
-import { dirname } from 'node:path'
+import { dirname, join } from 'node:path'
 import { isDeepStrictEqual } from 'node:util'
 import type {
   RoutineCreateParams,
+  RoutineHistoryResult,
   RoutineListResult,
   RoutineRecord,
+  RoutineRunRecord,
+  RoutineRunTrigger,
   RoutineUpdateParams,
 } from '../../protocol/methods/routine.mts'
-import { validateRoutine, writeRoutine, removeRoutine, type RoutineDefinition } from './bot-agents/routine-files.mts'
+import {
+  ROUTINE_ID_PATTERN,
+  removeRoutine,
+  validateRoutine,
+  writeRoutine,
+  type RoutineDefinition,
+} from './bot-agents/routine-files.mts'
+import {
+  INTERRUPTED_RUN_ERROR,
+  MAX_ROUTINE_HISTORY,
+  listRoutineHistoryIds,
+  readRoutineHistory,
+  removeRoutineHistory,
+  sanitizeRoutineDiagnostic,
+  sortRoutineHistoryDesc,
+  trimRoutineHistory,
+  writeRoutineHistory,
+} from './bot-agents/routine-history.mts'
 import { nextRunAfter, parseSchedule, scheduleKeys, updatedSchedule } from './bot-agents/routine-schedule.mts'
 
 /** How often due routines are checked. */
@@ -20,16 +40,34 @@ const MAX_PROMPT_LENGTH = 4_000
 /** Diagnostic sink; wired to the daemon log by the caller. */
 export type SchedulerLog = (level: 'info' | 'warn' | 'error', message: string, meta?: unknown) => void
 
+/** Metadata attached when a routine triggers a bot wake. */
+export interface RoutineWakeMeta {
+  runId: string
+  trigger: RoutineRunTrigger
+}
+
+/** Terminal outcome reported back by the bot kernel once a routine turn settles. */
+export type RoutineRunOutcome =
+  | { status: 'succeeded'; summary?: string; finishedAt?: string }
+  | { status: 'failed'; error: string; finishedAt?: string }
+
 /**
  * A due routine wakes its owning bot agent through this callback instead of
  * sending into a session. A rejection (for example an unknown or disabled bot)
- * records `lastError` on the routine; a resolved call counts as a run.
+ * settles the run as `failed` and records redacted `lastError`; a resolved call
+ * leaves the run in `running` until the kernel settles it via `completeRun`.
  */
-export type RoutineWake = (routine: RoutineRecord) => void | Promise<void>
+export type RoutineWake = (routine: RoutineRecord, meta: RoutineWakeMeta) => void | Promise<void>
 
 export interface CreateSchedulerOptions {
   /** JSON state file holding `{ version: 1, routines: [...] }`. */
   statePath: string
+  /**
+   * Directory holding per-routine JSONL run history files
+   * (`<stateRoot>/routines-history/<wsHash>`). Defaults to a workspace-hashed
+   * sibling directory next to `statePath`.
+   */
+  historyDir?: string
   /** Wakes the owning bot agent when a routine fires. */
   wake: RoutineWake
   /**
@@ -82,6 +120,12 @@ export interface Scheduler {
   update(id: string, patch: RoutineUpdateParams): RoutineRecord
   run(id: string): RoutineRecord
   remove(id: string): void
+  /** Remove every routine belonging to `botId` on this device (scheduler state and files) and flush. */
+  removeForBot(botId: string): Promise<void>
+  /** Read recent run history of one routine, newest first (at most 100). */
+  history(id: string, limit?: number): RoutineHistoryResult
+  /** Settle an in-flight routine run after the bot agent turn finishes. */
+  completeRun(routineId: string, runId: string, outcome: RoutineRunOutcome): void
   /**
    * Adopt one bot's routine files: create, change or drop its stored routines
    * so they match, keeping run state for the same ids. `undefined` means the
@@ -151,13 +195,25 @@ function readRecord(value: unknown): RoutineRecord | undefined {
   }
 }
 
+function elapsedMs(startedAt: string, finishedAt: string): number {
+  const start = Date.parse(startedAt)
+  const end = Date.parse(finishedAt)
+  return Number.isFinite(start) && Number.isFinite(end) ? Math.max(0, end - start) : 0
+}
+
+function defaultHistoryDir(statePath: string, workspaceRoot: string): string {
+  const wsHash = createHash('sha256').update(workspaceRoot, 'utf8').digest('hex')
+  return join(dirname(statePath), 'routines-history', wsHash)
+}
+
 /**
  * Daemon-owned routine service. Routines belong to bots: the store keeps them
  * in memory, persists every mutation through one serialized write chain, and a
  * 5 second timer wakes each due routine's owning bot agent.
  */
 export function createScheduler(options: CreateSchedulerOptions): Scheduler {
-  const { statePath, wake, log, workspaceRoot, canRun, busy, routinesDir } = options
+  const { statePath, historyDir, wake, log, workspaceRoot, canRun, busy, routinesDir } = options
+  const resolvedHistoryDir = historyDir ?? defaultHistoryDir(statePath, workspaceRoot)
   /** The latest routine files per bot, applied again after the store loads. */
   const definitions = new Map<string, readonly RoutineDefinition[] | undefined>()
   let routines: RoutineRecord[] = []
@@ -165,15 +221,21 @@ export function createScheduler(options: CreateSchedulerOptions): Scheduler {
   const ignoredRecords: Record<string, unknown>[] = []
   /** Original workspace root per routine id (see SchedulerStateFile.workspaces). */
   const routineWorkspaces = new Map<string, string>()
+  /** Per-routine run history cache (chronological order, max 100 entries). */
+  const historyByRoutine = new Map<string, RoutineRunRecord[]>()
+  /** Routine ids queued for immediate manual execution via `run(id)`. */
+  const manualTriggerIds = new Set<string>()
   /** Set when load() had to associate at least one record with this workspace. */
   let associationDirty = false
   let timer: ReturnType<typeof setInterval> | undefined
   let stopped = false
   let ticking = false
+  let pendingTick = false
   /** Set once the state file was loaded and its association prepared. */
   let prepared = false
   let persistChain: Promise<void> = Promise.resolve()
   let fileChain: Promise<void> = Promise.resolve()
+  let historyChain: Promise<void> = Promise.resolve()
 
   /** The workspace that owns one stored record; an unassociated record belongs here. */
   function recordWorkspace(record: RoutineRecord): string {
@@ -215,9 +277,109 @@ export function createScheduler(options: CreateSchedulerOptions): Scheduler {
     })
   }
 
+  /** Serialize JSONL history writes so concurrent updates never interleave. */
+  function persistHistory(routineId: string): Promise<void> {
+    if (!ROUTINE_ID_PATTERN.test(routineId)) return Promise.resolve()
+    const snapshot = (historyByRoutine.get(routineId) ?? []).map(run => ({ ...run }))
+    const write = historyChain.then(
+      () => writeRoutineHistory(resolvedHistoryDir, routineId, snapshot),
+      () => writeRoutineHistory(resolvedHistoryDir, routineId, snapshot),
+    )
+    historyChain = write
+    void write.catch((error: unknown) => {
+      log?.('warn', `scheduler failed to persist routine history ${routineId}`, error)
+    })
+    return write
+  }
+
+  /** Clear cached history and remove the corresponding JSONL file from disk. */
+  function deleteHistory(routineId: string): void {
+    historyByRoutine.delete(routineId)
+    if (!ROUTINE_ID_PATTERN.test(routineId)) return
+    historyChain = historyChain.then(
+      () => removeRoutineHistory(resolvedHistoryDir, routineId),
+      () => removeRoutineHistory(resolvedHistoryDir, routineId),
+    )
+    void historyChain.catch((error: unknown) => {
+      log?.('warn', `scheduler failed to remove routine history ${routineId}`, error)
+    })
+  }
+
+  /** Record a busy-skip event, coalescing adjacent `skipped` records to avoid flooding. */
+  function recordSkippedRun(record: RoutineRecord, trigger: RoutineRunTrigger, at: Date): void {
+    const nowIso = at.toISOString()
+    const existing = historyByRoutine.get(record.id) ?? []
+    const last = existing.at(-1)
+    if (last && last.status === 'skipped') {
+      const skippedCount = (last.skippedCount ?? 1) + 1
+      last.skippedCount = skippedCount
+      last.finishedAt = nowIso
+      last.summary = `任务仍在运行中，已连续跳过 ${skippedCount} 次`
+      historyByRoutine.set(record.id, existing)
+      persistHistory(record.id)
+      return
+    }
+    const skippedRecord: RoutineRunRecord = {
+      runId: randomUUID(),
+      routineId: record.id,
+      botId: record.botId,
+      trigger,
+      status: 'skipped',
+      startedAt: nowIso,
+      finishedAt: nowIso,
+      summary: '任务仍在运行中，已跳过本次触发',
+      skippedCount: 1,
+    }
+    historyByRoutine.set(record.id, trimRoutineHistory([...existing, skippedRecord], MAX_ROUTINE_HISTORY))
+    persistHistory(record.id)
+  }
+
+  /** Append and durably persist a `running` record before invoking `wake()`. */
+  async function startRunRecord(
+    record: RoutineRecord,
+    trigger: RoutineRunTrigger,
+    startedAt: string,
+  ): Promise<{ runRecord: RoutineRunRecord; persistError?: unknown }> {
+    const runRecord: RoutineRunRecord = {
+      runId: randomUUID(),
+      routineId: record.id,
+      botId: record.botId,
+      trigger,
+      status: 'running',
+      startedAt,
+    }
+    const existing = historyByRoutine.get(record.id) ?? []
+    historyByRoutine.set(record.id, trimRoutineHistory([...existing, runRecord], MAX_ROUTINE_HISTORY))
+    try {
+      await persistHistory(record.id)
+      return { runRecord }
+    } catch (error) {
+      return { runRecord, persistError: error }
+    }
+  }
+
+  /** Transition an in-flight run to `failed` with redacted error text. */
+  function failRunRecord(routineId: string, runId: string, rawError: string, finishedAt: string): string {
+    const error = sanitizeRoutineDiagnostic(rawError, 500) || '例行任务执行失败'
+    const runs = historyByRoutine.get(routineId)
+    const run = runs?.find(candidate => candidate.runId === runId)
+    if (run && run.status === 'running') {
+      run.status = 'failed'
+      run.finishedAt = finishedAt
+      run.durationMs = elapsedMs(run.startedAt, finishedAt)
+      run.error = error
+      delete run.summary
+      persistHistory(routineId)
+    }
+    return error
+  }
+
   /** Await every queued write; rejects when the latest write failed. */
   async function flush(): Promise<void> {
-    await Promise.all([persistChain, fileChain])
+    const results = await Promise.allSettled([persistChain, fileChain, historyChain])
+    for (const result of results) {
+      if (result.status === 'rejected') throw result.reason
+    }
   }
 
   /** Load the state file; a missing file is empty, unreadable or invalid logs. */
@@ -329,24 +491,45 @@ export function createScheduler(options: CreateSchedulerOptions): Scheduler {
         // not busy, so unrelated routines are not blocked. The record keeps
         // its past nextRunAt and its runCount, so it stays due and fires on a
         // later tick once the routine is free.
-        if (busy?.(record)) continue
+        if (busy?.(record)) {
+          const skipTrigger: RoutineRunTrigger = manualTriggerIds.has(record.id) ? 'manual' : 'schedule'
+          recordSkippedRun(record, skipTrigger, new Date())
+          continue
+        }
         const dueAt = record.nextRunAt
-        const fireAt = new Date()
-        let wakeError: unknown
         // Admission gate re-checked immediately before the wake: a scheduler
         // suppressed by an in-progress switch or shutdown must not start a
         // wake after the daemon was observed idle.
         if (canRun?.() === false) break
-        try {
-          await wake(copyRecord(record))
-        } catch (error) {
-          wakeError = error
-        }
-        // A stop request during the awaited wake aborts the rest of this tick
-        // without persisting anything: a shutdown rejection must not be stored.
+        const trigger: RoutineRunTrigger = manualTriggerIds.has(record.id) ? 'manual' : 'schedule'
+        manualTriggerIds.delete(record.id)
+        const fireAt = new Date()
+        const { runRecord, persistError } = await startRunRecord(record, trigger, fireAt.toISOString())
         if (stopped) return
+        let wakeError: unknown = persistError
+        if (persistError === undefined) {
+          // Re-check live record and admission gate after the running record is durably persisted.
+          const live = routines.find(candidate => candidate.id === id)
+          if (!live) continue
+          if (canRun?.() === false) {
+            failRunRecord(live.id, runRecord.runId, INTERRUPTED_RUN_ERROR, new Date().toISOString())
+            break
+          }
+          if (live.state !== 'active') {
+            failRunRecord(live.id, runRecord.runId, '例行任务已暂停，未唤醒机器人', new Date().toISOString())
+            continue
+          }
+          try {
+            await wake(copyRecord(live), { runId: runRecord.runId, trigger })
+          } catch (error) {
+            wakeError = error
+          }
+          // A stop request during the awaited wake aborts the rest of this tick
+          // without persisting anything: a shutdown rejection must not be stored.
+          if (stopped) return
+        }
         // Re-read the live record: it may have been paused or deleted while the
-        // wake above was awaited. A deleted record writes nothing.
+        // persistence or wake above was awaited. A deleted record writes nothing.
         const after = routines.find(candidate => candidate.id === id)
         if (!after) continue
         changed = true
@@ -360,21 +543,25 @@ export function createScheduler(options: CreateSchedulerOptions): Scheduler {
           }
         }
         if (wakeError !== undefined) {
-          // Record the failure and retry at the next scheduled time.
-          after.lastError = wakeError instanceof Error ? wakeError.message : String(wakeError)
-          log?.('warn', `scheduler failed to wake bot ${after.botId} for routine ${after.id}`, wakeError)
+          // Persistence failure, enqueue failure, or unavailable bot: immediately converge run to failed.
+          const rawMessage = wakeError instanceof Error ? wakeError.message : String(wakeError)
+          const redactedError = failRunRecord(after.id, runRecord.runId, rawMessage, new Date().toISOString())
+          after.lastError = redactedError
+          const action = persistError !== undefined ? 'persist routine history' : `wake bot ${after.botId}`
+          log?.('warn', `scheduler failed to ${action} for routine ${after.id}`, wakeError)
           continue
         }
-        // The wake happened: always record the counters and the next run time,
-        // but keep a pause that arrived during the wake.
-        after.runCount += 1
-        after.lastRunAt = fireAt.toISOString()
-        delete after.lastError
-        log?.('info', `scheduler fired routine ${after.id} for bot ${after.botId}`)
+        // Wake was enqueued: keep the run in `running` and wait for the kernel
+        // to settle it via `completeRun` before updating runCount/lastRunAt.
+        log?.('info', `scheduler enqueued routine ${after.id} (run ${runRecord.runId}) for bot ${after.botId}`)
       }
       if (changed) persist()
     } finally {
       ticking = false
+      if (pendingTick && !stopped) {
+        pendingTick = false
+        void tick()
+      }
     }
   }
 
@@ -416,6 +603,8 @@ export function createScheduler(options: CreateSchedulerOptions): Scheduler {
       if (wanted.has(record.id)) continue
       routines = routines.filter(candidate => candidate !== record)
       routineWorkspaces.delete(record.id)
+      manualTriggerIds.delete(record.id)
+      deleteHistory(record.id)
       changed = true
     }
     for (const file of files) {
@@ -455,6 +644,7 @@ export function createScheduler(options: CreateSchedulerOptions): Scheduler {
     for (const [botId, files] of definitions) applyDefinitions(botId, files)
     // Keep the short restart gap between daemon slots, but skip older missed runs.
     const now = new Date()
+    const nowIso = now.toISOString()
     let skipped = false
     for (const record of routines) {
       if (recordWorkspace(record) === workspaceRoot && record.state === 'active' && record.nextRunAt
@@ -463,7 +653,54 @@ export function createScheduler(options: CreateSchedulerOptions): Scheduler {
         skipped = true
       }
     }
-    if (associationDirty || skipped) {
+    // Load persisted per-routine run history and converge any lingering
+    // `running` records from a prior daemon process into `failed`.
+    let interrupted = false
+    const historyIds = new Set<string>()
+    for (const record of routines) {
+      if (recordWorkspace(record) === workspaceRoot && ROUTINE_ID_PATTERN.test(record.id)) {
+        historyIds.add(record.id)
+      }
+    }
+    try {
+      for (const id of await listRoutineHistoryIds(resolvedHistoryDir)) {
+        historyIds.add(id)
+      }
+    } catch (error) {
+      log?.('warn', `scheduler could not list routine history directory ${resolvedHistoryDir}`, error)
+    }
+    for (const id of historyIds) {
+      if (stopped) return
+      let runs: RoutineRunRecord[]
+      try {
+        runs = await readRoutineHistory(resolvedHistoryDir, id)
+      } catch (error) {
+        log?.('warn', `scheduler could not read routine history ${id}`, error)
+        continue
+      }
+      if (runs.length === 0) continue
+      let converged = false
+      for (const run of runs) {
+        if (run.status === 'running') {
+          run.status = 'failed'
+          run.finishedAt = nowIso
+          run.durationMs = elapsedMs(run.startedAt, nowIso)
+          run.error = INTERRUPTED_RUN_ERROR
+          delete run.summary
+          converged = true
+        }
+      }
+      historyByRoutine.set(id, runs)
+      if (converged) {
+        persistHistory(id)
+        const record = routines.find(candidate => candidate.id === id && recordWorkspace(candidate) === workspaceRoot)
+        if (record) {
+          record.lastError = INTERRUPTED_RUN_ERROR
+          interrupted = true
+        }
+      }
+    }
+    if (associationDirty || skipped || interrupted) {
       associationDirty = false
       persist()
     }
@@ -536,30 +773,98 @@ export function createScheduler(options: CreateSchedulerOptions): Scheduler {
         prompt: patch.prompt ?? record.prompt,
       })
       applyDefinition(record, definition, new Date())
+      if (record.state === 'paused') manualTriggerIds.delete(record.id)
       persist()
       saveFile(record)
       return copyRecord(record)
     },
     run(id: string): RoutineRecord {
       const record = findRecord(id)
+      manualTriggerIds.add(record.id)
       record.state = 'active'
       delete record.lastError
       record.nextRunAt = new Date().toISOString()
       persist()
       // Fire the due record right away; tick enforces the stopped, ticking,
       // canRun and busy gates itself.
-      void tick()
+      if (ticking) pendingTick = true
+      else void tick()
       return copyRecord(record)
     },
     remove(id: string): void {
       const record = findRecord(id)
       routines = routines.filter(candidate => candidate.id !== record.id)
       routineWorkspaces.delete(record.id)
+      manualTriggerIds.delete(record.id)
+      deleteHistory(record.id)
       persist()
       if (routinesDir !== undefined) {
         fileChain = fileChain.then(() => removeRoutine(routinesDir(record.botId), record.id))
           .catch(error => log?.('warn', `scheduler could not remove routine file ${record.id}`, error))
       }
+    },
+    async removeForBot(botId: string): Promise<void> {
+      definitions.delete(botId)
+      const owned = routines.filter(record => record.botId === botId && recordWorkspace(record) === workspaceRoot)
+      if (owned.length > 0) {
+        const drop = new Set(owned.map(record => record.id))
+        routines = routines.filter(candidate => !drop.has(candidate.id))
+        for (const id of drop) {
+          routineWorkspaces.delete(id)
+          manualTriggerIds.delete(id)
+          deleteHistory(id)
+        }
+        persist()
+        if (routinesDir !== undefined) {
+          const dir = routinesDir(botId)
+          for (const record of owned) {
+            fileChain = fileChain.then(() => removeRoutine(dir, record.id))
+              .catch(error => log?.('warn', `scheduler could not remove routine file ${record.id}`, error))
+          }
+        }
+      }
+      await flush()
+    },
+    history(id: string, limit?: number): RoutineHistoryResult {
+      const record = findRecord(id)
+      const runs = historyByRoutine.get(record.id) ?? []
+      return { runs: sortRoutineHistoryDesc(runs, limit) }
+    },
+    completeRun(routineId: string, runId: string, outcome: RoutineRunOutcome): void {
+      if (stopped || !ROUTINE_ID_PATTERN.test(routineId)) return
+      const record = routines.find(candidate => candidate.id === routineId && recordWorkspace(candidate) === workspaceRoot)
+      if (!record) return
+      const runs = historyByRoutine.get(routineId)
+      const run = runs?.find(candidate => candidate.runId === runId)
+      if (!run || run.status !== 'running') return
+      const finishedAt = outcome.finishedAt ?? new Date().toISOString()
+      const durationMs = elapsedMs(run.startedAt, finishedAt)
+      if (outcome.status === 'succeeded') {
+        run.status = 'succeeded'
+        run.finishedAt = finishedAt
+        run.durationMs = durationMs
+        const summary = outcome.summary ? sanitizeRoutineDiagnostic(outcome.summary, 200) : ''
+        if (summary) run.summary = summary
+        else delete run.summary
+        delete run.error
+        record.runCount += 1
+        record.lastRunAt = finishedAt
+        delete record.lastError
+        persistHistory(routineId)
+        persist()
+        log?.('info', `scheduler completed routine ${record.id} (run ${runId}) for bot ${record.botId}`)
+        return
+      }
+      const error = sanitizeRoutineDiagnostic(outcome.error, 500) || '例行任务执行失败'
+      run.status = 'failed'
+      run.finishedAt = finishedAt
+      run.durationMs = durationMs
+      run.error = error
+      delete run.summary
+      record.lastError = error
+      persistHistory(routineId)
+      persist()
+      log?.('warn', `scheduler recorded failed routine ${record.id} (run ${runId}) for bot ${record.botId}`)
     },
     sync(botId: string, files: readonly RoutineDefinition[] | undefined): void {
       definitions.set(botId, files)

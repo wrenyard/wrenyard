@@ -10,8 +10,10 @@
 
 import { randomUUID } from 'node:crypto'
 import { readFile } from 'node:fs/promises'
-import type { ConnectorDeleteParams, ConnectorSaveParams, ConnectorSetEnabledParams } from '@wrenyard/protocol/agent'
-import { parseConnectorsConfig, writeConnectorsConfig, type LoadConnectorsOptions } from './config.mts'
+import type {
+  ConnectorDeleteParams, ConnectorSaveParams, ConnectorSetEnabledParams, ConnectorTestParams,
+} from '@wrenyard/protocol/agent'
+import { collectSecretStrings, parseConnectorsConfig, writeConnectorsConfig, type LoadConnectorsOptions } from './config.mts'
 import type { ConnectorEntryConfig } from './types.mts'
 
 export type ConnectorSettingsErrorCode = 'connector_invalid' | 'connector_not_found' | 'connectors_unreadable'
@@ -159,4 +161,75 @@ export async function writeConnectorChange(
   }
   await writeConnectorsConfig(path, plan.connectors as Partial<ConnectorEntryConfig>[])
   return plan.id
+}
+
+export interface ResolvedConnectorTestCredentials {
+  credentials: Record<string, unknown>
+  /** Every secret string from stored credentials and provided overrides, for error scrubbing. */
+  secrets: string[]
+}
+
+/**
+ * Resolve credentials for a read-only `connector.test` probe without touching `connectors.json`.
+ * When `id` is supplied, stored credentials for that connector are loaded and merged with any
+ * non-blank overrides supplied in `params.credentials`.
+ */
+export async function resolveConnectorTestCredentials(
+  path: string,
+  params: ConnectorTestParams,
+  options: Pick<ConnectorSettingsOptions, 'platforms'>,
+): Promise<ResolvedConnectorTestCredentials> {
+  if (!options.platforms.includes(params.platform)) {
+    throw new ConnectorSettingsError('connector_invalid', `不支持的外部平台：${params.platform}`)
+  }
+  let stored: Record<string, unknown> = {}
+  if (params.id !== undefined) {
+    const entries = await readConnectorEntries(path)
+    const index = indexOfId(entries, params.id)
+    if (index < 0) throw notFound(params.id)
+    const existing = entries[index] as Record<string, unknown>
+    const existingPlatform = typeof existing.platform === 'string' ? existing.platform.trim() : ''
+    if (existingPlatform && existingPlatform !== params.platform) {
+      throw new ConnectorSettingsError('connector_invalid', `连接平台与已保存配置不一致：${params.platform}`)
+    }
+    stored = isPlainObject(existing.credentials) ? existing.credentials : {}
+  }
+  const merged: Record<string, unknown> = {
+    ...stored,
+    ...providedCredentials(params.credentials),
+  }
+  return {
+    credentials: merged,
+    secrets: [
+      ...collectSecretStrings(stored),
+      ...collectSecretStrings(params.credentials),
+      ...collectSecretStrings(merged),
+    ],
+  }
+}
+
+/**
+ * Remove every connector entry bound to `botId` from `connectors.json` so its
+ * credentials are erased with the binding. Returns whether the file changed and
+ * the removed connector ids.
+ */
+export async function removeConnectorsForBot(
+  path: string,
+  botId: string,
+): Promise<{ changed: boolean; ids: string[] }> {
+  const entries = await readConnectorEntries(path)
+  const ids: string[] = []
+  const remaining: unknown[] = []
+  for (const item of entries) {
+    const boundBotId = isPlainObject(item) && typeof item.botId === 'string' ? item.botId.trim() : ''
+    if (boundBotId === botId) {
+      const id = entryId(item)
+      if (id) ids.push(id)
+    } else {
+      remaining.push(item)
+    }
+  }
+  if (remaining.length === entries.length) return { changed: false, ids: [] }
+  await writeConnectorsConfig(path, remaining as Partial<ConnectorEntryConfig>[])
+  return { changed: true, ids }
 }

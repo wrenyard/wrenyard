@@ -1,7 +1,7 @@
 import { REASONING_EFFORTS } from '@wrenyard/models'
 import type { JsonSchema } from '../jsonrpc.mts'
 
-export type { GatewayConnection as GatewayConnectionResult } from '@wrenyard/ai-protocol'
+export type { GatewayModelDirectory as GatewayConnectionResult } from '@wrenyard/ai-protocol'
 
 export type {
   GatewayConnectionParams,
@@ -23,12 +23,8 @@ export const gatewayConnectionParamsSchema = {
 
 export const gatewayConnectionResultSchema = {
   type: 'object',
-  required: ['openaiChatBaseUrl', 'openaiResponsesBaseUrl', 'anthropicBaseUrl', 'token', 'models'],
+  required: ['models'],
   properties: {
-    openaiChatBaseUrl: { type: 'string', minLength: 1 },
-    openaiResponsesBaseUrl: { type: 'string', minLength: 1 },
-    anthropicBaseUrl: { type: 'string', minLength: 1 },
-    token: { type: 'string', minLength: 1 },
     models: {
       type: 'array',
       items: {
@@ -36,7 +32,7 @@ export const gatewayConnectionResultSchema = {
         required: ['id', 'publicId', 'provider', 'protocols', 'displayName', 'reasoningEfforts'],
         properties: {
           id: { type: 'string' }, publicId: { type: 'string' }, provider: { type: 'string' },
-          protocols: { type: 'array', minItems: 1, uniqueItems: true, items: { enum: ['openai_chat', 'openai_responses', 'anthropic_messages'] } },
+          protocols: { type: 'array', uniqueItems: true, items: { enum: ['openai_chat', 'openai_responses', 'anthropic_messages'] } },
           nativeEndpoints: { type: 'array', items: { type: 'string' } },
           displayName: { type: 'string' }, contextWindow: { type: 'integer', minimum: 1 }, maxTokens: { type: 'integer', minimum: 1 },
           maxInputTokens: { type: 'integer', minimum: 1 },
@@ -71,12 +67,8 @@ export const gatewayConnectionResultSchema = {
 } as const satisfies JsonSchema
 
 // ── gateway.settings / gateway.settings.save ──────────────────────────
-// IPC-only reading and updating of the persisted gateway access settings. The
-// snapshot keeps the SAVED choice (what the next bind will use) separate from
-// the EFFECTIVE connection the running daemon actually serves, so a saved
-// change is never confused with a live one. Reading reports whether a token is
-// persisted rather than returning a saved value that differs from the effective
-// one; only the effective token is exposed, for copy/reveal.
+// Settings expose only the configured worker model. The legacy save schema
+// remains for clients that receive a retired-method error from the daemon.
 
 /**
  * Returned whenever a token replacement is persisted. The running daemon keeps
@@ -105,17 +97,8 @@ export const gatewaySettingsParamsSchema = {
 
 export const gatewaySettingsResultSchema = {
   type: 'object',
-  required: ['savedPortMode', 'tokenSaved', 'portChangePending', 'tokenChangePending', 'effective'],
   additionalProperties: false,
-  properties: {
-    defaultWorkerModel: { type: 'string', minLength: 1 },
-    savedPortMode: { enum: ['random', 'fixed'] },
-    savedPort: { type: 'integer', minimum: 1, maximum: 65535 },
-    tokenSaved: { type: 'boolean' },
-    portChangePending: { type: 'boolean' },
-    tokenChangePending: { type: 'boolean' },
-    effective: gatewayEffectiveConnectionSchema,
-  },
+  properties: { defaultWorkerModel: { type: 'string', minLength: 1 } },
 } as const satisfies JsonSchema
 
 export const gatewaySettingsSaveParamsSchema = {

@@ -4,7 +4,7 @@ import { hostname, tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { normalizeWrenyardServiceConfig } from '../lib/config/normalize.mts'
-import { PiRuntimeService } from '../lib/daemon/execution/pi-runtime-service.mts'
+import { AgentExecutor } from "../lib/daemon/execution/index.mts"
 import { ChannelStore } from '../lib/daemon/services/channel-store.mts'
 import { ChannelTicketBridge } from '../lib/daemon/services/channel-ticket-bridge.mts'
 import { fixedBudget } from './resource-fixtures.ts'
@@ -38,22 +38,21 @@ const feedback = '视频缺少信息，请补录并展示页脚上方的字幕�
 const workerBrief = 'Move the caption above the footer. Rerun the caption check and record the complete preview showing the caption and footer.'
 let answer = ''
 const batch = prompt.startsWith('[ticket-trigger-batch ') ? JSON.parse(prompt.split('\n')[1]) : undefined
-const instruction = batch?.triggers.find(trigger => trigger.instruction)?.instruction
-if (instruction) {
+const message = batch?.triggers.find(trigger => trigger.kind === 'human.message')?.message
+if (message) {
   answer = 'The gate checked the canvas bounds.'
-  const { kind, text } = instruction
+  const { text } = message
   while (existsSync(join(root, 'hold-reply'))) await setTimeout(20)
   if (text === feedback) {
-    if (!process.argv[process.argv.indexOf('--system-prompt') + 1].includes('If a human explicitly requests visual evidence in this channel')) throw new Error('Missing human media rework instructions')
-    const attempt = await tool('message', { to: '#sample', category: 'local_rework', text: feedback })
+    const attempt = await tool('message', { to: '@sample-bot', category: 'local_rework', text: feedback })
     if (attempt.status !== 400 || !(await attempt.text()).includes('Choose a channel escalation category')) throw new Error('Local rework was not rejected at the channel tool')
-    const response = await tool('ticket_rework', { brief: workerBrief, verificationOnly: 'media' })
+    const response = await tool('ticket_rework', { text: workerBrief })
     if (!response.ok) throw new Error(await response.text())
     answer = '已安排补录。'
-  } else if (text === brief || kind === 'rework') {
-    const response = await tool('ticket_rework', { brief })
+  } else if (text === brief) {
+    const response = await tool('ticket_rework', { text: brief })
     if (!response.ok) throw new Error(await response.text())
-    answer = kind === 'rework' ? 'Which part should change?' : ''
+    answer = 'Queued rework.'
   }
 } else if (batch?.triggers.some(trigger => trigger.kind === 'worker.finished')) {
   const sessionDir = process.argv[process.argv.indexOf('--session-dir') + 1]
@@ -61,7 +60,7 @@ if (instruction) {
   await import('node:fs/promises').then(fs => fs.writeFile(join(sessionDir, 'title'), title))
   const auto = title === 'Automatically verify the preview'
   const summary = { whatChanged: 'Adjusted the preview.', whatVerified: 'The gate verified the caption.', reason: 'Check the caption position.' }
-  const response = auto ? await tool('ticket_approve_done', summary) : await tool('message', { to: '#sample', text: summary.reason,
+  const response = auto ? await tool('ticket_deliver', summary) : await tool('message', { to: '@sample-bot', text: summary.reason,
     review: { ...summary, headline: 'Approve the resized canvas preview', question: 'Does the caption clear the footer now?' }, category: 'product_decision' })
   if (!response.ok) throw new Error(await response.text())
 } else if (batch) {
@@ -70,7 +69,7 @@ if (instruction) {
   const review = /^Ticket (\S+) requests a decision/m.exec(prompt)
   if (review) {
     const [, ticketKey] = review
-    const response = await tool('ask_question', { ticketKey, prompt: 'Is the caption visible?', options: [{ id: 'approve', label: 'Accept' }, { id: 'rework', label: 'Rework' }] })
+    const response = await tool('message', { text: 'Please confirm whether the caption is visible.', cards: [{ kind: 'decision', ticketKey, prompt: 'Is the caption visible?', options: [{ id: 'approve', label: 'Accept' }, { id: 'rework', label: 'Rework' }] }] })
     if (!response.ok) throw new Error(await response.text())
   }
 } else {
@@ -94,7 +93,7 @@ let root: string
 let checkout: string
 let workspace: string
 let service: TicketRouterService
-let runtime: PiRuntimeService
+let runtime: AgentExecutor
 let rpc: RpcRouter
 let stopKernel: () => Promise<void>
 let notices: WebNotification[]
@@ -106,7 +105,7 @@ const call = <M extends WrenyardMethod>(method: M, params: MethodParams<M>) => r
 const get = (key: string) => call('ticket.get', { key })
 const thread = async (key: string) => (await call('ticket.chat.list', { key })).messages
 const tick = () => call('router.tick', { project: 'sample' })
-const followUp = (key: string, text: string) => call('ticket.instruct', { key, kind: 'follow_up', text })
+const followUp = (key: string, text: string) => call('ticket.chat.send', { key, message: text })
 
 beforeEach(async () => {
   root = mkdtempSync(join(tmpdir(), 'ticket-follow-up-'))
@@ -132,7 +131,7 @@ beforeEach(async () => {
   vi.stubEnv('PI_CODING_AGENT_DIR', join(root, 'pi'))
   const readConfig = () => normalizeWrenyardServiceConfig({ workspace: { root: workspace },
     models: { default: { model: 'stub/model', reasoningEffort: 'low' } } }, { configDir: workspace })
-  runtime = new PiRuntimeService({ readConfig, env: { ...process.env, FOLLOW_UP_FIXTURE: root }, resolveExecutable: async () => executable })
+  runtime = new AgentExecutor({ readConfig, env: { ...process.env, FOLLOW_UP_FIXTURE: root }, resolveExecutable: async () => executable })
   const channels = new ChannelStore({ workspaceRoot: workspace, stateRoot: state })
   await channels.reconcileProjectChannels(['sample'])
   const destination = (await channels.getChannelByRootProject('sample'))!
@@ -186,8 +185,6 @@ async function expectRework(key: string) {
   await expect.poll(() => get(key), poll).toMatchObject({ status: 'todo', description })
   const queued = await get(key)
   expect(queued.meta).not.toHaveProperty('escalation')
-  expect(queued.meta).not.toHaveProperty('human_approval')
-  expect(queued.meta).not.toHaveProperty('pending_instruction')
   return queued
 }
 
@@ -198,10 +195,12 @@ describe('Ticket follow-up', () => {
     expect(reviewNotices()).toEqual([])
     expect((await get(key)).decisionCard).toBeDefined()
     writeFileSync(join(root, 'hold-reply'), '')
-    await followUp(key, question)
+    const reply = followUp(key, question)
+    await expect.poll(() => speech(key), poll).toHaveLength(2)
     expect(await speech(key)).toMatchObject([reviewReport, { authorKind: 'user', text: question }])
     rmSync(join(root, 'hold-reply'))
-    await expect.poll(() => get(key), poll).toMatchObject({ status: 'in_progress', needsHumanDecision: true, meta: { review_reply: answer } })
+    await reply
+    await expect.poll(() => get(key), poll).toMatchObject({ status: 'in_progress', needsHumanDecision: true, meta: { review_summary: { decisionNeeded: true } } })
     expect(await speech(key)).toMatchObject([reviewReport, { authorKind: 'user', text: question }, { authorKind: 'bot', text: answer }])
     expect(reviewNotices()).toHaveLength(0)
   })
@@ -212,7 +211,7 @@ describe('Ticket follow-up', () => {
     await followUp(key, brief)
     const queued = await expectRework(key)
     expect(queued.meta).toMatchObject({ branch: original.branch, worktree_id: original.worktree_id })
-    expect(await speech(key)).toMatchObject([reviewReport, { authorKind: 'user', text: brief }, { authorKind: 'bot', text: brief }])
+    expect(await speech(key)).toMatchObject([reviewReport, { authorKind: 'user', text: brief }, { authorKind: 'bot', text: brief }, { authorKind: 'bot', text: 'Queued rework.' }])
     await expect.poll(async () => {
       await tick()
       return get(key)
@@ -225,46 +224,16 @@ describe('Ticket follow-up', () => {
     expect(readFileSync(join(next.worktree_path!, 'preview.txt'), 'utf8')).toContain('caption above footer')
   })
 
-  // Source: Bot rework deadlock acceptance, ST-1.
-  it('requires a rework reason from the project Bot before returning a reviewed ticket to the router', async () => {
+  it('requires a concrete rework brief before returning a reviewed ticket to the router', async () => {
     const { key } = await awaitingReview()
-    const actor = 'bot:sample-bot'
-    await expect(call('ticket.reopen', { key, actor })).rejects.toMatchObject({ data: { code: 'invalid_argument' } })
-    await expect(call('ticket.reopen', { key, actor, reason: ' \n ' })).rejects.toMatchObject({ data: { code: 'invalid_argument' } })
-    expect(await get(key)).toMatchObject({ status: 'in_progress', needsHumanDecision: true })
-    expect((await tick()).picked_up).toEqual([])
-    const reopened = await call('ticket.reopen', { key, actor, reason: brief })
-    expect(reopened.status).toBe('todo')
-    expect(reopened.meta).not.toHaveProperty('awaiting_rework_details')
-    expect(reopened.history.at(-1)).toMatchObject({ actor, reason: brief })
-    expect((await tick()).picked_up).toEqual([key])
-    const next = await call('ticket.runtime.get', { id: reopened.meta!.todo_id! })
-    const prompt = readFileSync(join(dirname(next.worker.result_file), 'worker-prompt.md'), 'utf8')
-    expect(prompt).toContain(`by ${actor}: ${brief}`)
+    await expect(call('ticket.rework', { key, text: ' ' })).rejects.toThrow()
+    const queued = await call('ticket.rework', { key, text: brief })
+    expect(queued.status).toBe('todo')
+    expect(queued.comments.at(-1)?.body).toBe(brief)
+    expect(queued.meta?.worker_rounds).toBeUndefined()
   })
 
-  // Source: Bot rework deadlock acceptance, ST-1.
-  it.each([{ author: 'local', kind: 'user' }, { author: 'bot:sample-bot', kind: 'bot' }])(
-    'resumes a ticket waiting for rework details when $author comments', async ({ author, kind }) => {
-      const { key } = await awaitingReview()
-      await call('ticket.instruct', { key, kind: 'rework' })
-      expect((await expectRework(key)).meta?.awaiting_rework_details).toBe(true)
-      expect(await thread(key)).toEqual(expect.arrayContaining([expect.objectContaining({ authorKind: 'bot', text: '请告诉我哪些地方需要修改。' })]))
-      expect((await tick()).picked_up).toEqual([])
-      const clarified = await call('ticket.comment', { key, author, body: brief })
-      expect(clarified.meta).not.toHaveProperty('awaiting_rework_details')
-      expect(clarified.meta).not.toHaveProperty('pending_instruction')
-      expect(channelWarnings).toEqual([])
-      expect((await thread(key)).filter(message => message.authorKind === kind && message.text === brief)).toHaveLength(1)
-      expect((await tick()).picked_up).toEqual([key])
-      const next = await call('ticket.runtime.get', { id: clarified.meta!.todo_id! })
-      const prompt = readFileSync(join(dirname(next.worker.result_file), 'worker-prompt.md'), 'utf8')
-      const comment = clarified.comments.at(-1)!
-      expect(prompt.split('\n')).toContain(`- NEW Comment ${comment.id} by ${author} at ${comment.created_at}: ${brief}`)
-    },
-  )
-
-  // Channel authors and local ticket rework spec, ST-1. E2E opt-in review policy spec, sections 1 and 3.
+  // Channel authors and local ticket rework spec, ST-1. AC opt-in review policy spec, sections 1 and 3.
   it('routes incomplete video feedback from the ticket thread to the same worker without a channel report', async () => {
     const { key, meta, decisionCard } = await awaitingReview()
     const original = await call('ticket.runtime.get', { id: meta!.todo_id! })
@@ -275,8 +244,8 @@ describe('Ticket follow-up', () => {
     const feedback = '视频缺少信息，请补录并展示页脚上方的字幕。'
     await call('ticket.comment', { key, body: feedback })
     const queued = await expectRework(key)
-    const launches = vi.spyOn(runtime, 'launch')
-    expect(queued).toMatchObject({ e2e: [] })
+    const launches = vi.spyOn(runtime, 'run')
+    expect(queued).toMatchObject({ ac: [] })
     expect(queued.meta).not.toHaveProperty('rework')
     expect(queued.comments.at(-1)?.body).toContain('record the complete preview showing the caption and footer')
     expect((await thread(key)).filter(message => message.authorKind === 'user' && message.text === feedback)).toHaveLength(1)
@@ -288,20 +257,13 @@ describe('Ticket follow-up', () => {
     const prompt = readFileSync(join(dirname(next.worker.result_file), 'worker-prompt.md'), 'utf8')
     expect(prompt).toContain('record the complete preview showing the caption and footer')
     expect(prompt).not.toContain('WRENYARD_EVIDENCE_DIR')
-    const launch = launches.mock.calls.find(([spec]) => spec.runId === next.worker.run_id)?.[0]
+    const launch = launches.mock.calls.find(([spec]) => spec.meta.runId === next.worker.run_id)?.[0]
     expect(launch?.env?.WRENYARD_EVIDENCE_DIR).toBe(inbox)
     expect(existsSync(join(inbox, 'previous.md'))).toBe(false)
     const system = launch?.systemPrompt
     expect(system).toContain('Only capture product media on explicit human request. When requested, call the `evidence` tool with the captured file and a Markdown description.')
     expect(system).not.toContain('Save any explicitly requested product media directly in $WRENYARD_EVIDENCE_DIR.')
-    expect(system).not.toContain('/e2e/<id>/')
-  })
-
-  it('TFU_1c denies rework to a Bot outside an active human instruction', async () => {
-    const { key } = await awaitingReview()
-    await expect(call('ticket.instruct', { key, kind: 'rework', actor: 'ticket-bot' })).rejects.toMatchObject({ data: { code: 'forbidden_actor' } })
-    expect(await call('ticket.chat.send', { key, message: 'Describe the preview' })).toMatchObject({ authorKind: 'bot', text: 'Awaiting a human instruction.' })
-    expect(await get(key)).toMatchObject({ status: 'in_progress', needsHumanDecision: true, description })
+    expect(system).not.toContain('/ac/<id>/')
   })
 
   it('delivers an automatically accepted ticket locally without notifying the inbox', async () => {
@@ -311,7 +273,7 @@ describe('Ticket follow-up', () => {
       const row = await get(key)
       expect(row.needsHumanDecision).toBeFalsy()
       return row
-    }, poll).toMatchObject({ status: 'done', meta: { review_summary: { decisionNeeded: false } } })
+    }, poll).toMatchObject({ status: 'done', meta: { merged_branch: 'main', worktree_id: null } })
     expect(notices.some(notice => notice.url === `/needs-review?ticket=${key}`)).toBe(false)
     expect(readFileSync(join(checkout, 'preview.txt'), 'utf8')).toContain('visible caption')
   })

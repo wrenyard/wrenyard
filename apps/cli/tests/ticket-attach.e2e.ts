@@ -6,12 +6,13 @@ import type { DaemonStatusResult } from '../../daemon/lib/protocol/methods/daemo
 import { MAX_TICKET_ATTACHMENT_BYTES } from '@wrenyard/protocol/common'
 import { crc32 } from 'node:zlib'
 import { expect, it } from 'vitest'
+import { TicketBoard } from '../../daemon/lib/core/ticket/store.mts'
 import { createTicketDaemon, runCli } from './ticket-daemon.ts'
 import { reviewClipPath } from '../../daemon/tests/review-clip.ts'
 
 // Source: Decision-first ticket spec, ATT_2a.
 it('ATT_2a attaches local images through create, update and comment, and opens them through Web', async () => {
-  const { root, socket, state, start } = createTicketDaemon()
+  const { root, workspace, socket, state, start } = createTicketDaemon()
   const screenshots = ['agents.png', 'mobile/390x844-light.png', 'mobile/390x844-dark.png'].map(image => {
     const bytes = readFileSync(new URL(`../../../docs/images/${image}`, import.meta.url))
     const name = basename(image)
@@ -72,9 +73,11 @@ it('ATT_2a attaches local images through create, update and comment, and opens t
     mkdirSync(videoDir, { recursive: true })
     const videoPath = join(videoDir, 'review.webm')
     writeFileSync(videoPath, video)
-    await client.request('ticket.deliver', { key, evidence: [videoPath] })
     const uri = `state://evidence/${key}/review.webm`
     const sha = createHash('sha256').update(video).digest('hex')
+    await TicketBoard.mutateAsync(workspace, board => board.completeDelivery(key, { actor: 'local' }, {
+      candidate: null, commit: null, released: false, evidence: [{ kind: 'video', uri, sha256: sha, bytes: video.length }],
+    }))
     await client.request('ticket.comment', { key, body: 'Review recording', author: 'ticket-bot', attachments: [uri] })
     expect(await client.request('ticket.chat.list', { key })).toEqual({ activeRuns: [], hasMore: false, totalCount: 4, messages: expect.arrayContaining([
       expect.objectContaining({ authorKind: 'bot', authorId: 'ticket-bot', cards: [expect.objectContaining({ kind: 'evidence',

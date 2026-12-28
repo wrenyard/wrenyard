@@ -5,7 +5,7 @@ import { isAbsolute, join } from 'node:path'
 import { resolveWrenyardAttachmentsDir } from '@wrenyard/paths'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { normalizeWrenyardServiceConfig } from '../lib/config/normalize.mts'
-import { PiRuntimeService } from '../lib/daemon/execution/pi-runtime-service.mts'
+import { AgentExecutor } from "../lib/daemon/execution/index.mts"
 import { fixedBudget } from './resource-fixtures.ts'
 import { TicketRouterService } from '../lib/daemon/services/ticket-router-service.mts'
 import type { WrenyardMethod, MethodParams, MethodResult } from '../lib/protocol/registry.mts'
@@ -21,7 +21,7 @@ describe('Ticket attachments', () => {
   let root: string
   let workspace: string
   let rpc: RpcRouter
-  let runtime: PiRuntimeService
+  let runtime: AgentExecutor
   let service: TicketRouterService
   const call = <M extends WrenyardMethod>(method: M, params: MethodParams<M>) => rpc.invoke(method, params) as Promise<MethodResult<M>>
   const upload = (name = 'screen.png', bytes = png) => call('ticket.attachment.upload', { name, data: bytes.toString('base64') })
@@ -35,7 +35,7 @@ describe('Ticket attachments', () => {
     vi.stubEnv('WRENYARD_STATE_HOME', join(root, 'state'))
     const readConfig = () => normalizeWrenyardServiceConfig({ workspace: { root: workspace }, models: { default: { model: 'ok/fixture', reasoningEffort: 'low' } } }, { configDir: root })
     const executable = installFakePi(root)
-    runtime = new PiRuntimeService({ readConfig, resolveExecutable: async () => executable, env: { ...process.env, FAKE_PI_ARGV_LOG: join(root, 'argv.jsonl') } })
+    runtime = new AgentExecutor({ readConfig, resolveExecutable: async () => executable, env: { ...process.env, FAKE_PI_ARGV_LOG: join(root, 'argv.jsonl') } })
     service = new TicketRouterService(workspace, readConfig, await fixedBudget(), runtime)
     rpc = new RpcRouter()
     registerTicketHandlers(rpc, service, runtime, readConfig)

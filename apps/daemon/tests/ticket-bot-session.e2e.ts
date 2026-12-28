@@ -6,7 +6,7 @@ import { join } from 'node:path'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { workspaceHash } from '@wrenyard/paths'
 import { normalizeWrenyardServiceConfig } from '../lib/config/normalize.mts'
-import { PiRuntimeService } from '../lib/daemon/execution/pi-runtime-service.mts'
+import { AgentExecutor } from "../lib/daemon/execution/index.mts"
 import { TicketRouterService } from '../lib/daemon/services/ticket-router-service.mts'
 import type { WrenyardMethod, MethodParams, MethodResult } from '../lib/protocol/registry.mts'
 
@@ -33,7 +33,7 @@ async function tool(id, name, args = {}) {
   return { status: response.status, text: await response.text() }
 }
 async function run() {
-  if (argv.some(arg => arg.endsWith('.budget.mjs'))) {
+  if (argv.includes('--tools') && idArg('--tools').startsWith('read,grep,find,ls') && !process.env.WRENYARD_TICKET_BOT_CONTEXT) {
     const focus = /^Review focus: (\w+)/m.exec(prompt)[1]
     const path = /^Fact pack: (.+)$/m.exec(prompt)[1]
     const sections = JSON.parse(fs.readFileSync(path, 'utf8')).sections
@@ -94,9 +94,9 @@ async function run() {
     return
   }
   if (triggers.some(trigger => trigger.kind === 'worker.finished') && JSON.stringify(batch?.factPack).includes('preview reviewers')) {
-    const calls = await Promise.all(['code', 'alignment'].map(focus => tool(focus, 'pi_session', { op: 'start', role: 'reviewer', focus, prompt: 'Verify the preview.' })))
-    const third = await tool('third', 'pi_session', { op: 'start', role: 'reviewer', focus: 'code', prompt: 'Verify twice.' })
-    const listed = await tool('list', 'pi_session', { op: 'list' })
+    const calls = await Promise.all(['code', 'alignment'].map(focus => tool(focus, 'agent_session', { op: 'start', role: 'reviewer', focus, prompt: 'Verify the preview.' })))
+    const third = await tool('third', 'agent_session', { op: 'start', role: 'reviewer', focus: 'code', prompt: 'Verify twice.' })
+    const listed = await tool('list', 'agent_session', { op: 'list' })
     fs.writeFileSync(join(root, 'listed-sessions'), listed.text)
     const forbidden = await tool('shell', 'bash', { command: 'true' })
     fs.writeFileSync(join(root, 'launch-results'), JSON.stringify({ calls, third, forbidden }))
@@ -107,24 +107,24 @@ async function run() {
   // A channel collecting reports only (the fixture's reports-only flag) never asks for another round.
   if (code && !fs.existsSync(join(root, 'reports-only')) && !fs.existsSync(join(root, 'resume-requested'))) {
     // The code reviewer's first report is in: ask the same session for another round.
-    const result = await tool('resume', 'pi_session', { op: 'resume', sessionId: code.id, prompt: 'Verify the preview again.' })
+    const result = await tool('resume', 'agent_session', { op: 'resume', sessionId: code.id, prompt: 'Verify the preview again.' })
     fs.writeFileSync(join(root, 'resume-requested'), JSON.stringify(result))
   }
   if (said.includes('Review before start')) {
-    const result = await tool('early', 'pi_session', { op: 'start', role: 'reviewer', focus: 'code', prompt: 'Verify before the ticket starts.' })
+    const result = await tool('early', 'agent_session', { op: 'start', role: 'reviewer', focus: 'code', prompt: 'Verify before the ticket starts.' })
     fs.writeFileSync(join(root, 'early-review'), JSON.stringify(result))
   }
   if (said.includes('Refuse the review')) {
-    const result = await tool('unfocused', 'pi_session', { op: 'start', role: 'reviewer', prompt: 'Verify without a focus.' })
+    const result = await tool('unfocused', 'agent_session', { op: 'start', role: 'reviewer', prompt: 'Verify without a focus.' })
     fs.writeFileSync(join(root, 'unfocused-review'), JSON.stringify(result))
   }
   if (said.includes('Start a worker session')) {
-    const result = await tool('worker', 'pi_session', { op: 'start', role: 'worker', prompt: 'Add the caption.' })
+    const result = await tool('worker', 'agent_session', { op: 'start', role: 'worker', prompt: 'Add the caption.' })
     fs.appendFileSync(join(root, 'worker-sessions'), JSON.stringify(result) + '\n')
   }
   const text = triggers.map(trigger => trigger.message?.text).filter(Boolean).join(' ')
-  if (text.includes('Approve fixture')) {
-    const result = await tool('approve', 'ticket_approve_done', { whatChanged: 'Added the caption.', whatVerified: 'Checked the preview.', reason: 'Meets the requirement.' })
+  if (text.includes('Deliver fixture')) {
+    const result = await tool('deliver', 'ticket_deliver', { whatChanged: 'Added the caption.', whatVerified: 'Checked the preview.', reason: 'Meets the requirement.' })
     if (result.status !== 200) throw new Error(result.text)
   }
   if (text.includes('Grow context')) fs.writeFileSync(process.env.WRENYARD_TICKET_BOT_CONTEXT, JSON.stringify({ tokens: 7100, contextWindow: 10000, percent: 71 }))
@@ -141,7 +141,7 @@ async function run() {
 run().catch(error => { console.error(error); process.exitCode = 1 })
 `
 
-let root: string, workspace: string, state: string, checkout: string, runtime: PiRuntimeService, tickets: TicketRouterService, rpc: RpcRouter
+let root: string, workspace: string, state: string, checkout: string, runtime: AgentExecutor, tickets: TicketRouterService, rpc: RpcRouter
 /** Router settings a test changes between Bot turns; the services read the config live. */
 let settings: { router?: { maxWorkerRounds?: number } }
 const poll = { timeout: 20_000, interval: 100 }
@@ -160,7 +160,7 @@ async function start() {
     default: { model: 'fixture/primary' }, bots: { model: 'fixture/primary', fallback: { model: 'fixture/fallback' } },
   } }, { configDir: workspace })
   const budget = await fixedBudget()
-  runtime = new PiRuntimeService({ readConfig: config, budget, resolveExecutable: async () => join(root, 'pi'),
+  runtime = new AgentExecutor({ readConfig: config, budget, resolveExecutable: async () => join(root, 'pi'),
     env: { ...process.env, TICKET_BOT_FIXTURE: root } })
   tickets = new TicketRouterService(workspace, config, budget, runtime)
   rpc = new RpcRouter()
@@ -196,16 +196,16 @@ afterEach(async () => {
   rmSync(root, { recursive: true, force: true })
 })
 
-it('uses the same pi session for chat, instructions, addressed messages and updates, with hash-based deltas', async () => {
+it('uses the same pi session for chat, addressed messages and updates, with hash-based deltas', async () => {
   const { key } = await call('ticket.create', { title: 'Track the preview', description: 'Initial requirements' })
   expect(existsSync(channel(key))).toBe(false)
   await chat(key, 'Begin the review discussion')
   await idle(key)
   const first = binding(key)
   expect(first).toMatchObject({ generation: 0, sessionDir: 'pi', seededFactPack: 1 })
-  expect(Object.keys(turns()[0].batch.factPack.sections)).toEqual(['ticket', 'thread', 'parent', 'children', 'specs', 'commits', 'diff', 'gates', 'worker', 'evidence', 'files', 'e2e'])
+  expect(Object.keys(turns()[0].batch.factPack.sections)).toEqual(['ticket', 'thread', 'parent', 'children', 'specs', 'commits', 'diff', 'gates', 'worker', 'evidence', 'files', 'ac'])
   expect(turns()[0].batch.factPack.unchanged).toEqual([])
-  await call('ticket.instruct', { key, kind: 'follow_up', text: 'Explain the preview revision' })
+  await call('ticket.chat.send', { key, message: 'Explain the preview revision' })
   await expect.poll(() => turns().length, poll).toBe(2)
   await idle(key)
   const addressed = { id: 'msg-fixture', address: { kind: 'ticket' as const, key }, text: 'Please confirm the caption' }
@@ -273,19 +273,22 @@ it('reports the ticket Bot as typing while a turn runs, without the tool it used
   expect((await call('ticket.chat.list', { key })).activeRuns).toEqual([])
 })
 
-it('rotates only after context exceeds seventy percent or the transcript cannot be repaired', async () => {
+it('starts fresh after reopening and rotates when context exceeds seventy percent or cannot be repaired', async () => {
   const { key } = await call('ticket.create', { title: 'Keep the preview in scope', project: 'sample' })
   await expect.poll(async () => { await call('router.tick', {}); return (await call('ticket.get', { key })).meta?.candidate_commit }, poll).toBeTruthy()
   expect((await call('ticket.get', { key })).status).toBe('in_progress')
   await idle(key)
-  await chat(key, 'Approve fixture')
-  await expect.poll(async () => { await call('router.tick', {}); return (await call('ticket.get', { key })).status }, poll).toBe('done')
-  await idle(key)
-  const first = binding(key)
+  const original = binding(key)
+  const reply = await chat(key, 'Deliver fixture')
+  expect(reply.text).toContain('Checked the preview.')
+  expect((await call('ticket.get', { key })).status).toBe('done')
+  await expect.poll(() => existsSync(channel(key)), poll).toBe(false)
   const turnsBeforeReopen = turns().length
   await call('ticket.reopen', { key, to: 'todo', reason: 'Check the caption again.' })
   await expect.poll(() => turns().length, poll).toBe(turnsBeforeReopen + 1)
   await idle(key)
+  const first = binding(key)
+  expect(first.piSessionId).not.toBe(original.piSessionId)
   expect(turns().at(-1)).toMatchObject({ id: first.piSessionId, batch: { triggers: [{ kind: 'ticket.reopened' }] } })
   const dir = join(channel(key), 'pi')
   writeFileSync(join(dir, 'context.json'), JSON.stringify({ percent: 70 }))
@@ -317,7 +320,7 @@ it('launches two read-only reviewers in parallel and brings both reports back to
   const first = binding(key)
   const firstTurn = turns()[0]
   expect(firstTurn.batch.triggers).toMatchObject([{ kind: 'worker.finished' }])
-  expect(firstTurn.tools.split(',').sort()).toEqual(['evidence_view', 'instruction', 'message', 'pi_session', 'spec_read', 'ticket_approve_done', 'ticket_deliver', 'ticket_e2e_mark', 'ticket_inspect', 'ticket_retry_delivery', 'ticket_reverify', 'ticket_rework'])
+  expect(firstTurn.tools.split(',').sort()).toEqual(['agent_session', 'instruction', 'message', 'spec_read', 'ticket_ac_mark', 'ticket_attachments_list', 'ticket_attachments_view', 'ticket_deliver', 'ticket_inspect', 'ticket_rework'])
   expect(read(join(root, 'launch-results'))).toMatchObject({ calls: [{ status: 200 }, { status: 200 }], third: { status: 400 }, forbidden: { status: 400 } })
   // Both reviewers are visible immediately, including while their launch records are being committed.
   const listed = JSON.parse(readFileSync(join(root, 'listed-sessions'), 'utf8'))
@@ -354,13 +357,13 @@ it('launches two read-only reviewers in parallel and brings both reports back to
     expect.objectContaining({ sessionId: codeReport.id, kind: 'reviewer', focus: 'code', status: 'completed', piSessionId: 'pi-review-code' }),
   ]))
   expect((await call('ticket.session.list', { key })).filter(ref => ref.kind === 'reviewer')).toHaveLength(2)
-  // Source: pi native session transcript spec, section 6.1. Both rounds continued the one session Pi stored for the reviewer.
+  // Both rounds continued the same underlying session handle in canonical events.jsonl.
   const stored = (await call('ticket.session.events', { key, sessionId: codeReport.id })).events
-  expect(stored.filter(event => event.type === 'session').map(event => event.id)).toEqual(['pi-review-code'])
+  expect(new Set(stored.filter(event => event.type === 'run.ended').map(event => event.sessionHandle))).toEqual(new Set(['pi-review-code']))
   // Source: thread activity and system timeline redesign spec, section 5.2.
   const { messages } = await call('ticket.chat.list', { key })
   expect(messages.filter(message => message.sessions?.some(card => card.sessionId === codeReport.id))).toMatchObject([
-    { authorId: 'ticket-bot', text: 'Processed the ticket triggers.', sessions: expect.arrayContaining([{ sessionId: codeReport.id, title: '代码评审', status: 'completed', model: 'fixture/primary', elapsedMs: expect.any(Number) }]) },
+    { authorId: 'ticket-bot', text: 'Processed the ticket triggers.', sessions: expect.arrayContaining([expect.objectContaining({ sessionId: codeReport.id, title: '代码评审', status: 'completed', model: 'pi:fixture/primary', elapsedMs: expect.any(Number) })]) },
     { authorId: 'ticket-bot', text: 'Processed the ticket triggers.', sessions: [{ sessionId: codeReport.id, title: '代码评审', status: 'completed' }] },
   ])
 })
@@ -412,7 +415,7 @@ it('returns a refused review to the Bot as a tool error, with no session record 
   const { key } = await call('ticket.create', { title: 'Refuse the review' })
   await chat(key, 'Refuse the review')
   await idle(key)
-  expect(read(join(root, 'unfocused-review'))).toMatchObject({ status: 400, text: expect.stringContaining('Supply a review focus: code, alignment or evidence.') })
+  expect(read(join(root, 'unfocused-review'))).toMatchObject({ status: 400, text: expect.stringContaining('Supply a review focus: code, alignment, evidence, security or privacy.') })
   expect(await call('ticket.session.list', { key })).toEqual([])
   const reviews = join(channel(key), 'reviews')
   expect(existsSync(reviews) ? readdirSync(reviews) : []).toEqual([])
@@ -435,7 +438,7 @@ it('refuses a Worker session the Bot starts behind the Router’s main Worker, w
   // A human message wakes the Bot while the main Worker still holds the worktree.
   await chat(key, 'Start a worker session')
   await idle(key)
-  const refused = { status: 400, text: expect.stringContaining('pi_session op "resume" without a sessionId') }
+  const refused = { status: 400, text: expect.stringContaining('agent_session op "resume" without a sessionId') }
   expect(lines(join(root, 'worker-sessions'))).toEqual([refused])
   expect((await call('ticket.session.list', { key })).map(ref => [ref.kind, ref.status])).toEqual([['router-worker', 'running']])
   expect((await call('ticket.get', { key })).meta?.worker_rounds).toBeUndefined()

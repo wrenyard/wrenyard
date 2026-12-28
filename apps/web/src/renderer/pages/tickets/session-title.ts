@@ -1,5 +1,5 @@
 import { queryOptions } from '@tanstack/react-query';
-import { TICKET_REVIEW_FOCUS_LABELS, ticketSessionTitle } from '@wrenyard/protocol/common';
+import { ticketReviewFocusLabel, ticketSessionTitle } from '@wrenyard/protocol/common';
 import type { TicketSessionSummary } from '@wrenyard/protocol/workspace';
 import type { TranscriptTarget } from './use-transcript-stream';
 import { firstUserMessage } from './transcript-model';
@@ -11,7 +11,7 @@ export function sessionTitle(session: TicketSessionSummary, ticketTitle?: string
     case 'worker':
       return title ? `编码 · ${title}` : '编码实施';
     case 'reviewer': {
-      const focus = session.focus && TICKET_REVIEW_FOCUS_LABELS[session.focus];
+      const focus = session.focus && ticketReviewFocusLabel(session.focus);
       if (title) return `评审 · ${focus || title}`;
       return !focus || session.focus === 'evidence' ? '验收复核' : `${focus}评审`;
     }

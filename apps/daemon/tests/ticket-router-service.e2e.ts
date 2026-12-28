@@ -12,12 +12,12 @@ import type { TicketActivityResult } from '@wrenyard/protocol/daemon'
 import type { ChannelCreateResult, ChannelMessageListResult } from '@wrenyard/protocol/channel'
 import type { TicketView } from '../lib/core/ticket/types.mts'
 import type { RouterStatus } from '../lib/protocol/methods/ticket.mts'
-import { ResourceBudgetManager } from '../lib/core/resources/budget-manager.mts'
+import { ResourceBudgetManager, type Lease } from '../lib/core/resources/budget-manager.mts'
 import { SystemResourceSampler } from '../lib/core/resources/sampler.mts'
 import { fixedMachine, resourceFixtureEnv, seedAdmissionLimit } from './resource-fixtures.ts'
 import { registerTicketHandlers } from '../lib/server/handlers/ticket.mts'
 import { RpcRouter } from '../lib/server/rpc-router.mts'
-import { PiRuntimeService } from '../lib/daemon/execution/pi-runtime-service.mts'
+import { AgentExecutor } from "../lib/daemon/execution/index.mts"
 import { TicketRouterService } from '../lib/daemon/services/ticket-router-service.mts'
 import { normalizeWrenyardServiceConfig } from '../lib/config/normalize.mts'
 
@@ -110,8 +110,8 @@ it('serves the active workspace, advances eligible tickets automatically and del
 
     // Planning tickets never get a worker or a delivery target, including while they are in progress.
     const { messages } = await rpc<ChannelMessageListResult>('channel.message.list', { channelId: channel.id })
-    expect(messages).toMatchObject([{ cards: [{ kind: 'ticket', ticketKey: key, status: 'backlog' }] }])
-    await rpc('channel.card.action', { channelId: channel.id, messageId: messages[0].id, action: 'approve_todo' })
+    expect(messages).toEqual([])
+    await rpc('ticket.transition', { key, to: 'in_progress' })
     expect(cli('ticket', 'show', key).status).toBe('in_progress')
     const story = await rpc<TicketView>('ticket.create', { type: 'story', project: 'app', title: 'Plan delivery', status: 'todo' })
     for (const planningKey of [key, story.key]) {
@@ -121,7 +121,7 @@ it('serves the active workspace, advances eligible tickets automatically and del
     }
     expect((await rpc<RouterStatus>('router.status')).slots).toEqual([])
     await expect(rpc('ticket.transition', { key, to: 'in_review' })).rejects.toMatchObject({ data: { code: 'invalid_transition' } })
-    await expect(rpc('ticket.deliver', { key })).rejects.toThrow('requires a Task, Bug or Subtask')
+    await expect(rpc('ticket.deliver', { key })).rejects.toMatchObject({ data: { code: 'invalid_transition' } })
     await rpc('ticket.transition', { key, to: 'done' })
 
     await rpc('router.drain')
@@ -141,7 +141,7 @@ it('serves the active workspace, advances eligible tickets automatically and del
     await rpc('ticket.transition', { key: task.key, to: 'in_progress' })
     // December 4 notification decision: a start contributes no activity, but completed delivery does.
     expect(await taskActivity()).toEqual([])
-    await expect(rpc('ticket.deliver', { key: task.key, commit: 'abcdef0' })).rejects.toThrow('does not match')
+    await expect(rpc('ticket.deliver', { key: task.key, commit: 'abcdef0' })).rejects.toMatchObject({ code: -32602 })
     expect(git(checkout, 'rev-parse', 'HEAD')).toBe(base)
     await rpc('ticket.update', { key: task.key, specs: { replace: true, add: [{ ...test, command: `test "$(git rev-parse HEAD)" = '${candidate}'` }] } })
     await expect(rpc('ticket.deliver', { key: task.key })).rejects.toMatchObject({ data: { code: 'integration_ci_failed' } })
@@ -167,8 +167,8 @@ it('serves the active workspace, advances eligible tickets automatically and del
     expect(await rpc('ticket.get', { key: task.key })).toMatchObject({ status: 'in_progress', meta: { pending_cleanup: { result: { commit: integrated } } } })
     git(checkout, 'worktree', 'unlock', worktree.path)
     const delivered = cli('ticket', 'deliver', task.key)
-    expect(delivered).toMatchObject({ status: 'done', delivery_target: { branch: 'main', push: false, isDefault: true }, meta: { candidate_commit: candidate,
-      merged_branch: 'main', worktree_id: null, pushed: false }, spec_tests: [{ status: 'passed' }] })
+    expect(delivered).toMatchObject({ status: 'done', delivery_target: { branch: 'main', isDefault: true }, meta: { candidate_commit: candidate,
+      merged_branch: 'main', worktree_id: null }, spec_tests: [{ status: 'passed' }] })
     expect(delivered.meta.ci_runs.at(-1)).toMatchObject({ commit: integrated, phase: 'integration', items: [{ source: 'ticket', status: 'passed' }] })
     expect(delivered.meta).not.toHaveProperty('pending_cleanup')
     expect(delivered.meta.commit).toBe(integrated)
@@ -202,8 +202,8 @@ it.skipIf(process.platform === 'win32')('DRC_1f admits through the Router budget
   const readConfig = () => normalizeWrenyardServiceConfig({ workspace: { root: workspace },
     models: { default: { model: 'fixture/model' } } }, { configDir: root })
   const sampler = new SystemResourceSampler(state)
-  let memory = 90
-  const sensors = { sample: async () => ({ ...await sampler.sample(), machine: fixedMachine({ memUsedPct: memory, rawMemUsedPct: memory }) }) }
+  let diskFreeGB = 1
+  const sensors = { sample: async () => ({ ...await sampler.sample(), machine: fixedMachine({ diskFreeGB }) }) }
   const firstBudget = new ResourceBudgetManager(sensors, undefined, { initialLimit: 1 })
   const restartedBudget = new ResourceBudgetManager(sensors)
   let sequence = 0
@@ -213,16 +213,18 @@ it.skipIf(process.platform === 'win32')('DRC_1f admits through the Router budget
     firstBudget.observeEventLoop({ sequence: ++sequence, sampledAt: monotonic, count: 10, p99Ms,
       maxMs: p99Ms, elapsedMs: 5_000, lagMs: 0 })
   }
+  let delivery: Lease | undefined
   const resolveExecutable = async () => {
     if (!sequence) {
-      // Pressure can change while the runtime prepares a claimed Worker's first process.
+      // A concurrent delivery keeps the host busy when pressure changes just before spawn.
+      delivery = firstBudget.tryAcquire('bash', { class: 'router', flow: 'exit' })
       delay(210)
       delay(210)
     }
     return executable
   }
-  const pi = new PiRuntimeService({ readConfig, resolveExecutable, budget: firstBudget })
-  const restartedPi = new PiRuntimeService({ readConfig, budget: restartedBudget })
+  const pi = new AgentExecutor({ readConfig, resolveExecutable, budget: firstBudget })
+  const restartedPi = new AgentExecutor({ readConfig, budget: restartedBudget })
   let first: TicketRouterService | undefined
   let restarted: TicketRouterService | undefined
   const clock = vi.spyOn(performance, 'now').mockImplementation(() => monotonic)
@@ -242,10 +244,10 @@ it.skipIf(process.platform === 'win32')('DRC_1f admits through the Router budget
     const ticket = await first.operations['ticket.create']({ type: 'task', status: 'todo', project: 'app', title: 'Check worker accounting' })
     expect((await first.operations['router.tick']({})).picked_up).toEqual([])
     expect(await first.operations['ticket.get']({ key: ticket.key })).toMatchObject({ status: 'todo' })
-    memory = 30
+    diskFreeGB = 40
     await firstBudget.sample()
     const starts = vi.fn()
-    pi.subscribe(event => { if (event.type === 'attempt.started') starts() })
+    pi.subscribe(event => { if (event.type === 'run.started') starts() })
     expect((await first.operations['router.tick']({})).picked_up).toEqual([])
     expect(first.engine.state.listTodos()).toMatchObject([{ status: 'queued', attempt: 1, worker: { pid: null } }])
     expect(starts).not.toHaveBeenCalled()
@@ -253,6 +255,7 @@ it.skipIf(process.platform === 'win32')('DRC_1f admits through the Router budget
     delay(99)
     expect((await first.operations['router.tick']({})).picked_up).toEqual([])
     expect(starts).not.toHaveBeenCalled()
+    delivery!.release()
     delay(99)
     expect((await first.operations['router.tick']({})).picked_up).toEqual([ticket.key])
     expect(starts).toHaveBeenCalledTimes(1)
@@ -264,12 +267,12 @@ it.skipIf(process.platform === 'win32')('DRC_1f admits through the Router budget
     await first.stop()
     await firstBudget.close()
 
-    memory = 90
+    diskFreeGB = 1
     restarted = new TicketRouterService(workspace, readConfig, restartedBudget, restartedPi)
     await restarted.engine.restoreResources()
     await restartedBudget.sample()
     const status = await restarted.operations['router.status']({})
-    expect(status).toMatchObject({ active: 1, limit: 1, controller: { open: false, reason: 'memory' }, slots: [slot], resources: { pools: { 'pi-worker': { active: 1 } } } })
+    expect(status).toMatchObject({ active: 1, limit: 1, controller: { open: false, reason: 'disk' }, slots: [slot], resources: { pools: { 'pi-worker': { active: 1 } } } })
     expect(status.resources?.ledger.piWorker.memMB).toBeGreaterThan(0)
     expect(() => process.kill(-pid, 0)).not.toThrow()
     await restarted.operations['ticket.transition']({ key: ticket.key, to: 'blocked', reason: 'Stop the worker' })
@@ -320,8 +323,8 @@ if (prompt.startsWith('[ticket-trigger-batch ')) {
   const { triggers } = JSON.parse(prompt.split('\n')[1])
   if (triggers.some(trigger => trigger.kind === 'gate.failed')) {
     await wait('start-follow-up')
-    await tool('pi_session', { op: 'resume', prompt: 'Repair the verification file.' })
-  } else await tool('ticket_approve_done', { whatChanged: 'Recorded output', whatVerified: 'Checked output', reason: 'The gates passed' })
+    await tool('agent_session', { op: 'resume', prompt: 'Repair the verification file.' })
+  } else await tool('ticket_deliver', { whatChanged: 'Recorded output', whatVerified: 'Checked output', reason: 'The gates passed' })
 } else {
   let text = 'ready'
   if (prompt.includes('Repair the verification file.')) {
@@ -347,7 +350,7 @@ console.log(JSON.stringify({ type: 'agent_end', messages: [] }))
     processes: [], stateDiskMB: 0 }) }, undefined, { parallelism: 4 })
   const readConfig = () => normalizeWrenyardServiceConfig({ workspace: { root: workspace },
     models: { default: { model: 'fixture/model', reasoningEffort: 'low' } } }, { configDir: root })
-  const runtime = new PiRuntimeService({ readConfig, resolveExecutable: async () => executable })
+  const runtime = new AgentExecutor({ readConfig, resolveExecutable: async () => executable })
   const service = new TicketRouterService(workspace, readConfig, budget, runtime)
   const rpc = new RpcRouter()
   registerTicketHandlers(rpc, service, runtime, readConfig)

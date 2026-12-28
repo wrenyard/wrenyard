@@ -1,11 +1,13 @@
 /** WeCom smart bot WebSocket protocol, https://developer.work.weixin.qq.com/document/path/101463 */
 import { randomUUID } from 'node:crypto'
 import { WebSocket } from 'ws'
-import type {
-  ConnectorFactory, ExternalConnector, ExternalConnectorHandlers, ExternalConnectorStatusSnapshot,
-  ExternalIncomingMessage, ExternalOutgoingMessage,
+import {
+  CONNECTOR_TEST_TIMEOUT_MS,
+  type ConnectorFactory, type ConnectorTestOutcome, type ExternalConnector, type ExternalConnectorHandlers, type ExternalConnectorStatusSnapshot,
+  type ExternalIncomingMessage, type ExternalOutgoingMessage,
 } from './types.mts'
-import { ticketCardText } from '../ticket-cards.mts'
+import { collectSecretStrings, sanitizeConnectorText } from './config.mts'
+import { richCardText } from '../ticket-cards.mts'
 
 const WECOM_WS_URL = 'wss://openws.work.weixin.qq.com'
 const ACK_TIMEOUT_MS = 10_000
@@ -78,7 +80,7 @@ function splitWeComMarkdown(text: string): string[] {
 function weComReplyText(message: Pick<ExternalOutgoingMessage, 'text' | 'cards' | 'attachments'>): string {
   return [
     message.text,
-    ...(message.cards ?? []).map(card => ticketCardText(card)),
+    ...(message.cards ?? []).map(card => richCardText(card)),
     ...(message.attachments?.length ? [`附件请在工坊查看：${message.attachments.map(file => file.name).join('、')}`] : []),
   ].filter(Boolean).join('\n')
 }
@@ -309,9 +311,140 @@ class WeComConnector implements ExternalConnector {
   }
 }
 
+/**
+ * Read-only WeCom connectivity probe: validates credential format, performs a single
+ * `aibot_subscribe` auth handshake over WebSocket and immediately closes the connection.
+ */
+export async function testWeComConnector(
+  credentials: Record<string, unknown>,
+  options: {
+    url?: string
+    timeoutMs?: number
+    signal?: AbortSignal
+    sanitize?: (text: string, secrets: readonly string[]) => string
+  } = {},
+): Promise<ConnectorTestOutcome> {
+  const secrets = collectSecretStrings(credentials)
+  const sanitize = options.sanitize ?? sanitizeConnectorText
+  const botId = field(credentials, 'botId').trim()
+  const secret = field(credentials, 'secret').trim()
+  if (!botId || !secret) {
+    return { ok: false, message: '请配置企业微信机器人 BotID 和长连接 Secret' }
+  }
+  if (/[\s\p{Cc}]/u.test(botId) || /[\s\p{Cc}]/u.test(secret)) {
+    return { ok: false, message: '企业微信 BotID 或 Secret 格式无效，不能包含空白或控制字符' }
+  }
+  if (options.signal?.aborted) {
+    return { ok: false, message: '企业微信连通性测试已取消' }
+  }
+
+  const effectiveTimeoutMs = Math.max(1, Math.min(options.timeoutMs ?? CONNECTOR_TEST_TIMEOUT_MS, CONNECTOR_TEST_TIMEOUT_MS))
+  const url = options.url ?? WECOM_WS_URL
+
+  return new Promise<ConnectorTestOutcome>(resolve => {
+    let settled = false
+    const reqId = `probe-${randomUUID()}`
+    let socket: WebSocket
+    try {
+      socket = new WebSocket(url, { perMessageDeflate: false, handshakeTimeout: effectiveTimeoutMs })
+    } catch {
+      resolve({ ok: false, message: '无法连接企业微信长连接服务' })
+      return
+    }
+
+    const closeSocket = (terminate: boolean): void => {
+      if (terminate || socket.readyState !== WebSocket.OPEN) {
+        socket.terminate()
+        return
+      }
+      socket.close(1000)
+      const force = setTimeout(() => { socket.terminate() }, 200)
+      force.unref()
+      socket.once('close', () => clearTimeout(force))
+    }
+
+    const finish = (outcome: ConnectorTestOutcome, terminate: boolean): void => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      options.signal?.removeEventListener('abort', onAbort)
+      try {
+        closeSocket(terminate)
+      } catch {
+        // Best-effort socket cleanup.
+      }
+      try {
+        const message = outcome.message ? sanitize(outcome.message, secrets).trim() : ''
+        const account = outcome.account ? sanitize(outcome.account, secrets).trim() : ''
+        resolve({
+          ok: outcome.ok,
+          ...(account ? { account } : {}),
+          ...(message ? { message } : {}),
+        })
+      } catch {
+        resolve(outcome.ok
+          ? { ok: true, message: '企业微信鉴权握手成功' }
+          : { ok: false, message: '企业微信连通性测试失败' })
+      }
+    }
+
+    const onAbort = (): void => {
+      finish({ ok: false, message: '企业微信连通性测试已取消' }, true)
+    }
+    options.signal?.addEventListener('abort', onAbort, { once: true })
+
+    const timer = setTimeout(() => {
+      finish({ ok: false, message: '企业微信连接超时（10 秒内未响应）' }, true)
+    }, effectiveTimeoutMs)
+    timer.unref()
+
+    socket.on('open', () => {
+      if (settled) {
+        try { closeSocket(true) } catch { /* Best-effort socket cleanup. */ }
+        return
+      }
+      try {
+        socket.send(JSON.stringify({
+          cmd: 'aibot_subscribe',
+          headers: { req_id: reqId },
+          body: { bot_id: botId, secret },
+        }), error => {
+          if (error) finish({ ok: false, message: '企业微信鉴权请求发送失败' }, true)
+        })
+      } catch {
+        finish({ ok: false, message: '企业微信鉴权请求发送失败' }, true)
+      }
+    })
+
+    socket.on('message', (data, binary) => {
+      if (settled || binary) return
+      let frame: Record<string, unknown>
+      try { frame = record(JSON.parse(data.toString())) } catch { return }
+      if (frame.cmd || typeof frame.errcode !== 'number') return
+      if (field(frame.headers, 'req_id') !== reqId) return
+      if (frame.errcode === 0) {
+        finish({ ok: true, message: '企业微信鉴权握手成功' }, false)
+      } else {
+        finish({ ok: false, message: `企业微信拒绝订阅（errcode ${frame.errcode}），请检查 BotID 和 Secret` }, false)
+      }
+    })
+
+    socket.on('error', error => {
+      const code = typeof (error as NodeJS.ErrnoException)?.code === 'string' ? (error as NodeJS.ErrnoException).code : ''
+      finish({ ok: false, message: `无法连接企业微信长连接服务${code ? `（${code}）` : ''}` }, true)
+    })
+
+    socket.on('close', () => {
+      finish({ ok: false, message: '企业微信在鉴权完成前关闭了连接' }, true)
+    })
+  })
+}
+
 /** Only tests supply a loopback URL. The device configuration cannot redirect credentials. */
 export function createWeComConnectorFactory({ url = WECOM_WS_URL }: { url?: string } = {}): ConnectorFactory {
-  return ({ credentials }, context) => new WeComConnector(
+  const factory: ConnectorFactory = ({ credentials }, context) => new WeComConnector(
     field(credentials, 'botId').trim(), field(credentials, 'secret').trim(), url, context,
   )
+  factory.test = (credentials, context) => testWeComConnector(credentials, { ...context, url })
+  return factory
 }

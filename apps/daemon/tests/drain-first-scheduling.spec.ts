@@ -60,7 +60,7 @@ async function pendingDelivery(project: string, id: string) {
   router.state.writeTodo({ id, ticket_key: ticket.key, project, status: 'ready', attempt: 1, worktree_id: id, worktree_path: path,
     branch, base_sha: base, candidate_commit: candidate, verified_commit: candidate, verified_intent: hash, merged_commit: null,
     delivery_intent: { key: `deliver:${ticket.key}:${candidate}`, candidate, target_branch: 'main', target_before: base, base, rebased: candidate,
-      step: 'rebased', review_hash: hash, push: false, worktree_id: id, branch, input: { todo_id: id } },
+      step: 'rebased', review_hash: hash, worktree_id: id, branch, input: {} },
     worker: { client: 'pi', model: 'fixture/model', reasoning_effort: 'low', pid: null, started_at: now, finished_at: now, exit_code: 0,
       result_file: join(root, 'result') }, error: null, blocked_reason: null, created_at: now, updated_at: now })
   return ticket.key
@@ -92,7 +92,7 @@ async function manualDelivery(project: string, id: string) {
     return board.move(key, 'in_progress', 'local')
   }, undefined, undefined, { envName: hostname() })
   await router.state.writeManualDelivery(ticket.key, { key: `deliver:${ticket.key}:${candidate}`, candidate, target_branch: 'main', target_before: base, base,
-    rebased: candidate, step: 'rebased', review_hash: reviewIntentHash(ticket), push: false, worktree_id: id, branch, input: { commit: candidate } })
+    rebased: candidate, step: 'rebased', review_hash: reviewIntentHash(ticket), worktree_id: id, branch, input: {} })
   return ticket.key
 }
 
@@ -105,7 +105,7 @@ beforeEach(async () => {
   vi.stubEnv('WRENYARD_STATE_HOME', join(root, 'state'))
   for (const project of ['alpha', 'beta']) {
     await mkdir(join(root, project, '.git'), { recursive: true })
-    registerProject(workspace, project, join(root, project), { git: { default_branch: 'main' }, automation: { ci: [{ command: `check ${project}` }] } })
+    registerProject(workspace, project, join(root, project), { git: { default_branch: 'main' }, delivery: { checks: [{ command: `check ${project}` }] } })
   }
   cpuBusyPct = 10
   budget = new ResourceBudgetManager({ sample: async () => ({ machine: fixedMachine({ cpuBusyPct, rawCpuBusyPct: cpuBusyPct }), processes: [], stateDiskMB: 0 }) },
@@ -149,6 +149,7 @@ it('delivers and keeps polling while worktree reclaim is still running', async (
     const first = await pendingDelivery('alpha', 'aa000001')
     await router.tick(poll)
     await expect.poll(() => status(first)).toBe('done')
+    expect(vi.mocked(acceptance.runCommand).mock.calls.map(([, command]) => command)).toEqual(['check alpha'])
     const second = await pendingDelivery('alpha', 'aa000002')
     await router.tick(poll)
     await expect.poll(() => status(second)).toBe('done')
@@ -318,15 +319,4 @@ it('keeps retrying a failed manual recovery without holding back other work', as
   await router.tick(inline)
   expect(deliver).toHaveBeenCalledTimes(2)
   expect(budget.dispatchCapacity([])).toBe(2)
-})
-
-it('leaves a manual delivery with a pending instruction to its approval', async () => {
-  vi.spyOn(WorktreeRecovery.prototype, 'sweep').mockResolvedValue()
-  const deliver = vi.spyOn(router.delivery, 'deliver')
-  const key = await manualDelivery('alpha', 'aa000001')
-  await TicketBoard.mutateAsync(workspace, board => board.instruct(key, { kind: 'follow_up', text: 'Wait for the figures.' }, 'local'))
-  await router.tick({ ...poll, backgroundDispatch: false })
-  expect(deliver).not.toHaveBeenCalled()
-  expect(budget.dispatchCapacity([])).toBe(2)
-  expect(await router.state.listManualDeliveries()).toEqual([key])
 })

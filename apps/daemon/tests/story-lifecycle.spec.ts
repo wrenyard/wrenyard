@@ -1,4 +1,5 @@
 // Source: Story four-state lifecycle specification, sections 2.1 and 2.3.
+import { recordMerge } from '../../../tests/spec/_ticket-delivery.ts'
 import { mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -74,7 +75,7 @@ it('ST-1 lets the root project channel Bot close Stories and Epics and reopen Ep
   expect(() => run(b => b.move(story, 'done', owner))).toThrow(expect.objectContaining({ code: 'open_child_tasks' }))
   expect(() => run(b => b.move(epic, 'done', owner))).toThrow(expect.objectContaining({ code: 'open_child_stories' }))
   expect(() => run(b => b.move(dropped, 'cancelled', owner))).toThrow(error('invalid_argument', '填写取消原因'))
-  run(b => { b.move(task, 'in_progress', 'local'); b.move(task, 'done', 'local') })
+  run(b => { b.move(task, 'in_progress', 'local'); recordMerge(b, task) })
 
   const last = (key: string) => view(key).history.findLast(entry => entry.action === 'transition')
   run(b => b.move(story, 'done', owner))
@@ -120,12 +121,12 @@ it('counts effective work consistently before archiving Stories and allows only 
   create('task', { parent: cancelled })
   run(b => {
     b.move(task, 'in_progress', 'local')
-    b.move(task, 'done', 'local')
+    recordMerge(b, task)
     b.move(bug, 'cancelled', 'bot:reports-bot', '不再处理')
-    b.move(legacySubtask, 'done', 'local', '重复工作', 'duplicate', true)
+    b.move(legacySubtask, 'cancelled', 'local', '重复工作', 'duplicate', true)
     for (const key of [subtask, directSubtask]) {
       b.move(key, 'in_progress', 'local')
-      b.move(key, 'done', 'local')
+      recordMerge(b, key)
     }
     b.move(cancelled, 'cancelled', 'local', '调整范围')
   })

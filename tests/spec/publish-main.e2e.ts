@@ -78,6 +78,7 @@ it('publishes one linear snapshot with both version copies and skips a repeat ni
   expect(result).toMatchObject({ status: 'published', tag: 'v2.0.10', pushed: false })
   expect(git('show', '-s', '--format=%P', 'main')).toBe(base)
   expect(git('show', '-s', '--format=%s', 'main')).toBe('release: v2.0.10')
+  expect(git('show', '-s', '--format=%an %cn', 'main')).toBe('Fixture Fixture')
   expect(git('show', '-s', '--format=%ae %ce', 'main')).toBe('fixture@users.noreply.github.com fixture@users.noreply.github.com')
   expect(git('rev-parse', 'main')).toBe(git('rev-parse', 'v2.0.10'))
   expect(git('diff', '--name-only', 'rsi', 'main')).toBe('apps/web/package.json\npackage.json')
@@ -116,6 +117,15 @@ it('leaves refs intact both on preview and when the subsequent atomic push fails
   repo.unchanged()
 })
 
+it('skips the Pi audit when --skip-audit is passed and runs install and tests', async () => {
+  const repo = repository()
+  expect(await publishMain(['--dry-run', '--skip-audit', '--base', repo.base, '--source', 'HEAD'], repo))
+    .toMatchObject({ status: 'dry_run', tag: 'v2.0.10' })
+  expect(repo.commands()).toEqual(releaseChecks.filter(([cmd]) => cmd !== 'pi'))
+  expect(repo.notify).not.toHaveBeenCalled()
+  repo.unchanged()
+})
+
 it.each([
   ['Public identifier check', 'tools/check-public-identifiers.mjs', 1, ''],
   ['pnpm install', 'install', 1, 'private install diagnostics'],
@@ -132,4 +142,76 @@ it.each([
   const alert = status ? `${stage} — Process stopped (exit 1)` : `Pi privacy and security audit — ${stage}`
   expect(repo.notify).toHaveBeenCalledExactlyOnceWith(alert)
   repo.unchanged()
+})
+
+it('emits diagnostic stderr when a checked subprocess fails while keeping Bark alert fixed', async () => {
+  const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {})
+  onTestFinished(() => errorSpy.mockRestore())
+
+  const repo = repository()
+  const checks = repo.run.getMockImplementation()!
+  repo.run.mockImplementation((command, args, options) => command === 'pi'
+    ? { status: 1, stdout: '', stderr: 'Error: unknown flag --invalid\n' }
+    : checks(command, args, options))
+
+  await expect(publishMain(['--dry-run', '--base', repo.base, '--source', 'HEAD'], repo))
+    .rejects.toThrow(/^Process stopped \(exit 1\)$/)
+  expect(errorSpy).toHaveBeenCalledWith(expect.stringContaining('Error: unknown flag --invalid'))
+  expect(repo.notify).toHaveBeenCalledExactlyOnceWith('Pi privacy and security audit — Process stopped (exit 1)')
+  repo.unchanged()
+})
+
+it('allows RFC 2606 .invalid test fixtures in spec files while blocking them in non-test source files', async () => {
+  const repo = repository()
+  mkdirSync(join(repo.cwd, 'tools'), { recursive: true })
+  writeFileSync(
+    join(repo.cwd, 'tools/publish-main.spec.ts'),
+    "const url = ['https://user', 'secretpass@example.invalid/repo.git'].join(':')\nexport const ok = url\n",
+  )
+  repo.git('add', 'tools/publish-main.spec.ts')
+  repo.git('commit', '-m', 'test: add rfc2606 invalid domain redaction fixture')
+
+  expect(await publishMain(['--dry-run', '--skip-audit', '--base', repo.base, '--source', 'HEAD'], repo))
+    .toMatchObject({ status: 'dry_run', tag: 'v2.0.10' })
+  expect(repo.notify).not.toHaveBeenCalled()
+
+  writeFileSync(
+    join(repo.cwd, 'tools/runtime.mjs'),
+    `export const email = '${['secretpass', 'example.invalid'].join('@')}'\n`,
+  )
+  repo.git('add', 'tools/runtime.mjs')
+  repo.git('commit', '-m', 'chore: add non-test invalid domain email')
+
+  await expect(publishMain(['--dry-run', '--skip-audit', '--base', repo.base, '--source', 'HEAD'], repo))
+    .rejects.toThrow(/Non-noreply email in release/)
+  expect(repo.notify).toHaveBeenCalledExactlyOnceWith('Sensitive file and privacy check — Non-noreply email in release')
+})
+
+it('inherits native repository user.name and user.email without overriding or falling back when unset', async () => {
+  vi.stubEnv('GIT_AUTHOR_NAME', undefined)
+  vi.stubEnv('GIT_AUTHOR_EMAIL', undefined)
+  vi.stubEnv('GIT_COMMITTER_NAME', undefined)
+  vi.stubEnv('GIT_COMMITTER_EMAIL', undefined)
+  onTestFinished(() => { vi.unstubAllEnvs() })
+
+  const repo = repository()
+  repo.git('config', 'user.name', 'Release Maintainer')
+  repo.git('config', 'user.email', 'maintainer@example.org')
+  const published = await publishMain(['--no-push', '--skip-audit'], repo)
+  expect(published).toMatchObject({ status: 'published', tag: 'v2.0.10', pushed: false })
+  expect(repo.git('show', '-s', '--format=%an|%cn|%ae|%ce', 'main'))
+    .toBe('Release Maintainer|Release Maintainer|maintainer@example.org|maintainer@example.org')
+
+  const unconfiguredRepo = repository()
+  const emptyConfig = join(mkdtempSync(join(tmpdir(), 'empty-gitconfig-')), 'gitconfig')
+  writeFileSync(emptyConfig, '')
+  onTestFinished(() => rmSync(join(emptyConfig, '..'), { recursive: true, force: true }))
+  unconfiguredRepo.git('config', '--unset', 'user.name')
+  unconfiguredRepo.git('config', '--unset', 'user.email')
+  unconfiguredRepo.git('config', 'user.useConfigOnly', 'true')
+  vi.stubEnv('GIT_CONFIG_GLOBAL', emptyConfig)
+  vi.stubEnv('GIT_CONFIG_NOSYSTEM', '1')
+  await expect(publishMain(['--no-push', '--skip-audit'], unconfiguredRepo)).rejects.toThrow()
+  expect(unconfiguredRepo.notify).toHaveBeenCalledExactlyOnceWith('Updating main and the release tag — Failed')
+  unconfiguredRepo.unchanged()
 })

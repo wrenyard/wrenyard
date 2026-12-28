@@ -24,8 +24,6 @@ export interface DeliveryIntent {
   step: 'rebasing' | 'rebased' | 'verified' | 'applied'
   probe_retry_at?: number
   review_hash: string
-  push: boolean
-  instruction_id?: string
   worktree_id: string
   branch: string
   input: DeliveryInput
@@ -73,17 +71,15 @@ export interface RuntimeTodoRecord {
   worker_round?: number
   spec_retry?: { id: string; failureId: string; commit: string; intent: string }
   /** Router-owned deferral. The existing dispatch, verification or delivery remains resumable. */
-  infra_retry?: { since: number; retry_at: number; attempts: number; code: string; detail: string; instruction_id?: string }
+  infra_retry?: { since: number; retry_at: number; attempts: number; code: string; detail: string }
   /** Bounded automatic retry state persisted across restarts for transient gate failures. */
   transient_gate_retry?: TransientGateRetry
   /** Unexpected pre-merge failures have a separate budget from failed gate commands. */
-  router_retry?: { candidate_commit: string; review_hash: string; instruction_id?: string; attempts: number; retry_at: string }
+  router_retry?: { candidate_commit: string; review_hash: string; attempts: number; retry_at: string }
   /** Completion signature of resolved `blocked_by` blockers already processed for integration re-verification. */
   unblocked_reverify?: string
   failed_fact_pack?: number
   verified_evidence?: AcceptanceArtifactMeta[]
-  /** Candidate commit for each visual evidence directory in this worker attempt. */
-  visual_candidates?: Record<number, string>
   /** Sequence of the fact pack produced with the verified acceptance results. */
   verified_fact_pack?: number
   verification_round?: number

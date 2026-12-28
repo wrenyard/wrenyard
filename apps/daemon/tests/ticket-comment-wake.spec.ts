@@ -6,7 +6,7 @@ import { normalizeWrenyardServiceConfig } from '../lib/config/normalize.mts'
 import { commentEvent, TicketEventBus, type TicketCommentEvent } from '../lib/core/ticket/event-bus.mts'
 import { TicketBoard } from '../lib/core/ticket/store.mts'
 import { ticketThreadBrief } from '../lib/core/ticket/thread-brief.mts'
-import { PiRuntimeService, type PiLaunchSpec, type PiRuntimeListener } from '../lib/daemon/execution/pi-runtime-service.mts'
+import { AgentExecutor, type AgentEventListener, type AgentRunSpec } from '../lib/daemon/execution/index.mts'
 import { createBotDirectory } from '../lib/daemon/services/bot-agents/config.mts'
 import { createBotAgentKernel } from '../lib/daemon/services/bot-agents/kernel.mts'
 import { ChannelStore } from '../lib/daemon/services/channel-store.mts'
@@ -40,20 +40,19 @@ async function setup({ onTestFinished }: TestContext, { channel = true, enabled 
   }] }) }))
 
   const config = normalizeWrenyardServiceConfig({ workspace: { root } }, { configDir: root })
-  const runtime = new PiRuntimeService({ readConfig: () => config })
-  const wakes: PiLaunchSpec[] = []
-  let respond: (spec: PiLaunchSpec) => Promise<string | { text?: string; error?: string }> = async () => 'Comment handled'
-  let emit: PiRuntimeListener | undefined
+  const runtime = new AgentExecutor({ readConfig: () => config })
+  const wakes: AgentRunSpec[] = []
+  let respond: (spec: AgentRunSpec) => Promise<string | { text?: string; error?: string }> = async () => 'Comment handled'
+  let emit: AgentEventListener | undefined
   // Script the model turn. The kernel, tools, RPC handlers and stores run as in production.
-  vi.spyOn(runtime, 'launch').mockImplementation(async (spec, options) => {
+  vi.spyOn(runtime, 'run').mockImplementation(async (spec, options) => {
     wakes.push(spec)
     emit = options?.onEvent
     const outcome = await respond(spec)
     const { text = '', error } = typeof outcome === 'string' ? { text: outcome } : outcome
-    if (text) options?.onEvent?.({ type: 'record', runId: spec.runId, attempt: 0, record: { type: 'message_end',
-      message: { role: 'assistant', content: [{ type: 'text', text }] } } })
-    return { runId: spec.runId, pid: 0, model, subscribe: () => () => {}, kill: async () => {}, wait: async () => ({
-      exitCode: error ? 1 : 0, model, reasoningEffort: 'default', outputStarted: Boolean(text), timedOut: false, cancelled: false,
+    if (text) options?.onEvent?.({ type: 'turn.finished', runId: spec.meta.runId, attempt: 0, ts: Date.now(), finalText: text })
+    return { runId: spec.meta.runId, pid: 0, model, subscribe: () => () => {}, cancel: async () => {}, result: Promise.resolve({
+      status: error ? 'failed' as const : 'completed' as const, finalText: text, exitCode: error ? 1 : 0, model, reasoningEffort: 'default', outputStarted: Boolean(text), timedOut: false, cancelled: false,
       ...(error && { error }),
     }) }
   })
@@ -92,7 +91,7 @@ async function setup({ onTestFinished }: TestContext, { channel = true, enabled 
   return { root, call, bridge, store, kernel, bus, comments, destination, warnings, wakes, response, idle, feed, emit: () => emit }
 }
 
-async function tool(spec: PiLaunchSpec, name: string, args: object) {
+async function tool(spec: AgentRunSpec, name: string, args: object) {
   const response = await fetch(spec.env!.WRENYARD_BOT_TOOL_URL, { method: 'POST', headers: { authorization: spec.env!.WRENYARD_BOT_TOOL_TOKEN },
     body: JSON.stringify({ id: crypto.randomUUID(), name, arguments: JSON.stringify(args) }) })
   expect(response.ok, await response.text()).toBe(true)
@@ -107,8 +106,9 @@ describe('Ticket comment delivery', () => {
     const preview = `${feedback}${'预'.repeat(79 - feedback.length)}🙂`
     const body = `${preview} End of feedback.`
     const { key } = await call('ticket.create', { project, title: 'Review the preview', description })
-    await call('ticket.transition', { key, to: 'in_progress' })
+    await call('ticket.close', { key })
     response(async spec => {
+      if (spec.meta.owner?.kind === 'ticket-bot') return ''
       await tool(spec, 'ticket_reopen', { key, to: 'todo', reason: 'Move the caption above the footer.' })
       await tool(spec, 'ticket_comment', { key, body: 'I reopened the ticket for rework.' })
       return 'Rework requested'
@@ -118,7 +118,7 @@ describe('Ticket comment delivery', () => {
     await idle()
     expect(await call('ticket.get', { key })).toMatchObject({ status: 'todo', description,
       comments: [{ author: 'local', body }, { author: `bot:${owner}`, body: 'I reopened the ticket for rework.' }],
-      history: expect.arrayContaining([expect.objectContaining({ from_status: 'in_progress', to_status: 'todo', reason: 'Move the caption above the footer.' })]),
+      history: expect.arrayContaining([expect.objectContaining({ from_status: 'cancelled', to_status: 'todo' })]),
     })
     expect(comments).toMatchObject([{ commentId: 'c1', author: 'local', body }])
     const [notice] = await feed()
@@ -130,8 +130,8 @@ describe('Ticket comment delivery', () => {
     await Promise.all([bridge.dispatchComment(event), bridge.dispatchComment(event),
       kernel.wakeOwner(destination!, notice, 'duplicate', { key: notice.id, event })])
     await idle()
-    expect(wakes).toHaveLength(1)
-    expect(wakes[0].bot?.system).toContain('You speak for the #preview project channel.')
+    expect(wakes.filter(spec => spec.meta.owner?.kind !== 'ticket-bot')).toHaveLength(1)
+    expect(wakes[0].systemPrompt).toContain('You speak for the #preview project channel.')
     for (const part of [key, 'c1', body, 'ticket_reopen', 'ticket_comment']) expect(wakes[0].prompt).toContain(part)
     expect(await feed()).toEqual([notice])
     expect((await store.listThread({ channelId: notice.channelId, threadRootId: notice.id })).replies)
@@ -145,13 +145,13 @@ describe('Ticket comment delivery', () => {
     const sync = await store.postMessage({ channelId, authorKind: 'system', authorId: 'ticket-board', text: 'Sync discussion' })
     const { key } = await call('ticket.create', { project, title: 'Review the synced preview' })
     TicketBoard.run(root, false, board => board.bindSyncThread([key], channelId, sync.id))
-    let threadRootId = sync.id
+    const threadRootId = sync.id
     if (thread === 'escalation') {
       await call('ticket.transition', { key, to: 'in_progress' })
-      const escalated = TicketBoard.run(root, false, board => board.escalate(key, { reason: 'format', summary: 'Choose the export format.' }))
-      threadRootId = escalated.meta!.escalation!.threadRootId
+      TicketBoard.run(root, false, board => board.escalate(key, { reason: 'format', summary: 'Choose the export format.' }))
       await bridge.flush()
       await idle()
+      expect(await feed()).toEqual([sync])
     }
     const before = await feed()
     const previousWakes = wakes.length
@@ -211,37 +211,11 @@ describe('Ticket comment delivery', () => {
   })
 
   // Source: Bot rework deadlock acceptance, ST-1.
-  it('keeps waiting for rework details after an unrelated Bot comment or an attachment without text', async context => {
-    const { call, feed, response, wakes, warnings } = await setup(context)
+  it('refuses an empty rework brief without waking the ticket Bot', async context => {
+    const { call, wakes } = await setup(context)
     const { key } = await call('ticket.create', { project, title: 'Adjust the preview caption' })
-    await call('ticket.transition', { key, to: 'in_progress' })
-    response(async spec => {
-      expect(JSON.parse(spec.prompt.split('\n')[1]).triggers).toMatchObject([{ kind: 'human.message', instruction: { id: expect.any(String) } }])
-      await tool(spec, 'ticket_rework', { brief: 'Which part should change?' })
-      return ''
-    })
-    await call('ticket.instruct', { key, kind: 'rework' })
-    await expect.poll(() => call('ticket.get', { key })).toMatchObject({ status: 'todo', meta: { awaiting_rework_details: true } })
-    const brief = 'Move the caption above the footer.'
-    await expect(call('ticket.reopen', { key, to: 'todo', actor: 'bot:other-bot', reason: brief })).rejects.toThrow('Cannot reopen')
-    const unrelatedBody = 'The sidebar also needs attention.'
-    const unrelated = await call('ticket.comment', { key, body: unrelatedBody, author: 'bot:other-bot' })
-    expect(unrelated.meta?.awaiting_rework_details).toBe(true)
-    expect(unrelated.comments.at(-1)).toMatchObject({ author: 'bot:other-bot', body: unrelatedBody })
-    const author = `bot:${owner}`
-    const png = await readFile(new URL('../../../docs/images/agents.png', import.meta.url))
-    const { token } = await call('ticket.attachment.upload', { name: 'preview.png', data: png.toString('base64') })
-    const attachment = await call('ticket.comment', { key, body: ' \n ', author, uploads: [token] })
-    expect(attachment.meta?.awaiting_rework_details).toBe(true)
-    expect(attachment.comments.at(-1)).toMatchObject({ author, attachments: [expect.any(String)] })
-    const clarified = await call('ticket.comment', { key, body: brief, author })
-    expect(clarified.status).toBe('todo')
-    expect(clarified.meta).not.toHaveProperty('awaiting_rework_details')
-    expect(clarified.comments.at(-1)).toMatchObject({ author, body: brief })
-    expect(ticketThreadBrief(clarified)).toContain(brief)
-    expect(wakes).toHaveLength(1)
-    expect(await feed()).toEqual([])
-    expect(warnings).toEqual([])
+    await expect(call('ticket.rework', { key, text: '  ' })).rejects.toThrow('Invalid params')
+    expect(wakes).toEqual([])
   })
 
   it('CMW_1d includes a matching bot.json trigger and its comment data in the owner turn', async context => {
@@ -264,8 +238,8 @@ describe('Ticket comment delivery', () => {
   it('exposes typing only during a ticket discussion turn and reports a failed turn separately', async context => {
     const { call, response, emit } = await setup(context)
     const { key } = await call('ticket.create', { title: 'Review typing status' })
-    let launched!: (spec: PiLaunchSpec) => void
-    const started = new Promise<PiLaunchSpec>(resolve => { launched = resolve })
+    let launched!: (spec: AgentRunSpec) => void
+    const started = new Promise<AgentRunSpec>(resolve => { launched = resolve })
     let release!: (answer: string) => void
     const finished = new Promise<string>(resolve => { release = resolve })
     response(async spec => {
@@ -278,16 +252,14 @@ describe('Ticket comment delivery', () => {
       expect(chat.activeRuns[0]).not.toHaveProperty('toolKind')
     }
     try {
-      // ticket.instruct returns as soon as the trigger is accepted: typing is already active while queued.
-      await call('ticket.instruct', { key, kind: 'follow_up', text: 'Check this ticket' })
-      await assertTypingOnly()
+      void call('ticket.chat.send', { key, message: 'Check this ticket' })
       const spec = await started
-      const stream = (type: string) => emit()?.({ type: 'record', runId: spec.runId, attempt: 0, record: { type: 'message_update', assistantMessageEvent: { type } } })
-      stream('thinking_delta')
+      const stream = (type: 'thinking.delta' | 'text.delta') => emit()?.({ type, runId: spec.meta.runId, attempt: 0, ts: Date.now(), delta: '' })
+      stream('thinking.delta')
       await assertTypingOnly()
       await tool(spec, 'ticket_inspect', {})
       await assertTypingOnly()
-      stream('text_delta')
+      stream('text.delta')
       await assertTypingOnly()
       expect(JSON.stringify(await call('ticket.chat.list', { key }))).not.toContain('ticket_inspect')
     } finally {

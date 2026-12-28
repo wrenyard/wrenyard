@@ -13,7 +13,11 @@ export function PageHeader({ className, tools, children, ...props }: ComponentPr
   const compact = useShellLayout() === 'compact';
   const page = useColumnPage();
   const title = useColumnHeaderSlot(page, 'title');
-  const header = <header className={cn('flex min-w-0 items-center gap-2', !tools && 'flex-1', className)} {...props}>{children}</header>;
+  const registerSubtitle = useCallback((el: HTMLDivElement | null) => {
+    if (page && tools) registerColumnHeaderSlot(page, 'subtitle', el);
+  }, [page, tools]);
+  const subtitle = tools && <div ref={registerSubtitle} data-column-subtitle="" className="shrink-0 empty:hidden" />;
+  const header = <header className={cn('flex min-w-0 items-center gap-2', !tools && 'flex-1', className)} {...props}>{children}{subtitle}</header>;
   const registerTools = useCallback((el: HTMLDivElement | null) => {
     if (page && tools) registerColumnHeaderSlot(page, 'actions', el);
   }, [page, tools]);
@@ -25,6 +29,11 @@ export function PageHeader({ className, tools, children, ...props }: ComponentPr
   return <div data-column-header="" className="@container/column-header flex h-11 shrink-0 items-center gap-3 border-b border-border px-3">
     {header}{actions}
   </div>;
+}
+
+export function ColumnSubtitle({ children }: ComponentProps<'div'>) {
+  const slot = useColumnHeaderSlot(useColumnPage(), 'subtitle');
+  return slot && createPortal(children, slot);
 }
 
 export function ColumnActions({ children }: ComponentProps<'div'>) {

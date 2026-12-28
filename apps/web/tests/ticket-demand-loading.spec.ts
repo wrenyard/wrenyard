@@ -1,6 +1,7 @@
 // @vitest-environment happy-dom
 // @vitest-environment-options {"url":"https://app.wrenyard.com/tasks"}
 // Source: on-demand ticket loading spec, idle refresh, multi-device reconciliation and selected details.
+import { recordMerge } from '../../../tests/spec/_ticket-delivery.ts';
 import type { WatchListener, WatchOptionsWithStringEncoding } from 'node:fs';
 import { copyFile, mkdtemp, rm, unlink } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -12,7 +13,7 @@ import { expect, it, vi } from 'vitest';
 import type { TicketSummaryResult } from '@wrenyard/protocol/workspace';
 import { normalizeWrenyardServiceConfig } from '../../daemon/lib/config/normalize.mts';
 import { TicketBoard } from '../../daemon/lib/core/ticket/store.mts';
-import { PiRuntimeService } from '../../daemon/lib/daemon/execution/pi-runtime-service.mts';
+import { AgentExecutor } from '../../daemon/lib/daemon/execution/index.mts';
 import { TicketRouterService } from '../../daemon/lib/daemon/services/ticket-router-service.mts';
 import { getWrenyardEventBus } from '../../daemon/lib/events/event-bus.mts';
 import { registerTicketHandlers } from '../../daemon/lib/server/handlers/ticket.mts';
@@ -53,7 +54,7 @@ it('opens details on selection and reconciles only changed summaries across the 
   const services = roots.map((workspace, index) => {
     const name = index === 0 ? 'alpha' : 'beta';
     const readConfig = () => normalizeWrenyardServiceConfig({ workspace: { root: workspace }, envName: name }, { configDir: workspace });
-    const runtime = new PiRuntimeService({ readConfig });
+    const runtime = new AgentExecutor({ readConfig });
     const service = new TicketRouterService(workspace, readConfig, budget, runtime);
     const router = new RpcRouter();
     registerTicketHandlers(router, service, runtime, readConfig);
@@ -93,7 +94,7 @@ it('opens details on selection and reconciles only changed summaries across the 
         if (index === 44) board.move(key, 'cancelled', 'local', 'Cancelled by request');
         else {
           board.move(key, 'in_progress', 'local');
-          board.move(key, 'done', 'local');
+          recordMerge(board, key);
         }
         return key;
       });

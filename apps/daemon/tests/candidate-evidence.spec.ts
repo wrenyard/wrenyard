@@ -28,6 +28,6 @@ describe('candidate evidence', () => {
 
   it.each(['placeholder', ' TBD ', '...', '占位符'])('refuses a placeholder report (%s) before it can change state', text => {
     const scope = messageScope({ kind: 'ticket', key: 'APP-1', root: 'app' })
-    expect(() => messageTrigger({ to: '#app', text }, scope, { runId: 'turn', callId: 'report' })).toThrow(/concrete blocker/)
+    expect(() => messageTrigger({ to: '@app-bot', text }, scope, { runId: 'turn', callId: 'report' })).toThrow(/concrete blocker/)
   })
 })

@@ -1,15 +1,18 @@
 import { cn } from 'cn';
 import { Pencil } from 'lucide-react';
 import { useMemo, useState, type FormEvent } from 'react';
+import { ticketAcStatusText } from '@wrenyard/protocol/common';
 import type { EpicFields, StoryAcceptanceCriterion, StoryAcceptanceCriterionInput, StoryFieldsPatch } from '@wrenyard/protocol/workspace';
 import type { WorkspaceBridge, WorkspaceResult } from '../../../workspace-bridge';
 import { Button } from '../../components/ui/button';
 import { NativeSelect } from '../../components/ui/native-select';
+import { Popover, PopoverContent, PopoverTrigger } from '../../components/ui/popover';
 import { Textarea } from '../../components/ui/textarea';
 import { useIntentMutation } from './IntentControls';
 import { TicketDescription } from './TicketAttachmentMedia';
 import { EvidenceGallery, galleryItem } from './EvidenceGallery';
 import { useTicketSummaries } from '../../lib/ticket-queries';
+import { actorRoleLabel } from '../../lib/role-labels';
 
 type Ticket = WorkspaceResult<'ticket.get'>;
 type StructuredTicket = Pick<Ticket, 'key' | 'type' | 'title' | 'status' | 'description' | 'human_input' | 'attachments' | 'epic_fields' | 'story_fields' | 'supersedes' | 'parent' | 'project'>;
@@ -78,7 +81,7 @@ function checkedByLabel(actor: string | undefined) {
   if (!actor || actor === 'local' || actor === 'human' || actor === 'user') return '你';
   if (actor === 'ticket-bot' || actor.startsWith('story-bot:')) return '单据助手';
   if (actor.startsWith('bot:')) return '项目 Bot';
-  return actor;
+  return actorRoleLabel(actor);
 }
 
 function StoryEvidenceGrid({ criterion, index }: { criterion: StoryAcceptanceCriterion; index: number }) {
@@ -90,37 +93,16 @@ function StoryEvidenceGrid({ criterion, index }: { criterion: StoryAcceptanceCri
   return <EvidenceGallery items={evidence} thumbnailGrid ariaLabel={`AC ${index + 1} 证据`} />;
 }
 
-function StoryAcceptanceCriterionCard({ criterion, index, ticket, api, generation, offline }: {
-  criterion: StoryAcceptanceCriterion; index: number; ticket: StructuredTicket; api: WorkspaceBridge; generation: number; offline: boolean;
-}) {
-  const [menuOpen, setMenuOpen] = useState(false);
-  const [failure, setFailure] = useState('');
-  const mutation = useIntentMutation(generation, ticket.key);
-  const status = criterion.status === 'passed' ? '已通过' : criterion.status === 'failed' ? '未通过' : '待验收';
-  const disabled = offline || ticket.status === 'cancelled' || mutation.isPending;
-  const mark = (next: StoryAcceptanceCriterion['status']) => {
-    setMenuOpen(false);
-    setFailure('');
-    mutation.mutate(() => api.ticket.storyAc.mark({ key: ticket.key, id: criterion.id, status: next, actor: 'local' }), {
-      onError: error => setFailure(error instanceof Error ? error.message : '更新验收状态失败'),
-    });
-  };
+function StoryAcceptanceCriterionCard({ criterion, index }: { criterion: StoryAcceptanceCriterion; index: number }) {
+  const status = ticketAcStatusText[criterion.status];
   return <article className="rounded-lg border border-border/70 bg-surface-container-low/40 p-3" data-acceptance-criterion={criterion.id}>
     <header className="mb-2.5 flex flex-wrap items-center gap-2">
-      <div className="relative">
-        <button type="button" aria-label={`AC ${index + 1} 状态：${status}`} aria-haspopup="menu" aria-expanded={menuOpen}
-          disabled={disabled} data-acceptance-status={criterion.status}
-          className={cn('inline-flex min-h-8 items-center gap-1.5 rounded-md px-2 text-xs font-medium transition-colors disabled:cursor-default disabled:opacity-80',
-            criterion.status === 'passed' ? 'bg-success/15 text-success' : criterion.status === 'failed' ? 'bg-destructive/15 text-destructive' : 'bg-surface-container text-muted-foreground')}
-          onClick={() => setMenuOpen(open => !open)}>
-          <span aria-hidden="true">{criterion.status === 'passed' ? '✓' : criterion.status === 'failed' ? '!' : '□'}</span>AC {index + 1} 状态：{status}
-        </button>
-        {menuOpen && <div role="menu" className="absolute left-0 top-full z-20 mt-1 min-w-36 rounded-md border border-border bg-popover p-1 text-popover-foreground shadow-(--shadow-popover)">
-          <button type="button" role="menuitem" className="block w-full rounded px-2 py-1.5 text-left text-xs hover:bg-surface-container" onClick={() => mark('passed')}>标记通过</button>
-          <button type="button" role="menuitem" className="block w-full rounded px-2 py-1.5 text-left text-xs hover:bg-surface-container" onClick={() => mark('failed')}>标记未通过</button>
-          <button type="button" role="menuitem" className="block w-full rounded px-2 py-1.5 text-left text-xs hover:bg-surface-container" onClick={() => mark('pending')}>重置为待验收</button>
-        </div>}
-      </div>
+      <span aria-label={`AC ${index + 1} 状态：${status}`} data-acceptance-status={criterion.status}
+        className={cn('inline-flex min-h-8 items-center rounded-md px-2 text-xs font-medium',
+          criterion.status === 'passed' ? 'bg-success/15 text-success' : criterion.status === 'failed' ? 'bg-destructive/15 text-destructive'
+            : criterion.status === 'pending' ? 'bg-warning/15 text-warning' : 'bg-surface-container text-muted-foreground')}>
+        AC {index + 1} 状态：{status}
+      </span>
       {criterion.note && <p className="text-xs text-muted-foreground">{checkedByLabel(criterion.checked_by)}：{criterion.note}</p>}
     </header>
     <dl className="grid grid-cols-[4.5rem_minmax(0,1fr)] gap-x-3 gap-y-2 text-sm leading-6">
@@ -130,13 +112,10 @@ function StoryAcceptanceCriterionCard({ criterion, index, ticket, api, generatio
       </div>)}
     </dl>
     <div className="mt-3"><StoryEvidenceGrid criterion={criterion} index={index} /></div>
-    {failure && <p role="alert" className="mt-2 text-xs text-destructive">{failure}</p>}
   </article>;
 }
 
-function StoryStructuredView({ fields, ticket, api, generation, offline }: {
-  fields: NonNullable<StructuredTicket['story_fields']>; ticket: StructuredTicket; api: WorkspaceBridge; generation: number; offline: boolean;
-}) {
+function StoryStructuredView({ fields }: { fields: NonNullable<StructuredTicket['story_fields']> }) {
   return <div className="space-y-6" data-structured-ticket="story">
     <section className="space-y-1.5">
       <h5 className="text-xs font-semibold text-muted-foreground">用户价值描述</h5>
@@ -145,8 +124,7 @@ function StoryStructuredView({ fields, ticket, api, generation, offline }: {
     <section className="space-y-3">
       <h5 className="text-xs font-semibold text-muted-foreground">验收标准</h5>
       <div className="space-y-4">
-        {fields.acceptance_criteria.map((criterion, index) => <StoryAcceptanceCriterionCard key={criterion.id} criterion={criterion} index={index}
-          ticket={ticket} api={api} generation={generation} offline={offline} />)}
+        {fields.acceptance_criteria.map((criterion, index) => <StoryAcceptanceCriterionCard key={criterion.id} criterion={criterion} index={index} />)}
       </div>
     </section>
     {hasText(fields.notes ?? '') && <section className="space-y-1.5">
@@ -248,23 +226,33 @@ export function StructuredTicketDescription({ ticket, api, generation, offline, 
 }) {
   const [editing, setEditing] = useState(false);
   const locked = ticket.type === 'story' && ticket.status !== 'backlog';
-  const canEdit = !offline && !locked && (ticket.type === 'epic' || ticket.type === 'story') && !!api.ticket.update;
+  const editable = !offline && (ticket.type === 'epic' || ticket.type === 'story') && !!api.ticket.update;
+  const canEdit = editable && !locked;
   const structured = ticket.type === 'epic' ? ticket.epic_fields !== undefined : ticket.story_fields !== undefined;
   if (editing) return <section aria-label={ticket.type === 'epic' ? 'Epic 结构化内容' : 'Story 结构化内容'} className="mt-7 min-w-0 space-y-2 text-sm leading-6">
     <StructuredTicketEditor ticket={ticket} api={api} generation={generation} onCancel={() => setEditing(false)} onSaved={() => setEditing(false)} />
   </section>;
-  if (!pending && !failure && !structured && !ticket.description?.trim() && !canEdit) return null;
+  if (!pending && !failure && !structured && !ticket.description?.trim() && !editable) return null;
   return <section aria-label={structured ? (ticket.type === 'epic' ? 'Epic 结构化内容' : 'Story 结构化内容') : ticket.human_input ? '补充细节' : '描述'} className="mt-7 min-w-0 space-y-3 text-sm leading-6">
-    {(locked || canEdit || structured || ticket.human_input) && <header className="flex items-center justify-between">
-      {locked && <p role="status" className="text-xs text-muted-foreground">需求已锁定，如需变更请新建 Story 并使用 supersedes 取代。</p>}
+    {(editable || structured || ticket.human_input) && <header className="flex items-center justify-between gap-2">
       {structured ? <h4 className="text-xs font-medium text-muted-foreground">{ticket.type === 'epic' ? 'Epic 内容' : 'Story 内容'}</h4>
         : ticket.human_input && <h4 className="text-xs font-medium text-muted-foreground">补充细节</h4>}
-      {canEdit && <Button type="button" variant="ghost" size="sm" aria-label="编辑" onClick={() => setEditing(true)}><Pencil className="size-3.5" aria-hidden="true" />编辑</Button>}
+      {canEdit ? <Button type="button" variant="ghost" size="sm" aria-label="编辑" className="ml-auto" onClick={() => setEditing(true)}><Pencil className="size-3.5" aria-hidden="true" />编辑</Button>
+        : editable && locked && <Popover>
+          <PopoverTrigger render={<Button type="button" variant="ghost" size="sm" aria-label="编辑" data-locked="true" title="需求已锁定，点击查看原因"
+            className="ml-auto text-muted-foreground opacity-50 hover:bg-surface-container/60 hover:text-muted-foreground" />}>
+            <Pencil className="size-3.5" aria-hidden="true" />编辑
+          </PopoverTrigger>
+          <PopoverContent align="end" side="bottom" aria-label="需求已锁定" className="w-72 max-w-[calc(100vw-2rem)] gap-1.5 p-3 text-xs leading-5 text-muted-foreground">
+            <p className="font-medium text-foreground">需求已锁定</p>
+            <p>进行中或已关闭的 Story 已锁定需求内容，仅未启动状态可编辑。如需变更，请新建 Story 并使用 supersedes 取代。</p>
+          </PopoverContent>
+        </Popover>}
     </header>}
     {pending && <p role="status" className="text-xs text-muted-foreground">频道 Bot 正在补全细节…</p>}
     {failure && <p role="status" className="text-xs text-muted-foreground">{failure}</p>}
     {!pending && !failure && (ticket.type === 'epic' && ticket.epic_fields ? <EpicStructuredView fields={ticket.epic_fields} />
-      : ticket.type === 'story' && ticket.story_fields ? <StoryStructuredView fields={ticket.story_fields} ticket={ticket} api={api} generation={generation} offline={offline} />
+      : ticket.type === 'story' && ticket.story_fields ? <StoryStructuredView fields={ticket.story_fields} />
         : <TicketDescription ticket={ticket} />)}
   </section>;
 }

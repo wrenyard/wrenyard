@@ -5,7 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { createJsonlPersistence } from '@wrenyard/session-jsonl'
 import { normalizeWrenyardServiceConfig } from '../lib/config/normalize.mts'
 import { workerContext } from '../lib/core/router/worker-context.mts'
-import { PiRuntimeService, type PiLaunchSpec } from '../lib/daemon/execution/pi-runtime-service.mts'
+import { AgentExecutor, type AgentRunSpec } from '../lib/daemon/execution/index.mts'
 import { createBotDirectory } from '../lib/daemon/services/bot-agents/config.mts'
 import { createBotAgentKernel } from '../lib/daemon/services/bot-agents/kernel.mts'
 import { ChannelStore } from '../lib/daemon/services/channel-store.mts'
@@ -174,12 +174,12 @@ describe('Workspace context delivered to agents', () => {
     await createBotDirectory(join(workspaceBotsDir, 'helper'), { name: 'Helper', body: '' })
     await createBotDirectory(join(workspaceBotsDir, 'chief'), { name: 'Chief', body: '' })
     const config = () => normalizeWrenyardServiceConfig({ workspace: { root }, models: { default: { model: 'bot-model' } } }, { configDir: root })
-    const runtime = new PiRuntimeService({ readConfig: config })
-    const launches: PiLaunchSpec[] = []
-    const toolResults = new Map<PiLaunchSpec, Map<string, { status: number; text: string }>>()
+    const runtime = new AgentExecutor({ readConfig: config })
+    const launches: AgentRunSpec[] = []
+    const toolResults = new Map<AgentRunSpec, Map<string, { status: number; text: string }>>()
     // Exercise both Bot pipelines and their real tool bridge with deterministic model calls.
-    vi.spyOn(runtime, 'launch').mockImplementation(async (spec, options) => {
-      expect(spec.bot?.tools).toContain('instruction')
+    vi.spyOn(runtime, 'run').mockImplementation(async (spec, options) => {
+      expect(spec.tools?.customTools?.map(t => t.name)).toContain('instruction')
       const results = new Map<string, { status: number; text: string }>()
       for (const name of ['global', 'project-rules', 'build', 'art', 'other', 'invalid', 'missing', '../AGENTS.md']) {
         const response = await fetch(spec.env!.WRENYARD_BOT_TOOL_URL!, { method: 'POST',
@@ -189,9 +189,9 @@ describe('Workspace context delivered to agents', () => {
       }
       toolResults.set(spec, results)
       launches.push(spec)
-      options?.onEvent?.({ type: 'record', runId: spec.runId, attempt: 0, record: { type: 'message_end', message: { role: 'assistant', content: [{ type: 'text', text: 'Acknowledged' }] } } })
-      return { runId: spec.runId, pid: 0, model: 'bot-model', subscribe: () => () => {}, kill: async () => {},
-        wait: async () => ({ exitCode: 0, model: 'bot-model', reasoningEffort: 'default', outputStarted: true, timedOut: false, cancelled: false }) }
+      options?.onEvent?.({ type: 'turn.finished', runId: spec.meta.runId, attempt: 0, ts: Date.now(), finalText: 'Acknowledged' })
+      return { runId: spec.meta.runId, pid: 0, model: 'bot-model', subscribe: () => () => {}, cancel: async () => {},
+        result: Promise.resolve({ status: 'completed' as const, finalText: 'Acknowledged', exitCode: 0, model: 'bot-model', reasoningEffort: 'default', outputStarted: true, timedOut: false, cancelled: false }) }
     })
     const { docs } = workspaceDocuments()
     const ticketSessions = externalSessions(root, runtime, config)
@@ -208,15 +208,15 @@ describe('Workspace context delivered to agents', () => {
       expect(await kernel.ensureProjectBot('gol')).toBe(true)
       const channel = (await channels.getChannelByRootProject('gol'))!
       await channels.postMessage({ channelId: channel.id, authorId: 'human', authorKind: 'user', text: 'Check workspace context' })
-      await expect.poll(() => launches.some(spec => spec.owner?.kind === 'bot-wake')).toBe(true)
+      await expect.poll(() => launches.some(spec => spec.meta.owner?.kind === 'bot-wake')).toBe(true)
       await expect.poll(() => kernel.busy || kernel.list().some(bot => bot.queued)).toBe(false)
       expect(kernel.list().map(bot => bot.error).filter(Boolean)).toEqual([])
-      const channelLaunch = launches.find(spec => spec.owner?.kind === 'bot-wake')!
-      expect(channelLaunch.bot?.system).not.toContain('Follow the workspace ground rules.')
+      const channelLaunch = launches.find(spec => spec.meta.owner?.kind === 'bot-wake')!
+      expect(channelLaunch.systemPrompt).not.toContain('Follow the workspace ground rules.')
 
       const ticket = await tickets.operations['ticket.create']({ project: 'gol/project', title: 'Check the project workspace' })
       await expect(rpc.invoke('ticket.chat.send', { key: ticket.key, message: 'Check ticket context' })).resolves.toMatchObject({ text: 'Acknowledged' })
-      const ticketLaunch = launches.find(spec => spec.owner?.kind === 'ticket-bot')!
+      const ticketLaunch = launches.find(spec => spec.meta.owner?.kind === 'ticket-bot')!
       const { systemPrompt, env } = await workerContext(root, ticket, join(stateRoot, 'evidence'))
       expect(systemPrompt).toContain(join(root, 'MEMORY.md'))
       expect(JSON.parse(env.WRENYARD_AGENT_FILES)).toEqual([
@@ -235,7 +235,7 @@ describe('Workspace context delivered to agents', () => {
       await expect.poll(() => launches.length).toBe(4)
       await expect.poll(() => kernel.busy || kernel.list().some(bot => bot.queued)).toBe(false)
       const chiefLaunch = launches[3]!
-      expect(chiefLaunch.bot?.system).toContain(`${otherRow} [Projects: app]`)
+      expect(chiefLaunch.systemPrompt).toContain(`${otherRow} [Projects: app]`)
 
       const rows = new Map([['global', globalRow], ['project-rules', rulesRow], ['build', buildRow], ['art', artRow], ['other', otherRow]])
       for (const [launch, approved] of [
@@ -244,7 +244,7 @@ describe('Workspace context delivered to agents', () => {
         [privateLaunch, ['global', 'project-rules', 'build', 'art', 'other']],
         [chiefLaunch, ['global', 'project-rules', 'build', 'art', 'other']],
       ] as const) {
-        const system = launch.bot!.system
+        const system = launch.systemPrompt!
         expect(system).not.toContain('Memory index for this workspace.')
         expect(system).not.toContain('Superseded memory index')
         expect(system).toContain('## Instructions\nCall the `instruction` tool')

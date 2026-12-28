@@ -11,7 +11,7 @@ import { processAlive } from './fake-pi.ts'
 // Full durable execution spec, DUR_2a–DUR_2f. Only pi, resource samples and the daemon's process boundary are scripted.
 // durable-router-stages.e2e.ts repeats the key scenarios on real daemon processes.
 const { device, head, fixture, lines, launches, board, view, store, todo, rpc, tick, start, kill,
-  create, working, candidate, preparedDelivery, assertDelivered } = useStages(launchInProcess)
+  create, working, candidate, preparedDelivery, waitForIntegration, assertDelivered } = useStages(launchInProcess)
 const registry = () => device().registry()
 const waitForRouterIdle = () => device().routerIdle()
 const chat = (key: string) => rpc<TicketChatListResult>('ticket.chat.list', { key }).then(result => result.messages.filter(message => message.authorKind !== 'system'))
@@ -45,7 +45,7 @@ describe.skipIf(process.platform === 'win32')('Durable Router review, instructio
     expect(processAlive(first.pid)).toBe(false)
     writeFileSync(fixture('review-release'), '')
     await expect.poll(async () => { await tick(); return (await view(key)).status }, poll).toBe('done')
-    expect((await view(key)).meta?.review_summary).toMatchObject({ decisionNeeded: false, reason: 'Fixture verdict' })
+    expect((await view(key)).history.at(-1)?.reason).toContain('Fixture verdict')
   }, 30_000)
 
   // Session repair fallback in section 4.3 also applies to interrupted ticket reviews.
@@ -59,40 +59,32 @@ describe.skipIf(process.platform === 'win32')('Durable Router review, instructio
     expect(await rpc('router.drain')).toMatchObject({ active: 0, paused: 0 })
     writeFileSync(fixture('review-release'), '')
     await rpc('router.resume')
-    await expect.poll(async () => { await tick(); return (await view(key)).status }, poll).toBe('done')
+    await expect.poll(async () => (await view(key)).status, poll).toBe('done')
     const [first, appended, truncated, fresh] = launches('review')
     expect(appended).toMatchObject({ id: first.id, continued: true })
     expect(truncated).toMatchObject({ id: first.id, continued: true })
     expect(truncated.prompt).toContain('Continue the interrupted ticket turn')
-    expect(readFileSync(first.session, 'utf8')).not.toContain('unfinished')
+    await expect.poll(() => existsSync(first.session), poll).toBe(false)
     if (rejection === 'both') {
       expect(fresh).toMatchObject({ continued: false })
       expect(fresh.id).not.toBe(first.id)
     } else expect(fresh).toBeUndefined()
-    expect((await view(key)).meta?.review_summary).toMatchObject({ decisionNeeded: false, reason: 'Fixture verdict' })
+    expect((await view(key)).history.at(-1)?.reason).toContain('Fixture verdict')
     expect((await view(key)).meta?.worker_rounds ?? 0).toBe(0)
   }, 30_000)
 
-  it('DUR_2b reconciles both an interrupted instruction and an instruction that was never started', async () => {
+  it('DUR_2b resumes an interrupted human question once', async () => {
     const child = await start({ TEST_HOLD: 'instruction' })
     const { key } = create()
-    await rpc('ticket.instruct', { key, kind: 'follow_up', text: 'Check the candidate' })
-    await expect.poll(async () => (await view(key)).meta?.pending_instruction?.id, poll).toBeTruthy()
-    const id = (await view(key)).meta!.pending_instruction!.id
+    void rpc('ticket.chat.send', { key, message: 'Check the candidate' }).catch(() => {})
     await expect.poll(() => launches('instruction').length, poll).toBe(1)
     await expect.poll(async () => (await registry().read(workspace, launches('instruction')[0].runId))?.session.id, poll).toBeTruthy()
     await kill(child)
-    const other = create().key
-    board(store => store.instruct(other, { kind: 'follow_up', text: 'Read the verification' }, 'local'), false)
-    expect((await view(key)).meta?.pending_instruction?.id).toBe(id)
     await start()
-    for (const target of [key, other]) {
-      await expect.poll(async () => (await view(target)).meta?.pending_instruction, poll).toBeUndefined()
-      expect((await rpc<TicketChatListResult>('ticket.chat.list', { key: target })).messages.filter(message => message.authorKind !== 'system'))
-        .toMatchObject([{ authorKind: 'user' }, { authorKind: 'bot', text: 'Stage completed' }])
-    }
+    await expect.poll(async () => (await rpc<TicketChatListResult>('ticket.chat.list', { key })).messages.filter(message => message.authorKind !== 'system'), poll)
+      .toMatchObject([{ authorKind: 'user' }, { authorKind: 'bot', text: 'Stage completed' }])
     const calls = launches('instruction')
-    expect(calls).toHaveLength(3)
+    expect(calls).toHaveLength(2)
     expect(calls.slice(1)).toContainEqual(expect.objectContaining({ id: calls[0].id, continued: true }))
     expect(processAlive(calls[0].pid)).toBe(false)
   }, 30_000)
@@ -102,11 +94,14 @@ describe.skipIf(process.platform === 'win32')('Durable Router review, instructio
     await start()
     await waitForRouterIdle()
     const key = await working('Explain the checks')
-    await rpc('ticket.instruct', { key, kind: 'follow_up', text: 'Explain the checks' })
-    await expect.poll(async () => (await view(key)).meta?.pending_instruction, poll).toBeUndefined()
+    await rpc('ticket.chat.send', { key, message: 'Explain the checks' })
+    await expect.poll(() => launches('instruction').length, poll).toBe(1)
     const [turn] = launches('instruction')
-    expect(readdirSync(turnDir(key, turn.runId)).sort()).toEqual(['result.json', 'tools.mjs'])
-    expect(JSON.parse(readFileSync(join(turnDir(key, turn.runId), 'result.json'), 'utf8'))).toMatchObject({ run_id: turn.runId, role: 'bots', exit_code: 0, cancelled: false })
+    await expect.poll(() => registry().read(workspace, turn.runId), poll).toBeUndefined()
+    expect(readdirSync(turnDir(key, turn.runId)).sort()).toEqual(['result.json'])
+    const savedResult = JSON.parse(readFileSync(join(turnDir(key, turn.runId), 'result.json'), 'utf8'))
+    expect(savedResult).toMatchObject({ run_id: turn.runId, driver: 'pi', exit_code: 0, cancelled: false })
+    expect(savedResult).not.toHaveProperty('role')
     await expect.poll(() => registry().read(workspace, turn.runId), poll).toBeUndefined()
     // Pi's own session file holds the turn instead.
     expect(readFileSync(turn.session, 'utf8')).toContain('Stage completed')
@@ -117,28 +112,28 @@ describe.skipIf(process.platform === 'win32')('Durable Router review, instructio
     const first = await start({ TEST_HOLD: 'instruction' })
     await waitForRouterIdle()
     const key = await working('Explain the checks')
-    await rpc('ticket.instruct', { key, kind: 'follow_up', text: 'Explain the checks' })
+    void rpc('ticket.chat.send', { key, message: 'Explain the checks' }).catch(() => {})
     await expect.poll(() => launches('instruction').length, poll).toBe(1)
     await kill(first)
     // The turn holds an unfinished tool call only: the Bot resumes it with Pi instead of answering.
     const second = await start()
-    await expect.poll(async () => (await view(key)).meta?.pending_instruction, poll).toBeUndefined()
+    await expect.poll(() => launches('instruction').length, poll).toBe(2)
     expect(launches('instruction')).toHaveLength(2)
     expect(launches('instruction')[1].prompt).toContain('Continue the interrupted ticket turn')
+    await expect.poll(() => chat(key), poll).toMatchObject([{ authorKind: 'user' }, { authorKind: 'bot', text: 'Stage completed' }])
     second.kill('SIGTERM')
     expect(await second.closed).toEqual([0, null])
     // Pi saves its answer, then the daemon stops before Pi reports it and before any result file exists.
     const third = await start({ TEST_SAVED_ANSWER: 'instruction', TEST_ANSWER: 'Saved before the stop' })
-    await rpc('ticket.instruct', { key, kind: 'follow_up', text: 'Summarize the risks' })
+    void rpc('ticket.chat.send', { key, message: 'Summarize the risks' }).catch(() => {})
     await expect.poll(() => launches('instruction').length, poll).toBe(3)
     const turn = launches('instruction')[2]!
     await expect.poll(() => readFileSync(turn.session, 'utf8'), poll).toContain('Saved before the stop')
     await kill(third)
     await start()
-    await expect.poll(async () => (await view(key)).meta?.pending_instruction, poll).toBeUndefined()
     expect(launches('instruction')).toHaveLength(3)
-    expect(readdirSync(turnDir(key, turn.runId)).sort()).toEqual(['result.json.compaction.mjs', 'tools.mjs'])
-    expect(await chat(key)).toMatchObject([
+    expect(existsSync(turnDir(key, turn.runId)) ? readdirSync(turnDir(key, turn.runId)) : []).toEqual([])
+    await expect.poll(() => chat(key), poll).toMatchObject([
       { authorKind: 'user', text: 'Explain the checks' }, { authorKind: 'bot', text: 'Stage completed' },
       { authorKind: 'user', text: 'Summarize the risks' }, { authorKind: 'bot', text: 'Saved before the stop' },
     ])
@@ -149,21 +144,19 @@ describe.skipIf(process.platform === 'win32')('Durable Router review, instructio
     const first = await start()
     await waitForRouterIdle()
     const key = await working('Explain the checks')
-    await rpc('ticket.instruct', { key, kind: 'follow_up', text: 'Explain the checks' })
-    await expect.poll(async () => (await view(key)).meta?.pending_instruction, poll).toBeUndefined()
+    void rpc('ticket.chat.send', { key, message: 'Explain the checks' }).catch(() => {})
+    await expect.poll(() => chat(key), poll).toMatchObject([{ authorKind: 'user' }, { authorKind: 'bot', text: 'Stage completed' }])
     first.kill('SIGTERM')
     expect(await first.closed).toEqual([0, null])
     // The daemon stops after the result file of the second turn and before the turn uses its answer.
     const second = await start({ TEST_TURN_RESULT_CRASH: 'after-result', TEST_ANSWER: 'Second answer' })
-    await rpc('ticket.instruct', { key, kind: 'follow_up', text: 'Summarize the risks' })
+    void rpc('ticket.chat.send', { key, message: 'Summarize the risks' }).catch(() => {})
     expect(await second.closed).toEqual([null, 'SIGKILL'])
     const turn = launches('instruction').at(-1)!
     expect(existsSync(join(turnDir(key, turn.runId), 'result.json'))).toBe(true)
-    expect((await view(key)).meta?.pending_instruction?.text).toBe('Summarize the risks')
     await start()
-    await expect.poll(async () => (await view(key)).meta?.pending_instruction, poll).toBeUndefined()
     expect(launches('instruction')).toHaveLength(2)
-    expect(await chat(key)).toMatchObject([
+    await expect.poll(() => chat(key), poll).toMatchObject([
       { authorKind: 'user', text: 'Explain the checks' }, { authorKind: 'bot', text: 'Stage completed' },
       { authorKind: 'user', text: 'Summarize the risks' }, { authorKind: 'bot', text: 'Second answer' },
     ])
@@ -182,8 +175,9 @@ describe.skipIf(process.platform === 'win32')('Durable Router review, instructio
       await rpc('ticket.update', { key, acceptance: { mode: 'custom', command, expect_output: ['verified'] } })
     }
     if (phase === 'spec') {
+      writeFileSync(fixture('prepare-integration'), '')
       await tick()
-      await device().waitForReviewCompletion(key)
+      await waitForIntegration(key)
       expect(lines('first')).toHaveLength(0)
     }
     const gate = tick().catch(() => {})
@@ -255,52 +249,39 @@ describe.skipIf(process.platform === 'win32')('Durable Router review, instructio
     await assertDelivered(key, before, worktree)
   }, 30_000)
 
-  it('DUR_2e recovers an approved delivery without asking the instruction bot to deliver again', async () => {
+  it('DUR_2e recovers a direct delivery without asking the ticket Bot to deliver again', async () => {
     const child = await start({ TEST_DELIVERY_CRASH: 'before-applied', TEST_REVIEW_APPROVAL: '1' })
     const { key, before, worktree } = await preparedDelivery()
     await tick()
     expect((await view(key)).meta?.review_summary?.decisionNeeded).toBe(true)
-    await rpc('ticket.instruct', { key, kind: 'approve' })
+    await rpc('ticket.deliver', { key }).catch(() => {})
     expect(await child.closed).toEqual([null, 'SIGKILL'])
     const integrated = head()
     expect(integrated).not.toBe(before)
-    expect((await view(key)).meta?.pending_instruction?.kind).toBe('approve')
     await start()
     await expect.poll(async () => (await view(key)).status, poll).toBe('done')
     await assertDelivered(key, before, worktree)
     expect(head()).toBe(integrated)
-    await expect.poll(() => launches('instruction').length, poll).toBe(2)
-    const [original, resumed] = launches('instruction')
-    expect(resumed).toMatchObject({ id: original.id, session: original.session, prompt: expect.stringContaining('recovered the approved delivery with status done') })
-    expect(original.id).toBe(launches('review')[0].id)
-    expect(readFileSync(resumed.session, 'utf8').trimEnd().split('\n').map(line => JSON.parse(line).message)).toContainEqual(
-      expect.objectContaining({ role: 'toolResult', toolCallId: 'deliver', isError: false, content: [expect.objectContaining({ text: expect.stringContaining('"status":"done"') })] }))
-    expect(lines('delivery-calls')).toHaveLength(1)
+    expect(launches('instruction')).toHaveLength(0)
     await expect.poll(() => rpc<TicketChatListResult>('ticket.chat.list', { key }).then(result => result.messages), poll)
       .toContainEqual(expect.objectContaining({ authorKind: 'system', event: { kind: 'merged', target: `main@${integrated.slice(0, 7)}` } }))
   }, 30_000)
 
-  it('DUR_2e resumes a legacy push checkpoint without contacting origin', async () => {
+  it('DUR_2e resumes a local delivery checkpoint without contacting origin', async () => {
     const child = await start({ TEST_DELIVERY_CRASH: 'before-applied' })
     const remote = fixture('origin.git')
-    git(root, 'init', '-q', '--bare', '-b', 'main', remote)
+    git(root, 'clone', '-q', '--bare', checkout, remote)
     git(checkout, 'remote', 'add', 'origin', remote)
-    git(checkout, 'push', '-q', 'origin', 'main')
     const seed = head(remote)
     const { key, before, worktree } = await preparedDelivery()
     await tick().catch(() => {})
     expect(await child.closed).toEqual([null, 'SIGKILL'])
     const integrated = head()
     expect(head(remote)).toBe(seed)
-    const interrupted = await todo(key)
-    interrupted.delivery_intent!.push = true
-    store().writeTodo(interrupted)
-    expect((await todo(key)).delivery_intent?.push).toBe(false)
     writeFileSync(join(checkout, '.git', 'hooks', 'pre-push'), `#!/bin/sh\ntouch '${fixture('repush')}'\nexit 1\n`, { mode: 0o700 })
     await start()
     await expect.poll(async () => (await view(key)).status, poll).toBe('done')
     await assertDelivered(key, before, worktree)
-    expect((await view(key)).meta?.pushed).toBe(false)
     expect(head()).toBe(integrated)
     expect(head(remote)).toBe(seed)
     expect(existsSync(fixture('repush'))).toBe(false)
@@ -440,14 +421,13 @@ describe.skipIf(process.platform === 'win32')('Durable Router review, instructio
       // The startup tick must have ended: a todo ticket created during it is dispatched before its instruction arrives.
       await waitForRouterIdle()
       key = create().key
-      await rpc('ticket.instruct', { key, kind: 'follow_up', text: 'Explain the checks' })
+      void rpc('ticket.chat.send', { key, message: 'Explain the checks' }).catch(() => {})
     } else {
       key = phase === 'integration' ? (await preparedDelivery(`if [ -f upstream.txt ]; then ${wait}; fi`)).key : await candidate()
       if (phase === 'acceptance') await rpc('ticket.update', { key, acceptance: { mode: 'cli-render', command: `${wait}; echo verified`, expect_output: ['verified'] } })
       if (phase === 'review') await tick()
     }
     const pending = isInstruction ? undefined : tick()
-    const instructionId = isInstruction ? (await view(key)).meta!.pending_instruction!.id : undefined
     let runId: string | undefined
     if (isPiStage) {
       await expect.poll(() => launches(phase).length, poll).toBe(1)
@@ -481,7 +461,6 @@ describe.skipIf(process.platform === 'win32')('Durable Router review, instructio
     }
     expect((await view(key)).meta?.last_failure).toBeUndefined()
     expect((await view(key)).meta?.review_summary?.decisionNeeded).not.toBe(true)
-    if (isInstruction) expect((await view(key)).meta?.pending_instruction?.id).toBe(instructionId)
 
     const previous = runId && await registry().read(workspace, runId)
     if (isPiStage) expect(previous).toMatchObject({ state: 'interrupted', run_id: runId })
@@ -504,23 +483,24 @@ describe.skipIf(process.platform === 'win32')('Durable Router review, instructio
       writeFileSync(fixture(`${phase}-release`), '')
     }
     if (isInstruction) {
-      await expect.poll(async () => (await view(key)).meta?.pending_instruction, poll).toBeUndefined()
+      await expect.poll(async () => (await rpc<TicketChatListResult>('ticket.chat.list', { key })).messages.some(message => message.authorKind === 'bot'), poll).toBe(true)
       expect((await rpc<TicketChatListResult>('ticket.chat.list', { key })).messages.filter(message => message.authorKind !== 'system'))
         .toMatchObject([{ authorKind: 'user' }, { authorKind: 'bot', text: 'Stage completed' }])
-    } else {
-      await expect.poll(async () => { await tick(); return (await view(key)).status }, poll).toBe('done')
-      expect((await view(key)).meta?.review_summary).toMatchObject({ decisionNeeded: false, reason: 'Fixture verdict' })
-    }
-    if (runId && resumedResult) {
+    } else if (phase === 'review') await expect.poll(async () => (await view(key)).status, poll).toBe('done')
+    if (runId && resumedResult && isInstruction) {
       expect(JSON.parse(readFileSync(resumedResult, 'utf8'))).toMatchObject({ cancelled: false, exit_code: 0 })
-      if (isInstruction) expect(await registry().read(workspace, runId)).toBeUndefined()
-      else await expect.poll(() => registry().read(workspace, runId), poll).toBeUndefined()
+      await expect.poll(() => registry().read(workspace, runId), poll).toBeUndefined()
       // The native session holds the whole turn: the interrupted tool call, its repair and the resumed answer.
       const saved = readFileSync(launches(phase)[0].session, 'utf8').trimEnd().split('\n').map(line => JSON.parse(line).message)
       expect(saved).toContainEqual(expect.objectContaining({ role: 'toolResult', toolCallId: 'unfinished' }))
       expect(saved.at(-1)).toMatchObject({ role: 'assistant', stopReason: 'stop', content: [{ type: 'text', text: 'Stage completed' }] })
     }
     for (const { path, text } of originalEvidence) expect(readFileSync(path, 'utf8')).toBe(text)
+    if (!isInstruction) {
+      await expect.poll(async () => { await tick(); return (await view(key)).status }, poll).toBe('done')
+      if (phase === 'integration') expect((await view(key)).meta?.review_summary).toMatchObject({ decisionNeeded: false, reason: 'Fixture verdict' })
+      else expect((await view(key)).history.at(-1)?.reason).toContain('Fixture verdict')
+    }
     expect((await view(key)).meta?.worker_rounds ?? 0).toBe(0)
   }, 30_000)
 })

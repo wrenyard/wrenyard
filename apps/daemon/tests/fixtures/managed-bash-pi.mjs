@@ -61,14 +61,18 @@ async function run() {
     emit({ type: 'tool_execution_start', ...call })
     let result, isError
     try {
-      result = await bash.execute(call.toolCallId, params, new AbortController().signal,
-        update => emit({ type: 'tool_execution_update', ...call, partialResult: update }))
+      const controller = new AbortController()
+      result = await bash.execute(call.toolCallId, params, controller.signal,
+        update => {
+          if (process.env.MANAGED_BASH_ABORT_ON_OUTPUT && update.content.some(item => item.type === 'text' && item.text === 'started')) controller.abort()
+          emit({ type: 'tool_execution_update', ...call, partialResult: update })
+        })
       isError = Boolean(result.error || result.exitCode)
     } catch (error) {
       result = { error: error.message }
       isError = true
     }
-    emit({ type: 'tool_execution_end', ...call, result: { ...result, isError }, isError })
+    emit({ type: 'tool_execution_end', ...call, result: { ...result, isError, details: { ...result, isError } }, isError })
     emit({ type: 'turn_end' })
   }
   emit({ type: 'message_end', message: { role: 'assistant', stopReason: 'stop', content: [{ type: 'text', text: 'Finished.' }] } })

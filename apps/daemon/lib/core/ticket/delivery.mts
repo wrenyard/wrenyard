@@ -1,17 +1,17 @@
 import { realpath } from 'node:fs/promises'
 import { join, relative, sep } from 'node:path'
 import { resolveWrenyardEvidenceDir, resolveWrenyardStateRoot } from '@wrenyard/paths'
-import { acceptsVerdict, canPlanTicket, isAwaitingDecision } from '@wrenyard/protocol/common'
+import { canPlanTicket, isAwaitingDecision } from '@wrenyard/protocol/common'
 import { withRouterPhase } from '../diagnostics/stall-context.mts'
 import { atomicWriteAsync } from './persistence.mts'
-import { retainBoundEvidence } from './e2e.mts'
+import { retainBoundEvidence } from './ac.mts'
 import { TicketBoard } from './store.mts'
 import { reviewIntentHash } from './intent-tree.mts'
 import { portableTicketText } from './portable-text.mts'
-import { TicketError, type AcceptanceArtifactMeta, type DeliveryInput, type DeliveryResult, type IntegrationFailure, type PendingDeliveryCleanup, type TicketHistoryEntry, type TicketView } from './types.mts'
+import { TicketError, type AcceptanceArtifactMeta, type DeliveryInput, type DeliveryResult, type IntegrationFailure, type TicketHistoryEntry, type TicketView } from './types.mts'
 import type { TicketEventBus } from './event-bus.mts'
 import { diagnosticFingerprint, probeBaseline } from '../router/baseline-ci.mts'
-import { CiExecution, ciCommandKey, projectCi, readCiLogTail } from '../router/ci.mts'
+import { CiExecution, ciCommandKey, deliveryChecks, readCiLogTail } from '../router/ci.mts'
 import { acceptanceBusy, CI_COMMAND_TIMEOUT_MS, runSpecTests, type SpecResult } from '../router/acceptance.mts'
 import { classifyTransientGateRun, DEFAULT_TRANSIENT_RETRY_BACKOFF_MS, doneBlockersSignature, evaluateTransientRetryWait, planTransientGateRetry, sameTransientGateTuple } from '../router/gate-retry.mts'
 import type { Lease, ResourceBudgetManager } from '../resources/budget-manager.mts'
@@ -25,14 +25,14 @@ import type { ProjectManager } from '../project/manager.mts'
 import { assertCommitHygiene, commitHygiene } from '../project/commit-hygiene.mts'
 import { GitCommandError } from '../project/git-failure.mts'
 import { MissingTargetBranch, requireLocalBranchAsync } from '../project/local-branch.mts'
-import { assertCandidate, cleanupWorktree, commitIsMerged, managedBranch, openIntegration, preflightWorktree, RebaseConflict, resolveProjectAsync, worktreeHead } from '../project/worktree-driver.mts'
+import { assertCandidate, cleanupWorktree, deliveryHead, inspectPatchPrivacy, managedBranch, openIntegration, preflightWorktree, RebaseConflict, worktreeHead } from '../project/worktree-driver.mts'
 import type { DeliveryIntent } from '../router/types.mts'
-import { isStageInterrupted, stageInterrupted } from '../../daemon/execution/ticket-stage.mts'
+import { isStageInterrupted, stageInterrupted } from '../../daemon/services/ticket-stage.mts'
+import { publishGitBranchUpdated } from '../../events/event-bus.mts'
 
 interface DeliveryOptions {
   /** Per-call progress for the Router's failure report. */
   operation?: { stage: string }
-  allowManualCompletion?: boolean
   /** Lets the Router deliver a ticket in progress whose completed review needs no human decision. */
   allowActiveDelivery?: boolean
   verified?: { candidate: string; reviewHash: string }
@@ -42,12 +42,6 @@ interface DeliveryOptions {
   /** The artifacts a completed review verified; a delivery must find them unchanged. */
   expectedEvidence?: AcceptanceArtifactMeta[]
   decision?: TicketHistoryEntry['decision']
-}
-
-function checkInputCommit(input: DeliveryInput, head: string) {
-  if (input.commit && !head.startsWith(input.commit.toLowerCase())) {
-    throw new TicketError('candidate_changed', 'The supplied commit does not match the worktree HEAD.')
-  }
 }
 
 function binding(ticket: TicketView) {
@@ -131,7 +125,7 @@ export class TicketDelivery {
   private async performDelivery(inputKey: string, input: DeliveryInput, options: DeliveryOptions): Promise<TicketView> {
     const operation = options.operation ?? { stage: 'preflight' }
     const { key, project, type } = await TicketBoard.readLatest(this.workspace, board => board.view(inputKey))
-    if (canPlanTicket(type)) throw new TicketError('delivery_gate_unmet', 'Delivery requires a Task, Bug or Subtask with a completed review.')
+    if (canPlanTicket(type)) throw new TicketError('invalid_transition', 'Delivery requires a Task, Bug or Subtask.')
     using activity = this.state.enterStage(key, 'waiting_lock', '等待交付锁', project ?? undefined)
     const lock = await this.state.acquireDeliveryLock(project ?? '', options.signal)
     activity.move('preflight', '正在预检交付', project ?? undefined)
@@ -142,17 +136,23 @@ export class TicketDelivery {
       options.signal?.throwIfAborted()
       let ticket = await TicketBoard.readLatest(this.workspace, board => board.deliverySnapshot(key))
       const readDelivery = (board: TicketBoard, beforeCi = false) =>
-        board.delivery(key, input, options.allowManualCompletion, options.allowActiveDelivery, beforeCi, ticket)
+        board.delivery(key, input, beforeCi, ticket)
       // Evidence is read and hashed outside the board transaction.
       const verifyEvidence = (current: TicketView) => deliveryEvidence(current, input.evidence, options)
       if (ticket.project !== project) throw stageInterrupted()
       deliveryTicket = ticket
-      if (ticket.status === 'in_progress' && !options.allowActiveDelivery && !acceptsVerdict(ticket)) await this.mutateBoard(readDelivery)
       const target = ticket.delivery_target
-      const commands = projectCi(this.workspace, project)
       const todoId = ticket.meta?.todo_id
       const id = ticket.meta?.worktree_id
       const todo = todoId ? await this.state.readTodoIfPresent(todoId) : undefined
+      // Bound Workers and independent reviewers take this lock during admission.
+      const assertIdle = (current: TicketView) => {
+        if (current.sessions?.some(ref => ref.status === 'running' && ref.kind !== 'planner')) {
+          throw new TicketError('session_running', 'Wait for the active session to finish or interrupt it before delivery.')
+        }
+      }
+      assertIdle(ticket)
+      if (todo?.worker.launch_pending) throw new TicketError('session_running', 'Wait for the Worker to finish before delivery.')
       const writeIntent = (value?: DeliveryIntent) => {
         return todo ? this.state.writeDeliveryIntent(todo, value) : this.state.writeManualDelivery(key, value)
       }
@@ -172,38 +172,53 @@ export class TicketDelivery {
       if (intent?.probe_retry_at && this.now() < intent.probe_retry_at) {
         throw new TicketError('delivery_deferred', 'Waiting to retry the Git process identity check.')
       }
-      if (!intent) {
-        if (options.recoverOnly) throw new TicketError('delivery_deferred', 'Delivery can restart on the next tick.')
-        let retryHead: string | undefined
-        if (isAwaitingDecision(ticket) && ticket.meta?.last_failure?.code === 'router_failed' &&
-            todo?.candidate_commit && ownsAttempt(ticket, todo) && !todo.spec_retry) {
-          const path = await this.projects.resolveWorktreePath(todo.worktree_id, todo.project)
-          retryHead = await worktreeHead(path)
-          checkInputCommit(input, retryHead)
-          await assertCandidate(path, retryHead, todo.branch)
-        }
-        const checked = await this.mutateBoard(async board => {
-          if (retryHead && todo?.candidate_commit) {
-            const current = board.view(key)
-            const latest = this.state.readTodo(todo.id)
-            if (current.updated_at !== ticket.updated_at || !sameExecution(latest, todo) || latest.spec_retry ||
-                latest.candidate_commit !== todo.candidate_commit) throw stageInterrupted()
-            if (board.retryRouterDelivery(key, todo.candidate_commit, retryHead) && latest.candidate_commit !== retryHead) {
-              latest.candidate_commit = retryHead
-              await this.state.writeTodoAsync(latest)
-            }
-          }
-          return readDelivery(board, true)
-        })
-        await verifyEvidence(checked)
-        if (retryHead) {
-          ticket = checked
-          deliveryTicket = checked
-        }
+      if (!intent && options.recoverOnly) throw new TicketError('delivery_deferred', 'Delivery can restart on the next tick.')
+      if (ticket.status !== 'in_progress' && !(ticket.status === 'blocked' && ticket.meta?.last_failure && input.actor)) {
+        throw new TicketError('invalid_transition', 'Delivery requires an active execution ticket.')
       }
+      if (!id || !project || !target) throw new TicketError('missing_worktree', 'Delivery requires the ticket’s bound worktree.')
+      if (todo) {
+        if (!ownsAttempt(ticket, todo) || ticket.meta?.branch !== todo.branch) throw stageInterrupted()
+        if (!input.actor && todo.infra_retry && this.now() < todo.infra_retry.retry_at) throw new TicketError('delivery_deferred', todo.infra_retry.detail)
+        await preflightWorktree(this.projects, todo, intent?.rebased ?? ticket.meta?.candidate_commit)
+      }
+      const worktree = await this.projects.resolveWorktreePath(id, project)
+      const assertPrivatePathsAbsent = async (base: string, candidate: string) => {
+        const leak = await inspectPatchPrivacy(worktree, `${base}..${candidate}`, this.projects.privateWorktreeRoots())
+        if (leak) throw new TicketError(leak.code, leak.detail)
+      }
+      let head = await worktreeHead(worktree)
+      if (!intent) {
+        const { head: base } = await requireLocalBranchAsync(worktree, target.branch, options.signal)
+        const checkedHead = await deliveryHead(worktree, target.branch, ticket.meta?.branch ?? undefined)
+        if (head !== checkedHead) throw new TicketError('candidate_changed', 'The worktree changed during preflight.')
+        await assertPrivatePathsAbsent(base, head)
+        if (input.actor) {
+          ticket = await this.mutateBoard(async board => {
+            const current = board.view(key)
+            assertIdle(current)
+            if (binding(current) !== binding(ticket) || reviewIntentHash(current) !== reviewIntentHash(ticket)) {
+              throw new TicketError('candidate_changed', 'The ticket changed during preflight.')
+            }
+            const prepared = board.prepareDelivery(key, head, input)
+            if (todo) await this.state.updateTodo(todo, record => {
+              record.candidate_commit = head
+              delete record.infra_retry
+              delete record.router_retry
+              delete record.transient_gate_retry
+              delete record.spec_retry
+            })
+            return prepared
+          }, this.events)
+          deliveryTicket = ticket
+        } else await this.mutateBoard(board => readDelivery(board, true))
+        await verifyEvidence(ticket)
+      }
+      const commands = input.ignore_checks ? [] : deliveryChecks(this.workspace, project)
       const reviewHash = reviewIntentHash(ticket)
       const candidate = ticket.meta?.candidate_commit ?? null
       const checkSnapshot = (current: TicketView) => {
+        assertIdle(current)
         options.validate?.(current)
         if (current.project !== project || current.status !== ticket.status || isAwaitingDecision(current) !== isAwaitingDecision(ticket) ||
             JSON.stringify(current.delivery_target) !== JSON.stringify(target) ||
@@ -211,41 +226,18 @@ export class TicketDelivery {
           throw new TicketError('candidate_changed', 'The ticket changed during delivery.')
         }
       }
-      if (project && (candidate || input.commit) && !id) {
-        throw new TicketError('missing_worktree', 'Delivery requires the ticket’s bound worktree.')
-      }
-      if (todo && id && project) {
-        if (!ownsAttempt(ticket, todo) || ticket.meta?.branch !== todo.branch) throw stageInterrupted()
-        if (todo.infra_retry && this.now() < todo.infra_retry.retry_at) throw new TicketError('delivery_deferred', todo.infra_retry.detail)
-        checkSnapshot(ticket)
-        await preflightWorktree(this.projects, todo, intent?.rebased ?? candidate)
-      }
-      const worktree = id && project ? await this.projects.resolveWorktreePath(id, project) : null
-      let head = worktree ? await worktreeHead(worktree) : input.commit ?? null
-      if (project && target && !intent && (worktree || !target.isDefault)) {
-        await requireLocalBranchAsync(worktree ?? (await resolveProjectAsync(this.workspace, project)).checkout, target.branch, options.signal)
-      }
-      const unchanged = !commands.length && !intent && worktree && head && target && project && (!todo || todo.base_sha === head) &&
-        await commitIsMerged((await resolveProjectAsync(this.workspace, project)).checkout, target.branch, head)
-      const needsIntegration = Boolean(worktree && head && target && !unchanged)
-      if (ticket.status === 'in_progress' && needsIntegration && !options.allowActiveDelivery) {
-        if (!acceptsVerdict(ticket)) throw new TicketError('delivery_gate_unmet', 'Delivery of a managed ticket requires its completed review.')
-        // Completing by hand can skip the spec tests, but integrating a commit cannot.
-        if (!ticket.meta?.todo_id && !intent) await this.mutateBoard(board => board.delivery(key, input, false, false, true, ticket))
-      }
-      const integration = project && worktree && target && (needsIntegration || intent)
-        ? await openIntegration(this.workspace, project, worktree, lock.holdProcess, options.signal, target.branch) : undefined
+      const integration = await openIntegration(this.workspace, project, worktree, lock.holdProcess, options.signal, target.branch)
       recoverMissingTarget = async () => {
         if (intent && integration && await integration.restore(intent.candidate, intent.branch, false, intent.rebased ?? null)) await writeIntent()
       }
-      const instructionId = ticket.meta?.human_approval?.instruction_id
       let alreadyApplied = false
       if (intent && integration) {
         const sameDelivery = intent.key === `deliver:${key}:${candidate ?? intent.candidate}` &&
-          intent.instruction_id === instructionId && intent.target_branch === integration.targetBranch
+          intent.target_branch === integration.targetBranch
         // An applied local delivery has a receipt even if the target was deleted after Git completed.
         alreadyApplied = sameDelivery && (intent.step === 'applied' || (!!intent.rebased && await integration.contains(intent.rebased)))
-        const targetMoved = !alreadyApplied && await integration.targetHead() !== intent.target_before
+        const targetHead = alreadyApplied ? intent.target_before : await integration.targetHead()
+        const targetMoved = targetHead !== intent.target_before
         const receiptPending = alreadyApplied && (intent.step === 'applied' || intent.rebased !== intent.target_before)
         const sameReview = sameDelivery && (intent.review_hash === reviewHash || receiptPending)
         // Clean interrupted CI output in place when resuming verification or recording an existing merge.
@@ -266,6 +258,8 @@ export class TicketDelivery {
             throw new TicketError('delivery_deferred', 'The interrupted delivery will restart when its worktree is ready.')
           }
         }
+        // An interrupted delivery may have been prepared before the patch privacy check was enforced.
+        if (!alreadyApplied) await assertPrivatePathsAbsent(targetHead, intent.candidate)
         head = intent.candidate
         // Keep the request durable until the replacement rebase checkpoint supersedes it.
         if (!resumeAt) intent = undefined
@@ -275,10 +269,8 @@ export class TicketDelivery {
       }
       checkSnapshot(ticket)
       if (intent && options.expectedEvidence?.length) await verifyEvidence(ticket)
-      let branch: string | undefined
-      if (worktree && head) {
-        checkInputCommit(input, head)
-        branch = await managedBranch(worktree)
+      const branch = await managedBranch(worktree)
+      {
         // A stale candidate must not commit or delete a branch the dispatch no longer owns.
         const bound = intent?.branch ?? (ticket.meta?.branch?.startsWith('wrenyard/') ? ticket.meta.branch : undefined) ?? todo?.branch
         if (bound !== undefined && bound !== branch) {
@@ -297,7 +289,7 @@ export class TicketDelivery {
           })
         } finally { lease?.release() }
       }
-      const tests = ticket.spec_tests.filter(test => test.command?.trim())
+      const tests = input.ignore_checks ? [] : ticket.spec_tests.filter(test => test.command?.trim())
       const newCi = async (path: string, sha: string, atTarget?: string) => {
         const current = await TicketBoard.readLatest(this.workspace, board => board.view(key))
         return new CiExecution(current, todoId ?? id!, 'integration', sha, path,
@@ -317,7 +309,7 @@ export class TicketDelivery {
           projectCommands.has(ciCommandKey(command)) ? matchesCandidate : undefined)
         const results: SpecResult[] = []
         for (const test of tests) {
-          const reusable = sha === candidate && test.status === 'passed'
+          const reusable = !input.actor && sha === candidate && test.status === 'passed'
           const log = reusable && ci.reuseSpec(test.command!)
           if (log) results.push({ id: test.id, status: 'passed', evidence: test.evidence ?? log })
           else results.push(...await runSpecTests(path, [test], undefined, run, execute))
@@ -336,15 +328,6 @@ export class TicketDelivery {
           await atomicWriteAsync(join(dir, 'spec-tests-report.json'), `${JSON.stringify({ commit: run.commit, results }, null, 2)}\n`)
         }
       }
-      // An unchanged worktree has no rebase or merge, but its checks still gate completion.
-      if (!integration && worktree && head && tests.length) {
-        operation.stage = 'spec_tests'
-        activity.move('spec_tests', '正在运行自动化测试')
-        const ci = await newCi(worktree, head)
-        const results = await withCiLease(acquire => runSpecs(worktree, head, ci, acquire))
-        await recordChecks(ci.run, results)
-        if (results.some(test => test.status === 'failed')) throw new SpecGateError(results)
-      }
       const verifyTarget = async () => {
         if (!intent || !integration || alreadyApplied) return
         if (await integration.targetHead() === intent.target_before) return
@@ -362,7 +345,7 @@ export class TicketDelivery {
       let outcome: TicketView
       let verifiedEvidence: AcceptanceArtifactMeta[] | undefined
       try {
-        if (!intent && integration && target && worktree && head && id && branch) {
+        if (!intent) {
           let prefetchedHead: string | undefined
           if (todo?.transient_gate_retry?.pending && todo.transient_gate_retry.gate_stage === 'integration_ci_failed' &&
               todo.transient_gate_retry.candidate_commit === head) {
@@ -390,7 +373,7 @@ export class TicketDelivery {
           operation.stage = 'delivery_rebase'
           activity.move('rebase', '正在变基', integration.targetBranch)
           intent = { key: `deliver:${key}:${head}`, candidate: head, target_branch: integration.targetBranch,
-            target_before: before, base: before, step: 'rebasing', review_hash: reviewHash, push: false, instruction_id: instructionId,
+            target_before: before, base: before, step: 'rebasing', review_hash: reviewHash,
             worktree_id: id, branch, input }
           await writeIntent(intent)
           intent.rebased = await integration.rebase(head, before, branch,
@@ -398,9 +381,10 @@ export class TicketDelivery {
           intent.step = 'rebased'
           await writeIntent(intent)
         }
-        const commit = intent?.rebased ?? head
+        const receipt = intent
+        const commit = intent.rebased ?? head
         const needsCi = intent?.step === 'rebased' || intent?.step === 'verified' && !intent.ci && !alreadyApplied && (tests.length > 0 || commands.length > 0)
-        if (intent && needsCi && worktree && commit) {
+        if (!input.ignore_checks && needsCi) {
           operation.stage = tests.length ? 'spec_tests' : 'project_ci'
           activity.move('acceptance', '正在核对门禁结果', intent.target_branch)
           const atTarget = `${intent.target_branch}@${(intent.base ?? intent.target_before).slice(0, 7)}`
@@ -474,7 +458,7 @@ export class TicketDelivery {
           if (failed) {
             await verifyTarget()
             // A failure on the original candidate goes back to its Worker. Rebased failures need integration context.
-            if (failed.source === 'ticket' && commit === head && !instructionId) throw new SpecGateError(specs)
+            if (failed.source === 'ticket' && commit === head) throw new SpecGateError(specs)
             const exit = failed.status === 'timeout' ? 'timeout' : failed.exit
             const detail = exit === 'timeout' ? '超时' : exit === undefined ? '执行失败' : `退出 ${exit}`
             const targetHead = intent.base ?? intent.target_before
@@ -522,31 +506,33 @@ export class TicketDelivery {
         // Keep the verified intent recoverable until Git succeeds. Only an applied commit can enter cleanup.
         await using reservation = integration && id ? await reserveWorktree(this.workspace, id) : undefined
         const reservationToken = reservation?.token
-        if (integration && intent && commit) {
+        if (intent) {
           await this.mutateBoard(checkDelivery, undefined, reservationToken)
           options.signal?.throwIfAborted()
-          if (!alreadyApplied) await integration.apply(commit, intent.target_before, intent.branch)
+          if (!alreadyApplied) {
+            await integration.apply(commit, intent.target_before, intent.branch)
+            void publishGitBranchUpdated({
+              workspace: this.workspace,
+              project,
+              branch: integration.targetBranch,
+              beforeSha: intent.target_before,
+              afterSha: commit,
+              ticketKey: key,
+            }, 'router')
+          }
           operation.stage = 'delivery_receipt'
           intent.step = 'applied'
           await writeIntent(intent)
-        } else if (worktree) {
-          if (target) await requireLocalBranchAsync(worktree, target.branch)
-          if (commit && !alreadyApplied) await assertCandidate(worktree, commit, branch)
         }
         outcome = await this.mutateBoard(board => {
           const current = checkDelivery(board)
           const evidence = retainBoundEvidence(current, verified ?? current.meta?.acceptance_evidence ?? [])
           verifiedEvidence = evidence
-          const result: DeliveryResult = { commit: unchanged ? null : commit, candidate: unchanged ? null : candidate ?? (worktree ? head : null),
-            base: intent?.base ?? intent?.target_before, mergedBranch: integration?.targetBranch, pushed: false, released: Boolean(branch),
-            evidence, decision: options.decision }
-          if (branch && commit) {
-            const pending: PendingDeliveryCleanup = { branch, head: commit, result,
-              completion: { actor: input.actor, evidence_summary: input.evidence_summary } }
-            board.stageDeliveryCleanup(key, pending)
-            return board.view(key)
-          }
-          return board.completeDelivery(key, input, result)
+          const result: DeliveryResult = { commit, candidate: candidate ?? head, base: receipt.base ?? receipt.target_before,
+            mergedBranch: integration.targetBranch, released: true, evidence, decision: options.decision }
+          const { evidence: _files, ...completion } = input
+          board.stageDeliveryCleanup(key, { branch, head: commit, result, completion })
+          return board.view(key)
         }, this.events, reservationToken)
       } catch (error) {
         options.signal?.throwIfAborted()
@@ -581,7 +567,7 @@ export class TicketDelivery {
             if (error instanceof RebaseConflict && todo?.delivery_intent && options.allowActiveDelivery) throw error
             const { waiting, blockerSignature } = await this.mutateBoard(board => {
               checkSnapshot(board.view(key))
-              const waiting = board.recordIntegrationFailure(key, failure.failure, failure.message)
+              const waiting = board.recordIntegrationFailure(key, failure.failure, failure.message, input.actor)
               const blockerSignature = failure.failure.code === 'integration_ci_failed'
                 ? doneBlockersSignature(waiting.blocked_by, blockerKey => board.findView(blockerKey))
                 : undefined
@@ -598,7 +584,7 @@ export class TicketDelivery {
             } else {
               await writeIntent()
             }
-            await this.gateFailed?.(waiting)
+            if (!input.actor) await this.gateFailed?.(waiting)
             throw failure
           }
           // Keep the checkpoint for a bounded retry, including any checks already verified before a failed fast-forward.

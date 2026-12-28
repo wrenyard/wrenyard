@@ -200,6 +200,32 @@ function ticketRecords(key: string, days: number, writeChat = true) {
   return { chat, chatDir, session, sessionId }
 }
 
+it('collects expired chats and sessions of done and cancelled tickets despite leftover Bot state', async () => {
+  const expired: string[] = [], keep: string[] = []
+  for (const [index, status] of ['done', 'cancelled', 'todo', 'in_progress'].entries()) {
+    const key = `GC-${index + 1}`
+    put(ticketFile(key), JSON.stringify({ key, status }))
+    const { chat, chatDir, session } = ticketRecords(key, 8)
+    for (const name of ['bot.json', 'triggers.jsonl']) {
+      const marker = join(chatDir, name)
+      put(marker, '{}\n')
+      age(marker, 8)
+    }
+    age(chatDir, 8)
+    if (status === 'done' || status === 'cancelled') expired.push(chat, chatDir, session)
+    else keep.push(chat, chatDir)
+  }
+  put(ticketFile('GC-5'), JSON.stringify({ key: 'GC-5', status: 'cancelled' }))
+  const recent = ticketRecords('GC-5', 3)
+  keep.push(recent.chat, recent.chatDir, recent.session)
+  const result = await runManagedCleanup({ ...stateOptions(), categories: ['ticket-chats', 'ticket-sessions'] })
+  for (const path of expired) {
+    expect(result.outcomes).toContainEqual(expect.objectContaining({ path, status: 'removed' }))
+    expect(existsSync(path)).toBe(false)
+  }
+  for (const path of keep) expect(existsSync(path)).toBe(true)
+})
+
 function botRoot() { return join(stateRoot, 'bot-agents', createHash('sha256').update(workspaceRoot).digest('hex')) }
 
 function botRecord(days: number, layout: { reviewerKey?: string; ticketKeys?: string[]; unfinished?: boolean; role?: string } = {}) {

@@ -9,7 +9,7 @@ import { TicketRouter } from '../lib/core/router/engine.mts'
 import { fixedBudget } from './resource-fixtures.ts'
 import type { RouterOptions, RuntimeTodoRecord } from '../lib/core/router/types.mts'
 import { TicketBoard } from '../lib/core/ticket/store.mts'
-import { PiRuntimeService, type PiRuntimeEvent } from '../lib/daemon/execution/pi-runtime-service.mts'
+import { AgentExecutor, type AgentEvent } from '../lib/daemon/execution/index.mts'
 import { TicketSessionService } from '../lib/daemon/services/ticket-session-service.mts'
 
 // Source for every case below: the pi pause-and-resume cutover spec
@@ -29,10 +29,10 @@ const path = require('node:path')
 const { execFileSync } = require('node:child_process')
 const argv = process.argv.slice(2)
 const emit = (record) => process.stdout.write(JSON.stringify(record) + '\n')
-// The review bot only reads the worktree; it never changes it. It is the launch
-// that carries the reviewer's tool budget extension; a coding Worker loads its
-// own managed extensions too, so the presence of --extension alone is no signal.
-if (argv.some((arg) => arg.endsWith('.budget.mjs'))) {
+// The review bot only reads the worktree; it never changes it. Its tool list
+// is read-only (read,grep,find,ls...), unlike a coding Worker's tool list.
+const tools = argv.includes('--tools') ? argv[argv.indexOf('--tools') + 1] : ''
+if (tools.startsWith('read,grep,find,ls')) {
   emit({ type: 'message_end', message: { role: 'assistant', content: [{ type: 'text', text: 'reviewed' }], stopReason: 'stop' } })
   process.exit(0)
 }
@@ -78,7 +78,7 @@ let workspace: string
 let piHome: string
 let argvLog: string
 let stub: string
-const runtimes: PiRuntimeService[] = []
+const runtimes: AgentExecutor[] = []
 
 function git(cwd: string, ...args: string[]) {
   return execFileSync('git', args, { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim()
@@ -110,8 +110,8 @@ afterEach(async () => {
   rmSync(root, { recursive: true, force: true })
 })
 
-function runtime(env: Record<string, string> = {}): PiRuntimeService {
-  const created = new PiRuntimeService({
+function runtime(env: Record<string, string> = {}): AgentExecutor {
+  const created = new AgentExecutor({
     readConfig: () => ({ models: { worker: { model: 'stub/worker', reasoningEffort: 'medium' } } }),
     env: { ...process.env, FAKE_PI_ARGV_LOG: argvLog, PI_CODING_AGENT_DIR: piHome, ...env },
     resolveExecutable: async () => stub,
@@ -120,7 +120,7 @@ function runtime(env: Record<string, string> = {}): PiRuntimeService {
   return created
 }
 
-async function createRouter(pi: PiRuntimeService): Promise<TicketRouter> {
+async function createRouter(pi: AgentExecutor): Promise<TicketRouter> {
   return new TicketRouter(workspace, await fixedBudget(), pi)
 }
 
@@ -155,10 +155,10 @@ async function waitFor(check: () => boolean, timeoutMs = 15_000) {
 }
 
 /** Dispatch one ticket and wait until its worker has started its first turn. */
-async function startWorker(router: TicketRouter, pi: PiRuntimeService) {
+async function startWorker(router: TicketRouter, pi: AgentExecutor) {
   const key = createTicket()
   let turns = 0
-  const unsubscribe = pi.subscribe(event => { if (event.type === 'record' && event.record.type === 'turn_start') turns++ })
+  const unsubscribe = pi.subscribe(event => { if (event.type === 'turn.started') turns++ })
   expect((await router.tick(options())).picked_up).toEqual([key])
   await waitFor(() => turns > 0)
   unsubscribe()
@@ -166,7 +166,7 @@ async function startWorker(router: TicketRouter, pi: PiRuntimeService) {
 }
 
 /** Drain, then tick until the worker stopped and its lease is held as paused. */
-async function drainUntilPaused(router: TicketRouter, pi: PiRuntimeService) {
+async function drainUntilPaused(router: TicketRouter, pi: AgentExecutor) {
   router.draining = true
   await router.tick(options())
   const { run_id } = onlyTodo(router).worker
@@ -177,16 +177,17 @@ async function drainUntilPaused(router: TicketRouter, pi: PiRuntimeService) {
 describe('pi turn-boundary pause', () => {
   it('stops at the next turn_end with cancel_reason pause and never falls back (PAU_1a)', async () => {
     const pi = runtime({ FAKE_PI_TURNS: '6' })
-    const records: string[] = []
-    const handle = await pi.launch({ runId: 'pause-1', role: 'worker', cwd: root, prompt: 'work', resultFilePath: join(root, 'run', 'result.json'),
-    }, { onEvent: (event: PiRuntimeEvent) => { if (event.type === 'record') records.push(String(event.record.type)) } })
-    await waitFor(() => records.includes('tool_execution_start'))
+    const eventTypes: string[] = []
+    const handle = await pi.run({ modelChain: ['pi:stub/worker'], cwd: root, prompt: 'work',
+      meta: { runId: 'pause-1', resultFilePath: join(root, 'run', 'result.json') },
+    }, { onEvent: (event: AgentEvent) => { eventTypes.push(event.type) } })
+    await waitFor(() => eventTypes.includes('tool.started'))
     expect(pi.pause('pause-1', 30_000)).toBe(true)
-    const result = await handle.wait()
+    const result = await handle.result
     expect(result).toMatchObject({ cancelled: true, cancelReason: 'pause', pauseForced: false })
     // Only the first turn's tool finished: the run stopped at that turn boundary.
-    expect(records.filter(type => type === 'turn_end')).toHaveLength(1)
-    expect(records.filter(type => type === 'tool_execution_end')).toHaveLength(1)
+    expect(eventTypes.filter(type => type === 'turn.finished')).toHaveLength(1)
+    expect(eventTypes.filter(type => type === 'tool.finished')).toHaveLength(1)
     expect(readFileSync(join(root, 'work.txt'), 'utf8')).toBe('turn 0\n')
     expect(JSON.parse(readFileSync(join(root, 'run', 'result.json'), 'utf8'))).toMatchObject({ cancel_reason: 'pause', pause_forced: false })
     expect(invocations()).toHaveLength(1)
@@ -194,11 +195,12 @@ describe('pi turn-boundary pause', () => {
 
   it('forces the pause when a turn outlasts the grace period (PAU_1b)', async () => {
     const pi = runtime({ FAKE_PI_TURN_MS: '20000' })
-    const handle = await pi.launch({ runId: 'pause-2', role: 'worker', cwd: root, prompt: 'work', resultFilePath: join(root, 'run', 'result.json') })
+    const handle = await pi.run({ modelChain: ['pi:stub/worker'], cwd: root, prompt: 'work',
+      meta: { runId: 'pause-2', resultFilePath: join(root, 'run', 'result.json') } })
     await delay(300)
     const started = Date.now()
     pi.pause('pause-2', 400)
-    const result = await handle.wait()
+    const result = await handle.result
     expect(Date.now() - started).toBeLessThan(5_000)
     expect(result).toMatchObject({ cancelled: true, cancelReason: 'pause', pauseForced: true })
     expect(JSON.parse(readFileSync(join(root, 'run', 'result.json'), 'utf8'))).toMatchObject({ cancel_reason: 'pause', pause_forced: true })
@@ -259,8 +261,8 @@ describe('router drain pauses workers and a new daemon resumes them', () => {
     expect(git(paused.worktree_path!, 'log', '--format=%s')).toBe('feat: record stub work\nchore: initialize repository')
   })
 
-  // Source: pi native session transcript spec, section 10 case 5 (Worker part). Beside the prompts, the result of each run is its only record before integration.
-  it('leaves a Router Worker with its resumed run no event copy, only prompts and results before integration, each result naming the session pi stored (no event copy)', async () => {
+  // Source: wrenyard-agent-execution-surface-unification spec. Beside the prompts and results, each Worker run writes its canonical event log before integration.
+  it('leaves a Router Worker with its resumed run prompts, results, and canonical event logs before integration, each result naming the session and event log', async () => {
     const first = runtime({ FAKE_PI_TURNS: '20' })
     const before = await createRouter(first)
     const key = await startWorker(before, first)
@@ -268,10 +270,13 @@ describe('router drain pauses workers and a new daemon resumes them', () => {
     const paused = onlyTodo(before)
     const dir = dirname(paused.worker.result_file)
     const primary = JSON.parse(readFileSync(paused.worker.result_file, 'utf8'))
-    expect(primary).toMatchObject({ model: 'stub/worker', cancel_reason: 'pause' })
+    expect(primary).toMatchObject({ driver: 'pi', model: 'stub/worker', cancel_reason: 'pause' })
+    expect(primary).not.toHaveProperty('role')
+    expect(primary).not.toHaveProperty('pi_session_file')
     expect(primary.attempts).toHaveLength(1)
-    expect(primary.attempts[0].pi_session_file).toBe(primary.pi_session_file)
-    expect(existsSync(primary.pi_session_file)).toBe(true)
+    expect(primary.attempts[0].session_handle).toBe(primary.session_handle)
+    expect(typeof primary.session_handle).toBe('string')
+    expect(existsSync(primary.events_log)).toBe(true)
     await first.shutdown()
 
     const pi = runtime({ FAKE_PI_TURNS: '2', FAKE_PI_TURN_MS: '50' })
@@ -281,10 +286,20 @@ describe('router drain pauses workers and a new daemon resumes them', () => {
     await waitFor(() => !pi.get(onlyTodo(router).worker.run_id!))
     await router.tick(options())
     expect(handedOff(key, paused.worktree_path!)).toBe(true)
-    // The resumed run continued the same session and left the same kind of record.
+    // The resumed run continued the same session and left the same kind of canonical record.
     const resumed = JSON.parse(readFileSync(onlyTodo(router).worker.result_file, 'utf8'))
-    expect(resumed.attempts).toMatchObject([{ model: 'stub/worker', exit_code: 0, pi_session_file: primary.pi_session_file }])
-    expect(readdirSync(dir).sort()).toEqual(['current', 'worker-prompt-r1.md', 'worker-prompt.md', 'worker-result-1-r1.json', 'worker-result-1.json'])
+    expect(resumed.attempts).toMatchObject([{ model: 'stub/worker', exit_code: 0, session_handle: primary.session_handle }])
+    expect(resumed).not.toHaveProperty('pi_session_file')
+    expect(existsSync(resumed.events_log)).toBe(true)
+    expect(readdirSync(dir).sort()).toEqual([
+      'current',
+      'worker-events-1-r1.jsonl',
+      'worker-events-1.jsonl',
+      'worker-prompt-r1.md',
+      'worker-prompt.md',
+      'worker-result-1-r1.json',
+      'worker-result-1.json',
+    ])
   })
 
   // Source: unified durable session view spec, section 2.
@@ -313,12 +328,11 @@ describe('router drain pauses workers and a new daemon resumes them', () => {
       () => normalizeWrenyardServiceConfig({ models: { worker: { model: 'stub/worker' } } }, { configDir: workspace }))
     expect(await sessions.list(key)).toMatchObject([{ sessionId, kind: 'router-worker', status: 'running' }])
     const events = (await sessions.events(key, sessionId)).events
-    // One transcript: both runs continue the Pi session the first run stored, and it ends with the continuation's answer.
-    expect(new Set(events.filter(event => event.type === 'session').map(event => event.id)).size).toBe(1)
-    const replies = events.flatMap(event => event.type === 'message' ? [(event.message as { role: string; content: { text?: string }[] })] : [])
-      .filter(message => message.role === 'assistant').map(message => message.content.map(block => block.text))
+    // One transcript: both runs continue the same session handle in canonical events.jsonl, ending with the continuation's answer.
+    expect(new Set(events.filter(event => event.type === 'run.ended' && event.sessionHandle).map(event => event.sessionHandle)).size).toBe(1)
+    const replies = events.flatMap(event => event.type === 'text.delta' && typeof event.delta === 'string' ? [event.delta] : [])
     expect(replies.length).toBeGreaterThanOrEqual(3)
-    expect(replies.at(-1)).toEqual(['done'])
+    expect(replies.at(-1)).toBe('done')
     await router.tick(options())
     expect(handedOff(key, paused.worktree_path!)).toBe(true)
     expect(view(key).sessions).toMatchObject([{ sessionId, kind: 'router-worker', status: 'completed' }])

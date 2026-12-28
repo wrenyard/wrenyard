@@ -7,7 +7,7 @@ import type { TicketChatListResult } from '@wrenyard/protocol/workspace'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { normalizeWrenyardServiceConfig } from '../lib/config/normalize.mts'
 import { TicketBoard } from '../lib/core/ticket/store.mts'
-import { PiRuntimeService } from '../lib/daemon/execution/pi-runtime-service.mts'
+import { AgentExecutor } from "../lib/daemon/execution/index.mts"
 import { TicketRouterService } from '../lib/daemon/services/ticket-router-service.mts'
 import { registerTicketHandlers } from '../lib/server/handlers/ticket.mts'
 import { RpcRouter } from '../lib/server/rpc-router.mts'
@@ -30,7 +30,7 @@ beforeEach(async () => {
   await writeFile(join(project, 'sample.wyproj'), JSON.stringify({ name: 'sample', description: 'Ticket chat fixture',
     hosts: { [hostname()]: checkout }, git: { default_branch: 'main' } }))
   const readConfig = () => normalizeWrenyardServiceConfig({ workspace: { root: workspace } }, { configDir: workspace })
-  const runtime = new PiRuntimeService({ readConfig })
+  const runtime = new AgentExecutor({ readConfig })
   const service = new TicketRouterService(workspace, readConfig, await fixedBudget(), runtime)
   rpc = new RpcRouter()
   registerTicketHandlers(rpc, service, runtime, readConfig)

@@ -18,7 +18,7 @@ import {
   ChannelTicketBridge,
   PiRuntimeService,
   RpcRouter,
-  TicketBoard,
+  TicketBoard, recordTestDelivery,
   TicketRouterService,
   fixedBudget,
   normalizeWrenyardServiceConfig,
@@ -34,7 +34,7 @@ import { LayoutProvider } from '../src/renderer/lib/layout';
 import { closeSidePanel, getSidePanelState } from '../src/renderer/lib/side-panel';
 import { ticketMentions, ticketRefSegments } from '../src/renderer/lib/ticket-refs';
 import { ChannelConversation } from '../src/renderer/pages/channels/ChannelConversation';
-import { PrivateView } from '../src/renderer/pages/agents/AgentsPage';
+import { BotConversationPage } from '../src/renderer/pages/bots/BotConversationPage';
 import { SidePanel } from '../src/renderer/app/side-panel/SidePanel';
 
 // The Bot private chat reads its ledger through the shell bridge; every other read goes through the in-process daemon below.
@@ -135,7 +135,7 @@ describe('channel ticket links', () => {
     for (const key of [withEvidence, withoutEvidence]) {
       await workspaceApi.ticket.transition({ key, to: 'in_progress' });
     }
-    await workspaceApi.ticket.deliver({ key: withEvidence, evidence: shots });
+    await recordTestDelivery(dir, withEvidence, shots);
     ticketCards = TicketBoard.run(dir, true, board => board.list()).map((row: TicketSummary) => ({ kind: 'ticket', ticketKey: row.key,
       title: row.title, status: row.status, project: row.project, specSummary: { passed: row.spec_summary.passed, total: row.spec_summary.total } }));
     cache = new QueryClient({ defaultOptions: { queries: { retry: false } } });
@@ -253,7 +253,7 @@ describe('channel ticket links', () => {
   it('opens the ticket detail from a link in the Bot private chat, for the Bot reply and the user message alike', async () => {
     // The ledger poll of the private chat runs on a timer; fake timers keep every poll inside an act.
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval'] });
-    const bot: AgentBot = { id: 'design-bot', name: '设计师', enabled: true, status: 'idle', location: 'workspace', primary: true, directory: '/bots/design-bot', tools: [], queued: 0 };
+    const bot: AgentBot = { id: 'design-bot', name: '设计师', enabled: true, status: 'idle', location: 'workspace', primary: true, pinned: false, directory: '/bots/design-bot', tools: [], queued: 0 };
     const events: LedgerEvent[] = [
       { seq: 1, at: NOW, type: 'turn.started', turn: 1, id: 'w1', text: '请看 WY-1', model: { provider: 'magpie', model: 'bot' } },
       { seq: 2, at: NOW, type: 'reply.sent', turn: 1, text: 'WY-1 已经完成，WY-999 查不到。', kind: 'final', source: 'agent-text' },
@@ -269,7 +269,7 @@ describe('channel ticket links', () => {
     });
     const summaries = vi.spyOn(workspaceApi.ticket, 'summaries');
     await mount(<>
-      <PrivateView bot={bot} column generation={generation} botNames={new Map([[bot.id, bot.name]])} draft="" onDraftChange={() => {}} />
+      <BotConversationPage bot={bot} bots={[bot]} column generation={generation} botNames={new Map([[bot.id, bot.name]])} draft="" onDraftChange={() => {}} />
       <SidePanel api={workspaceApi} workspace={workspace} />
     </>);
     await settle(() => links().length, count => expect(count).toBe(2));

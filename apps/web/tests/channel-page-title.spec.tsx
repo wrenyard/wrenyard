@@ -62,9 +62,13 @@ it('keeps the desktop channel heading, topic and owner in the column header', as
   expect(header.textContent).toContain('需求助手');
 });
 
-it('keeps one bot settings button in the desktop DM header', async () => {
+it('keeps one bot profile trigger and search button without settings button in the desktop DM header', async () => {
   const host = await mountConversation('dm', 'regular');
-  const buttons = host.querySelectorAll('[aria-label="打开 需求助手 的设置"]');
-  expect(buttons).toHaveLength(1);
-  expect(buttons[0].closest('[data-column-header]')).not.toBeNull();
+  const profileButtons = host.querySelectorAll('[aria-label="查看 需求助手 的档案"]');
+  expect(profileButtons).toHaveLength(1);
+  expect(profileButtons[0].closest('[data-column-header]')).not.toBeNull();
+  const searchButtons = host.querySelectorAll('[aria-label="搜索聊天记录"]');
+  expect(searchButtons).toHaveLength(1);
+  expect(searchButtons[0].closest('[data-column-header]')).not.toBeNull();
+  expect(host.querySelectorAll('[aria-label="打开 需求助手 的设置"]')).toHaveLength(0);
 });

@@ -8,7 +8,7 @@ import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import * as paths from '@wrenyard/paths'
 import { describe, expect, it, vi } from 'vitest'
-import { createLoopSandbox, git, NOREPLY_RE, sampleMp4, sharedScenario, TODO_ID_RE,
+import { createLoopSandbox, git, sampleMp4, sharedScenario, TODO_ID_RE,
   type RuntimeTodo, type TicketJson, type WorkerMode } from './ticket-router-fixture.e2e.ts'
 import { listAllManagedWorktreePaths } from '../../daemon/lib/core/project/manager.mts'
 import { WORKTREE_METADATA_DIR } from '../../daemon/lib/core/storage/legacy-state.mts'
@@ -44,11 +44,11 @@ describe('a running worker', () => {
     ]),
     feature('worker_pi_astra_worktree_execution', [
       rule('WRK_1', 'Each delegated ticket spawns pi with the configured model and effort, stdin closed, bound exclusively to <stateRoot>/worktrees/<todoId>', [
-        example('WRK_1a', 'Worker launch passes --provider magpie --model example/worker --thinking high --mode json -p with closed stdin and cwd=<stateRoot>/worktrees/<todoId>, leaving main checkout untouched'),
-        example('WRK_1b', 'Managed worktree_id equals the 8-hex runtime todo_id on branch wrenyard/<todoId> with GitHub noreply commit author configured'),
+        example('WRK_1a', 'Worker launch passes --model example/worker --thinking medium --mode json -p with closed stdin and cwd=<stateRoot>/worktrees/<todoId>, leaving main checkout untouched'),
+        example('WRK_1b', 'Managed worktree_id equals the 8-hex runtime todo_id on branch wrenyard/<todoId> inheriting native repository Git author'),
       ]),
       rule('WRK_2_active', 'A ticket whose Worker still runs cannot be completed', [
-        example('WRK_2c', 'Attempting to deliver or complete a router-managed ticket directly from in_progress fails closed with delivery_gate_unmet'),
+        example('WRK_2c', 'A running ticket cannot be completed without an integrated commit'),
       ]),
     ]),
   ], {
@@ -80,7 +80,7 @@ describe('a running worker', () => {
     async verify_WRK_1a(_d, tag) {
       const { s, head, ticket, todoId, invocation } = scenario()
       const flag = (name: string) => invocation.argv[invocation.argv.indexOf(name) + 1]
-      expect(flag('--provider'), tag).toBe('magpie')
+      expect(invocation.argv, tag).not.toContain('--provider')
       expect(flag('--model'), tag).toBe('example/worker')
       expect(flag('--thinking'), tag).toBe('medium')
       expect(flag('--mode'), tag).toBe('json')
@@ -111,7 +111,7 @@ describe('a running worker', () => {
       expect(await tools.instruction!.execute('1', { name: 'delivery' }), tag).toEqual({ content: [{ type: 'text', text: '# Prepare a delivery\n' }], details: {} })
       await expect(tools.instruction!.execute('2', { name: 'gallery' }), tag).rejects.toThrow('Unknown or unapproved instruction')
       for (const path of expectedFiles) expect(invocation.systemPrompt, tag).toContain(path)
-      expect(invocation.systemPrompt, tag).not.toMatch(/## Labels|declares no E2E|git log -1 --stat/)
+      expect(invocation.systemPrompt, tag).not.toMatch(/## Labels|declares no AC|git log -1 --stat/)
       expect(invocation.scope, tag).toBe('ticket')
       expect(invocation.argv, tag).toEqual(expect.arrayContaining(['--no-extensions', '--no-mcp']))
       expect(invocation.stdinDevNull, tag).toBe(true)
@@ -121,7 +121,7 @@ describe('a running worker', () => {
       expect(git(s.checkout, 'status', '--porcelain', '-uall'), tag).toBe('')
       const record = s.runtimeTodo(todoId)
       expect(record.worker.client, tag).toBe('pi')
-      expect(record.worker.model, tag).toBe('example/worker')
+      expect(record.worker.model, tag).toBe('pi:example/worker')
       expect(record.worker.reasoning_effort, tag).toBe('medium')
     },
 
@@ -134,23 +134,23 @@ describe('a running worker', () => {
       expect(existsSync(join(s.worktreesDir, WORKTREE_METADATA_DIR, `${todoId}.json`)), tag).toBe(true)
       expect(listAllManagedWorktreePaths(s.stateRoot).get(worktree), tag).toBe('demo')
       expect(git(worktree, 'rev-parse', '--abbrev-ref', 'HEAD'), tag).toBe(`wrenyard/${todoId}`)
-      expect(git(worktree, 'config', 'user.email'), tag).toMatch(NOREPLY_RE)
+      expect(git(worktree, 'config', 'user.name'), tag).toBe('Spec Dev')
+      expect(git(worktree, 'config', 'user.email'), tag).toBe('dev@example.com')
+      expect(git(s.checkout, 'config', 'user.name'), tag).toBe('Spec Dev')
       expect(git(s.checkout, 'config', 'user.email'), tag).toBe('dev@example.com')
     },
 
     async verify_WRK_2c(_d, tag) {
       const { s } = scenario()
       expect((await s.show('WY-1')).status, tag).toBe('in_progress')
-      for (const command of [['deliver', 'WY-1'], ['transition', 'WY-1', 'done'], ['close', 'WY-1']]) {
-        const refused = await s.ticket(...command)
-        expect(refused.code, tag).toBe(1)
-        expect(refused.stderr, tag).toContain('delivery_gate_unmet')
-      }
+      expect((await s.ticket('deliver', 'WY-1')).stderr, tag).toContain('session_running')
+      expect((await s.ticket('transition', 'WY-1', 'done')).stderr, tag).toContain('invalid_transition')
       expect((await s.show('WY-1')).status, tag).toBe('in_progress')
 
       const { key } = await s.create('Unmanaged manual item', '--status', 'todo')
       await s.ticketJson('transition', key, 'in_progress')
-      expect((await s.ticketJson('transition', key, 'done')).status, tag).toBe('done')
+      expect((await s.ticket('transition', key, 'done')).stderr, tag).toContain('invalid_transition')
+      expect((await s.ticketJson('close', key)).status, tag).toBe('cancelled')
     },
   })
 })
@@ -220,7 +220,6 @@ describe('handoffs that fail a gate', () => {
       expect(byExample['failing check']?.status, tag).toBe('failed')
       expect(byExample['failing check']?.evidence?.length ?? 0, tag).toBeGreaterThan(0)
       expect(s.originMain(), tag).toBe(git(s.checkout, 'rev-parse', 'HEAD'))
-      expect(ticket.meta?.pushed, tag).toBe(false)
     },
   })
 
@@ -244,10 +243,10 @@ describe('verified candidates that await a decision', () => {
     board.recordReview(key, ticket.meta!.candidate_commit!, reviewIntentHash(ticket),
       { whatChanged: 'Prepared the change', whatVerified: 'Ran the gates', decisionNeeded: true, reason: 'Confirm the change' }, [])
   })
-  const approve = (s: Sandbox, key: string) => TicketBoard.run(s.ws, false, board => board.instruct(key, { kind: 'approve' }, 'local'))
   const COMPLETIONS = ['deliver', 'transition', 'close'] as const
   // Each test below disposes of its own candidate, so the tests do not depend on each other.
   const scenario = sharedScenario({}, async s => {
+    writeFileSync(join(s.ctl, 'manual-delivery'), '')
     const seed = s.originMain()
     const blocker = await s.create('Open prerequisite', '--type', 'story')
     const retargeted = await s.create('Integrate the reviewed change', '--deliver-to', 'main', '--label', 'reviewed')
@@ -275,16 +274,14 @@ describe('verified candidates that await a decision', () => {
   it('accepts the default branch by name and delivers through the ticket command', async () => {
     const { s, seed, retargeted } = scenario()
     const { key } = retargeted
-    expect(retargeted).toMatchObject({ labels: ['reviewed'], delivery_target: { branch: 'main', push: false, isDefault: true } })
+    expect(retargeted).toMatchObject({ labels: ['reviewed'], delivery_target: { branch: 'main', isDefault: true } })
     const updated = await s.ticketJson('update', key, '--deliver-to', 'default')
-    expect(updated).toMatchObject({ labels: ['reviewed'], delivery_target: { branch: 'main', push: false, isDefault: true } })
+    expect(updated).toMatchObject({ labels: ['reviewed'], delivery_target: { branch: 'main', isDefault: true } })
     expect(updated).not.toHaveProperty('deliver_to')
     expect(JSON.parse(readFileSync(s.ticketFile(key), 'utf8'))).not.toHaveProperty('deliver_to')
     expect((await s.ticket('show', key)).stdout).toContain('交付到 main（默认）')
-    expect((await s.ticket('deliver', key)).stderr).toContain('instruction_required')
-    approve(s, key)
-    const merged = await s.ticketJson('deliver', key, '--actor', 'router')
-    expect(merged).toMatchObject({ status: 'done', meta: { merged_branch: 'main', pushed: false, worktree_id: null } })
+    const merged = await s.ticketJson('deliver', key)
+    expect(merged).toMatchObject({ status: 'done', meta: { merged_branch: 'main', worktree_id: null } })
     expect(git(s.checkout, 'rev-parse', 'HEAD')).toBe(merged.meta!.commit)
     expect(s.originMain()).toBe(seed)
     expect(s.worktreeDirs()).not.toContain(merged.meta!.todo_id)
@@ -316,16 +313,15 @@ describe('verified candidates that await a decision', () => {
       writeFileSync(corrupt, Buffer.from('not-a-valid-png'))
       const valid = join(evidenceDir, 'valid.mp4')
       writeFileSync(valid, sampleMp4())
-      approve(s, key)
       for (const [label, extra] of [['empty', ['--evidence', empty]], ['corrupt', ['--evidence', valid, '--evidence', corrupt]]] as const) {
         const refused = await s.ticket('deliver', key, '--actor', 'router', ...extra)
         expect(refused.code, `${tag} (${label})`).toBe(1)
-        expect(refused.stderr, `${tag} (${label})`).toContain('invalid_acceptance_evidence')
+        expect(refused.stderr, `${tag} (${label})`).toContain('--evidence')
         expect((await s.show(key)).status, `${tag} (${label})`).toBe('in_progress')
       }
-      const delivered = await s.ticketJson('deliver', key, '--actor', 'router')
+      const delivered = await s.ticketJson('deliver', key)
       expect(delivered.status, tag).toBe('done')
-      expect(delivered.meta, tag).toMatchObject({ todo_id: todoId, pushed: false, acceptance_evidence: [], merged_branch: 'main' })
+      expect(delivered.meta, tag).toMatchObject({ todo_id: todoId, acceptance_evidence: [], merged_branch: 'main' })
       await s.tick()
       expect(s.runtimeTodo(todoId).status, tag).toBe('done')
     },
@@ -334,13 +330,17 @@ describe('verified candidates that await a decision', () => {
       const { s, blocker, completed } = scenario()
       for (const command of COMPLETIONS) {
         const { key, spec_tests: [{ id }] } = completed[command]
-        const args = [command, key, ...(command === 'transition' ? ['done'] : []), '--actor', 'router']
+        const args = [command, key, ...(command === 'transition' ? ['done'] : [])]
         const refusal = async () => (await s.ticket(...args)).stderr
-        expect(await refusal(), tag).toContain('instruction_required')
-        approve(s, key)
+        if (command === 'transition') {
+          expect(await refusal(), tag).toContain('invalid_transition')
+          continue
+        }
+        if (command === 'close') {
+          expect(await s.ticketJson(...args), tag).toMatchObject({ status: 'cancelled', resolution: 'wontfix' })
+          continue
+        }
         await s.ticketJson('spec', key, 'fail', id)
-        expect(await refusal(), tag).toContain('failed_spec_tests')
-        await s.ticketJson('spec', key, 'uncheck', id)
         await s.ticketJson('link', key, '--blocked-by', blocker.key)
         expect(await refusal(), tag).toContain('unresolved_blockers')
         expect((await s.show(key)).status, tag).toBe('in_progress')
@@ -355,8 +355,7 @@ describe('verified candidates that await a decision', () => {
       // Closing without delivery is a human decision and needs no approval.
       const { meta } = await s.show(key)
       const closed = await s.ticketJson('close', key, '--resolution', 'wontfix')
-      expect(closed, tag).toMatchObject({ status: 'done', resolution: 'wontfix', meta: { commit: null } })
-      await s.tickUntil(async () => (await s.show(key)).meta?.worktree_id === null)
+      expect(closed, tag).toMatchObject({ status: 'cancelled', resolution: 'wontfix', meta: { commit: null, worktree_id: null } })
       expect(s.worktreeDirs(), tag).not.toContain(meta!.worktree_id)
       expect(git(s.checkout, 'rev-parse', meta!.branch!), tag).toBe(meta!.candidate_commit)
       expect(git(s.checkout, 'rev-parse', 'main'), tag).toBe(main)

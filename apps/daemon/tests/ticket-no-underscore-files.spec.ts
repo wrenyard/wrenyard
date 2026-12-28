@@ -33,7 +33,7 @@ describe('Ticket board without underscore metadata files', () => {
     const now = new Date().toISOString()
     writeFileSync(join(tickets, `${key}.json`), JSON.stringify({ key, project, type: 'task', title: `Imported ${key}`, description: '', status: 'todo',
       priority: 'medium', labels: [], assignee: null, reporter: 'local', parent: null, blocked_reason: null, resolution: null, blocks: [], blocked_by: [],
-      spec_paths: [], spec_tests: [], e2e: [], acceptance: null, meta: null, sessions: [], comments: [], history: [], created_at: now, updated_at: now }))
+      spec_paths: [], spec_tests: [], ac: [], acceptance: null, meta: null, sessions: [], comments: [], history: [], created_at: now, updated_at: now }))
   }
 
   it('numbers new tickets after the highest ticket of their project, an ancestor project or an explicit prefix', () => {
@@ -57,9 +57,14 @@ describe('Ticket board without underscore metadata files', () => {
   })
 
   it('stores pending channel events below the state root of their workspace until they are acknowledged', async () => {
-    const ticket = create({ title: 'Raised from a channel', sourceChannelId: 'ch-general', sourceThreadId: 'th-1' })
+    const ticket = create({ title: 'Raised from a channel', project: 'app', sourceChannelId: 'ch-general', sourceThreadId: 'th-1' })
+    expect(await pendingChannelEvents(workspace)).toEqual([])
+    const blocked = TicketBoard.run(workspace, false, board => {
+      board.move(ticket.key, 'in_progress', 'local')
+      return board.environmentBlocked(ticket.key, 'dirty_worktree')
+    })
     const events = await pendingChannelEvents(workspace)
-    expect(events.map(event => event.id)).toEqual([`ticket_${ticket.key}_h1`])
+    expect(events.map(event => event.id)).toEqual([blocked.meta!.escalation!.threadRootId])
     expect(readJson(queue)).toEqual(events)
     await acknowledgeChannelEvents(workspace, new Set(events.map(event => event.id)))
     expect(await pendingChannelEvents(workspace)).toEqual([])

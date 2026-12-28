@@ -26,9 +26,9 @@ export function infrastructureFault(error: unknown): Pick<Retry, 'code' | 'detai
   if (detail) return { code: 'git_failed', detail }
 }
 
-export function nextInfrastructureRetry(previous: Retry | undefined, fault: Pick<Retry, 'code' | 'detail'>, now: number, instruction_id?: string): Retry {
+export function nextInfrastructureRetry(previous: Retry | undefined, fault: Pick<Retry, 'code' | 'detail'>, now: number): Retry {
   const since = previous?.since ?? now
   const attempts = (previous?.attempts ?? 0) + 1
   const delay = 15_000 * 2 ** Math.min(attempts - 1, 3)
-  return { ...fault, since, attempts, retry_at: Math.min(now + delay, since + INFRA_TIMEOUT_MS), instruction_id }
+  return { ...fault, since, attempts, retry_at: Math.min(now + delay, since + INFRA_TIMEOUT_MS) }
 }

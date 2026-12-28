@@ -11,6 +11,11 @@ function TitleSlot({ page, visible }: { page: ShellPage; visible: boolean }) {
   return <div ref={register} hidden={!visible} className="min-w-0 truncate" />;
 }
 
+function MobileActionSlot({ page, visible }: { page: ShellPage; visible: boolean }) {
+  const register = useCallback((el: HTMLDivElement | null) => registerColumnHeaderSlot(page, 'mobileAction', el), [page]);
+  return <div ref={register} hidden={!visible} className="flex shrink-0 items-center" />;
+}
+
 const touchButton = 'relative grid size-11 shrink-0 place-items-center rounded-md text-muted-foreground active:bg-surface-container';
 
 export function MobileTopBar({ page, canBack, title, action, leading, onBack = () => history.back(), slots = true, scrolled, unreadActivity, onActivity, search }: {
@@ -27,6 +32,7 @@ export function MobileTopBar({ page, canBack, title, action, leading, onBack = (
       </div>
       <div className="flex min-w-0 justify-end">
         {action}
+        {slots && SHELL_PAGES.map(id => <MobileActionSlot key={id} page={id} visible={page === id && !title && !action && !search && !onActivity} />)}
         {search && <button type="button" aria-label="搜索与跳转" aria-haspopup="dialog" className={touchButton} onClick={openTicketQuickJump}><Search size={20} /></button>}
         {onActivity && <button type="button" aria-label="动态" aria-description={unreadActivity ? `${unreadActivity} 条未读` : undefined}
           className={cn(touchButton, '[&_svg]:size-5')} onClick={onActivity}><ActivityBell unreadCount={unreadActivity ?? 0} /></button>}

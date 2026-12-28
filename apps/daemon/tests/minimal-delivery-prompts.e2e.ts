@@ -5,8 +5,8 @@ import { hostname, tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { normalizeWrenyardServiceConfig } from '../lib/config/normalize.mts'
-import { parseReviewerReport, readReviewerOutcome, type ReviewerReport } from '../lib/daemon/execution/ticket-reviewer.mts'
-import { PiRuntimeService } from '../lib/daemon/execution/pi-runtime-service.mts'
+import { parseReviewerReport, readReviewerOutcome, type ReviewerReport } from '../lib/daemon/services/ticket-reviewer.mts'
+import { AgentExecutor } from "../lib/daemon/execution/index.mts"
 import { HUMAN_REPLY_GUIDANCE } from '../lib/daemon/services/bot-agents/human-replies.mts'
 import { plannerSystem } from '../lib/daemon/services/planner-context.mts'
 import { ChannelStore } from '../lib/daemon/services/channel-store.mts'
@@ -55,14 +55,14 @@ async function run() {
       criteria: [{ criterion: 'Export the caption', status: met ? 'met' : 'unmet', evidence: 'Checked the candidate file and diff.' }] }
     text = '\x60\x60\x60json\n' + JSON.stringify(report) + '\n\x60\x60\x60'
   } else if (batch?.triggers.some(trigger => trigger.kind === 'worker.finished')) {
-    text = await tool('pi_session', { op: 'start', role: 'reviewer', focus: 'code', prompt: 'Check the caption export.' })
+    text = await tool('agent_session', { op: 'start', role: 'reviewer', focus: 'code', prompt: 'Check the caption export.' })
   } else {
     const review = batch?.triggers.find(trigger => trigger.kind === 'reviewer.reported')?.report
     if (review?.verdict === 'pass') {
       const summary = { whatChanged: 'Exported the caption.', whatVerified: review.summary, reason: 'The acceptance criterion is met.' }
-      const error = await tool('ticket_approve_done', { ...summary, whatVerified: '字'.repeat(121) }, 400)
+      const error = await tool('ticket_deliver', { ...summary, whatVerified: '字'.repeat(121) }, 400)
       if (!error.includes('whatVerified is 121 characters; the limit is 120.')) throw new Error(error)
-      text = await tool('ticket_approve_done', summary)
+      text = await tool('ticket_deliver', summary)
     }
   }
   emit({ type: 'message_end', message: { role: 'assistant', content: [{ type: 'text', text }] } })
@@ -72,7 +72,7 @@ run().catch(error => { console.error(error); process.exitCode = 1 })
 
 type Role = 'ticketBot' | 'reviewer' | 'worker' | 'channelBot'
 type Launch = { role: Role; system: string; prompt: string }
-let root: string, checkout: string, log: string, rpc: RpcRouter, tickets: TicketRouterService, runtime: PiRuntimeService
+let root: string, checkout: string, log: string, rpc: RpcRouter, tickets: TicketRouterService, runtime: AgentExecutor
 let stopKernel: (() => Promise<void>) | undefined
 const poll = { timeout: 10_000, interval: 30 }
 const call = <M extends WrenyardMethod>(method: M, params: MethodParams<M>) => rpc.invoke(method, params) as Promise<MethodResult<M>>
@@ -106,7 +106,7 @@ beforeEach(async () => {
   git(checkout, 'config', 'user.email', 'noreply@example.org')
   git(checkout, 'commit', '--allow-empty', '-qm', 'chore: initialize repository')
   writeFileSync(join(project, 'sample.fmproj'), JSON.stringify({ name: 'sample', description: 'Sample project',
-    hosts: { [hostname()]: checkout }, git: { remote: checkout, default_branch: 'main' }, automation: { ci: [{ command: 'git diff --check' }] } }))
+    hosts: { [hostname()]: checkout }, git: { remote: checkout, default_branch: 'main' }, delivery: { checks: [{ command: 'git diff --check' }] } }))
   const executable = join(root, 'pi')
   writeFileSync(executable, `#!${process.execPath}\n${model}`, { mode: 0o700 })
   vi.stubEnv('WRENYARD_STATE_HOME', state)
@@ -114,7 +114,7 @@ beforeEach(async () => {
   vi.stubEnv('DELIVERY_TEST_LOG', log)
   const config = () => normalizeWrenyardServiceConfig({ workspace: { root: workspace }, models: { default: { model: 'fixture/model' } } }, { configDir: root })
   const budget = await fixedBudget()
-  runtime = new PiRuntimeService({ readConfig: config, budget, resolveExecutable: async () => executable })
+  runtime = new AgentExecutor({ readConfig: config, budget, resolveExecutable: async () => executable })
   tickets = new TicketRouterService(workspace, config, budget, runtime)
   rpc = new RpcRouter()
   registerTicketHandlers(rpc, tickets, runtime, config)
@@ -148,7 +148,7 @@ it('delivers a gate-verified change after a review returns only non-blocking sug
   expect(system('worker')).toContain('Make the smallest change that satisfies the ticket')
   expect(system('worker')).toContain('run only the smallest checks needed for your changes')
   expect(system('worker')).toContain('before merge and will notify you of failures')
-  expect(system('worker')).toContain('automation.ci: git diff --check')
+  expect(system('worker')).toContain('delivery.checks: git diff --check')
   expect(system('worker')).toContain('spec_tests ST-1: grep -qx Caption caption.txt')
   expect(system('worker')).toContain('acceptance: cat caption.txt')
   expect(system('worker')).not.toMatch(/Run each specified command|Run the spec tests|Run the verification gates again/)
@@ -164,8 +164,8 @@ it('delivers a gate-verified change after a review returns only non-blocking sug
   expect(system('ticketBot')).toContain('Approve when the delivery basically satisfies the ticket requirements and core acceptance items')
   expect(system('ticketBot')).toContain('A repeated screenshot or video hash across adjacent rounds is acceptable')
   expect(system('ticketBot')).toContain('Never rework or escalate on that detail alone')
-  expect(system('ticketBot')).toContain('Call ticket_approve_done immediately for the verified candidate')
-  expect(system('ticketBot')).toContain('any declared E2E items with their evidence are satisfied and there is no main-path regression')
+  expect(system('ticketBot')).toContain('Call ticket_deliver once every AC has passed or been skipped.')
+  expect(system('ticketBot')).toContain('merge all commits from the clean worktree')
   expect(system('ticketBot')).toContain('Minor findings, style preferences, and out-of-scope suggestions never block delivery')
   expect(system('ticketBot')).toContain('List only the minimum fixes and checks needed to pass acceptance')
   // Source: Concise Bot replies spec, section 5.1.
@@ -198,8 +198,8 @@ it('asks the project channel to accept minimal verified deliveries and keep opti
   stopKernel = kernel.stop
   registerChannelHandlers(rpc, channels)
   const channel = (await channels.getChannelByRootProject('sample'))!
-  await call('channel.message.post', { channelId: channel.id, authorId: 'user', authorKind: 'user', text: 'Review the caption export.' })
-  await expect.poll(async () => (await channels.listMessages({ channelId: channel.id })).messages.some(message => message.authorKind === 'bot'), poll).toBe(true)
+  const { message } = await call('channel.message.post', { channelId: channel.id, authorId: 'user', authorKind: 'user', text: 'Review the caption export.' })
+  await expect.poll(async () => (await channels.listThread({ channelId: channel.id, threadRootId: message.id })).replies.some(reply => reply.authorKind === 'bot'), poll).toBe(true)
   expect(system('channelBot')).toContain('prioritize completing the declared requirements and passing the acceptance criteria with the smallest change')
   expect(system('channelBot')).toContain('Use a pragmatic acceptance bar')
   expect(system('channelBot')).toContain('Approve when the delivery basically satisfies the ticket requirements and core acceptance items')

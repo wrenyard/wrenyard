@@ -16,38 +16,43 @@ import { MobileTabBar, shouldRenderTabBar } from './MobileTabBar';
 import { MobileTopBar } from './MobileTopBar';
 import { primaryPage, type PrimaryPage } from '../nav';
 
-export function isMobilePrimaryRoot({ page, conversationOpen, categoryOpen, stackDepth, activityOpen }: {
-  page: ShellPage; conversationOpen: boolean; categoryOpen: boolean; stackDepth: number; activityOpen: boolean;
+export function isMobilePrimaryRoot({ page, conversationOpen, categoryOpen, stackDepth, activityOpen, automationOpen = false }: {
+  page: ShellPage; conversationOpen: boolean; categoryOpen: boolean; stackDepth: number; activityOpen: boolean; automationOpen?: boolean;
 }): boolean {
-  return primaryPage(page) !== undefined && !conversationOpen && !categoryOpen && stackDepth === 0 && !activityOpen;
+  return primaryPage(page) !== undefined && !conversationOpen && !categoryOpen && !automationOpen && stackDepth === 0 && !activityOpen;
 }
 
 export function useShellStack(page: ShellPage, workspace: Workspace, compact: boolean) {
   const [closedId, setClosedId] = useState<string>();
   const [category, setCategory] = useState<string>();
   const id = workspace.location?.page === page ? workspace.selectedId : undefined;
+  const messageId = workspace.location?.page === page ? workspace.selectedMessageId : undefined;
   const conversation = (page === 'dm' || page === 'channel') && id && (!compact || closedId !== `${page}:${id}`)
-    ? { page, id } : undefined;
+    ? { page, id, ...(messageId ? { messageId } : {}) } : undefined;
   const activeCategory = page === 'settings' ? category : undefined;
   useStackHistory(workspace.generation, { conversation, restoreBase(saved) {
     const route = readWorkspaceRoute(new URL(window.location.href), saved?.page);
     const opened = saved?.conversation ?? (route.id && (route.page === 'channel' || route.page === 'dm')
-      ? { page: route.page, id: route.id } : undefined);
+      ? { page: route.page, id: route.id, ...(!route.thread && route.message ? { messageId: route.message } : {}) } : undefined);
     setClosedId(opened ? undefined : `${page}:${id}`);
     setCategory(saved?.category);
-    if (opened && (opened.id !== id || opened.page !== page)) void workspace.select(opened);
+    if (opened && (opened.id !== id || opened.page !== page || opened.messageId !== messageId)) void workspace.select(opened);
     else if (saved?.category && saved.category !== category) void navigate('settings', { category: saved.category });
   } });
   useLayoutEffect(() => {
     if (compact) recordMobileDestination(workspace.generation, page, conversation, activeCategory);
     else if (conversation) recordDesktopConversation(workspace.generation, conversation);
-  }, [compact, workspace.generation, page, conversation?.id, activeCategory]);
+  }, [compact, workspace.generation, page, conversation?.id, conversation?.messageId, activeCategory]);
   return { conversation, category: activeCategory, setCategory, setClosedId };
 }
 
-export function MobileShell({ page, workspace, navigation, children, unreadActivity, unreadChannels, activityOpen, onActivity, onSelectEntry }: {
+export function MobileShell({ page, workspace, navigation, children, unreadActivity, unreadChannels, activityOpen, onActivity, onSelectEntry, automationTitle, onBackAutomation, onTogglePin, pinningBotId, onCreateBot }: {
   page: ShellPage; workspace: Workspace; navigation: ReturnType<typeof useShellStack>; children: ReactNode; unreadActivity?: number;
   unreadChannels?: number; activityOpen?: boolean; onActivity?: () => void; onSelectEntry?: (page: PrimaryPage) => void;
+  automationTitle?: string; onBackAutomation?: () => void;
+  onTogglePin?: (botId: string, pinned: boolean) => void;
+  pinningBotId?: string;
+  onCreateBot?: () => void;
 }) {
   const panel = useSidePanelState();
   const keyboardOpen = useVisualViewport(true);
@@ -57,11 +62,13 @@ export function MobileShell({ page, workspace, navigation, children, unreadActiv
   const channelsRoot = channelTab && !conversation;
   useChannelReadMarker(workspace.enabled && conversation?.page === 'channel' ? conversation.id : undefined, workspace);
   const settingsRoot = page === 'settings' && !category;
-  const canBack = Boolean(conversation || category);
+  const automationDetail = page === 'automation' && Boolean(automationTitle);
+  const canBack = Boolean(conversation || category || automationDetail);
   const primaryRoot = isMobilePrimaryRoot({
     page,
     conversationOpen: Boolean(conversation),
     categoryOpen: Boolean(category),
+    automationOpen: automationDetail,
     stackDepth: panel.stack.length,
     activityOpen: Boolean(activityOpen),
   });
@@ -76,12 +83,13 @@ export function MobileShell({ page, workspace, navigation, children, unreadActiv
     if (onSelectEntry) onSelectEntry(next);
     else void navigate(next, undefined, { replace: true });
   }
-  const title = channelsRoot ? '频道' : settingsRoot ? '设置' : undefined;
+  const title = channelsRoot ? '频道' : settingsRoot ? '设置' : automationDetail ? automationTitle : undefined;
   // Secondary views use native browser edge-swipe back; primary tab roots block it.
   return <div data-mobile-primary-root={primaryRoot ? 'true' : undefined}
     className={cn('flex h-full min-h-0 w-full min-w-0 flex-col bg-surface-canvas', primaryRoot && 'overscroll-x-none')}
     inert={panel.stack.length > 0 || activityOpen}>
     <MobileTopBar page={page} title={title} canBack={canBack} scrolled={scrolled} unreadActivity={unreadActivity}
+      onBack={automationDetail ? onBackAutomation : undefined}
       onActivity={canBack ? undefined : onActivity} search={!canBack} leading={!canBack && !settingsRoot &&
         <button type="button" aria-label="设置" className="grid size-11 place-items-center rounded-md active:bg-surface-container"
           onClick={() => { resetChrome(); void navigate('settings'); }}><Settings size={20} /></button>} />
@@ -89,6 +97,7 @@ export function MobileShell({ page, workspace, navigation, children, unreadActiv
       {channelsRoot && <MobileChannelList channels={workspace.channels.data?.channels} bots={workspace.bots.data?.bots} selectedId={workspace.selectedId}
         selectedPage={workspace.location?.page} unreadChannelIds={workspace.channels.data?.unreadChannelIds}
         channelsError={workspace.channels.isError} botsError={workspace.bots.isError}
+        onTogglePin={onTogglePin} pinningBotId={pinningBotId} onCreateBot={onCreateBot}
         onSelect={target => { setClosedId(undefined); void workspace.select(target); }} />}
       {settingsRoot && <>
         <MobileSettingsDirectory onSelect={id => { setCategory(id); void navigate('settings', { category: id }); }} />
@@ -100,6 +109,6 @@ export function MobileShell({ page, workspace, navigation, children, unreadActiv
     </div>
     {shouldRenderTabBar({ layout: 'compact', keyboardOpen, stackDepth: panel.stack.length, conversationOpen: canBack }) &&
       <MobileTabBar page={page} unfinishedWorkCount={workspace.unfinishedWorkCount} reviewCount={workspace.reviewCount}
-        unreadChannels={unreadChannels} onSelect={selectTab} />}
+        unreadChannels={unreadChannels} automationStatus={workspace.automationStatus} onSelect={selectTab} />}
   </div>;
 }

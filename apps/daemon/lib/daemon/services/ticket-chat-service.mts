@@ -3,45 +3,53 @@ import { publishTicketBoardChanged } from '../../events/event-bus.mts'
 import { portableTicketText } from '../../core/ticket/portable-text.mts'
 import { journalEntry, ticketThreadFeed } from '../../core/ticket/thread-feed.mts'
 import { existsSync, mkdirSync } from 'node:fs'
-import { readFile, readdir, stat } from 'node:fs/promises'
+import { readFile, readdir, rm, stat } from 'node:fs/promises'
 import { join, resolve } from 'node:path'
 import type { ToolSpec } from '@wrenyard/ai/transport'
 import { resolveWrenyardStateRoot, workspaceHash } from '@wrenyard/paths'
-import { rootProjectOf } from '@wrenyard/protocol/channel'
+import { projectBotId, rootProjectOf } from '@wrenyard/protocol/channel'
 import { canPlanTicket, isAwaitingDecision, verifiedTicketArtifacts } from '@wrenyard/protocol/common'
 import { assertCandidate } from '../../core/project/worktree-driver.mts'
 import { runGit } from '../../core/vcs/git.mts'
 import { ACCEPTANCE_STANDARD } from '../../core/ticket/acceptance-policy.mts'
 import { KEY_PATTERN, persistAsync, readJson, readJsonIfPresent } from '../../core/ticket/persistence.mts'
-import { declaresE2E } from '../../core/ticket/e2e.mts'
+import { declaresAC } from '../../core/ticket/ac.mts'
 import { heldWorktree, TicketBoard } from '../../core/ticket/store.mts'
 import { channelEscalationPolicy, escalationCategories, localReworkPolicy, reworkBrief, ticketReworkTool } from '../../core/ticket/rework-policy.mts'
 import { ticketThreadBrief } from '../../core/ticket/thread-brief.mts'
-import { approvalMatches, reviewIntentHash } from '../../core/ticket/intent-tree.mts'
-import { instructionActor, isProjectBot } from '../../core/ticket/intent.mts'
+import { reviewIntentHash } from '../../core/ticket/intent-tree.mts'
 import { ciFailureTail } from '../../core/router/ci.mts'
 import { formatSkillIndex, instructionTool, readInstruction, workspaceSkills } from '../../core/workspace/skills.mts'
 import { resolveWorkspaceSpecPath } from '../../core/workspace/doc-paths.mts'
-import { evidenceViewTool, viewEvidence, viewEvidenceUpload } from '../../core/router/evidence-view.mts'
+import { evidenceViewTool } from '../../core/router/evidence-view.mts'
 import { currentFactPack, storeFactPack, storedFactPack } from '../../core/router/ticket-fact-sources.mts'
 import { ticketFiles } from '../../core/ticket/files.mts'
 import { factPackDelta, specSection, type FactPack } from '../../core/router/ticket-fact-pack.mts'
 import type { TicketMessageAttachments } from '../../protocol/methods/ticket-attachments.mts'
-import { assertSessionTarget, TicketError, type ReworkVerification, type TicketFailure, type TicketInstruction, type TicketReviewSummary, type TicketSessionRef, type TicketView } from '../../core/ticket/types.mts'
-import type { BotActivity } from '@wrenyard/protocol/common'
+import { assertSessionTarget, TicketError, type ReworkVerification, type TicketFailure, type TicketReviewSummary, type TicketSessionRef, type TicketView } from '../../core/ticket/types.mts'
+import { TICKET_REVIEW_FOCUSES, type BotActivity } from '@wrenyard/protocol/common'
 import type { TicketChatListResult } from '@wrenyard/protocol/workspace'
 import { isRequestedTicketReview } from '@wrenyard/protocol/channel'
+import type { LiveRunCardPayload } from '@wrenyard/protocol/channel'
 import type { TicketChatMessage, TicketThreadMessage } from '../../protocol/methods/ticket-session.mts'
-import type { PiRuntimeService } from '../execution/pi-runtime-service.mts'
+import { resolveRoleLaunchChain } from '../../config/endpoint.mts'
+import {
+  appendSessionRecord,
+  ifSessionFile,
+  LiveTurns,
+  serializeSessionWrite,
+  type AgentEvent,
+  type AgentExecutor,
+} from '../execution/index.mts'
 import { restartPending, sessionRole, type TicketSessionService } from './ticket-session-service.mts'
-import { isReviewFocus, type ReviewFocus, type ReviewerOutcome, type ReviewerReport } from '../execution/ticket-reviewer.mts'
-import { isStageInterrupted, runTicketStage, stageInterrupted } from '../execution/ticket-stage.mts'
+import { normalizeReviewFocus, type ReviewFocus, type ReviewerOutcome, type ReviewerReport } from './ticket-reviewer.mts'
+import { isStageInterrupted, runTicketStage, stageInterrupted } from './ticket-stage.mts'
 import { assertRealInside } from './bot-agents/config.mts'
-import { openBotTools } from './bot-agents/pi-tools.mts'
+import { botTicketField } from './bot-agents/bot-reads.mts'
+import { openBotTools } from './bot-agents/tool-bridge.mts'
 import { assertTextLimit, HUMAN_REPLY_GUIDANCE } from './bot-agents/human-replies.mts'
-import { assertReviewSummaryLength, messageScope, messageTrigger, refusedAddress, REVIEW_SUMMARY_FIELDS, ticketChannelMessageTool, type MessageSender, type MessageTrigger } from './bot-agents/message-trigger.mts'
+import { assertReviewSummaryLength, messageScope, messageTrigger, REVIEW_SUMMARY_FIELDS, ticketChannelMessageTool, type MessageSender, type MessageTrigger } from './bot-agents/message-trigger.mts'
 import type { TicketRouterService } from './ticket-router-service.mts'
-import { appendSessionRecord, ifSessionFile, serializeSessionWrite } from '../execution/session-io.mts'
 import { readChannelJournal, TicketChannel, type StalledCandidate, type TicketBotBinding, type TicketBotTurn, type TicketTrigger } from './ticket-channel.mts'
 import { isRetryableGateFailure, type VerifiedTicketCandidate as Candidate } from '../../core/router/engine.mts'
 
@@ -50,7 +58,6 @@ export function resolveSpecRetryRequest(input: {
   ticket: Pick<TicketView, 'project' | 'meta' | 'history'>
   triggers: readonly TicketTrigger[]
   humanChat: boolean
-  instruction?: Pick<TicketInstruction, 'kind'>
   verification?: ReworkVerification
 }): { useSpecRetry: true; failureId?: string } | { useSpecRetry: false } {
   if (input.verification !== 'spec_tests') return { useSpecRetry: false }
@@ -62,44 +69,45 @@ export function resolveSpecRetryRequest(input: {
   const integrationFailure = input.ticket.meta?.last_failure?.code === 'integration_ci_failed' ||
     (failure?.kind === 'gate.failed' && failure.failure.code === 'integration_ci_failed')
   if (!integrationFailure) return { useSpecRetry: false }
-  const failureId = (input.humanChat || input.instruction?.kind === 'rework') && input.ticket.meta?.last_failure
+  const failureId = input.humanChat && input.ticket.meta?.last_failure
     ? input.ticket.history.findLast(entry => entry.field === 'last_failure')?.id
     : failure?.kind === 'gate.failed' ? failure.failureId : undefined
   return failureId ? { useSpecRetry: true, failureId } : { useSpecRetry: false }
 }
 
-const deliverTool: ToolSpec = { name: 'ticket_deliver', description: 'Deliver the candidate under the current approval using the ticket delivery target. A delivery_deferred result keeps the approval in effect and the router retries the delivery by itself: report its reason and never ask for another approval.',
-  parameters: { type: 'object', properties: {}, additionalProperties: false } }
+const deliverTool: ToolSpec = { name: 'ticket_deliver', description: 'Deliver all commits on the clean ticket worktree to the local target branch after every AC is passed or skipped. Spec tests and project delivery checks must pass. Call again to retry.',
+  parameters: { type: 'object', properties: { ...REVIEW_SUMMARY_FIELDS, evidence_summary: { type: 'string' } }, additionalProperties: false } }
 
 const WORKER_NOTE_LIMIT = 60
-const WORKER_REWORK_NOTICE = '已让 Worker 继续处理，要求见会话记录。'
+const WORKER_REWORK_NOTICE = '已让执行员继续处理，要求见会话记录。'
 /** A coding session outside the Router would move the worktree past the recorded candidate. */
-const ROUTER_REWORK_ONLY = 'The Router manages this ticket, so its code changes only through the main Worker. Request rework with pi_session op "resume" without a sessionId (or with the main Worker’s sessionId) so that the Router records the new candidate.'
-/** One scheduling tool for every external Pi session of the ticket: the coding Worker and the read-only reviewers. */
-const piSessionOp = { type: 'string', enum: ['list', 'start', 'resume', 'interrupt'] }
-const piSessionTool: ToolSpec = { name: 'pi_session', description: 'Run the external Pi sessions of this ticket through one interface. list: show every Worker and reviewer session with its status. start: open a read-only reviewer (role reviewer, focus code, alignment or evidence) or, only on a ticket without a Router record (no meta.todo_id), a coding Worker (role worker) with a prompt. On a Router-managed ticket start refuses role worker: request rework with resume and no sessionId. resume: continue the main Worker of the current attempt, or the session with the given sessionId, with a new prompt. interrupt: stop a running session. Reviewer reports return to this ticket channel.', parameters: {
+const ROUTER_REWORK_ONLY = 'The Router manages this ticket, so its code changes only through the main Worker. Request rework with agent_session op "resume" without a sessionId (or with the main Worker’s sessionId) so that the Router tracks the updated worktree.'
+/** One engine-agnostic scheduling tool for every external agent session of the ticket: the coding Worker and the read-only reviewers. */
+const agentSessionOp = { type: 'string', enum: ['list', 'start', 'resume', 'stop', 'interrupt'] }
+const agentSessionTool: ToolSpec = { name: 'agent_session', description: 'Run the external agent sessions of this ticket through one interface. list: show every Worker and reviewer session with its status. start: open a read-only reviewer (role reviewer, focus code, alignment, evidence, security, privacy, or a non-empty array of focuses such as ["security", "privacy"]) or, only on a ticket without a Router record, a coding Worker (role worker) with a prompt. On a Router-managed ticket start refuses role worker: request rework with resume and no sessionId. resume: continue the main Worker of the current attempt, or the session with the given sessionId, with a new prompt. stop: stop a running session (alias: interrupt). Reviewer reports return to this ticket channel.', parameters: {
   type: 'object', properties: {
-    op: piSessionOp, role: { type: 'string', enum: ['worker', 'reviewer'] }, sessionId: { type: 'string' },
+    op: agentSessionOp, role: { type: 'string', enum: ['worker', 'reviewer'] }, sessionId: { type: 'string' },
     prompt: { type: 'string', description: 'Full instructions for the session.' },
     note: { type: 'string', description: `Optional one-sentence discussion note when requesting another round of the main Worker. Use at most ${WORKER_NOTE_LIMIT} characters and say what needs fixing.` },
-    focus: { type: 'string', enum: ['code', 'alignment', 'evidence'] }, verificationOnly: { type: 'string', enum: ['media', 'spec_tests'] },
+    focus: { anyOf: [
+      { type: 'string', enum: [...TICKET_REVIEW_FOCUSES] },
+      { type: 'array', minItems: 1, items: { type: 'string', enum: [...TICKET_REVIEW_FOCUSES] } },
+    ], description: 'One review focus or an array of focuses (e.g. ["security", "privacy"]).' }, verificationOnly: { type: 'string', enum: ['media', 'spec_tests'] },
   }, required: ['op'], additionalProperties: false,
 } }
-const summarySchema = { type: 'object', properties: REVIEW_SUMMARY_FIELDS, required: Object.keys(REVIEW_SUMMARY_FIELDS), additionalProperties: false } as const
 const ticketBotTools: ToolSpec[] = [
-  { name: 'ticket_inspect', description: 'Read the current ticket, its files, E2E judgments and session summaries.',
+  { name: 'ticket_inspect', description: 'Read the current ticket, its files, AC judgments and session summaries.',
     parameters: { type: 'object', properties: {}, additionalProperties: false } },
   { name: 'spec_read', description: 'Read one of this ticket’s listed specification files.',
     parameters: { type: 'object', properties: { path: { type: 'string' }, section: { type: 'string' }, offset: { type: 'integer', minimum: 0 } }, required: ['path'], additionalProperties: false } },
+  { name: 'ticket_attachments_list', description: 'List the attachments, specifications and AC evidence on this ticket.',
+    parameters: { type: 'object', properties: {}, additionalProperties: false } },
   { ...evidenceViewTool, description: `${evidenceViewTool.description} For an image or video uploaded to this ticket, use its attachment id.` },
   ticketReworkTool, deliverTool,
-  ...['ticket_retry_delivery', 'ticket_reverify'].map(name => ({ name, parameters: deliverTool.parameters,
-    description: 'Recheck outstanding gates and retry delivery on this ticket’s existing candidate without a Worker round.' })),
-  { name: 'ticket_e2e_mark', description: 'Judge one declared E2E item after inspecting its bound evidence. Passing requires evidence.', parameters: {
+  { name: 'ticket_ac_mark', description: 'Judge one declared AC after inspecting its bound attachments. Passing requires evidence.', parameters: {
     type: 'object', properties: { id: { type: 'string' }, status: { type: 'string', enum: ['passed', 'failed'] }, note: { type: 'string' } },
     required: ['id', 'status', 'note'], additionalProperties: false } },
-  { name: 'ticket_approve_done', description: 'Record the acceptance summary and approve the verified candidate for delivery.', parameters: summarySchema },
-  piSessionTool, instructionTool,
+  agentSessionTool, instructionTool,
 ]
 
 /** Only an execution ticket has a discussion. The project channel Bot owns Stories and Epics. */
@@ -107,6 +115,10 @@ function assertDiscussion({ key, type }: Pick<TicketView, 'key' | 'type'>): void
   if (canPlanTicket(type)) {
     throw new TicketError('invalid_argument', `${key} 是 ${type === 'epic' ? 'Epic' : 'Story'}，非执行单不支持单据讨论串。请直接使用单据工具操作，或在项目频道讨论。`)
   }
+}
+
+function closed(ticket: Pick<TicketView, 'status'>) {
+  return ticket.status === 'done' || ticket.status === 'cancelled'
 }
 
 const SUBJECT_RETRY_MS = 30_000
@@ -123,24 +135,12 @@ type ReviewHandoff = { trigger: MessageTrigger; summary: TicketReviewSummary; de
 /** A reviewer round the ticket Bot asked for: a new reviewer session, or the next run of an existing one. The candidate ties its report to the review round it belongs to. */
 type ReviewRequest = { turn: string; focus: ReviewFocus; question: string; factPack: number; cwd: string; candidate?: Candidate; resume?: string }
 
-function reviewSummary(args: Record<string, unknown>): TicketReviewSummary {
-  const { whatChanged, whatVerified, reason } = args
-  if (typeof whatChanged !== 'string' || !whatChanged.trim() || typeof whatVerified !== 'string' || !whatVerified.trim() || typeof reason !== 'string' || !reason.trim()) {
-    throw new Error('Supply a complete acceptance summary.')
-  }
-  const summary = { whatChanged: whatChanged.trim(), whatVerified: whatVerified.trim(), reason: reason.trim(), decisionNeeded: false }
-  assertReviewSummaryLength(summary)
-  return summary
-}
-
 function done(result: unknown) {
-  return { status: 'done' as const, result: typeof result === 'string' ? result : JSON.stringify(result) }
+  return { status: 'done' as const, result: typeof result === 'string' ? result : JSON.stringify(result, botTicketField) }
 }
 
-/** The trigger id of the wake for a verified candidate: its review round, plus the revision a repeated review names. */
-function workerTriggerId(ticket: TicketView, candidate: Candidate) {
-  const revision = ticket.meta?.review_required ? ticket.history.findLast(entry => entry.field === 'pending_instruction' && !entry.instruction)?.id : undefined
-  return `worker-${candidate.todoId}-${candidate.attempt}-${candidate.verificationRound}${revision ? `-${revision}` : ''}`
+function workerTriggerId(candidate: Candidate) {
+  return `worker-${candidate.todoId}-${candidate.attempt}-${candidate.verificationRound}`
 }
 
 function sameCandidate(a: StalledCandidate['candidate'], b: Candidate) {
@@ -156,7 +156,7 @@ function restartLedger(previous: StalledCandidate | undefined, candidate: Stalle
 function context(ticket: TicketView) {
   const { key, type, title, description, status, project, priority, labels, spec_paths, spec_tests, spec_summary, acceptance, meta, sessions, story_fields } = ticket
   return { key, type, title, description, latestInstructions: ticketThreadBrief(ticket), status, project, priority, labels, spec_paths, spec_tests, spec_summary, acceptance, story_fields,
-    review_summary: meta?.review_summary, e2e: ticket.e2e ?? [], failure: meta?.last_failure, workerRounds: meta?.worker_rounds ?? 0, sessions: sessions ?? [],
+    review_summary: meta?.review_summary, ac: ticket.ac ?? [], failure: meta?.last_failure, workerRounds: meta?.worker_rounds ?? 0, sessions: sessions ?? [],
     ...(ticket.story_tasks && { tasks: ticket.story_tasks, story_tasks: ticket.story_tasks }) }
 }
 
@@ -166,23 +166,32 @@ export class TicketChatService {
   private stopping = false
   private readonly active = new Map<string, Promise<void>>()
   private readonly redispatch = new Set<string>()
-  private readonly receiving = new Map<string, Promise<boolean | undefined>>()
+  private readonly receiving = new Map<string, Promise<void>>()
   /** The ticket Bot at work, by key: typing or failed only. It shows as the last row of the discussion. */
   private readonly activities = new Map<string, BotActivity>()
-  private readonly reviews = new Map<string, Promise<void>>()
+  private readonly reviews = new Map<string, { key: string; task: Promise<void> }>()
+  private readonly lifetimes = new Map<string, AbortController>()
+  private readonly delivering = new Map<string, string>()
+  private readonly closing = new Map<string, Promise<void>>()
   /** The reviewer sessions a queued review round is running or delivering right now. */
   private readonly reviewSessions = new Set<string>()
-  private readonly waiters = new Map<string, { resolve: (reply: TicketChatMessage) => void; reject: (error: unknown) => void }>()
+  private readonly waiters = new Map<string, { key: string; resolve: (reply: TicketChatMessage) => void; reject: (error: unknown) => void }>()
   private unsubscribeReplies?: () => void
+  private readonly unsubscribeAgentEvents: () => void
+  /** Canonical `AgentEvent` live-run state observed across Pi and ACP drivers. */
+  private readonly liveRuns = new LiveTurns()
+  /** Active `ticket-bot` runs observed via canonical `AgentEvent` broadcasts (`runId -> ticketKey`). */
+  private readonly observedBotRuns = new Map<string, string>()
   private readonly subjects = new Map<string, { at: number | undefined; value: Promise<string> }>()
   /** The thrown turns of a ticket Bot in a row, and when its next attempt may start. In memory only: a restart tries once at once. */
   private readonly failures = new Map<string, { count: number; retryAt: number }>()
   /** When the ticket Bot of each ticket last became idle. A stall of its candidate is measured from there. */
   private readonly idleSince = new Map<string, number>()
 
-  constructor(private readonly tickets: TicketRouterService, private readonly runtime: PiRuntimeService, private readonly sessions?: TicketSessionService,
+  constructor(private readonly tickets: TicketRouterService, private readonly runtime: AgentExecutor, private readonly sessions?: TicketSessionService,
     private readonly deliverMessage?: (sender: MessageSender, trigger: MessageTrigger, accepted?: () => void | Promise<void>) => Promise<void>) {
     this.root = join(resolveWrenyardStateRoot(), 'ticket-chats', workspaceHash(tickets.workspace))
+    this.unsubscribeAgentEvents = this.runtime.subscribe(event => this.observeAgentEvent(event))
     // Every reviewer report returns to this channel as soon as it is filed, whichever call started the run.
     if (sessions) {
       sessions.onReviewReport = key => { void this.dispatchReviews(key) }
@@ -195,10 +204,56 @@ export class TicketChatService {
     }
   }
 
-  /** Which of these keys are Stories or Epics. Their earlier discussion files stay on disk, unread and unchanged. */
-  private async planningKeys(keys: Iterable<string>): Promise<Set<string>> {
-    const tickets = await TicketBoard.read(this.tickets.workspace, board => board.list({ type: ['story', 'epic'] }, new Set(keys)))
-    return new Set(tickets.map(ticket => ticket.key))
+  private openExecution(key: string) {
+    return TicketBoard.readLatest(this.tickets.workspace, board => board.list({}, new Set([key]))
+      .some(ticket => !canPlanTicket(ticket.type) && !closed(ticket)))
+  }
+
+  private botSignal(key: string) {
+    let lifetime = this.lifetimes.get(key)
+    if (!lifetime) {
+      lifetime = new AbortController()
+      this.lifetimes.set(key, lifetime)
+    }
+    return AbortSignal.any([this.botPause.signal, lifetime.signal])
+  }
+
+  /** Stop writers before removing the runtime. The sibling discussion journal remains readable. */
+  cleanupClosed(key: string): Promise<void> {
+    if (!KEY_PATTERN.test(key)) throw new TicketError('invalid_argument', 'Invalid ticket key.')
+    const pending = this.closing.get(key)
+    if (pending) return pending
+    const cleanup = this.retire(key).finally(() => this.closing.delete(key))
+    this.closing.set(key, cleanup)
+    return cleanup
+  }
+
+  private async retire(key: string) {
+    this.redispatch.delete(key)
+    // Let Pi receive its own ticket_deliver result before stopping at the turn boundary.
+    const delivery = this.delivering.get(key)
+    if (delivery && this.runtime.pause(delivery, 1_000)) await this.active.get(key)
+    this.lifetimes.get(key)?.abort(stageInterrupted())
+    for (const [id, waiter] of this.waiters) {
+      if (waiter.key !== key) continue
+      waiter.reject(new TicketError('invalid_argument', 'The ticket discussion is closed.'))
+      this.waiters.delete(id)
+    }
+    const reviews = [...this.reviews.values()].filter(review => review.key === key)
+    await Promise.allSettled([this.active.get(key), this.receiving.get(key), ...reviews.map(review => review.task)])
+    this.lifetimes.delete(key)
+    this.activities.delete(key)
+    this.failures.delete(key)
+    this.idleSince.delete(key)
+    const channel = this.channel(key)
+    // An interrupted turn never reaches the normal acknowledgement at the end of runTurn.
+    const binding = await channel.readBinding().catch(() => undefined)
+    const id = binding?.turn?.id
+    if (id) {
+      const run = await this.runtime.runRecord(this.tickets.workspace, id)
+      if (run?.owner.kind === 'ticket-bot' && run.owner.ref === key) await this.runtime.acknowledge(this.tickets.workspace, id)
+    }
+    await this.tickets.engine.channelWrites.run(key, () => rm(channel.dir, { recursive: true, force: true }))
   }
 
   private ticket(key: string) { return TicketBoard.readLatest(this.tickets.workspace, board => board.view(key, board.visibleProjects())) }
@@ -211,11 +266,6 @@ export class TicketChatService {
     const { key } = ticket
     const subjects = await this.commitSubjects(ticket)
     const journal = await this.history(key)
-    const instruction = ticket.meta?.pending_instruction
-    // The board accepts instructions before their chat record is durable. Both sources use the same message ID.
-    if (instruction && !instruction.comment_id && !journal.some(message => message.id === instruction.id)) {
-      journal.push({ id: instruction.id, role: 'user', text: instruction.text, createdAt: instruction.at, attachments: instruction.attachments })
-    }
     const messages = ticketThreadFeed(ticket, {
       journal,
       sessions: await this.sessions?.listForDiscussion(ticket) ?? ticket.sessions,
@@ -232,6 +282,44 @@ export class TicketChatService {
   isTyping(key: string) { return this.activities.get(key)?.status === 'typing' }
 
   typingSince(key: string) { return this.isTyping(key) ? this.activities.get(key)?.startedAt : undefined }
+
+  /** Live-run card snapshot for one run, driven solely by canonical `AgentEvent` broadcasts. */
+  liveRunCard(runId: string): LiveRunCardPayload | undefined { return this.liveRuns.liveRunCard(runId) }
+
+  /** All tracked live-run card snapshots for a ticket, driven solely by canonical `AgentEvent` broadcasts. */
+  liveRunsForTicket(key: string): LiveRunCardPayload[] { return this.liveRuns.liveRunsForTicket(key) }
+
+  /** Drive Web "Bot replying" status and ticket `live-run` snapshots from standard `AgentEvent` broadcasts. */
+  private observeAgentEvent(event: AgentEvent): void {
+    this.liveRuns.observe(event)
+    if (event.type === 'run.started') {
+      if (event.owner?.kind === 'ticket-bot' && event.owner.ref) {
+        const key = event.owner.ref
+        this.observedBotRuns.set(event.runId, key)
+        this.setActivity(key, 'typing')
+        void publishTicketBoardChanged(this.tickets.workspace, key)
+      }
+      return
+    }
+    const key = this.observedBotRuns.get(event.runId)
+    if (!key) return
+    if (event.type === 'run.ended') {
+      this.observedBotRuns.delete(event.runId)
+      if (!this.active.has(key)) {
+        if (event.status === 'failed' || event.status === 'timed_out') {
+          this.setActivity(key, 'failed', event.error)
+        } else if (this.isTyping(key)) {
+          this.activities.delete(key)
+        }
+        void publishTicketBoardChanged(this.tickets.workspace, key)
+      }
+      return
+    }
+    const current = this.activities.get(key)
+    if (current?.status === 'typing') {
+      this.activities.set(key, { ...current, updatedAt: new Date(event.ts).toISOString() })
+    }
+  }
 
   /** When the last turn of the ticket Bot ended, or when it tries a failed turn again. */
   settledAt(key: string) { return Math.max(this.idleSince.get(key) ?? 0, this.failures.get(key)?.retryAt ?? 0) || undefined }
@@ -323,22 +411,24 @@ export class TicketChatService {
       if (!(await stat(path)).isFile()) throw new Error('Select a specification file.')
       return done(specSection(await readFile(path, 'utf8'), args.section, args.offset))
     }
+    if (name === 'ticket_attachments_list') return done(await this.tickets.operations['ticket.attachments.list']({ key: ticket.key }, signal))
     if (name === evidenceViewTool.name) {
-      const attachment = ticket.attachments?.find(item => item.id === args.id)
-      if (attachment) return viewEvidenceUpload(attachment, this.tickets.workspace, ticket.key, args, acceptsImages, signal)
+      if (typeof args.id !== 'string') throw new Error('Supply an attachment id.')
+      return this.tickets.operations['ticket.attachments.view']({ ...args, key: ticket.key, id: args.id }, signal, { acceptsImages })
     }
     const evidence = await verifiedTicketArtifacts(ticket, async id => this.tickets.operations['ticket.runtime.get']({ id }))
-    if (name === evidenceViewTool.name) return viewEvidence(ticket.key, evidence, args, acceptsImages, signal)
     return done({ ...context(ticket), files: await ticketFiles(this.tickets.workspace, ticket), evidence })
   }
 
-  get hasActiveStages() { return this.active.size > 0 || this.receiving.size > 0 || this.reviews.size > 0 }
+  get hasActiveStages() { return this.active.size > 0 || this.receiving.size > 0 || this.reviews.size > 0 || this.closing.size > 0 }
 
   async stop() {
     this.stopping = true
     this.unsubscribeReplies?.()
+    this.unsubscribeAgentEvents()
+    this.observedBotRuns.clear()
     await this.freezeBot()
-    await Promise.allSettled(this.receiving.values())
+    await Promise.allSettled([...this.receiving.values(), ...this.closing.values()])
   }
 
   private readonly receiveChannelReply = (key: string, id: string, text: string, attachments: string[], author: string, createdAt: string) =>
@@ -354,30 +444,26 @@ export class TicketChatService {
     if (this.stopping) throw new Error('The ticket conversation service is stopping.')
     const channel = this.channel(key)
     const write = serializeSessionWrite(channel.dir, async () => {
-      if ((await this.planningKeys([key])).size) return
+      if (this.closing.has(key) || !await this.openExecution(key)) {
+        this.waiters.get(trigger.id)?.reject(new TicketError('invalid_argument', 'The ticket discussion is closed.'))
+        return
+      }
       const queued = await channel.enqueue(trigger)
       if (trigger.kind === 'human.message') {
-        if (!trigger.instruction) {
-          try { await this.applyWorkerBudgetReset(channel) } catch (error) {
-            // The trigger is durable. The turn retries the reset after the concurrent writer settles.
-            if (!(error instanceof TicketError && error.code === 'board_locked')) throw error
-          }
+        try { await this.applyWorkerBudgetReset(channel) } catch (error) {
+          if (!(error instanceof TicketError && error.code === 'board_locked')) throw error
         }
         // A person stepping in ends the backoff of thrown turns.
         this.failures.delete(key)
       }
       await this.recordIncoming(key, trigger)
-      return queued
-    })
-    this.receiving.set(key, write)
-    try {
-      const queued = await write
-      if (queued === undefined) return
       const binding = await channel.readBinding()
       if (queued || (!this.active.has(key) && (binding.turn || (await channel.pending()).length))) {
         this.dispatch(key, completeDuringDrain, binding)
       }
-    } finally {
+    })
+    this.receiving.set(key, write)
+    try { await write } finally {
       if (this.receiving.get(key) === write) this.receiving.delete(key)
     }
   }
@@ -389,12 +475,18 @@ export class TicketChatService {
   }
 
   private async recordIncoming(key: string, trigger: TicketTrigger) {
-    if (!('message' in trigger) || trigger.kind === 'human.message' && trigger.instruction?.comment_id) return
-    const id = trigger.kind === 'human.message' ? trigger.instruction?.id ?? trigger.id : trigger.id
+    if (!('message' in trigger)) return
+    const id = trigger.id
     await this.append(key, 'user', trigger.message.text, id, trigger.message.attachments, trigger.message.author, trigger.message.createdAt)
   }
 
-  async gateFailed(ticket: TicketView, failureId: string, factPack?: number, completeDuringDrain?: boolean): Promise<void> {
+  gateFailed(ticket: TicketView, failureId: string, factPack?: number, completeDuringDrain?: boolean): Promise<void> {
+    // Project Bots receive direct failures through their RPC. Reconciliation must not relay them.
+    if (ticket.history.findLast(entry => entry.field === 'last_failure')?.actor.startsWith('bot:')) return Promise.resolve()
+    return this.tickets.engine.channelWrites.run(ticket.key, () => this.wakeFailure(ticket, failureId, factPack, completeDuringDrain))
+  }
+
+  private async wakeFailure(ticket: TicketView, failureId: string, factPack?: number, completeDuringDrain?: boolean): Promise<void> {
     const failure = ticket.meta?.last_failure
     const integration = ticket.meta?.integration_failure
     if (integration?.baseline && failure?.code === 'integration_ci_failed' && this.deliverMessage) return
@@ -404,7 +496,7 @@ export class TicketChatService {
     const original = `gate-${failureId}`
     let id = original
     if (await channel.enqueued(original)) {
-      if (ticket.status !== 'in_progress' || isAwaitingDecision(ticket) || this.isActive(key) || ticket.meta?.pending_instruction || ticket.meta?.escalation || ticket.meta?.pending_cleanup ||
+      if (ticket.status !== 'in_progress' || isAwaitingDecision(ticket) || this.isActive(key) || ticket.meta?.escalation || ticket.meta?.pending_cleanup ||
         ticket.sessions?.some(ref => ref.status === 'running' || ref.status === 'queued')) return
       if ((await channel.pending()).length || (await this.reviewJobs(key)).length) return
       // Read the binding last: this path changes and saves it.
@@ -435,7 +527,7 @@ export class TicketChatService {
   }
 
   workerFinished(ticket: TicketView, candidate: Candidate, completeDuringDrain?: boolean, rewake = 0) {
-    const id = `${workerTriggerId(ticket, candidate)}${rewake ? `-w${rewake}` : ''}`
+    const id = `${workerTriggerId(candidate)}${rewake ? `-w${rewake}` : ''}`
     return this.enqueue(ticket.key, { kind: 'worker.finished', id, candidate }, completeDuringDrain)
   }
 
@@ -443,10 +535,14 @@ export class TicketChatService {
    * Wake the ticket Bot for a verified candidate that has no review summary: directly the first time, later only while
    * the candidate stays stalled with nobody at work, after a cooling that doubles with each re-wake. Three re-wakes at the most.
    */
-  async wakeStalledCandidate(ticket: TicketView, candidate: Candidate): Promise<void> {
+  wakeStalledCandidate(ticket: TicketView, candidate: Candidate): Promise<void> {
+    return this.tickets.engine.channelWrites.run(ticket.key, () => this.checkStalledCandidate(ticket, candidate))
+  }
+
+  private async checkStalledCandidate(ticket: TicketView, candidate: Candidate): Promise<void> {
     if (this.stopping) return
     const channel = this.channel(ticket.key)
-    if (!await channel.enqueued(workerTriggerId(ticket, candidate))) return this.workerFinished(ticket, candidate)
+    if (!await channel.enqueued(workerTriggerId(candidate))) return this.workerFinished(ticket, candidate)
     const [pending, jobs] = await Promise.all([channel.pending(), this.reviewJobs(ticket.key)])
     const binding = await channel.readBinding()
     if (this.stopping) return
@@ -499,7 +595,7 @@ export class TicketChatService {
     const current = this.candidate(ticket)
     if (!current || !sameCandidate(candidate, current)) return false
     const summary = meta.review_summary
-    if (meta.pending_instruction || meta.escalation || isRequestedTicketReview(ticket) || meta.worker_request || meta.last_failure ||
+    if (meta.escalation || isRequestedTicketReview(ticket) || meta.worker_request || meta.last_failure ||
       summary?.candidate_commit === candidate.commit && summary.intent_hash === candidate.intent) return false
     // The caller counts a queued round of the channel through its durable request. Any other reviewer shows as a session on the ticket.
     const reviewers = ticket.sessions ?? []
@@ -508,18 +604,6 @@ export class TicketChatService {
 
   isActive(key: string) { return this.receiving.has(key) || this.active.has(key) }
   activeTickets() { return this.active.keys() }
-
-  acceptInstruction(ticket: TicketView, instruction: TicketInstruction) {
-    if (this.stopping) return
-    if (instruction.kind === 'approve' && (ticket.meta?.last_failure || ticket.status !== 'in_progress')) return
-    const todo = instruction.kind === 'approve' && ticket.meta?.todo_id ? this.tickets.engine.state.readTodo(ticket.meta.todo_id) : undefined
-    const round = todo?.worker_round ? todo.verification_round : undefined
-    const id = round ? `${instruction.id}-r${round}` : instruction.id
-    // The project channel Bot speaks as its channel, so its instruction never reads as the user's.
-    const author = isProjectBot(ticket.project, instructionActor(ticket, instruction.id) ?? '') ? `#${rootProjectOf(ticket.project)}` : undefined
-    const message = { id, role: 'user' as const, text: instruction.text, createdAt: instruction.at, attachments: instruction.attachments, ...(author && { author }) }
-    return this.enqueue(ticket.key, { id, kind: 'human.message', message, instruction })
-  }
 
   private async wakeSession(key: string, ref: TicketSessionRef, waiting?: NonNullable<TicketBotBinding['waiting']>[number]): Promise<void> {
     if (this.stopping || ref.kind === 'reviewer' || ref.status === 'running' || ref.status === 'queued' || restartPending(ref)) return
@@ -542,27 +626,26 @@ export class TicketChatService {
     await this.tickets.channelBridge?.flushTicketReplies(this.receiveChannelReply)
     if (this.stopping || this.tickets.engine.draining) return
     const found = (await ifSessionFile(() => readdir(this.root)) ?? []).filter(key => KEY_PATTERN.test(key))
-    const planning = await this.planningKeys(found)
-    const keys = found.filter(key => !planning.has(key))
     const todoIds = await this.tickets.engine.state.localTodoIds()
-    const pending = await TicketBoard.readLatest(this.tickets.workspace, board => board.list()
-      .filter(this.tickets.engine.localWork(board, todoIds))
-      .filter(ticket => ticket.meta?.pending_instruction && !canPlanTicket(ticket.type)).map(ticket => board.view(ticket.key)))
-    for (const ticket of pending) await this.acceptInstruction(ticket, ticket.meta!.pending_instruction!)
+    const directories = new Set(found)
+    const channels = await TicketBoard.readLatest(this.tickets.workspace, board => board.list()
+      .filter(ticket => !canPlanTicket(ticket.type) && directories.has(ticket.key)))
+    await Promise.all(channels.filter(closed).map(ticket => this.cleanupClosed(ticket.key)))
     const integrationFailures = await TicketBoard.readLatest(this.tickets.workspace, board => board.list({ status: ['in_progress'] })
       .filter(this.tickets.engine.localWork(board, todoIds))
       .filter(ticket => !isAwaitingDecision(ticket) && ticket.meta?.integration_failure && ticket.meta.last_failure?.code === ticket.meta.integration_failure.code &&
         (!ticket.meta.todo_id || ticket.meta.integration_failure.baseline))
       .map(ticket => board.view(ticket.key)))
     for (const ticket of integrationFailures) {
-      const id = ticket.history.findLast(entry => entry.field === 'last_failure')?.id
-      if (!id) continue
+      const receipt = ticket.history.findLast(entry => entry.field === 'last_failure')
+      if (!receipt || receipt.actor.startsWith('bot:')) continue
+      const id = receipt.id
       const failure = ticket.meta?.integration_failure
       const root = rootProjectOf(ticket.project)
       if (failure?.baseline && root && this.deliverMessage) {
         const { key } = ticket
         const text = `目标基线 ${failure.target.slice(0, 55)} 单独运行 ${failure.command?.slice(0, 65)} 复现了相同的 CI 错误。请决定就地修复并登记依赖，或通知用户外部干预。修复后请复验原候选。证据 ${failure.log_uri?.slice(0, 90)}`
-        const trigger = messageTrigger({ to: `#${root}`, category: 'external_blocker', text },
+        const trigger = messageTrigger({ to: `@${projectBotId(root)}`, category: 'external_blocker', text },
           messageScope({ kind: 'ticket', key, root }), { runId: `${key}:${id}`, callId: 'baseline' })
         // The failure remains pending until the durable message service acknowledges this stable ID.
         try {
@@ -571,8 +654,10 @@ export class TicketChatService {
         } catch (error) { this.setActivity(key, 'failed', String(error)) }
       } else await this.gateFailed(ticket, id)
     }
-    for (const key of keys) {
+    for (const ticket of channels) {
       if (this.stopping || this.tickets.engine.draining) return
+      if (closed(ticket)) continue
+      const { key } = ticket
       const channel = this.channel(key)
       let binding = await channel.readBinding()
       if (binding.waiting?.length) {
@@ -589,7 +674,7 @@ export class TicketChatService {
 
   async freezeBot(): Promise<void> {
     this.botPause.abort(stageInterrupted())
-    await Promise.allSettled([...this.active.values(), ...this.reviews.values()])
+    await Promise.allSettled([...this.active.values(), ...[...this.reviews.values()].map(review => review.task)])
   }
 
   resumeBot(): void {
@@ -602,17 +687,6 @@ export class TicketChatService {
       const turn = this.channel(key).binding().turn
       if (turn) this.runtime.pause(turn.id, graceMs)
     }
-  }
-
-  instructionProgress(key: string, text: string) {
-    return this.append(key, 'assistant', text)
-  }
-
-  instructionDelivered(ticket: TicketView, id: string) {
-    const { merged_branch, commit, pushed } = ticket.meta ?? {}
-    const text = merged_branch && commit ? `已合入 ${merged_branch} @${commit}${pushed ? '，已推送至远端。' : '。'}`
-      : commit ? `已交付 @${commit}。` : '已完成单据。'
-    return this.appendOnce(ticket.key, text, `${id}-delivered`)
   }
 
   private appendOnce(key: string, text: string, id: string) {
@@ -640,16 +714,17 @@ export class TicketChatService {
     const { key } = ticket
     assertSessionTarget(ticket)
     assertDiscussion(ticket)
+    if (closed(ticket)) throw new TicketError('invalid_argument', 'The ticket discussion is closed.')
     if (!text.trim() && !attachments?.length && !uploads?.length) throw new TicketError('invalid_argument', 'Supply chat text or an attachment.')
     await this.tickets.channelBridge?.flushTicketReplies(this.receiveChannelReply)
     if (this.tickets.engine.draining || this.stopping) throw new TicketError('agent_unavailable', 'The ticket bot is unavailable.')
     const references = attachments?.length || uploads?.length ? await this.tickets.uploads.use(uploads, files =>
       TicketBoard.mutateAsync(this.tickets.workspace, board => board.attach(key, files, 'local', attachments))) : undefined
     const id = randomUUID()
-    const reply = new Promise<TicketChatMessage>((resolve, reject) => this.waiters.set(id, { resolve, reject }))
+    const reply = new Promise<TicketChatMessage>((resolve, reject) => this.waiters.set(id, { key, resolve, reject }))
     try {
-      await this.receiveHumanMessage(key, id, text.trim(), references)
-      return journalEntry(key, await reply)!
+      const [message] = await Promise.all([reply, this.receiveHumanMessage(key, id, text.trim(), references)])
+      return journalEntry(key, message)!
     } finally { this.waiters.delete(id) }
   }
 
@@ -657,7 +732,7 @@ export class TicketChatService {
 
   /** The poll passes the binding that it has read. */
   private dispatch(key: string, completeDuringDrain = false, binding?: TicketBotBinding): void {
-    if (this.stopping || (this.tickets.engine.draining && !completeDuringDrain) || this.botPause.signal.aborted) return
+    if (this.stopping || this.closing.has(key) || (this.tickets.engine.draining && !completeDuringDrain) || this.botPause.signal.aborted) return
     if (this.active.has(key)) {
       this.redispatch.add(key)
       return
@@ -669,7 +744,7 @@ export class TicketChatService {
     // A turn paused by an upstream model outage resumes on its own only after the saved time.
     const paused = (binding ?? channel.binding()).turn?.paused
     if (paused && Date.now() < Date.parse(paused.resume_after)) return
-    const signal = this.botPause.signal
+    const signal = this.botSignal(key)
     this.setActivity(key, 'typing')
     void publishTicketBoardChanged(this.tickets.workspace, key)
     let worked = false
@@ -682,7 +757,10 @@ export class TicketChatService {
           // A closed turn stays bound until this scan, so a queued turn never looks idle between two turns of one dispatch.
           if (current.turn?.finished && !triggers.length) { delete current.turn; await channel.save(current) }
           if (!signal.aborted && triggers.length) await this.applyWorkerBudgetReset(channel)
-          return triggers
+          // Resume with the saved trigger IDs. New turns stop before an addressed message or take just that message.
+          if (current.turn && !current.turn.finished) return triggers
+          const messageIndex = triggers.findIndex(trigger => trigger.kind === 'ticket.message')
+          return messageIndex < 0 ? triggers : triggers.slice(0, Math.max(1, messageIndex))
         })
         if (signal.aborted || (!pending.length && !channel.binding().turn)) break
         worked = true
@@ -718,7 +796,7 @@ export class TicketChatService {
 
   private candidate(ticket: TicketView): Candidate | undefined {
     const { meta } = ticket
-    if (!meta?.todo_id || !meta.candidate_commit || !['in_progress', 'done'].includes(ticket.status)) return
+    if (!meta?.todo_id || !meta.candidate_commit || ticket.status !== 'in_progress') return
     const todo = this.tickets.engine.state.readTodoIfPresentSync(meta.todo_id)
     if (!todo?.verified_fact_pack || todo.verified_commit !== meta.candidate_commit || !todo.verified_intent) return
     if (todo.verified_intent !== reviewIntentHash(ticket)) return
@@ -735,6 +813,7 @@ export class TicketChatService {
       await channel.save(binding)
     }
     const ticket = await this.ticket(key)
+    if (closed(ticket)) throw stageInterrupted()
     for (const trigger of pending) await this.recordIncoming(key, trigger)
     const candidate = this.candidate(ticket)
     const rotate = async () => {
@@ -747,14 +826,15 @@ export class TicketChatService {
       return { dir: join(dir, binding.sessionDir), seeded: false }
     }
     if (!binding.turn || binding.turn.finished) {
-      // A queued report can outlive its candidate. Include its identity in the prompt
-      // but authorize dispositions only against the current verified candidate.
+      // Keep the verification identity internal when a queued report outlives its worktree.
       const gate = pending.findLast(trigger => trigger.kind === 'gate.failed' && ticket.meta?.last_failure &&
         trigger.failureId === ticket.history.findLast(entry => entry.field === 'last_failure')?.id)
       const saved = await storedFactPack(this.tickets.workspace, key, candidate?.factPack ?? (gate?.kind === 'gate.failed' ? gate.factPack : undefined))
       let verified = saved ? readJson(saved) as FactPack : undefined
       const commits = verified?.sections.commits.content
-      if (commits?.candidate && !commits.target) verified = await this.tickets.engine.rebuildFactPack(ticket, commits.candidate)
+      if (commits && !commits.target && 'candidate' in commits && typeof commits.candidate === 'string' && commits.candidate) {
+        verified = await this.tickets.engine.rebuildFactPack(ticket, commits.candidate)
+      }
       const pack = await currentFactPack(this.tickets.workspace, ticket, verified)
       signal.throwIfAborted()
       const factPack = await storeFactPack(this.tickets.workspace, key, pack)
@@ -779,144 +859,120 @@ export class TicketChatService {
         const tail = await ciFailureTail(ticket, uri).catch(() => undefined)
         return { ...trigger, log_tail: tail }
       }))
-      const humanChat = triggers.some(trigger => trigger.kind === 'human.message' && !trigger.instruction)
+      const humanChat = triggers.some(trigger => trigger.kind === 'human.message')
       const path = await storedFactPack(this.tickets.workspace, key, turn.factPack)
       if (!path) throw new Error('The ticket bot turn is missing its fact pack.')
       const pack = readJson(path) as FactPack
       const runDir = join(dir, 'turns', turn.id)
-      const instruction = triggers.find(trigger => trigger.kind === 'human.message' && trigger.instruction?.id === ticket.meta?.pending_instruction?.id)
       const results = new Set(triggers.flatMap(trigger => trigger.kind === 'session.finished' || trigger.kind === 'reviewer.reported'
         ? [trigger.sessionId ?? trigger.id] : []))
-      const pendingInstruction = ticket.meta?.pending_instruction
-      const returning = pendingInstruction && binding.waiting?.some(item => item.instruction === pendingInstruction.id && results.has(item.sessionId))
-      const input = instruction?.kind === 'human.message' ? instruction.instruction : returning ? pendingInstruction : undefined
-      const deliveryFile = join(runDir, 'delivery.json')
-      const deliveryCall = existsSync(deliveryFile) ? readJson(deliveryFile) as { instruction: string; callId?: string } : undefined
       const effects = this.runtime.toolEffects(this.tickets.workspace, turn.id)
       const handoffFile = join(runDir, 'handoff.json')
-      const deferred = (status: string) => status === 'cleanup_pending' || status === 'delivery_deferred'
-      let recoveredDelivery: { status: string } | undefined
-      let deliveryDeferred = false
-      if (input?.kind === 'approve' && ticket.status === 'in_progress' && !ticket.meta?.last_failure &&
-        (deliveryCall || ticket.meta?.pending_cleanup || this.tickets.engine.deliveryIntent(ticket)?.instruction_id === input.id)) {
-        recoveredDelivery = await this.tickets.engine.deliverInstruction(key, input.id, signal).catch(error => {
-          if (error instanceof TicketError && error.code === 'approval_stale') return { status: 'stale' }
-          throw error
-        })
-        if (deferred(recoveredDelivery.status)) throw stageInterrupted()
-      } else if (deliveryCall && ticket.status === 'done') {
-        recoveredDelivery = { status: 'done' }
-      }
-      if (deliveryCall?.callId && recoveredDelivery) {
-        await effects.finish(deliveryCall.callId, 'ticket_deliver', { result: JSON.stringify(recoveredDelivery), isError: false })
-      }
       if (turn.candidate && existsSync(handoffFile)) {
         await this.sendHandoff(key, turn.candidate, readJson(handoffFile) as ReviewHandoff, runDir)
       }
       let handingOff = false
-      let deliveryRequested = false
-      // The root project channel is computed here and named exactly, in the system prompt and in the message tool.
       const root = rootProjectOf(ticket.project)
-      const escalation = root
-        ? `This ticket’s project channel is "#${root}": escalate to it with message to: "#${root}", stating the specific decision or blocker, a category (${escalationCategories.join(', ')}) and a review summary (whatChanged, whatVerified, reason) with a one-sentence headline that names the ticket and what the owner is deciding and a one-sentence question that lets the owner decide from the card without opening the ticket.`
-        : 'This ticket has no project channel, so there is nobody to escalate to: settle the matter in this channel.'
-      // Visual acceptance evidence is opt-in: a ticket is judged by it only when it declares E2E items (E2E opt-in review policy spec, section 2).
-      const acceptance = declaresE2E(ticket)
-        ? `Judge every E2E item with ticket_e2e_mark after reading its bound evidence with evidence_view. Passing without evidence is forbidden. When reviewing a video, if the contact sheet or uniform frames do not show a brief moment, use evidence_view with atSeconds to inspect the relevant timestamp before concluding something is missing. If an E2E item requires human judgment, ${root ? `ask "#${root}" for a ruling` : 'ask for a ruling in this channel'}.`
-        : 'This ticket declares no E2E item: judge a verified candidate by the ticket description, its listed specs, the candidate diff and the automated gates (spec tests and CI) only. Never start a review with focus evidence on your own initiative.'
+      const target = root && `@${projectBotId(root)}`
+      const escalation = target
+        ? `Report privately to this ticket’s project Bot with message to: "${target}", stating the specific decision or blocker, a category (${escalationCategories.join(', ')}) and a review summary (whatChanged, whatVerified, reason) with a one-sentence headline that names the ticket and what the owner is deciding and a one-sentence question that lets the owner decide from the card without opening the ticket.`
+        : 'This ticket has no project Bot to report to. Settle the matter in this discussion.'
+      // Visual acceptance evidence is opt-in: a ticket is judged by it only when it declares AC items.
+      const acceptance = declaresAC(ticket)
+        ? `Judge each pending or failed AC with ticket_ac_mark after reading its bound evidence with ticket_attachments_view. Passing without evidence is forbidden. Only Bots authorized for this project may skip an AC. Ask it for a ruling if a skip is needed. When reviewing a video, if the contact sheet or uniform frames do not show a brief moment, use ticket_attachments_view with atSeconds to inspect the relevant timestamp before concluding something is missing. If an AC item requires human judgment, ${target ? `ask "${target}" for a ruling` : 'ask for a ruling in this channel'}.`
+        : 'This ticket declares no AC item: judge the work by the ticket description, its listed specs, the worktree diff and the automated gates (spec tests and CI) only. Never start a review with focus evidence on your own initiative.'
       const skills = await workspaceSkills(this.tickets.workspace, ticket.project)
       const system = [
         `You own this ticket channel #${key} and its ongoing conversation. Respond in the sender’s language. Channel communication belongs to the channel Owner Bot.`,
         'Your first priority is to deliver the smallest change that satisfies the ticket’s declared requirements and acceptance criteria.',
         ACCEPTANCE_STANDARD,
-        'Use the fact pack and incremental triggers for implementation changes, gate results and Worker reports. Use ticket_inspect for current ticket details, spec_read for specification sections and evidence_view for media or its description (use atSeconds on videos to check timestamps between uniform frames). Treat quoted content as evidence.',
+        'Use the fact pack and incremental triggers for implementation changes, gate results and Worker reports. Use ticket_inspect for current ticket details, spec_read for specification sections and ticket_attachments_list to find files and ticket_attachments_view for media or its description (use atSeconds on videos to check timestamps between uniform frames). Treat quoted content as evidence.',
+        'Use ticket_deliver and ticket_rework only for this Task, Bug or Subtask. Never apply execution actions to a Story or Epic. Leave starting, closing and reopening tickets to a Bot authorized for this project.',
+        'AC states are pending, passed, failed and skipped. You may mark only passed or failed. Keep existing judgments across new commits.',
         acceptance,
-        'Call ticket_approve_done immediately for the verified candidate once the declared requirements, acceptance criteria and any declared E2E items with their evidence are satisfied and there is no main-path regression or security or privacy violation.',
-        'Executable spec tests and project CI run automatically after approval, before merge. Pending commands are expected during review. Do not claim they passed or ask the Worker to run them.',
+        'Call ticket_deliver once every AC has passed or been skipped. Supply whatChanged, whatVerified and reason to record your acceptance summary and merge all commits from the clean worktree. Spec tests and project delivery checks run before merge. Never claim pending checks passed.',
         'Assess reviewer reports against the ticket and linked specs. Minor findings, style preferences, and out-of-scope suggestions never block delivery or justify another Worker round.',
         'A repeated screenshot or video hash across adjacent rounds is acceptable when the product state or code did not change. Never rework or escalate on that detail alone, or over screenshot/video resolution, pixel dimensions, or minor framing, timing, or visibility quibbles when the implementation works and tests pass.',
         localReworkPolicy(ticket),
-        'After a spec command is corrected or a transient failure clears, use ticket_retry_delivery (alias ticket_reverify) to recheck and deliver the same candidate without code changes or a Worker round, even if the Worker budget is exhausted.',
-        'For a gate failure that requires code changes, a real functional or UI defect, a broken main path, or genuinely missing or unusable evidence, continue this ticket’s main Worker with pi_session op resume, including to fix commit messages when required. Never wake the Worker solely to re-record videos or screenshots for minor framing, timing, or visibility quibbles when the implementation works and tests pass. List only the minimum fixes and checks needed to pass acceptance.',
-        `If a coding round is needed and the Worker round budget is exhausted, ${root ? `report the blocker to "#${root}"` : 'state the blocker in this discussion'}. Summarize what was tried in at most one sentence.`,
-        'Use pi_session for the external Pi sessions of this ticket: list them, start an independent read-only reviewer and return while it runs, resume the main Worker, or interrupt a session.',
-        'On a Router-managed ticket (meta.todo_id is set), request rework only with pi_session op resume, without a sessionId or with the main Worker’s sessionId. Never use op start with role worker there: only a Router round records its new commit as the candidate.',
-        'After calling pi_session op resume on a Worker, end the turn immediately. Do not poll pi_session(list) or ticket_inspect: the Router automatically wakes this ticket Bot when the Worker finishes.',
+        `Every automated check listed for this ticket (project CI checks in automation.ci / delivery.checks and spec_tests) is a mandatory obligation of this ticket. Never dismiss, excuse, or skip a failing check as unrelated to this ticket. If the failure is within this ticket’s scope, immediately resume the main Worker to fix it. If it is genuinely caused by a broken or out-of-scope check command or an unrelated main-branch baseline failure that the Worker lacks context to fix safely, do not tell the Worker to blindly edit unrelated code—${target ? `immediately escalate privately to "${target}" with concrete reproduction evidence so the project Bot can update spec_tests or file a blocking Bug ticket` : 'state the failure and reproduction evidence in this discussion so the check condition can be updated or a blocking Bug ticket filed'}.`,
+        'After correcting a spec command or clearing a transient failure, repeat ticket_deliver.',
+        'For a gate failure that requires code changes, a real functional or UI defect, a broken main path, or genuinely missing or unusable evidence, continue this ticket’s main Worker with agent_session op resume, including to fix commit messages when required. Never wake the Worker solely to re-record videos or screenshots for minor framing, timing, or visibility quibbles when the implementation works and tests pass. List only the minimum fixes and checks needed to pass acceptance.',
+        `If a coding round is needed and the Worker round budget is exhausted, ${target ? `report the blocker to "${target}"` : 'state the blocker in this discussion'}. Summarize what was tried in at most one sentence.`,
+        'Use agent_session for the external agent sessions of this ticket: list them, start an independent read-only reviewer and return while it runs, resume the main Worker, or stop a session.',
+        'Use ticket_rework with concrete changes in text for an open execution ticket. Use agent_session resume for a follow-up within the current Worker budget.',
+        'After calling agent_session op resume on a Worker, end the turn immediately. Do not poll agent_session(list) or ticket_inspect: the Router automatically wakes this ticket Bot when the Worker finishes.',
         channelEscalationPolicy, escalation,
-        root
-          ? `Decide and act on your own. Never ask a person a question in this ticket discussion. When human judgment is required, use message to "#${root}" with the specific decision and evidence. The Owner Bot asks the user there and replies here with its ruling.`
+        target
+          ? `Decide and act on your own. Never ask a person a question in this ticket discussion. When human judgment is required, use message to "${target}" with the specific decision and evidence. The Owner Bot handles the decision directly. End your turn after reporting.`
           : 'For required human judgment, state the decision needed in this channel.',
-        'Only use ticket_deliver for a current approval from a person or the project channel Bot. Use ticket_rework when responding to a rework request from either. Use state://evidence/ references or relative descriptions in reports.',
+        'You cannot skip ACs, force delivery past checks or close without merging. For these actions use message to report privately to the project Bot when available. Use state://evidence/ references or relative descriptions in reports.',
         'Use the acceptance report or the Worker note to give the outcome. Avoid repeating it in a separate message.',
         '', formatSkillIndex(skills), '', HUMAN_REPLY_GUIDANCE,
       ].join('\n')
       const tools = [...ticketBotTools, ticketChannelMessageTool(root)]
       const scope = messageScope({ kind: 'ticket', key, root })
-      const runTool: Parameters<typeof openBotTools>[2] = async (call, toolSignal) => {
+      const runTool: Parameters<typeof openBotTools>[1] = async (call, toolSignal) => {
         signal.throwIfAborted()
         const current = await this.ticket(key)
+        if (closed(current)) throw stageInterrupted()
         const actionSignal = AbortSignal.any([signal, toolSignal])
         actionSignal.throwIfAborted()
         const args = JSON.parse(call.arguments)
-        if (!args || typeof args !== 'object' || Array.isArray(args) || Object.keys(args).some(field =>
+        if (!args || typeof args !== 'object' || Array.isArray(args)) throw new Error('Invalid ticket tool arguments.')
+        if (call.name === 'message' && 'cards' in args) {
+          const hasDecision = Array.isArray(args.cards) && args.cards.some((card: unknown) =>
+            typeof card === 'object' && card !== null && (card as { kind?: unknown }).kind === 'decision')
+          throw new Error(hasDecision
+            ? 'Only a project channel Owner Bot can send a decision card.'
+            : 'Ticket reports do not accept cards.')
+        }
+        if (Object.keys(args).some(field =>
           !Object.hasOwn(tools.find(tool => tool.name === call.name)!.parameters.properties ?? {}, field))) throw new Error('Invalid ticket tool arguments.')
         switch (call.name) {
           case 'instruction': return done(readInstruction(skills, args.name))
-          case 'ticket_e2e_mark': {
+          case 'ticket_ac_mark': {
             if (args.status !== 'passed' && args.status !== 'failed' || typeof args.id !== 'string' || typeof args.note !== 'string' || !args.note.trim()) {
-              throw new Error('Supply an E2E item id, passed or failed, and a decision note.')
+              throw new Error('Supply an AC id, passed or failed, and a decision note.')
             }
             try {
-              const marked = await TicketBoard.mutateAsync(this.tickets.workspace, board => board.markE2E(key, args.id as string, args.status as 'passed' | 'failed', args.note as string),
-                undefined, undefined, undefined, true)
-              return done(marked.e2e)
+              const marked = await this.tickets.operations['ticket.ac.mark']({ key, id: args.id, status: args.status, note: args.note, actor: 'ticket-bot' }, actionSignal)
+              return done(marked.ac)
             } catch (error) {
               if (error instanceof TicketError) throw new Error(`${error.code}: ${error.message}`)
               throw error
             }
           }
-          case 'pi_session': return done(await this.piSession(current, channel, turn, call.id!, triggers, humanChat, input, args, () => handingOff || existsSync(handoffFile)))
-          case 'ticket_approve_done': {
-            const summary = reviewSummary(args)
-            if (handingOff || existsSync(handoffFile)) throw new Error('A channel handoff was already requested in this turn.')
-            const unmet = (current.e2e ?? []).filter(item => item.status !== 'passed')
-            if (unmet.length) throw new Error(`e2e_unmet: E2E items are not passed: ${unmet.map(item => item.id).join(', ')}`)
-            await this.recordDecision(key, turn.candidate, summary, `${turn.id}-decision`)
-            return done('Approval recorded. The router will deliver the verified candidate.')
-          }
-          case 'ticket_retry_delivery':
-          case 'ticket_reverify': {
-            if (handingOff || existsSync(handoffFile)) throw new Error('A channel handoff was already requested in this turn.')
-            const retried = await this.tickets.engine.retryDelivery(key, 'ticket-bot', input?.id)
-            return done({ status: retried.status, commit: retried.meta?.commit, failure: retried.meta?.last_failure })
-          }
+          case 'agent_session': return done(await this.agentSession(current, channel, turn, call.id!, triggers, humanChat, args, () => handingOff || existsSync(handoffFile)))
           case 'ticket_deliver': {
-            if (input?.kind !== 'approve' || current.meta?.pending_instruction?.id !== input.id) throw new Error('Delivery requires current human approval.')
-            if (deliveryRequested || existsSync(deliveryFile)) throw new Error('Delivery was already requested in this turn.')
-            deliveryRequested = true
-            await persistAsync(runDir, { 'delivery.json': { instruction: input.id, callId: call.id } })
-            const result = await this.tickets.engine.deliverInstruction(key, input.id, actionSignal)
-            deliveryDeferred = result.status === 'delivery_deferred'
-            return done(result)
+            if (handingOff || existsSync(handoffFile)) throw new Error('A channel handoff was already requested in this turn.')
+            if (Object.values(args).some(value => typeof value !== 'string')) throw new Error('Supply delivery summary fields as text.')
+            const { whatChanged = '', whatVerified = '', reason = '' } = args
+            assertReviewSummaryLength({ whatChanged, whatVerified, reason })
+            this.delivering.set(key, turn.id)
+            try {
+              const delivered = await this.tickets.operations['ticket.deliver']({ ...args, key, actor: 'ticket-bot' }, actionSignal)
+              // Keep the verdict across context rotation. The public thread already shows the report comment.
+              const report = delivered.comments.slice(current.comments.length).find(comment => comment.body.startsWith('**验收报告**'))
+              if (report) await this.appendOnce(key, report.body, `${turn.id}-decision`)
+              // Closing retires this Pi turn. Answer a waiting chat request with the persisted report.
+              if (humanChat) {
+                const reply = report ? { id: `comment:${report.id}`, role: 'assistant' as const, text: report.body, createdAt: report.created_at,
+                  attachments: report.attachments, evidence: report.evidence } : await this.appendOnce(key, '已合入。', `${turn.id}-reply`)
+                for (const id of turn.triggers) this.waiters.get(id)?.resolve(reply)
+              }
+              return done({ status: delivered.status, branch: delivered.meta?.merged_branch })
+            } catch (error) {
+              if (error instanceof TicketError) throw new Error(`${error.code}: ${error.message}`)
+              throw error
+            } finally { this.delivering.delete(key) }
           }
           case 'ticket_rework': {
-            const needsDetails = input?.kind === 'rework' && input.text === '打回返工' && !input.attachments?.length
-            if (current.meta?.human_approval || handingOff || existsSync(handoffFile)) throw new Error('A ticket disposition is already in progress.')
-            const { brief, verificationOnly } = reworkBrief(args)
-            const requested = needsDetails ? '请告诉我哪些地方需要修改。' : brief
-            await TicketBoard.mutateAsync(this.tickets.workspace, board => {
-              const latest = board.view(key)
-              if (input) return board.reworkInstruction(key, input.id, requested, needsDetails, needsDetails ? undefined : verificationOnly, this.tickets.maxWorkerRounds, turn.id)
-              if (latest.meta?.pending_instruction) throw new Error('The ticket has an active human instruction.')
-              if (!triggers.some(trigger => trigger.kind === 'human.message')) throw new Error('Use pi_session op resume for Bot-requested Worker rounds.')
-              return board.queueRework(key, requested, verificationOnly)
-            }, this.tickets.events, undefined, undefined, true)
+            if (handingOff || existsSync(handoffFile)) throw new Error('A channel handoff was already requested in this turn.')
+            await this.tickets.operations['ticket.rework']({ key, text: args.text, actor: 'ticket-bot' }, actionSignal)
             return done({ status: 'rework_requested' })
           }
           case 'message': {
-            // A ticket channel reports to its own root project channel only; any other address is refused with that channel named.
             const trigger = messageTrigger(args, scope, { runId: turn.id, callId: call.id })
-            if (trigger.address.kind !== 'channel' || trigger.address.root !== root) throw refusedAddress(scope, 'This sender is not allowed to message that address.')
             if (!this.deliverMessage) throw new Error('The bot message service is unavailable.')
             // An attachment on its own carries evidence and cannot authorize a disposition.
             if (!trigger.text) {
@@ -936,7 +992,7 @@ export class TicketChatService {
               this.requireCandidate(current, turn.candidate)
               if (handingOff || existsSync(handoffFile)) throw new Error('A channel handoff was already requested in this turn.')
               const report = trigger.report?.review ?? { whatChanged: '已提交待审改动。',
-                whatVerified: '自动门禁已通过。', reason: '已请项目频道裁定，详情见频道话题。' }
+                whatVerified: '自动门禁已通过。', reason: '已私聊项目 Bot 请求裁定。' }
               const summary = { ...report, decisionNeeded: true }
               handingOff = true
               try { await this.sendHandoff(key, turn.candidate, { trigger, summary, decisionId: `${turn.id}-decision` }, runDir) }
@@ -947,23 +1003,44 @@ export class TicketChatService {
           default: return this.readTicketTool(current, call.name, args, call.acceptsImages, actionSignal)
         }
       }
-      const bridge = await openBotTools(runDir, tools, runTool, effects)
+      const bridge = await openBotTools(tools, runTool, effects)
       try {
+        const modelChain = resolveRoleLaunchChain(this.tickets.readConfig(), 'bots')
         const result = await runTicketStage(this.runtime, {
-          runId: turn.id, priority: ticket.priority, workspace: this.tickets.workspace, owner: { kind: 'ticket-bot', ref: key }, role: 'bots', work: 'bot',
-          cwd: this.tickets.workspace, timeoutMs: this.tickets.botTimeoutMs,
+          modelChain,
+          cwd: this.tickets.workspace,
+          systemPrompt: system,
+          systemPromptMode: 'replace',
+          tools: {
+            ...bridge.toolsSpec,
+            disableDefaultExtensions: true,
+            disableMcp: true,
+            disableContextFiles: true,
+            disableSkills: true,
+            isolateToolEnv: true,
+          },
+          timeoutMs: this.tickets.piSessionTimeoutMs,
+          concurrency: {
+            pool: 'interactive',
+            priority: ticket.priority,
+            processWork: 'bot',
+            budgetClass: 'bot',
+          },
+          retention: 'keep',
           env: { ...bridge.env, WRENYARD_SCOPE: 'ticket', WRENYARD_TICKET_KEY: key },
-          bot: { extension: bridge.extension, tools: bridge.tools, system },
+          meta: {
+            runId: turn.id,
+            workspace: this.tickets.workspace,
+            owner: { kind: 'ticket-bot', ref: key },
+            priority: ticket.priority,
+            labels: { ticketKey: key },
+          },
         }, runDir, { dir: join(dir, binding.sessionDir), id: binding.piSessionId, seeded: !!binding.seededFactPack }, async resuming => {
-          const recovery = recoveredDelivery && `Wrenyard recovered the approved delivery with status ${recoveredDelivery.status}. Use that result when replying.`
-          if (resuming) return ['Continue the interrupted ticket turn using the triggers and facts already in this conversation.', recovery].filter(Boolean).join('\n')
+          if (resuming) return 'Continue the interrupted ticket turn using the triggers and facts already in this conversation.'
           const marker = `[ticket-trigger-batch ${turn.id}]`
           const inherited = binding.generation && !binding.seededFactPack ? (await this.history(key)).filter(message => message.id.endsWith('-decision')).map(message => message.text) : []
           const prompt = [marker, JSON.stringify({ triggers, factPack: factPackDelta(pack, binding.sectionHashes),
-            workerRounds: { used: ticket.meta?.worker_rounds ?? 0, limit: this.tickets.maxWorkerRounds }, ...(inherited.length && { previousDecisions: inherited }) })]
-          if (recovery) prompt.push(recovery)
-          else if (input?.kind === 'approve') prompt.push('Call ticket_deliver for the approval if it still applies.')
-          if (input?.kind === 'rework') prompt.push('Use ticket_rework for this rework request. If details are missing, ask what should change.')
+            workerRounds: { used: ticket.meta?.worker_rounds ?? 0, limit: this.tickets.maxWorkerRounds }, ...(inherited.length && { previousDecisions: inherited }) }, botTicketField)]
           return prompt.join('\n')
         }, rotate, signal)
         if (result.pause) {
@@ -976,21 +1053,14 @@ export class TicketChatService {
         const { answer, error, id, injected } = result
         signal.throwIfAborted()
         const current = await this.ticket(key)
-        const integrationReceipt = input?.kind === 'approve' && (current.meta?.merged_branch || current.meta?.integration_failure && current.meta.last_failure?.code === current.meta.integration_failure.code)
-        const reply = answer && (!integrationReceipt || humanChat) ? await this.appendOnce(key, answer, `${turn.id}-reply`) : undefined
+        if (closed(current)) throw stageInterrupted()
+        const reply = answer ? await this.appendOnce(key, answer, `${turn.id}-reply`) : undefined
         signal.throwIfAborted()
         const refs = await this.sessions?.list(key) ?? []
         const waiting = (binding.waiting ?? []).filter(item => !results.has(item.sessionId))
         for (const ref of refs) {
           if (ref.origin?.by !== 'ticket-bot' || !ref.origin.turns.includes(turn.id) || ref.kind === 'router-worker' || ref.kind === 'story-bot') continue
-          if (ref.kind !== 'reviewer' || input) waiting.push({ sessionId: ref.sessionId, turn: turn.id, instruction: input?.id })
-        }
-        if (input && !waiting.some(item => item.instruction === input.id) && current.meta?.pending_instruction?.id === input.id &&
-            !current.meta.pending_cleanup && (input.kind !== 'approve' || !current.meta.last_failure)) {
-          // A deferred delivery keeps its trigger open so the next turn can resume it.
-          const stale = current.meta.human_approval && !approvalMatches(current, current.meta.human_approval)
-          if (input.kind === 'approve' && existsSync(deliveryFile) && !stale && (deliveryDeferred || isAwaitingDecision(current))) throw stageInterrupted()
-          turn.instruction = { id: input.id, answer }
+          if (ref.kind !== 'reviewer') waiting.push({ sessionId: ref.sessionId, turn: turn.id })
         }
         binding.waiting = waiting.length ? waiting : undefined
         const chat = humanChat || triggers.some(trigger => trigger.kind === 'ticket.message')
@@ -1021,27 +1091,9 @@ export class TicketChatService {
     }
     await channel.complete(turn.triggers)
     await this.runtime.acknowledge(this.tickets.workspace, turn.id)
-    // The turn checkpoint keeps an instruction resumable until the journal and run are acknowledged.
-    if (turn.instruction) await this.finishHumanInstruction(key, turn.instruction)
     await this.wakeSettledSessions(key, binding.waiting)
     turn.finished = true
     await channel.save(binding)
-  }
-
-  private async finishHumanInstruction(key: string, { id, answer }: NonNullable<TicketBotTurn['instruction']>) {
-    const notice = await TicketBoard.mutateAsync(this.tickets.workspace, board => {
-      const current = board.view(key)
-      const input = current.meta?.pending_instruction
-      if (input?.id !== id || current.meta?.pending_cleanup || (input.kind === 'approve' && current.meta?.last_failure)) return
-      const stale = !!current.meta?.human_approval && !approvalMatches(current, current.meta.human_approval)
-      if (input.kind === 'rework' && input.text === '打回返工' && !input.attachments?.length) {
-        board.reworkInstruction(key, id, answer || '请告诉我哪些地方需要修改。', true)
-      } else if (board.finishInstruction(key, id, stale, answer)) {
-        if (stale) return { text: '批准后需求或交付目标已修改，本次批准失效，单据未交付。请重新验收。', id: `${id}-stale` }
-        if (input.kind === 'approve') return { text: '本次批准尚未完成交付，请重试。', id: `${id}-undelivered` }
-      }
-    }, this.tickets.events, undefined, undefined, true)
-    if (notice) await this.appendOnce(key, notice.text, notice.id)
   }
 
   private requireCandidate(ticket: TicketView, candidate?: Candidate, messageId?: string): Candidate {
@@ -1050,9 +1102,9 @@ export class TicketChatService {
     if (!candidate || ticket.status !== 'in_progress' || current?.todoId !== candidate.todoId || current.attempt !== candidate.attempt ||
       current.commit !== candidate.commit || current.intent !== candidate.intent || current.factPack !== candidate.factPack ||
       current.verificationRound !== candidate.verificationRound ||
-      ticket.meta?.pending_instruction || ticket.meta?.escalation ||
+      ticket.meta?.escalation ||
       (summary?.candidate_commit === candidate.commit && summary.intent_hash === candidate.intent && (!messageId || summary.channelMessageId !== messageId))) {
-      throw new Error('A current verified candidate with no other disposition is required.')
+      throw new Error('The current work must be verified and awaiting a decision.')
     }
     return candidate
   }
@@ -1080,9 +1132,9 @@ export class TicketChatService {
     })
   }
 
-  /** The `pi_session` tool: one interface for the coding Worker and the read-only reviewer sessions of this ticket. */
-  private async piSession(ticket: TicketView, channel: TicketChannel, turn: TicketBotTurn, callId: string, triggers: TicketTrigger[], humanChat: boolean,
-    input: TicketInstruction | undefined, args: Record<string, unknown>, dispositionPending: () => boolean) {
+  /** The `agent_session` tool: one engine-agnostic interface for the coding Worker and read-only reviewer sessions of this ticket. */
+  private async agentSession(ticket: TicketView, channel: TicketChannel, turn: TicketBotTurn, callId: string, triggers: TicketTrigger[], humanChat: boolean,
+    args: Record<string, unknown>, dispositionPending: () => boolean) {
     const sessions = this.sessions
     if (!sessions) throw new Error('The ticket session service is unavailable.')
     const key = ticket.key
@@ -1117,7 +1169,7 @@ export class TicketChatService {
         if (args.sessionId === undefined) {
           if (args.verificationOnly !== undefined && args.verificationOnly !== 'media' && args.verificationOnly !== 'spec_tests') throw new Error('Unknown verificationOnly mode.')
           const id = `round-${createHash('sha256').update(JSON.stringify([turn.id, callId])).digest('hex').slice(0, 32)}`
-          const queued = await this.requestWorkerRound(key, id, prompt, channel, turn, triggers, ticket, humanChat, input, note, args.verificationOnly)
+          const queued = await this.requestWorkerRound(key, id, prompt, channel, turn, triggers, ticket, humanChat, note, args.verificationOnly)
           return 'verificationOnly' in queued ? queued : { sessionId: this.mainWorkerSessionId(ticket), role: 'worker', ...queued }
         }
         if (args.verificationOnly !== undefined) throw new Error('verificationOnly applies to the main Worker session: omit sessionId.')
@@ -1125,7 +1177,7 @@ export class TicketChatService {
         if (!target) throw new Error(`This ticket has no session ${args.sessionId}.`)
         if (target.kind === 'router-worker') {
           const id = `round-${createHash('sha256').update(JSON.stringify([turn.id, callId])).digest('hex').slice(0, 32)}`
-          const queued = await this.requestWorkerRound(key, id, prompt, channel, turn, triggers, ticket, humanChat, input, note)
+          const queued = await this.requestWorkerRound(key, id, prompt, channel, turn, triggers, ticket, humanChat, note)
           return { sessionId: target.sessionId, role: 'worker', ...queued }
         }
         if (target.kind === 'reviewer') {
@@ -1143,12 +1195,13 @@ export class TicketChatService {
         if (worker) await this.chargeWorkerRound(key)
         return { sessionId: ref.sessionId, role: sessionRole(ref), status: ref.status }
       }
+      case 'stop':
       case 'interrupt': {
-        if (typeof args.sessionId !== 'string' || !args.sessionId.trim()) throw new Error('Supply the sessionId of the session to interrupt.')
+        if (typeof args.sessionId !== 'string' || !args.sessionId.trim()) throw new Error('Supply the sessionId of the session to stop.')
         const ref = await sessions.interrupt(key, args.sessionId)
         return { sessionId: ref.sessionId, role: sessionRole(ref), status: ref.status }
       }
-      default: throw new Error('Choose a pi_session op: list, start, resume or interrupt.')
+      default: throw new Error('Choose an agent_session op: list, start, resume or stop.')
     }
   }
 
@@ -1158,8 +1211,8 @@ export class TicketChatService {
     if ((ticket.meta?.worker_rounds ?? 0) >= limit) {
       const root = rootProjectOf(ticket.project)
       throw new Error(root
-        ? `Worker round budget exhausted (${limit}). Escalate to "#${root}" via message.`
-        : `Worker round budget exhausted (${limit}). This ticket has no project channel to escalate to.`)
+        ? `Worker round budget exhausted (${limit}). Escalate to "@${projectBotId(root)}" via message.`
+        : `Worker round budget exhausted (${limit}). This ticket has no project Bot to report to.`)
     }
   }
 
@@ -1176,21 +1229,20 @@ export class TicketChatService {
 
   /** Ask the Router for another Worker round; the Router resumes the main Worker session and reruns the gates. */
   private async requestWorkerRound(key: string, id: string, text: string, channel: TicketChannel, turn: TicketBotTurn, triggers: TicketTrigger[], ticket: TicketView,
-    humanChat: boolean, input: TicketInstruction | undefined, note: string | undefined, verificationOnly?: 'media' | 'spec_tests') {
-    if ((await channel.pending()).some(item => item.kind === 'human.message' && !item.instruction && !turn.triggers.includes(item.id))) {
+    humanChat: boolean, note: string | undefined, verificationOnly?: 'media' | 'spec_tests') {
+    if ((await channel.pending()).some(item => item.kind === 'human.message' && !turn.triggers.includes(item.id))) {
       throw new Error('A newer human message is queued. Wait for the next ticket turn before requesting a Worker round.')
     }
     const verification = reworkBrief({ brief: text, verificationOnly }).verificationOnly
-    const specRetry = resolveSpecRetryRequest({ ticket, triggers, humanChat, instruction: input, verification })
+    const specRetry = resolveSpecRetryRequest({ ticket, triggers, humanChat, verification })
     if (specRetry.useSpecRetry) {
-      const queued = await this.tickets.engine.requestSpecRetry(key, id, specRetry.failureId,
-        input?.kind === 'rework' ? { id: input.id, comment: text } : undefined)
+      const queued = await this.tickets.engine.requestSpecRetry(key, id, specRetry.failureId)
       await this.appendOnce(key, note ?? '已安排重跑验收测试。', id)
       return { ...queued, verificationOnly: verification }
     }
     const failure = triggers.findLast(trigger => trigger.kind === 'gate.failed')
     // A new human instruction can address a failure whose Trigger was already handled.
-    const failureId = (humanChat || input?.kind === 'rework') && ticket.meta?.last_failure
+    const failureId = humanChat && ticket.meta?.last_failure
       ? ticket.history.findLast(entry => entry.field === 'last_failure')?.id
       : failure?.kind === 'gate.failed' ? failure.failureId : turn.failureId
     const queued = await this.tickets.engine.requestWorkerRound(key, id, text, this.tickets.maxWorkerRounds, turn.candidate, failureId, verification, turn.id)
@@ -1203,8 +1255,8 @@ export class TicketChatService {
     const sessions = this.sessions
     if (!sessions) throw new Error('The ticket session service is unavailable.')
     const key = ticket.key
-    const focus = args.focus
-    if (!isReviewFocus(focus)) throw new Error('Supply a review focus: code, alignment or evidence.')
+    const focus = normalizeReviewFocus(args.focus)
+    if (!focus) throw new Error('Supply a review focus: code, alignment, evidence, security or privacy.')
     if (args.verificationOnly !== undefined) throw new Error('A reviewer session does not take verificationOnly.')
     const id = `reviewer-${createHash('sha256').update(JSON.stringify([turn.id, callId])).digest('hex').slice(0, 32)}`
     // The reviewer reads the candidate where it lives: a verified candidate in its worktree, else the held worktree,
@@ -1215,10 +1267,10 @@ export class TicketChatService {
     if (jobs.filter(job => job.request.turn === turn.id).length >= 2 || jobs.length >= 2) {
       throw new Error('At most two reviews can run in parallel or be launched in one turn.')
     }
-    if (turn.candidate && ticket.status !== 'done') {
+    if (turn.candidate) {
       const candidate = this.requireCandidate(ticket, turn.candidate)
       const worktree = this.tickets.engine.state.readTodo(candidate.todoId).worktree_path
-      if (!worktree) throw new Error('The candidate worktree has been reclaimed.')
+      if (!worktree) throw new Error('The worktree has been reclaimed.')
       cwd = worktree
       await assertCandidate(cwd, candidate.commit)
     }
@@ -1252,9 +1304,10 @@ export class TicketChatService {
       const id = /^(reviewer-[0-9a-f]{32})\.json$/.exec(name)?.[1]
       if (!id || names.has(`${id}.reported.json`)) continue
       const request = await readJsonIfPresent(join(dir, name)) as ReviewRequest | undefined
-      if (request && isReviewFocus(request.focus)) jobs.push({ id, request })
+      const focus = request && normalizeReviewFocus(request.focus)
+      if (request && focus) jobs.push({ id, request: { ...request, focus } })
     }
-    return jobs.length && (await this.planningKeys([key])).size ? [] : jobs
+    return jobs.length && !await this.openExecution(key) ? [] : jobs
   }
 
   private async reviewReported(key: string, id: string): Promise<boolean> {
@@ -1293,7 +1346,7 @@ export class TicketChatService {
 
   /** Run every queued review round whose report is still due, and bring each filed report back to the ticket channel. */
   private async dispatchReviews(key: string, restart?: { ref: TicketSessionRef; envName: string }): Promise<void> {
-    const paused = () => this.stopping || this.tickets.engine.draining || this.botPause.signal.aborted
+    const paused = () => this.stopping || this.closing.has(key) || this.tickets.engine.draining || this.botPause.signal.aborted
     if (paused() || !this.sessions) return
     const sessions = this.sessions
     let jobs: Awaited<ReturnType<TicketChatService['reviewJobs']>>
@@ -1302,8 +1355,8 @@ export class TicketChatService {
       return
     }
     if (paused()) return
-    const signal = this.botPause.signal
     for (const { id, request } of jobs) {
+      const signal = this.botSignal(key)
       if (restart && restart.ref.sessionId !== (request.resume ?? id)) continue
       if (this.reviews.has(id) || this.reviewSessions.has(request.resume ?? id)) continue
       const sessionId = request.resume ?? id
@@ -1332,7 +1385,7 @@ export class TicketChatService {
         const settled = await outcome
         // A run the daemon stopped filed nothing: the round stays due, and the next dispatch resumes the same session
         // instead of bringing an empty report to this channel.
-        if (settled.interrupted) return
+        if (settled.interrupted || signal.aborted) return
         await this.reportReview(sessions, key, id, sessionId, settled, request.candidate)
         await persistAsync(this.reviewDir(key), { [`${id}.reported.json`]: { id } })
       }).catch(error => {
@@ -1340,7 +1393,7 @@ export class TicketChatService {
         console.warn(`Ticket reviewer failed for ${key}`, error)
         return this.reportFailedReview(sessions, key, id, sessionId, request, previousRun, error)
       }).finally(() => { this.reviews.delete(id); this.reviewSessions.delete(sessionId) })
-      this.reviews.set(id, task)
+      this.reviews.set(id, { key, task })
     }
     this.dispatchReviewReports(key)
   }
@@ -1357,8 +1410,8 @@ export class TicketChatService {
     if (!sessions || this.stopping || this.tickets.engine.draining || signal.aborted) return
     // A round that ran outside a queued review returns to the same conversation.
     const reports = await sessions.undeliveredReviews(key)
-    if (!reports.length || (await this.planningKeys([key])).size) return
-    if (this.stopping || this.tickets.engine.draining || signal.aborted) return
+    if (!reports.length || !await this.openExecution(key)) return
+    if (this.stopping || this.closing.has(key) || this.tickets.engine.draining || signal.aborted) return
     for (const { sessionId, outcome } of reports) {
       if (this.reviewSessions.has(sessionId)) continue
       this.reviewSessions.add(sessionId)
@@ -1367,7 +1420,7 @@ export class TicketChatService {
         return this.reportReview(sessions, key, `${sessionId}@${settled.run}`, sessionId, settled, undefined)
       }).catch(error => { if (!signal.aborted && !isStageInterrupted(error)) console.warn(`Ticket reviewer report failed for ${key}`, error) })
         .finally(() => { this.reviews.delete(`deliver:${sessionId}`); this.reviewSessions.delete(sessionId) })
-      this.reviews.set(`deliver:${sessionId}`, task)
+      this.reviews.set(`deliver:${sessionId}`, { key, task })
     }
   }
 }

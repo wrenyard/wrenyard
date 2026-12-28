@@ -2,12 +2,14 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { basename, dirname, join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { workspaceHash } from '@wrenyard/paths'
+import { recordReviewedWork } from '../../../tests/spec/_ticket-delivery.ts'
 import { TicketRouter } from '../lib/core/router/engine.mts'
-import { PiRuntimeService } from '../lib/daemon/execution/pi-runtime-service.mts'
+import { AgentExecutor } from "../lib/daemon/execution/index.mts"
 import { interruptedRunMs } from '../lib/core/router/worker-runner.mts'
-import { repairSessionTail } from '../lib/daemon/execution/session-repair.mts'
+import { repairSessionTail } from '../lib/daemon/execution/drivers/pi/session-repair.mts'
 import { ToolEffects } from '../lib/daemon/execution/tool-effects.mts'
 import type { ChannelThreadListResult } from '@wrenyard/protocol/channel'
+import { ticketCard } from '../lib/core/ticket/channel-events.mts'
 import { ChannelStore } from '../lib/daemon/services/channel-store.mts'
 import { readChannelJournal, type TicketTrigger } from '../lib/daemon/services/ticket-channel.mts'
 import type { TicketChatListResult } from '@wrenyard/protocol/workspace'
@@ -25,7 +27,13 @@ const { device, board, view, create, current, run, counters, rpc, calls, daemon,
 const store = () => device().store()
 const registry = () => device().registry()
 const limitWorkerRounds = () => device().configure({ maxWorkerRounds: 1 })
-const runtimes: PiRuntimeService[] = []
+const runtimes: AgentExecutor[] = []
+
+async function prepareIntegration(key: string) {
+  await eventually(() => existsSync(join(root, 'review-ready'))).toBe(true)
+  board(store => recordReviewedWork(store, key), false)
+  await device().waitForReviewCompletion(key)
+}
 
 function chatJournal(key: string) {
   const journal = join(state, 'ticket-chats', workspaceHash(workspace), key, 'triggers.jsonl')
@@ -101,18 +109,18 @@ describe.skipIf(process.platform === 'win32')('Durable Router workers', () => {
     expect(original).toMatchObject({ daemon: { pid: first.child.pid }, pgid: first.launch.pid, state: 'running', session: { id: first.launch.id } })
     expect(existsSync(first.todo.worker.result_file)).toBe(false)
     expect(readFileSync(first.launch.file, 'utf8')).not.toContain('Incomplete streamed fragment')
-    const live = new PiRuntimeService({ readConfig: () => ({}), env: { ...process.env, TEST_ROOT: root, TEST_PI_MODE: 'hold' },
+    const live = new AgentExecutor({ readConfig: () => ({}), env: { ...process.env, TEST_ROOT: root, TEST_PI_MODE: 'hold' },
       resolveExecutable: async () => device().pi })
     runtimes.push(live)
-    const other = await live.launch({ runId: 'other-live', workspace, cwd: checkout, prompt: 'Stay running', modelOverride: 'fixture/model',
-      resultFilePath: join(root, 'other-result.json') })
+    const other = await live.run({ modelChain: ['pi:fixture/model'], cwd: checkout, prompt: 'Stay running',
+      meta: { runId: 'other-live', workspace, resultFilePath: join(root, 'other-result.json') } })
     await eventually(() => calls().length).toBe(2)
     await stop(first.child, 'SIGKILL')
     expect(processAlive(first.launch.pid)).toBe(true)
     expect(processAlive(first.launch.descendant!)).toBe(true)
     await daemon('inspect')
     await eventually(() => processAlive(first.launch.pid) || processAlive(first.launch.descendant!)).toBe(false)
-    expect(processAlive(other.pid)).toBe(true)
+    expect(processAlive(other.pid!)).toBe(true)
     expect((await registry().read(workspace, other.runId))?.state).toBe('running')
     await eventually(() => calls().length).toBe(3)
     expect(calls()[2].argv).toContain(first.launch.id)
@@ -198,7 +206,7 @@ describe.skipIf(process.platform === 'win32')('Durable Router workers', () => {
         if (status !== 'ready') await rpc('router.tick')
         return (await current(key)).status
       }).toBe('ready')
-      await device().waitForReviewCompletion(key)
+      await prepareIntegration(key)
       if (delivery) git(checkout, 'commit', '-q', '--allow-empty', '-m', 'chore: advance target')
     }
     const target = git(checkout, 'rev-parse', 'HEAD')
@@ -244,7 +252,7 @@ describe.skipIf(process.platform === 'win32')('Durable Router workers', () => {
       expect(recovered).not.toHaveProperty(field)
     }
     expect(store().listSlots()).toEqual([])
-    await expect(rpc('ticket.instruct', { key, kind: 'approve' })).rejects.toThrow()
+    await expect(rpc('ticket.deliver', { key })).rejects.toThrow()
     expect(git(checkout, 'rev-parse', 'HEAD')).toBe(target)
     expect(calls()).toHaveLength(dispatch ? 0 : 1)
   }, 30_000)
@@ -258,7 +266,10 @@ describe.skipIf(process.platform === 'win32')('Durable Router workers', () => {
       const channels = new ChannelStore({ workspaceRoot: workspace, stateRoot: state })
       await channels.reconcileProjectChannels(['app'])
       const channel = (await channels.getChannelByRootProject('app'))!
-      const threadRootId = await channels.ticketMessageThread(channel.id, (await view(key)))
+      // A historical ticket discussion can still receive human replies after a restart.
+      const threadRootId = `ticket-message:${key}`
+      if (source === 'channel') await channels.postCard({ channelId: channel.id, authorKind: 'system', authorId: 'system',
+        card: ticketCard(await view(key)) }, undefined, threadRootId)
       const records = chatJournal(key)
       const humanTriggers = async () => (await records()).flatMap(record => 'trigger' in record && record.trigger.kind === 'human.message' ? [record.trigger] : [])
       const injections = async (id: string) => (await records()).flatMap(record => 'injected' in record ? record.injected : []).filter(injected => injected === id)
@@ -267,8 +278,6 @@ describe.skipIf(process.platform === 'win32')('Durable Router workers', () => {
       const child = await daemon('chat-window', { TEST_HUMAN_CHAT_CRASH: boundary })
       const reviewAndCheck = async () => {
         await eventually(() => device().workerSettled(key)).toBe(true)
-        await rpc('router.tick')
-        await device().waitForReviewCompletion(key)
         await rpc('router.tick')
         await eventually(() => view(key)).toMatchObject({ status: 'in_progress', meta: { worker_rounds: 1, worker_request: { id: expect.any(String) } } })
       }
@@ -388,10 +397,10 @@ describe.skipIf(process.platform === 'win32')('Durable Router workers', () => {
     const { messages } = await rpc<TicketChatListResult>('ticket.chat.list', { key: ticket.key })
     const sessionId = `router-${(await current(ticket.key)).id}-1`
     expect(messages.filter(message => message.event?.kind === 'round')).toMatchObject([
-      { event: { round: 1, absorbed: ['状态：待处理 → 进行中', expect.stringContaining('工作树已创建')], session: { sessionId, title: 'Worker' } } },
+      { event: { round: 1, absorbed: ['状态：待处理 → 进行中', expect.stringContaining('工作树已创建')], session: { sessionId, title: '执行员' } } },
     ])
     expect(messages.filter(message => message.sessions?.length)).toMatchObject([
-      { id: `${turnId}-reply`, sessions: [{ sessionId, title: 'Worker 返工' }] },
+      { id: `${turnId}-reply`, sessions: [{ sessionId, title: '执行员返工' }] },
     ])
   }, 30_000)
 
@@ -463,7 +472,7 @@ describe.skipIf(process.platform === 'win32')('Durable Router workers', () => {
       await rpc('router.tick')
       expect((await view(ticket.key)).status).toBe('in_progress')
       if (phase === 'integration') {
-        await device().waitForReviewCompletion(ticket.key)
+        await prepareIntegration(ticket.key)
         git(checkout, 'commit', '-q', '--allow-empty', '-m', 'chore: advance target')
       }
     }
@@ -481,11 +490,11 @@ describe.skipIf(process.platform === 'win32')('Durable Router workers', () => {
       await tick
     }
     if (phase === 'review') {
-      await eventually(async () => (await view(ticket.key)).meta?.review_summary).toBeDefined()
+      await eventually(async () => (await view(ticket.key)).status).toBe('done')
       await rpc('router.resume')
     }
     await eventually(async () => { await rpc('router.tick'); return (await view(ticket.key)).status }).toBe('done')
-    expect(await rpc('router.status')).toMatchObject({ active: 0, paused: 0 })
+    await eventually(() => rpc('router.status')).toMatchObject({ active: 0, paused: 0 })
     expect((await view(ticket.key)).status).toBe('done')
   }, 30_000)
 })

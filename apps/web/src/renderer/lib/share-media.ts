@@ -1,9 +1,27 @@
+import { webEvidenceUrl } from '../../ticket-evidence';
 import { cachedMediaBlob } from './use-evidence-source';
+import { apiFetch } from './web-transport';
+
+const VERIFIED_MEDIA_PATH = /^\/api\/(?:evidence|channel-media)\//;
 
 const EXTENSIONS: Record<string, string[]> = {
   'image/png': ['png'], 'image/jpeg': ['jpg', 'jpeg'], 'image/webp': ['webp'], 'image/gif': ['gif'], 'image/svg+xml': ['svg'],
   'video/mp4': ['mp4', 'm4v'], 'video/webm': ['webm'], 'video/quicktime': ['mov'],
 };
+
+/** Whether the current browser can invoke the native Share Sheet with media files. */
+export function canShareMedia(mediaType?: 'image' | 'video'): boolean {
+  if (typeof navigator === 'undefined' || typeof File !== 'function') return false;
+  if (typeof navigator.canShare !== 'function' || typeof navigator.share !== 'function') return false;
+  try {
+    const probe = mediaType === 'video'
+      ? new File([], 'probe.mp4', { type: 'video/mp4' })
+      : new File([], 'probe.png', { type: 'image/png' });
+    return navigator.canShare({ files: [probe] });
+  } catch {
+    return false;
+  }
+}
 
 function decodeDataUrl(src: string): Blob | undefined {
   const match = /^data:([^;,]*)(;base64)?,(.*)$/s.exec(src);
@@ -18,17 +36,22 @@ function decodeDataUrl(src: string): Blob | undefined {
   return new Blob([decodeURIComponent(payload)], { type: mime });
 }
 
-/** Read displayed media into a file whose name and type agree, so the system can save it to the photo library. */
-export async function readMediaFile(src: string, name: string, signal: AbortSignal): Promise<File> {
+/** Read displayed or remote verified media into a file whose name and type agree, so the system can save it to the photo library. */
+export async function readMediaFile(src: string, name: string, signal: AbortSignal, credentials?: RequestCredentials): Promise<File> {
   let blob = cachedMediaBlob(src) ?? (src.startsWith('data:') ? decodeDataUrl(src) : undefined);
+  let headerType = '';
   if (!blob) {
-    const response = await fetch(src, { signal });
+    const verifiedPath = webEvidenceUrl(src);
+    const response = VERIFIED_MEDIA_PATH.test(verifiedPath)
+      ? await apiFetch(verifiedPath, { signal })
+      : await fetch(src, credentials ? { signal, credentials } : { signal });
     if (!response.ok) throw new Error(`读取媒体失败（HTTP ${response.status}）`);
+    headerType = response.headers.get('content-type') ?? '';
     blob = await response.blob();
   }
   const base = name.replace(/[\\/:*?"<>|]/g, '_').trim() || 'media';
   const extension = /\.([a-z0-9]+)$/i.exec(base)?.[1].toLowerCase() ?? '';
-  const declared = blob.type.split(';')[0].trim().toLowerCase();
+  const declared = (blob.type || headerType).split(';')[0].trim().toLowerCase();
   const type = EXTENSIONS[declared] ? declared
     : Object.keys(EXTENSIONS).find(mime => EXTENSIONS[mime].includes(extension)) ?? declared;
   const expected = EXTENSIONS[type];

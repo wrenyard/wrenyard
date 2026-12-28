@@ -292,7 +292,7 @@ it.each(['done', 'cancelled'] as const)('reveals an archived %s Story in the pro
   await click(button('在项目页面中查看', detail));
   expect(aside()).toBe(detail);
   expect(location.search).toBe(`?ticket=${story}`);
-  expect(button('显示已归档').getAttribute('aria-pressed')).toBe('true');
+  expect(button('显示全部').getAttribute('aria-pressed')).toBe('true');
   await act(async () => { await cache.refetchQueries({ queryKey: ['workspace', generation, 'intent-tree', { includeArchived: true }] }, { cancelRefetch: false }); });
   expect(button(`打开 ${story}`, tree()).closest('[data-highlighted="true"]')).toBeTruthy();
 });

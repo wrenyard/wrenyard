@@ -11,7 +11,7 @@ import { resolveHostVisibleProjects } from '../lib/core/project/visibility.mts'
 import { reviewIntentHash } from '../lib/core/ticket/intent-tree.mts'
 import { openPlanner } from './planner-fixture.ts'
 import { TicketBoard } from '../lib/core/ticket/store.mts'
-import { PiRuntimeService } from '../lib/daemon/execution/pi-runtime-service.mts'
+import { AgentExecutor } from "../lib/daemon/execution/index.mts"
 import { ChannelStore } from '../lib/daemon/services/channel-store.mts'
 import { ChannelTicketBridge } from '../lib/daemon/services/channel-ticket-bridge.mts'
 import { TicketRouterService } from '../lib/daemon/services/ticket-router-service.mts'
@@ -36,7 +36,7 @@ async function fixture() {
   const channels = new ChannelStore({ workspaceRoot: workspace, stateRoot, envName: () => resolveEnvName(readConfig()) })
   const bridge = new ChannelTicketBridge(workspace, channels, error => { throw error })
   const budget = await fixedBudget()
-  const runtime = new PiRuntimeService({ readConfig, budget })
+  const runtime = new AgentExecutor({ readConfig, budget })
   const service = new TicketRouterService(workspace, readConfig, budget, runtime, bridge)
   onTestFinished(async () => { await service.stop(); await runtime.shutdown() })
   const rpc = new RpcRouter()
@@ -105,10 +105,10 @@ it('shows local projects and their ancestors across views and keeps exact ticket
     expect(await call('ticket.get', { key: ticket.key.toLowerCase() })).toMatchObject({ key: ticket.key })
   }
   expect(readFileSync(ticketFile(hidden.key))).toEqual(before)
-  expect((await channels.listMessages({ channelId: alpha.id })).messages.flatMap(message => message.cards?.map(card => card.ticketKey) ?? [])).toEqual([child.key])
+  expect((await channels.listMessages({ channelId: alpha.id })).messages).toEqual([])
   const inbox = await call('channel.list', { includeDecisions: true })
   expect(inbox.channels.map(channel => channel.id).sort()).toEqual([alpha.id, general.id].sort())
-  expect(inbox.unreadChannelIds?.sort()).toEqual([alpha.id, general.id].sort())
+  expect(inbox.unreadChannelIds?.sort()).toEqual([general.id])
   define('beta', hostname())
   expect((await call('channel.list', {})).unreadChannelIds).toContain(beta.id)
   expect((await channels.listMessages({ channelId: beta.id })).messages).toMatchObject([{ text: 'Remote update' }])
@@ -164,8 +164,8 @@ it('filters inbox decisions that identify a ticket only through its discussion t
   await channels.reconcileProjectChannels(['alpha'])
   const { id: channelId, ownerBotId } = (await channels.getChannelByRootProject('alpha'))!
   const { key } = await call('ticket.create', { title: 'Review the export plan', project: 'alpha', sourceChannelId: channelId })
-  const { messages: [root] } = await call('channel.message.list', { channelId })
-  expect(root.cards).toMatchObject([{ kind: 'ticket', ticketKey: key }])
+  const { message: root } = await call('channel.card.post', { channelId, authorId: ownerBotId, authorKind: 'bot',
+    card: { kind: 'ticket', ticketKey: key, title: 'Review the export plan', project: 'alpha', status: 'todo', specSummary: { passed: 0, total: 0 } } })
   await call('ticket.update', { key, env: 'Boreal' })
   const postDecision = (decisionId: string, threadRootId?: string) => call('channel.card.post', {
     channelId, threadRootId, authorKind: 'bot', authorId: ownerBotId,

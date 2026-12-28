@@ -46,4 +46,6 @@ export function registerRoutineHandlers(router: RpcRouter, options: RoutineRpcHa
       scheduler.remove(params.id)
       return { deleted: true as const }
     }))
+  router.register('routine.history', (params, _message, context) =>
+    call(context, 'routine.history', () => scheduler.history(params.id, params.limit)))
 }

@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto'
 import { mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
-import { TICKET_PRIORITIES, type TicketPriority, type PoolName, type ResourceSnapshot } from '@wrenyard/protocol/workspace'
+import { MIN_ADMISSION_DISK_GB, TICKET_PRIORITIES, type TicketPriority, type PoolName, type ResourceSnapshot } from '@wrenyard/protocol/workspace'
 import { ADMISSION_ZONES, advanceAdmission, GREEN_WINDOW_MS, initialAdmission, memoryRedlineMB, type AdmissionDemand, type AdmissionState, type AdmissionView } from './admission-controller.mts'
 import { EventLoopAdmission, type EventLoopWindow } from './event-loop-admission.mts'
 import { addWeight, attributeProcesses, emptyLedger, emptyWeight, type GroupOwner, type ResourceLedger, type Weight } from './ledger.mts'
@@ -55,8 +55,12 @@ const PI_CEILING = 8
 const AGE_STEP_MS = 15_000
 const units = (pool: PoolName) => pool === 'bash' ? 2 : 1
 
-function rank(request: Request, now: number): number {
-  return TICKET_PRIORITIES.indexOf(request.owner.priority ?? 'medium') - Math.floor((now - request.requestedAt) / AGE_STEP_MS)
+function rank(request: Request, now: number, computeBrake: boolean): number {
+  const { owner, requestedAt } = request
+  const priority = TICKET_PRIORITIES.indexOf(owner.priority ?? 'medium') - Math.floor((now - requestedAt) / AGE_STEP_MS)
+  // Break ties in favor of interactive Bots and finishing work without overriding urgency or aging.
+  const preferred = owner.flow === 'exit' || owner.class === 'bot' && owner.flow !== 'intake'
+  return computeBrake && preferred ? priority - 0.5 : priority
 }
 const CONTROLLER_FILE = 'controller.json'
 const POOLS: readonly PoolName[] = ['pi-worker', 'reviewer', 'bash']
@@ -85,6 +89,7 @@ export class ResourceBudgetManager {
   private ledger = emptyLedger()
   private sequence = 0
   private routerWaiting?: { pool: PoolName; flow?: LeaseFlow }
+  private exitReservedUntil = 0
   private exiting: ReadonlySet<string> = new Set()
   private controllerDir?: string
   private timer?: NodeJS.Timeout
@@ -175,16 +180,20 @@ export class ResourceBudgetManager {
     return this.sample()
   }
 
-  admission(): AdmissionView {
+  admission(reservation?: Lease): AdmissionView {
     const { limit, zone, reason, changedAt } = this.controller
     this.expireEventLoop(performance.now())
-    const idle = this.activePi === 0 && this.leases.bash.size === 0
+    // The first Worker must still qualify for idle admission when it rechecks its own reservation.
+    const reserved = reservation && this.leases['pi-worker'].get(reservation.id)?.lease === reservation
+    const idle = this.activePi === (reserved ? 1 : 0) && this.leases.bash.size === 0
     return { open: !this.closed && zone !== 'brake' && (idle || !this.eventLoop.deferred), limit, zone, ...(reason && { reason }), changedAt }
   }
 
   availableWorkerSlots(running = this.activePi): number {
     const { open, limit } = this.admission()
-    if (!open || this.queues['pi-worker'].length || this.queues.reviewer.length || this.congested()) return 0
+    if (this.queues['pi-worker'].length || this.queues.reviewer.length) return 0
+    if (this.computeBrake) return running === 0 && this.canUseBrakeSlot('pi-worker', { class: 'worker', flow: 'intake' }) ? 1 : 0
+    if (!open || this.congested()) return 0
     const active = Math.max(running, this.activePi)
     return Math.max(0, Math.min(limit - active, 2 * (limit - this.leases.bash.size) - active))
   }
@@ -204,6 +213,7 @@ export class ResourceBudgetManager {
   }
 
   private exitReserve(counted?: ReadonlySet<string>): number {
+    if (this.computeBrake) return 0
     const exits = [...this.unleased(this.exiting)].filter(key => !counted?.has(key))
     return Math.min(exits.length, this.controller.limit - 1)
   }
@@ -383,32 +393,51 @@ export class ResourceBudgetManager {
     return true
   }
 
-  private admissionOpenFor(owner: LeaseOwner): boolean {
-    return this.admission().open || this.diskBrakeAllows(owner)
+  private get computeBrake(): boolean {
+    const { zone, reason } = this.controller
+    return zone === 'brake' && (reason === 'cpu' || reason === 'memory')
+  }
+
+  /** Pi sessions share one slot and all commands share another. A reservation already occupies its slot. */
+  private canUseBrakeSlot(pool: PoolName, owner: LeaseOwner, reserved = false): boolean {
+    if (this.closed || this.eventLoop.deferred) return false
+    if (pool === 'bash') {
+      if (!reserved && owner.flow !== 'exit' && this.exiting.size && Date.now() < this.exitReservedUntil) return false
+      return this.leases.bash.size === (reserved ? 1 : 0)
+    }
+    // CPU or memory pressure can mask a simultaneous disk brake.
+    const { diskFreeGB } = this.machine
+    if (owner.class === 'worker' && owner.flow === 'intake' && diskFreeGB !== null && diskFreeGB < MIN_ADMISSION_DISK_GB) return false
+    return this.activePi === (reserved ? 1 : 0)
+  }
+
+  private canStartReserved(lease: Lease): boolean {
+    const { open, limit } = this.admission(lease)
+    if (this.computeBrake) return this.canUseBrakeSlot(lease.pool, lease.owner, true)
+    if (lease.pool === 'bash' && lease.owner.flow === 'exit') return true
+    return open && (lease.pool === 'bash' || this.activePi <= limit) || this.diskBrakeAllows(lease.owner)
   }
 
   canStartWorker(lease?: Lease): boolean {
-    return lease?.active ? this.admissionOpenFor(lease.owner) && (this.diskBrakeAllows(lease.owner) || this.activePi <= this.controller.limit) : this.availableWorkerSlots() > 0
+    return lease?.active ? this.canStartReserved(lease) : this.availableWorkerSlots() > 0
   }
 
   private canGrant(pool: PoolName, owner: LeaseOwner, bashClass: BashRequestClass = 'regular'): boolean {
     const shell = pool === 'bash'
     const router = owner.class === 'router'
+    const { open, limit } = this.admission()
+    if (this.computeBrake) return this.canUseBrakeSlot(pool, owner)
     if (shell && owner.flow === 'exit') return this.canExit()
-    // One child can always drain its parent, even after a multiplicative decrease.
-    if (shell && !this.leases.bash.size) return !router || this.admissionOpenFor(owner)
-    const { open, limit, zone, reason } = this.admission()
     const admissionOpen = open || this.diskBrakeAllows(owner)
-    // CPU pressure blocks new workers, while an open admission window and CPU recovery
-    // retain command places for running sessions. Keep one bounded quick lane so a long
-    // command cannot occupy every place needed by read-only queries.
-    if (shell && !router && (open || zone === 'brake' && reason === 'cpu')) {
+    // One child can always drain its parent, even after a multiplicative decrease.
+    if (shell && !this.leases.bash.size) return !router || admissionOpen
+    // Keep a bounded quick lane for read-only queries while admission is open.
+    if (shell && !router && open) {
       const active = this.leases.bash.size
       const hasQuick = [...this.leases.bash.values()].some(entry => entry.bashClass === 'quick')
       const hasRegular = [...this.leases.bash.values()].some(entry => entry.bashClass === 'regular')
       const cost = units(pool)
-      const withinBudget = open && this.activePi + 2 * active + cost <= 2 * limit
-      if (withinBudget) return true
+      if (this.activePi + 2 * active + cost <= 2 * limit) return true
       const capacity = Math.min(2, Math.floor(limit))
       if (bashClass === 'quick') return capacity >= 2 && !hasQuick
       return active < capacity && !hasRegular
@@ -421,12 +450,11 @@ export class ResourceBudgetManager {
     return !router || ![...this.leases.bash.values()].some(entry => entry.lease.owner.class === 'router')
   }
 
-  /** One delivery command runs beside the session budget. CPU load and event-loop delay come from the work it must outlive,
-   * so neither closes this lane. Disk pressure leaves this lane open so existing tickets can finish and release their worktrees. */
+  /** Outside a compute brake, a delivery can run alongside other commands to release its worktree. */
   private canExit(): boolean {
     const { zone, reason } = this.controller
     if (this.closed || [...this.leases.bash.values()].some(entry => entry.lease.owner.flow === 'exit')) return false
-    return zone !== 'brake' || reason === 'cpu' || reason === 'disk' || !this.leases.bash.size
+    return zone !== 'brake' || reason === 'disk' || !this.leases.bash.size
   }
 
   tryAcquire(pool: PoolName, owner: LeaseOwner, bashClass: BashRequestClass = 'regular'): Lease | undefined {
@@ -476,13 +504,17 @@ export class ResourceBudgetManager {
   private grant(pool: PoolName, owner: LeaseOwner, requestedAt: number, bashClass: BashRequestClass = 'regular'): Lease {
     const id = randomUUID()
     const grantedAt = Date.now()
+    if (this.computeBrake && pool === 'bash' && owner.flow === 'exit') {
+      this.exitReservedUntil = 0
+      if (this.routerWaiting?.flow === 'exit') this.routerWaiting = undefined
+    }
     const leases = this.leases[pool]
     let ciStarted = false
     const lease: Lease = { id, pool, owner: { ...owner }, weight: { ...this.weight(pool) }, grantedAt, queuedMs: grantedAt - requestedAt,
       get active() { return leases.has(id) },
       startCi: () => {
         if (!lease.active) return false
-        ciStarted ||= owner.flow === 'exit' || this.admission().open || this.diskBrakeAllows(owner)
+        ciStarted ||= this.canStartReserved(lease)
         return ciStarted
       },
       attach: pgid => {
@@ -497,14 +529,20 @@ export class ResourceBudgetManager {
   }
 
   private release({ lease }: ActiveLease): boolean {
-    return this.leases[lease.pool].delete(lease.id)
+    if (!this.leases[lease.pool].delete(lease.id)) return false
+    // Allow one second for the Router wakeup and one for its retry. A skipped retry must not stall Bash.
+    if (lease.pool === 'bash' && !this.leases.bash.size && this.computeBrake && this.routerWaiting?.flow === 'exit') {
+      this.exitReservedUntil = Date.now() + 2 * SAMPLE_INTERVAL_MS
+    }
+    return true
   }
 
   private drainQueues(): void {
     if (this.closed) return
     const now = Date.now()
     const waiting = POOLS.flatMap(pool => this.queues[pool].map(request => ({ pool, request })))
-    waiting.sort(({ request: a }, { request: b }) => rank(a, now) - rank(b, now) || a.sequence - b.sequence)
+    const computeBrake = this.computeBrake
+    waiting.sort(({ request: a }, { request: b }) => rank(a, now, computeBrake) - rank(b, now, computeBrake) || a.sequence - b.sequence)
     for (const { pool, request } of waiting) {
       if (!this.canGrant(pool, request.owner, request.bashClass)) continue
       const queue = this.queues[pool]

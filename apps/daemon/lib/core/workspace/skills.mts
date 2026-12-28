@@ -2,7 +2,7 @@ import { lstat } from 'node:fs/promises'
 import { directoryEntries, isMissing, readRegularText } from './file-io.mts'
 import { basename, join, relative, resolve } from 'node:path'
 import type { ToolSpec } from '@wrenyard/ai/transport'
-import { parseMarkdownFrontmatter } from './frontmatter.mts'
+import { frontmatterProjects, parseMarkdownFrontmatter } from './frontmatter.mts'
 
 export interface WorkspaceSkill {
   name: string
@@ -30,12 +30,6 @@ function optionalString(value: unknown): string | undefined {
   return value.trim() || undefined
 }
 
-function optionalStrings(value: unknown): string[] | undefined {
-  if (value === undefined) return undefined
-  if (!Array.isArray(value) || !value.every(item => typeof item === 'string')) throw new Error('Expected a string array')
-  return value
-}
-
 function parseSkill(path: string, text: string, legacyProject?: string): WorkspaceSkill {
   const { data, body } = parseMarkdownFrontmatter(text)
   const declaredName = optionalString(data.name)
@@ -43,7 +37,7 @@ function parseSkill(path: string, text: string, legacyProject?: string): Workspa
   const name = declaredName ?? basename(path, '.md')
   const title = /^# +([^\r\n]+)/mu.exec(body)?.[1]?.trim() || name
   const description = optionalString(data.description) ?? title
-  const projects = optionalStrings(data.projects) ?? (legacyProject ? [legacyProject] : undefined)
+  const projects = frontmatterProjects(data.projects) ?? (legacyProject ? [legacyProject] : undefined)
   return { name, title, description, ...(projects && { projects }), body }
 }
 
@@ -88,7 +82,7 @@ export async function workspaceSkills(
         const skill = parseSkill(path, text, legacyProject)
         if (include(skill) && !skills.has(skill.name)) skills.set(skill.name, skill)
       } catch {
-        console.warn(`Skipping invalid workspace skill ${JSON.stringify(relative(root, path))}`)
+        console.warn(`Skipping invalid workspace skill ${JSON.stringify(relative(root, path).replaceAll('\\', '/'))}`)
       }
     }
   }

@@ -34,6 +34,14 @@ export function shouldInvalidateRouterQuery(queryKey: readonly unknown[]) {
   return queryKey[2] === 'router';
 }
 
+export function shouldInvalidatePipelineQuery(queryKey: readonly unknown[], project?: string, pipelineId?: string) {
+  if (queryKey[2] === 'pipelines') return true;
+  if (queryKey[2] !== 'pipeline-runs') return false;
+  if (project && queryKey[3] !== project) return false;
+  if (pipelineId && queryKey[4] !== pipelineId) return false;
+  return true;
+}
+
 if (typeof window !== 'undefined') {
   installTicketRefresh(queryClient, transport.ticketStreamsReady);
   listen('web-workspace', () => void queryClient.invalidateQueries({
@@ -44,6 +52,12 @@ if (typeof window !== 'undefined') {
   }, { cancelRefetch: false }));
   listen('router-data-changed', () => void queryClient.invalidateQueries({
     queryKey: ['workspace'], predicate: ({ queryKey }) => shouldInvalidateRouterQuery(queryKey),
+  }, { cancelRefetch: false }));
+  listen<{ project?: string; pipelineId?: string }>('pipeline-run-updated', detail => void queryClient.invalidateQueries({
+    queryKey: ['workspace'], predicate: ({ queryKey }) => shouldInvalidatePipelineQuery(queryKey, detail?.project, detail?.pipelineId),
+  }, { cancelRefetch: false }));
+  listen('model-catalog-updated', () => void queryClient.invalidateQueries({
+    queryKey: modelSettingsQuery.queryKey,
   }, { cancelRefetch: false }));
   listen('web-workspace-identity', () => {
     const generation = transport.workspaceGeneration();

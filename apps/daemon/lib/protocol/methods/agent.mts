@@ -1,11 +1,16 @@
-import { BOT_ID_PATTERN, BOT_PERMISSIONS, CONNECTOR_STATUSES, MANUAL_BOT_ID_PATTERN } from '@wrenyard/protocol/agent'
+import { BOT_ID_PATTERN, BOT_PERMISSIONS, CONNECTOR_STATUSES, MANUAL_BOT_ID_PATTERN, botAvatarConfigSchema } from '@wrenyard/protocol/agent'
 import { BOT_ACTIVITY_STATUSES } from '@wrenyard/protocol/common'
 import { messageOriginSchema } from './message-origin.mts'
 import type { JsonSchema } from '../jsonrpc.mts'
 import { sessionEventsResultSchema } from './session.mts'
 
+export { botAvatarConfigSchema }
+
 export type {
   AgentBotLocation,
+  BotAvatarShape,
+  BotAvatarColor,
+  BotAvatarConfig,
   AgentMemoryFile,
   AgentBotSummary,
   AgentConnectorSummary,
@@ -18,10 +23,17 @@ export type {
   AgentGetResult,
   AgentCreateParams,
   AgentCreateResult,
+  AgentUpdateParams,
+  AgentUpdateResult,
+  AgentDeleteParams,
+  AgentDeleteResult,
   AgentMemoryListParams,
   AgentMemoryListResult,
   AgentEventsParams,
   AgentEventsResult,
+  AgentSearchMessageMatch,
+  AgentSearchMessagesParams,
+  AgentSearchMessagesResult,
   AgentWakeParams,
   AgentWakeResult,
   GroupMessage,
@@ -47,18 +59,21 @@ const agentMemoryFileSchema = {
 
 const agentBotSummarySchema = {
   type: 'object',
-  required: ['id', 'name', 'enabled', 'status', 'location', 'primary', 'directory', 'tools', 'queued'],
+  required: ['id', 'name', 'enabled', 'notifications', 'status', 'location', 'primary', 'pinned', 'directory', 'tools', 'queued'],
   additionalProperties: false,
   properties: {
     id: botIdSchema,
     name: { type: 'string', minLength: 1 },
     icon: { type: 'string', minLength: 1 },
+    avatar: botAvatarConfigSchema,
     description: { type: 'string', minLength: 1 },
     enabled: { type: 'boolean' },
+    notifications: { type: 'boolean' },
     status: { type: 'string', enum: ['idle', 'running', 'error', 'disabled'] },
     error: { type: 'string', minLength: 1 },
     location: locationSchema,
     primary: { type: 'boolean' },
+    pinned: { type: 'boolean' },
     directory: { type: 'string', minLength: 1 },
     tools: { type: 'array', items: { type: 'string', minLength: 1 } },
     lastWakeAt: { type: 'string', minLength: 1 },
@@ -145,11 +160,12 @@ export const agentGetResultSchema = {
 
 export const agentCreateParamsSchema = {
   description: 'Create one bot from the built-in onboard template.',
-  type: 'object', required: ['id', 'name'], additionalProperties: false,
+  type: 'object', required: ['name'], additionalProperties: false,
   properties: {
     id: { type: 'string', pattern: MANUAL_BOT_ID_PATTERN },
     name: { type: 'string', minLength: 1, maxLength: 200 },
     icon: { type: 'string', minLength: 1, maxLength: 16 },
+    avatar: botAvatarConfigSchema,
     location: { ...locationSchema, default: 'workspace' },
   },
 } as const satisfies JsonSchema
@@ -157,6 +173,35 @@ export const agentCreateResultSchema = {
   description: 'The newly created bot agent.',
   type: 'object', required: ['bot'], additionalProperties: false,
   properties: { bot: agentBotSummarySchema },
+} as const satisfies JsonSchema
+
+export const agentUpdateParamsSchema = {
+  description: 'Atomically update bot profile fields in IDENTITY.md (name, avatar, description) and bot.json (pinned, notifications).',
+  type: 'object', required: ['id'], additionalProperties: false,
+  properties: {
+    id: botIdSchema,
+    name: { type: 'string', minLength: 1, maxLength: 200 },
+    avatar: botAvatarConfigSchema,
+    description: { anyOf: [{ type: 'string', maxLength: 500 }, { type: 'null' }] },
+    pinned: { type: 'boolean' },
+    notifications: { type: 'boolean' },
+  },
+} as const satisfies JsonSchema
+export const agentUpdateResultSchema = {
+  description: 'The updated bot agent summary.',
+  type: 'object', required: ['bot'], additionalProperties: false,
+  properties: { bot: agentBotSummarySchema },
+} as const satisfies JsonSchema
+
+export const agentDeleteParamsSchema = {
+  description: 'Delete one custom bot agent and clean up its local routines, connectors and definition directory. Refuses system-managed project bots with agent_protected.',
+  type: 'object', required: ['id'], additionalProperties: false,
+  properties: { id: botIdSchema },
+} as const satisfies JsonSchema
+export const agentDeleteResultSchema = {
+  description: 'Confirms the custom bot was deleted.',
+  type: 'object', required: ['deleted'], additionalProperties: false,
+  properties: { deleted: { const: true } },
 } as const satisfies JsonSchema
 
 export const agentMemoryListParamsSchema = {
@@ -200,6 +245,42 @@ export const agentEventsResultSchema = {
   },
 } as const satisfies JsonSchema
 
+const agentSearchMessageMatchSchema = {
+  type: 'object',
+  required: ['messageId', 'seq', 'snippet', 'author', 'at'],
+  additionalProperties: false,
+  properties: {
+    messageId: { type: 'string', minLength: 1 },
+    seq: { type: 'integer', minimum: 1 },
+    snippet: { type: 'string' },
+    author: { type: 'string', enum: ['user', 'bot'] },
+    at: { type: 'string', minLength: 1 },
+  },
+} as const satisfies JsonSchema
+
+export const agentSearchMessagesParamsSchema = {
+  description: 'Search human-visible messages across a bot agent private conversation ledger.',
+  type: 'object',
+  required: ['id', 'query'],
+  additionalProperties: false,
+  properties: {
+    id: botIdSchema,
+    query: { type: 'string', minLength: 1, maxLength: 500 },
+    limit: { type: 'integer', minimum: 1, maximum: 500, default: 100 },
+  },
+} as const satisfies JsonSchema
+
+export const agentSearchMessagesResultSchema = {
+  description: 'Matching human-visible private conversation messages in reverse chronological order.',
+  type: 'object',
+  required: ['matches', 'total'],
+  additionalProperties: false,
+  properties: {
+    matches: { type: 'array', items: agentSearchMessageMatchSchema },
+    total: { type: 'integer', minimum: 0 },
+  },
+} as const satisfies JsonSchema
+
 export const agentWakeParamsSchema = {
   description: 'Queue one user wake for a bot agent.',
   type: 'object', required: ['id', 'text'], additionalProperties: false,
@@ -207,6 +288,7 @@ export const agentWakeParamsSchema = {
     id: botIdSchema,
     text: { type: 'string', minLength: 1, maxLength: 20000 },
     origin: messageOriginSchema,
+    mentions: { type: 'array', items: { type: 'string' }, maxItems: 50 },
   },
 } as const satisfies JsonSchema
 export const agentWakeResultSchema = {

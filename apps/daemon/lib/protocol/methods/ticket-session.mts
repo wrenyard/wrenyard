@@ -1,4 +1,4 @@
-import { BOT_ACTIVITY_STATUSES, TICKET_REVIEW_FOCUSES } from '@wrenyard/protocol/common'
+import { BOT_ACTIVITY_STATUSES, PLAN_STEP_STATUSES, TICKET_REVIEW_FOCUSES } from '@wrenyard/protocol/common'
 import type { TicketSessionMethod } from '@wrenyard/protocol/workspace'
 import { EXTERNAL_SESSION_ROLES, TICKET_SESSION_KINDS, TICKET_SESSION_STATUSES, type AcceptanceArtifactMeta } from '../../core/ticket/types.mts'
 import { messageAttachments } from './ticket-attachments.mts'
@@ -25,22 +25,33 @@ const botOrigin = { type: 'object', required: ['by', 'turns'], properties: {
   by: { const: 'ticket-bot' }, turns: { type: 'array', minItems: 1, items: text },
 } }
 const origin = { oneOf: [botOrigin, { type: 'object', required: ['by', 'id'], properties: { by: { const: 'bot' }, id: text } }, { type: 'object', required: ['by'], properties: { by: { enum: ['router', 'user'] } } }] }
-const sessionLink = { type: 'object', required: ['sessionId', 'title', 'status', 'model'], properties: {
-  sessionId: text, title: text, status: { enum: TICKET_SESSION_STATUSES }, model: text, elapsedMs: { type: 'number', minimum: 0 },
+const sessionLink = { type: 'object', required: ['sessionId', 'title', 'status', 'model', 'createdAt'], properties: {
+  sessionId: text, title: text, status: { enum: TICKET_SESSION_STATUSES }, model: text, createdAt: text, elapsedMs: { type: 'number', minimum: 0 },
 } }
+const reviewFocus = { anyOf: [
+  { type: 'string', enum: TICKET_REVIEW_FOCUSES },
+  { type: 'array', minItems: 1, items: { type: 'string', enum: TICKET_REVIEW_FOCUSES } },
+] }
 const ref = { type: 'object', required: ['sessionId', 'kind', 'model', 'status', 'createdAt', 'updatedAt'], properties: {
   sessionId: text, kind: { enum: TICKET_SESSION_KINDS }, model: text, status: { enum: TICKET_SESSION_STATUSES }, createdAt: text, updatedAt: text, piSessionId: text,
-  focus: { enum: TICKET_REVIEW_FOCUSES }, origin, legacyStart: { const: true },
+  focus: reviewFocus, origin, legacyStart: { const: true },
   continuations: { type: 'array', items: { type: 'object', required: ['runId', 'createdAt'], properties: { runId: text, createdAt: text, origin: botOrigin } } },
 } }
+const planStep = { type: 'object', required: ['title', 'status'], additionalProperties: false, properties: {
+  title: { type: 'string' }, status: { type: 'string', enum: PLAN_STEP_STATUSES },
+} }
+const planSummary = { type: 'object', required: ['completed', 'total'], additionalProperties: false, properties: {
+  completed: { type: 'integer', minimum: 0 }, total: { type: 'integer', minimum: 1 }, current: { type: 'string' },
+  steps: { type: 'array', items: planStep },
+} }
 const summary = { ...ref, properties: { ...ref.properties,
-  round: { type: 'integer', minimum: 1 }, toolCalls: { type: 'integer', minimum: 0 }, elapsedMs: { type: 'number', minimum: 0 } } }
+  round: { type: 'integer', minimum: 1 }, toolCalls: { type: 'integer', minimum: 0 }, elapsedMs: { type: 'number', minimum: 0 }, plan: planSummary } }
 function method(fields: Record<string, JsonSchema>, required: string[], result: JsonSchema) {
   return { params: { type: 'object', properties: { key: text, workspace: text, ...fields }, required: ['key', ...required], additionalProperties: false }, result }
 }
 const threadEvent = { oneOf: [
   { type: 'object', required: ['kind'], properties: { kind: {
-    enum: ['status', 'rebase', 'ci', 'integration_failed', 'merged', 'commit', 'worktree', 'proposal', 'e2e', 'archived', 'notice'],
+    enum: ['status', 'rebase', 'ci', 'integration_failed', 'merged', 'commit', 'worktree', 'proposal', 'ac', 'e2e', 'archived', 'notice'],
   } } },
   { type: 'object', required: ['kind', 'round', 'session', 'absorbed'], properties: {
     kind: { const: 'round' }, round: { type: 'integer', minimum: 1 }, session: sessionLink, absorbed: { type: 'array', items: text },
@@ -62,7 +73,7 @@ export const ticketSessionMethods = {
   'ticket.chat.list': method({ limit: { type: 'integer', minimum: 1, maximum: 200 }, before: text }, [], { type: 'object', required: ['messages', 'activeRuns', 'hasMore', 'totalCount'], additionalProperties: false,
     properties: { messages: { type: 'array', items: threadMessage }, activeRuns: { type: 'array', maxItems: 1, items: botActivity }, hasMore: { type: 'boolean' }, totalCount: { type: 'integer', minimum: 0 } } }),
   'ticket.chat.send': method({ message: { type: 'string' }, ...messageAttachments }, ['message'], threadMessage),
-  'ticket.session.start': method({ message: text, role: { enum: EXTERNAL_SESSION_ROLES }, focus: { enum: TICKET_REVIEW_FOCUSES } }, ['message'], ref),
+  'ticket.session.start': method({ message: text, role: { enum: EXTERNAL_SESSION_ROLES }, focus: reviewFocus }, ['message'], ref),
   'ticket.session.send': method({ sessionId: text, message: text }, ['sessionId', 'message'], ref),
   'ticket.session.list': method({}, [], { type: 'array', items: summary }),
   'ticket.session.events': method({ sessionId: text, cursor, limit: { type: 'integer', minimum: 1, maximum: 1000 },

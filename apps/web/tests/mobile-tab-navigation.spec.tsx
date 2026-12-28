@@ -123,6 +123,7 @@ beforeEach(async () => {
     location: 'workspace',
     status: 'idle',
     primary: true,
+    pinned: false,
     enabled: true,
     directory: 'bots/designer',
     queued: 0,
@@ -276,7 +277,7 @@ describe('mobile primary tab navigation and edge-swipe guard', () => {
     expect((await dispatchTouch(window, 'touchstart', [{ clientX: 10, clientY: 200 }])).defaultPrevented).toBe(true);
 
     // 4. Open DM conversation from Channels directory (pushState), then return via popstate.
-    const dmRow = [...host.querySelectorAll<HTMLButtonElement>('section[aria-label="机器人私聊"] button')].find(btn =>
+    const dmRow = [...host.querySelectorAll<HTMLButtonElement>('section[aria-label="机器人"] [data-bot-row] button')].find(btn =>
       btn.textContent?.includes('Designer'),
     )!;
     await click(dmRow);

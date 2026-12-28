@@ -1,3 +1,4 @@
+import { isPlanToolName } from '@wrenyard/protocol/common';
 import type { TraceStep, TranscriptMessage, TranscriptThought } from './transcript-model';
 
 export interface WorkUnit {
@@ -19,7 +20,14 @@ export interface ToolRun {
   errors: { key: number; error: string }[];
 }
 
-export type TranscriptBlock = ToolRun | {
+export interface InterruptionBlock {
+  kind: 'interrupted';
+  key: string;
+  timestamp?: number;
+  resumed: boolean;
+}
+
+export type TranscriptBlock = ToolRun | InterruptionBlock | {
   kind: 'message'; key: number; timestamp?: number; message: TranscriptMessage;
 };
 
@@ -87,17 +95,18 @@ export function transcriptBlocks(messages: readonly TranscriptMessage[]): Transc
   }
 
   for (const message of messages) {
-    const { key, timestamp, thoughts, steps, error } = message;
+    const { key, timestamp, thoughts, steps, error, interrupted } = message;
     if (message.role === 'user') {
       finish(false);
       start = timestamp;
       blocks.push({ kind: 'message', key, timestamp, message });
       continue;
     }
+    const visibleSteps = steps.filter(step => !isPlanToolName(step.name));
     const body = !!message.text.trim();
     // Close the previous run before collecting this progress message's thoughts and tools.
-    if (body && steps.length && run) finish(false);
-    if (thoughts.length || steps.length) {
+    if (body && visibleSteps.length && run) finish(false);
+    if (thoughts.length || visibleSteps.length) {
       run ??= { kind: 'tools', key: `run:${key}`, timestamp: start, answered: false, units: [], errors: [] };
       const units = run.units;
       let nextThought = 0;
@@ -124,7 +133,7 @@ export function transcriptBlocks(messages: readonly TranscriptMessage[]): Transc
           }
         }
       }
-      for (const step of steps) {
+      for (const step of visibleSteps) {
         addThoughts(step.thoughtIndex ?? thoughts.length - 1);
         if (!units.length) units.push({ key: `tool:${step.id}`, steps: [] });
         units.at(-1)!.steps.push(step);
@@ -132,7 +141,7 @@ export function transcriptBlocks(messages: readonly TranscriptMessage[]): Transc
       addThoughts(thoughts.length - 1);
     }
     if (run) {
-      const times = [timestamp, ...thoughts.flatMap(t => [t.startedAt, t.endedAt]), ...steps.flatMap(s => [s.startedAt, s.endedAt])];
+      const times = [timestamp, ...thoughts.flatMap(t => [t.startedAt, t.endedAt]), ...visibleSteps.flatMap(s => [s.startedAt, s.endedAt])];
       for (const time of times) {
         if (time === undefined) continue;
         run.timestamp = Math.min(run.timestamp ?? time, time);
@@ -140,16 +149,29 @@ export function transcriptBlocks(messages: readonly TranscriptMessage[]): Transc
       }
       if (!body && error) run.errors.push({ key, error });
     }
-    if (body && !steps.length) finish(true);
+    if (body && !visibleSteps.length) finish(true);
     if (body || (!run && error)) blocks.push({ kind: 'message', key, timestamp, message: { ...message, thoughts: [], steps: [] } });
+    if (interrupted) {
+      finish(false);
+      if (blocks.at(-1)?.kind !== 'interrupted') {
+        blocks.push({ kind: 'interrupted', key: `interrupted:${key}`, timestamp, resumed: false });
+      }
+    }
   }
   finish(false);
+  let hasSubsequent = false;
+  for (let i = blocks.length - 1; i >= 0; i--) {
+    const block = blocks[i];
+    if (block.kind === 'interrupted') block.resumed = hasSubsequent;
+    else hasSubsequent = true;
+  }
   return blocks;
 }
 
 function contentEntries(blocks: TranscriptBlock[]) {
   return blocks.flatMap(block => {
     if (block.kind === 'message') return [{ key: `message:${block.key}`, offset: block.key }];
+    if (block.kind === 'interrupted') return [];
     return block.units.flatMap(unit => [
       ...(unit.thought ? [{ key: unit.key, offset: unit.thought.offset }] : []),
       ...unit.steps.map(step => ({ key: `tool:${step.id}`, offset: step.offset })),

@@ -9,7 +9,7 @@ import { handleTicket } from '../../cli/src/commands/ticket.mts'
 import { WrenyardClient } from '../lib/control/client.mts'
 import * as ipc from '../lib/control/ipc-client.mts'
 import { normalizeWrenyardServiceConfig } from '../lib/config/normalize.mts'
-import { PiRuntimeService } from '../lib/daemon/execution/pi-runtime-service.mts'
+import { AgentExecutor } from "../lib/daemon/execution/index.mts"
 import { createAgentToolRunner, type AgentToolContext } from '../lib/daemon/services/bot-agents/tools.mts'
 import { ChannelStore } from '../lib/daemon/services/channel-store.mts'
 import { ChannelTicketBridge } from '../lib/daemon/services/channel-ticket-bridge.mts'
@@ -24,7 +24,7 @@ import { registerTicketHandlers } from '../lib/server/handlers/ticket.mts'
 import { RpcRouter } from '../lib/server/rpc-router.mts'
 
 let root: string, rpc: RpcRouter, channels: ChannelStore, channel: ChannelRecord
-let bridge: ChannelTicketBridge, tickets: TicketRouterService, runtime: PiRuntimeService, key: string
+let bridge: ChannelTicketBridge, tickets: TicketRouterService, runtime: AgentExecutor, key: string
 const role = { model: 'example/worker', reasoningEffort: 'low' }
 const config = () => normalizeWrenyardServiceConfig({ workspace: { root }, models: { default: role, worker: role, bots: role } }, { configDir: root })
 const spec = { id: 'CSV', feature: 'Export', rule: 'Format', example: 'Comma separated', kind: 'example' as const, status: 'pending' as const }
@@ -57,7 +57,7 @@ beforeEach(async () => {
   mkdirSync(project, { recursive: true })
   const checkout = join(root, 'checkout')
   writeFileSync(join(project, 'reports.fmproj'), JSON.stringify({ name: 'reports', description: 'Reports', hosts: { [hostname()]: checkout }, git: { remote: checkout, default_branch: 'main' } }))
-  runtime = new PiRuntimeService({ readConfig: config, resolveExecutable: async () => join(root, 'model.mjs') })
+  runtime = new AgentExecutor({ readConfig: config, resolveExecutable: async () => join(root, 'model.mjs') })
   bind()
   await channels.reconcileProjectChannels(['reports'])
   channel = (await channels.getChannelByRootProject('reports'))!
@@ -94,7 +94,7 @@ it('ILP_1a freezes intent at every write entry while execution and delivery cont
   const sessionId = planner.sessionId
   await TicketBoard.mutateAsync(root, board => board.updateSession(key, { sessionId, status: 'running' }, 'session'))
   await call('ticket.spec', { key, actor, specs: { changes: [{ id: spec.id, status: 'passed', evidence: 'CSV' }] } })
-  await expect(call('ticket.deliver', { key, actor })).rejects.toMatchObject(errorCode('delivery_gate_unmet'))
+  await expect(call('ticket.deliver', { key, actor })).rejects.toMatchObject(denied)
   await expect(rpc.invoke('ticket.update', { key, title: '导出选中的列' }, { actor: `planner:${key}`, plannerSessionId: sessionId }))
     .rejects.toMatchObject(errorCode('story_immutable'))
   expect(await rpc.invoke('ticket.syncPlanned', { key, summary: '已对齐 CSV 导出。' }, { actor: `planner:${key}`, plannerSessionId: sessionId }))

@@ -121,6 +121,10 @@ describe('Ticket screenshots in the workbench', () => {
     try {
       await React.act(() => gallery.render(<QueryClientProvider client={cache}>{renderPanelContent({ ...target, generation }, api, null)}</QueryClientProvider>));
       await React.act(async () => vi.waitFor(() => expect(panel.querySelector('img[alt="review.png"]')?.getAttribute('src')).toBe(`/api/evidence/${key}/${artifacts[0].sha256}?w=1080`)));
+      expect(panel.querySelector('video')).toBeNull();
+      const poster = panel.querySelector<HTMLButtonElement>('button[aria-label="播放视频 · review.webm"]')!;
+      expect(poster).toBeTruthy();
+      await React.act(() => poster.click());
       const player = panel.querySelector('video[controls]')!;
       expect(player.getAttribute('src')).toBe(`/api/evidence/${key}/${artifacts[1].sha256}`);
       expect(player.getAttribute('aria-label')).toBe('review.webm');

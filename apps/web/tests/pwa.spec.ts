@@ -31,10 +31,16 @@ it('upgrades each previous browser default and preserves explicit filters after 
     settings.set(key, JSON.stringify(v7));
     settings.set(`${key}Version`, '7');
     expect(notificationFilters()).toEqual(defaultNotificationKinds);
-    expect(settings.get(`${key}Version`)).toBe('8');
+    settings.set(key, JSON.stringify([...notificationKindGroups.decisions, ...notificationKindGroups.system_critical]));
+    settings.set(`${key}Version`, '8');
+    expect(notificationFilters()).toEqual(defaultNotificationKinds);
+    expect(settings.get(`${key}Version`)).toBe('9');
     expect(JSON.parse(settings.get(key)!)).toEqual(defaultNotificationKinds);
-    saveFilters([]);
+    settings.set(`${key}Version`, '8');
+    settings.set(key, '[]');
     expect(notificationFilters()).toEqual([]);
+    saveFilters([...notificationKindGroups.decisions]);
+    expect(notificationFilters()).toEqual(notificationKindGroups.decisions);
   } finally { vi.unstubAllGlobals(); }
 });
 

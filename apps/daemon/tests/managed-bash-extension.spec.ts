@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Ajv } from 'ajv'
 import { expect, it, vi } from 'vitest'
-import { writeManagedBashExtension } from '../lib/core/resources/managed-bash/extension.mts'
+import { writeManagedBashExtension } from '../lib/daemon/execution/drivers/pi/managed-bash-extension.mts'
 
 const execute = vi.hoisted(() => vi.fn())
 vi.mock('@earendil-works/pi-coding-agent', () => ({

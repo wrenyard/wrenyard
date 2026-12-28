@@ -148,7 +148,7 @@ export function planUnblockedIntegrationReverify(input: {
   if (ticket.key !== todo.ticket_key || meta.todo_id !== todo.id || meta.attempts !== todo.attempt || meta.worktree_id !== todo.worktree_id) {
     return undefined
   }
-  if (meta.pending_cleanup || meta.pending_instruction || meta.review_summary) return undefined
+  if (meta.pending_cleanup || meta.review_summary) return undefined
   if (meta.worker_request && meta.worker_request.id !== todo.worker_round_id) return undefined
   if (ticket.status !== 'blocked' && meta.escalation) return undefined
   if (meta.last_failure?.code !== 'integration_ci_failed') return undefined

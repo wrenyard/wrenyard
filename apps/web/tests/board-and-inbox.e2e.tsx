@@ -27,7 +27,7 @@ import {
     registerTicketHandlers,
     renderTerminalPng, reviewIntentHash
 } from '../../../tests/spec/_web-daemon';
-import { ticketArtifacts } from '../src/ticket-evidence';
+import { ticketEvidenceQuery } from '../src/renderer/lib/ticket-queries';
 import { createWorkspaceBridge, type WorkspaceResult } from '../src/workspace-bridge';
 import { renderPanelContent } from '../src/renderer/app/side-panel/views';
 import { closeSidePanel, useSidePanelState } from '../src/renderer/lib/side-panel';
@@ -56,18 +56,6 @@ beforeEach(async ({ onTestFinished }) => {
   onTestFinished(() => vi.unstubAllEnvs());
   const model = join(dir, 'model.mjs');
   await writeFile(model, `#!${process.execPath}
-const prompt = process.argv.at(-1);
-const instruction = prompt.startsWith('[ticket-trigger-batch ') && JSON.parse(prompt.split('\\n')[1]).triggers.find(trigger => trigger.instruction)?.instruction;
-if (instruction) {
-  const { kind, text } = instruction;
-  const name = kind === 'approve' ? 'ticket_deliver' : kind === 'rework' ? 'ticket_rework' : undefined;
-  if (name) {
-    const response = await fetch(process.env.WRENYARD_BOT_TOOL_URL, { method: 'POST',
-      headers: { authorization: process.env.WRENYARD_BOT_TOOL_TOKEN },
-      body: JSON.stringify({ id: name, name, arguments: JSON.stringify(kind === 'rework' ? { brief: text } : {}) }) });
-    if (!response.ok) throw new Error(await response.text());
-  }
-}
 console.log(JSON.stringify({ type: 'message_end', message: { role: 'assistant', content: [{ type: 'text', text: 'Instruction received.' }], stopReason: 'stop' } }));
 console.log(JSON.stringify({ type: 'agent_end', messages: [] }));
 `, { mode: 0o755 });
@@ -168,14 +156,13 @@ describe('Work queue decisions', () => {
       board.requestWorkerRound(key, { id: 'playback-round', text: 'Review playback in the worktree.' }, 3);
       board.handoff(key, candidate);
     });
-    const [row] = await ticket.list();
+    const query = ticketEvidenceQuery(ticket, generation, key, true);
     const artifact = { kind: 'video' as const, sha256: 'b'.repeat(64), bytes: 2048, uri: `state://evidence/${key}/${todo.id}/clip.mp4` };
     state.writeTodo({ ...todo, verified_commit: 'c'.repeat(40), verified_evidence: [artifact] });
-    const readTodo = (id: string) => request<WorkspaceResult<'ticket.runtime.get'>>('ticket.runtime.get', { id });
-    expect(await ticketArtifacts(row, readTodo)).toEqual([]);
+    expect((await ticket.attachments.list({ key })).attachments).toEqual([]);
     const history = { ...artifact, kind: 'screenshot' as const, uri: `state://evidence/${key}/${todo.id}/git-log.png`, sha256: 'd'.repeat(64) };
     state.writeTodo({ ...todo, verified_commit: candidate, verified_evidence: [artifact, history] });
-    cache.setQueryData(['workspace', generation, 'ticket-evidence', key, todo.id, candidate], (await readTodo(todo.id)).verified_evidence);
+    const verified = await cache.fetchQuery(query);
     expect(await attentionCards()).not.toContain('Review playback');
     TicketBoard.run(dir, false, board => board.recordReview(key, candidate, reviewIntentHash(board.view(key)), {
       whatChanged: 'Updated playback', whatVerified: 'Video recorded', decisionNeeded: true, reason: 'Confirm the playback quality',
@@ -189,16 +176,17 @@ describe('Work queue decisions', () => {
       authorKind: 'bot', authorId: channel.ownerBotId, card: { kind: 'decision', ticketKey: key, decisionId: 'playback',
         prompt: 'Accept playback?', options: [{ id: 'approve', label: 'Approve' }, { id: 'wait', label: 'Wait' }] } });
     for (const html of [await attentionCards('regular'), await attentionCards('compact')]) {
-      expect(html).toContain('<video');
-      expect(html).toContain(`/api/evidence/${key}/${artifact.sha256}`);
+      expect(html).not.toContain('<video');
+      expect(html).toContain('data-video-thumbnail=""');
+      expect(html).toContain('aria-label="播放视频 · clip.mp4"');
       for (const text of ['Accept playback?', 'Approve', 'Wait']) expect(html).toContain(text);
       expect(html).not.toMatch(/Transcript|工作会话|技术细节|批准交付|打回返工/);
       expect(html).not.toContain(history.sha256);
       expect(html).not.toContain(artifact.uri);
     }
-    cache.setQueryData(['workspace', generation, 'ticket-evidence', key, todo.id, candidate], []);
+    cache.setQueryData(query.queryKey, { attachments: [], artifacts: [] });
     const summaryOnly = await attentionCards();
-    expect(summaryOnly).not.toMatch(/<video|<img/);
+    expect(summaryOnly).not.toMatch(/<video|<img|data-video-thumbnail/);
     expect(summaryOnly).toContain('Accept playback?');
 
     // Human To-Do evidence contract: the owner can attach the latest capture directly to the decision.
@@ -210,8 +198,8 @@ describe('Work queue decisions', () => {
         { kind: 'evidence', ticketKey: key, summary: 'Revised playback', artifacts: [{ uri: capture, mediaType: 'image' }, { uri: history.uri, mediaType: 'image' }] },
         { kind: 'evidence', ticketKey: 'OTHER-1', summary: 'Unrelated capture', artifacts: [{ uri: capture, mediaType: 'image' }] },
       ] });
-    for (const prior of [[], [artifact, history]]) {
-      cache.setQueryData(['workspace', generation, 'ticket-evidence', key, todo.id, candidate], prior);
+    for (const prior of [{ attachments: [], artifacts: [] }, verified]) {
+      cache.setQueryData(query.queryKey, prior);
       for (const layout of ['regular', 'compact'] as const) {
         const html = await attentionCards(layout);
         expect(html).toContain(`src="${capture}"`);
@@ -223,31 +211,13 @@ describe('Work queue decisions', () => {
   });
 
   // Source: Decision-first ticket and inbox spec, section 4.3 (ST-4).
-  it.each([['批准交付', 'approve', 'done'], ['打回返工', 'rework', 'todo']] as const)(
-    'sends %s through ticket.instruct and omits manual lifecycle controls', async (label, kind, status) => {
-      const key = await reviewTicket('Check file format');
-      const row = await ticket.get({ key });
-      const invoke = vi.fn((method, params) => request(method, params ?? {}));
-      const bridge = createWorkspaceBridge((method, params) => invoke(method, params) as Promise<WorkspaceResult<typeof method>>);
-      vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
-      const container = document.body.appendChild(document.createElement('div'));
-      root = createRoot(container);
-      await React.act(() => root!.render(<QueryClientProvider client={cache}>
-        <TicketReviewCard ticket={row} api={bridge} generation={generation} refresh={ticket.list} />
-      </QueryClientProvider>));
-      const legacyActions = /批准 → Todo|通过 → Done|FF-Merge|清理 Worktree|>Push<|确认流转|流转状态/;
-      expect(container.querySelector('select')).toBeNull();
-      expect(container.innerHTML).not.toMatch(legacyActions);
-      cache.setQueryData(['workspace', generation, 'ticket', key], row);
-      const detail = renderToStaticMarkup(<QueryClientProvider client={cache}><LayoutProvider value="regular">
-        {renderPanelContent({ view: 'ticket', generation, ticketKey: key }, bridge, null)}
-      </LayoutProvider></QueryClientProvider>);
-      expect(detail).toContain('批准交付');
-      expect(detail).not.toMatch(legacyActions);
-      const button = Array.from(container.querySelectorAll('button')).find(button => button.textContent === label)!;
-      await React.act(async () => { button.click(); });
-      await expect.poll(() => ticket.get({ key })).toMatchObject({ status });
-      expect(invoke.mock.calls.filter(([method]) => method.startsWith('ticket.') && !['ticket.runtime.get'].includes(method)))
-        .toEqual([['ticket.instruct', { key, kind }]]);
-    });
+  it('offers discussion without manual lifecycle controls on active work', async () => {
+    const key = await reviewTicket('Check file format');
+    cache.setQueryData(['workspace', generation, 'ticket', key], await ticket.get({ key }));
+    const detail = renderToStaticMarkup(<QueryClientProvider client={cache}><LayoutProvider value="regular">
+      {renderPanelContent({ view: 'ticket', generation, ticketKey: key }, api, null)}
+    </LayoutProvider></QueryClientProvider>);
+    expect(detail).toContain('data-composer');
+    expect(detail).not.toMatch(/批准交付|打回返工|重试交付|确认流转|流转状态/);
+  });
 });

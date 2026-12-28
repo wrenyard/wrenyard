@@ -62,13 +62,14 @@ function network(a: Record<string, Handler>, b: Record<string, Handler>) {
 type Network = ReturnType<typeof network>;
 
 let syncedAt: string;
-const session = { sessionId: 'router-0123abcd-1', kind: 'router-worker', model: 'fixture/worker', status: 'running' } as const;
+const session = { sessionId: 'router-0123abcd-1', kind: 'router-worker', model: 'fixture/worker', status: 'running',
+  get createdAt() { return syncedAt; }, get updatedAt() { return syncedAt; } } as const;
 const evidence = { kind: 'screenshot', uri: 'state://evidence/DEM-8/acceptance.png', sha256: 'a'.repeat(64), bytes: 1200 };
 
 /** An execution ticket of device B. */
 function ticket(key: string, fields: Partial<Row>): Row {
   return { key, type: 'task', env: 'B', title: '', status: 'todo', priority: 'medium', labels: [], project: 'demo', parent: null, assignee: null,
-    reporter: 'anonymous', blocks: [], blocked_by: [], blocked_reason: null, resolution: null, spec_paths: [], spec_tests: [], e2e: [], attachments: [],
+    reporter: 'anonymous', blocks: [], blocked_by: [], blocked_reason: null, resolution: null, spec_paths: [], spec_tests: [], ac: [], attachments: [],
     comments: [], history: [], sessions: [], meta: null, delivery_target: null, comment_count: 0,
     spec_summary: { pending: 0, passed: 0, failed: 0, skipped: 0, total: 0 }, created_at: syncedAt, updated_at: syncedAt, ...fields } as Row;
 }
@@ -94,7 +95,7 @@ function detail(row: Row): Detail {
 const thread = () => ({ messages: [
   { id: 'm1', authorId: 'user', authorKind: 'user', authorName: '你', text: 'Caption export please.', createdAt: syncedAt },
   { id: `round:${session.sessionId}`, authorId: 'system', authorKind: 'system', text: '系统开工', createdAt: syncedAt,
-    event: { kind: 'round', round: 1, session: { sessionId: session.sessionId, title: 'Worker', status: 'running', model: 'fixture/worker' }, absorbed: [] } },
+    event: { kind: 'round', round: 1, session: { sessionId: session.sessionId, title: 'Worker', status: 'running', model: 'fixture/worker', createdAt: session.createdAt }, absorbed: [] } },
 ], activeRuns: [] });
 /** Epics and Stories of the board; DEM-7 hangs under its Epic, the Story has no running work. */
 const tree = () => ({ roots: [
@@ -426,7 +427,7 @@ it('greys out the live session, CI log, evidence, files and controls of a ticket
   // The session history lists the Worker; opening its live transcript waits for the device.
   await click(tab(panel, 'sessions'));
   const sessions = panel.querySelector('[id$="-sessions-panel"]')!;
-  const worker = byText<HTMLButtonElement>(sessions, 'li button', 'Worker')!;
+  const worker = byText<HTMLButtonElement>(sessions, 'li button', '执行员')!;
   expect(sessions.querySelector('[aria-label="空闲"]')).toBeTruthy();
   expect(worker.disabled).toBe(true);
   expect(worker.title).toBe(NOTICE);
@@ -450,16 +451,13 @@ it('greys out the live session, CI log, evidence, files and controls of a ticket
   expect(net.callsToB()).toEqual([]);
   for (const raw of ['Daemon HTTP', 'Failed to fetch', 'NodeOfflineError', '读取会话列表失败', '读取讨论串失败', '无法读取']) expect(panel.textContent).not.toContain(raw);
 
-  // A ticket waiting for a review on the offline device shows its case; the delivery decision and instructions wait.
+  // The offline device still shows recorded evidence, with its thread composer disabled.
   const review = await openTicket('DEM-8');
   await settle(() => expect(badges(review).some(badge => badge.textContent?.includes(NOTICE))).toBe(true));
-  const options = review.querySelector('[aria-label="Bot 选项"]')!;
-  expect(options.textContent).toContain('批准交付');
-  expect(options.textContent).toContain('打回返工');
-  for (const button of options.querySelectorAll<HTMLButtonElement>('button')) { expect(button.disabled).toBe(true); expect(button.title).toBe(NOTICE); }
-  const instruction = review.querySelector<HTMLInputElement>('input[aria-label="给单据 Bot 发指令"]')!;
-  expect(instruction.disabled).toBe(true);
-  expect(instruction.placeholder).toBe(NOTICE);
+  expect(review.textContent).not.toMatch(/批准交付|打回返工|重试交付/);
+  const comment = review.querySelector<HTMLTextAreaElement>('form[data-composer] textarea')!;
+  expect(comment.disabled).toBe(true);
+  expect(comment.placeholder).toBe(NOTICE);
   expect(review.querySelector<HTMLButtonElement>('button[aria-label="发送"]')!.disabled).toBe(true);
   expect(review.textContent).not.toContain('单据 Bot 处理中');
   // The delivered evidence is the device's own record; its frame says so instead of showing a broken image.
@@ -506,8 +504,8 @@ it('shows the running indicator and the live controls while the device is online
   expect(liveDots(panel.querySelector('[aria-label="自动化测试"] h3')!)).toHaveLength(1);
   const review = await openTicket('DEM-8');
   await settle(() => expect(review.querySelector('figure img')).toBeTruthy());
-  expect([...review.querySelectorAll<HTMLButtonElement>('[aria-label="Bot 选项"] button')].every(button => !button.disabled)).toBe(true);
-  expect(review.querySelector<HTMLInputElement>('input[aria-label="给单据 Bot 发指令"]')!.disabled).toBe(false);
+  expect(review.querySelector('[aria-label="Bot 选项"]')).toBeNull();
+  expect(review.querySelector<HTMLTextAreaElement>('form[data-composer] textarea')!.disabled).toBe(false);
   expect(net.callsToB()).toEqual(expect.arrayContaining(['ticket.get', 'ticket.session.list', 'ticket.chat.list']));
 
   // Device B goes down while the ticket is open: the thread last read stays, as a record; nothing in it claims to run.

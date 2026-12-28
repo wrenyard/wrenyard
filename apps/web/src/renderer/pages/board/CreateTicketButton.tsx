@@ -2,6 +2,7 @@ import { createContext, useContext, useEffect, useId, useMemo, useRef, useState,
 import { Dialog as DialogPrimitive } from '@base-ui/react/dialog';
 import { Plus } from 'lucide-react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
+import { cn } from 'cn';
 import { TICKET_TYPES, type TicketType } from '@wrenyard/protocol/common';
 import type { EpicFields, StoryAcceptanceCriterionInput } from '@wrenyard/protocol/workspace';
 import type { WorkspaceBridge } from '../../../workspace-bridge';
@@ -23,7 +24,7 @@ import { ticketTypeLabels } from './model';
 import { TicketFilePicker, uploadTicketFiles, useTicketFiles } from '../tickets/TicketFilePicker';
 
 type Scope = { api: WorkspaceBridge; generation: number; workspaceScope?: string };
-type Props = Scope & CreateDefaults & { label?: string };
+type Props = Scope & CreateDefaults & { label?: string; icon?: boolean; className?: string };
 const taskDefaults: CreateDefaults = { defaultType: 'task', projects: [] };
 const CreateTicketHandle = createContext<DialogPrimitive.Handle<CreateDefaults> | null>(null);
 
@@ -44,27 +45,30 @@ function CreateTicketTrigger({ api, generation, defaults, children }: Scope & { 
   return handle ? trigger : <CreateTicketDialog api={api} generation={generation} trigger={trigger} />;
 }
 
-export function CreateTicketButton({ api, generation, label, ...defaults }: Props) {
+export function CreateTicketButton({ api, generation, label, icon, className, ...defaults }: Props) {
   const compact = useShellLayout() === 'compact';
   return <CreateTicketTrigger api={api} generation={generation} defaults={defaults}>
-    {label ? <Button variant="outline" size="sm" className="shrink-0">{label}</Button>
+    {label ? <Button variant="outline" size="sm" aria-label={label} className={cn('shrink-0', className)}>
+        {icon && <Plus className="size-3.5" aria-hidden="true" />}
+        {label}
+      </Button>
       : compact ? <Button size="icon" aria-label="新建单据"
         className="fixed right-[calc(1rem+var(--safe-right))] bottom-[calc(var(--mobile-tabbar-height)+var(--safe-bottom)+1rem)] z-30 size-13 rounded-full shadow-lg transition-transform hover:bg-primary/90 active:scale-95">
         <Plus className="size-6" aria-hidden="true" />
       </Button>
-      : <Button variant="ghost" size="icon-sm" className="border-0 text-muted-foreground" aria-label="新建单据" title="新建单据"><Plus /></Button>}
+      : <Button variant="ghost" size="icon-sm" className={cn('border-0 text-muted-foreground', className)} aria-label="新建单据" title="新建单据"><Plus /></Button>}
   </CreateTicketTrigger>;
 }
 
-export function CreateTicketShortcut({ api, generation, project, parent }: Scope & {
-  project: string | null; parent?: { key: string; type: TicketType };
+export function CreateTicketShortcut({ api, generation, project, parent, className }: Scope & {
+  project: string | null; parent?: { key: string; type: TicketType }; className?: string;
 }) {
   const label = parent ? `在 ${parent.key} 下新建子单` : `在 ${project || '无项目'} 下新建单据`;
   return <CreateTicketTrigger api={api} generation={generation} defaults={{
     defaultType: parent?.type === 'story' ? 'task' : 'story', parent: parent?.key, defaultProject: project ?? '', projects: [],
   }}>
     <Button variant="ghost" size="icon-sm" aria-label={label} title={parent ? '新建子单' : label}
-      className="border-0 text-muted-foreground [@media(hover:none)]:size-11">
+      className={cn('border-0 text-muted-foreground [@media(hover:none)]:-my-2 [@media(hover:none)]:-mr-2 [@media(hover:none)]:size-11', className)}>
       <Plus aria-hidden="true" />
     </Button>
   </CreateTicketTrigger>;

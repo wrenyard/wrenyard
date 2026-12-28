@@ -1,13 +1,11 @@
 import { copyFileSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
-import { pathToFileURL } from 'node:url'
-import { evidencePath } from '@wrenyard/paths/evidence'
 import { expect, it, onTestFinished, vi } from 'vitest'
 import { captureAcceptance } from '../lib/core/router/acceptance.mts'
 import { clearWorkerMedia, workerContext, workerMediaDir } from '../lib/core/router/worker-context.mts'
-import { writeWorkerEvidenceExtension } from '../lib/core/router/worker-evidence-extension.mts'
-import { piArgs } from '../lib/daemon/execution/pi-runtime-service.mts'
+import { createWorkerEvidenceTool } from '../lib/core/router/worker-evidence-tool.mts'
+import { buildPiArgs } from '../lib/daemon/execution/index.mts'
 
 // Fixed evidence inbox: the Worker keeps one path even as the archive advances.
 it('isolates verified media and descriptions across rework, retries and same-round resumes', async () => {
@@ -23,7 +21,7 @@ it('isolates verified media and descriptions across rework, retries and same-rou
   for (const [attempt, round] of [[1, 0], [1, 1], [2, 0]]) {
     await clearWorkerMedia(ticket.key, todoId)
     expect(readdirSync(inbox)).toEqual([])
-    const item = join(inbox, 'e2e', 'e2')
+    const item = join(inbox, 'ac', 'ac2')
     mkdirSync(item, { recursive: true })
     copyFileSync(image, join(item, 'preview.png'))
     const label = `attempt-${attempt}-round-${round}`
@@ -34,11 +32,11 @@ it('isolates verified media and descriptions across rework, retries and same-rou
     expect(context.systemPrompt).not.toContain('parent directory')
     const input = { ticket, todoId, worktree: root, attempt, round }
     const artifacts = await captureAcceptance(input)
-    expect(artifacts).toMatchObject([{ uri: `state://evidence/APP-1/12345678/${label}/e2e/e2/preview.png` }])
+    expect(artifacts).toMatchObject([{ uri: `state://evidence/APP-1/12345678/${label}/ac/ac2/preview.png` }])
     expect(await captureAcceptance(input)).toEqual(artifacts)
-    archives.push({ item: join(dirname(inbox), label, 'e2e', 'e2'), label })
+    archives.push({ item: join(dirname(inbox), label, 'ac', 'ac2'), label })
   }
-  copyFileSync(new URL('../../../docs/images/mobile/390x844-dark.png', import.meta.url), join(inbox, 'e2e', 'e2', 'preview.png'))
+  copyFileSync(new URL('../../../docs/images/mobile/390x844-dark.png', import.meta.url), join(inbox, 'ac', 'ac2', 'preview.png'))
   expect(await captureAcceptance({ ticket, todoId, worktree: root, attempt: 2, round: 0 })).toMatchObject({ code: 'acceptance_failed' })
   symlinkSync(archives[0].item, join(inbox, 'link'), 'dir')
   await clearWorkerMedia(ticket.key, todoId)
@@ -53,7 +51,7 @@ it('isolates verified media and descriptions across rework, retries and same-rou
   expect(readdirSync(archives[0].item)).toHaveLength(2)
 })
 
-it.each(['', 'attempt-2/', 'attempt-2-round-1/'])('reads historical %s evidence only on explicit fallback', async prefix => {
+it.each(['', 'attempt-2/', 'attempt-2-round-1/'])('ignores historical %s evidence outside the current inbox and enforces media only when fresh media is required', async prefix => {
   const root = mkdtempSync(join(tmpdir(), 'worker-history-'))
   onTestFinished(() => { vi.unstubAllEnvs(); rmSync(root, { recursive: true, force: true }) })
   vi.stubEnv('WRENYARD_STATE_HOME', root)
@@ -69,16 +67,12 @@ it.each(['', 'attempt-2/', 'attempt-2-round-1/'])('reads historical %s evidence 
   copyFileSync(preview, join(other, 'other.png'))
   const input = { ticket, todoId, worktree: root, attempt: 2, round: 2 }
   expect(await captureAcceptance(input)).toEqual([])
-  expect(await captureAcceptance({ ...input, visualFallback: [] })).toEqual({
-    code: 'acceptance_failed', detail: '截图缺失。请为当前候选保存产品截图或演示视频。',
+  expect(await captureAcceptance({ ...input, freshMediaRequired: true })).toEqual({
+    code: 'acceptance_failed', detail: 'Rework requires fresh product screenshots or video in the current evidence directory.',
   })
-  const uri = `state://evidence/APP-1/12345678/${prefix}preview.png`
-  expect(await captureAcceptance({ ...input, visualFallback: [previous] })).toMatchObject([{ uri }])
-  const file = await evidencePath(root, ticket.key, uri)
-  expect(readFileSync(file!).equals(readFileSync(preview))).toBe(true)
 })
 
-it('submits evidence through the Worker tool with automatic E2E binding and archive naming', async () => {
+it('submits evidence through the Worker tool with automatic AC binding and archive naming', async () => {
   const root = mkdtempSync(join(tmpdir(), 'worker-evidence-tool-'))
   onTestFinished(() => { vi.unstubAllEnvs(); rmSync(root, { recursive: true, force: true }) })
   const worktree = join(root, 'worktree')
@@ -91,56 +85,59 @@ it('submits evidence through the Worker tool with automatic E2E binding and arch
   mkdirSync(inbox, { recursive: true })
   const source = join(inbox, 'preview.png')
   copyFileSync(new URL('../../../docs/images/agents.png', import.meta.url), source)
-  const extension = join(root, 'evidence.mjs')
-  writeWorkerEvidenceExtension(extension, inbox, ['e1'], worktree)
-  const registered: { execute: (id: string, args: Record<string, unknown>, signal?: AbortSignal) => Promise<{ content: { text: string }[] }> }[] = []
-  const module = await import(pathToFileURL(extension).href + `?${Date.now()}`)
-  module.default({ registerTool: (tool: typeof registered[number] & { name: string }) => registered.push(tool) })
-  const args = piArgs({ prompt: 'Submit evidence', model: 'fixture/worker', reasoningEffort: 'default', workerEvidence: { extension } })
+  const evidenceTool = createWorkerEvidenceTool({ evidenceDir: inbox, acIds: ['ac1'], worktree })
+  const args = buildPiArgs({
+    spec: {
+      modelChain: ['fixture/worker'],
+      cwd: worktree,
+      prompt: 'Submit evidence',
+      tools: { builtinTools: ['read', 'bash', 'edit', 'write', 'grep', 'find', 'ls'], customTools: [evidenceTool] },
+      meta: { runId: 'ev-1' },
+    },
+    candidate: { model: 'fixture/worker', reasoningEffort: 'default' },
+    prompt: 'Submit evidence',
+  })
   expect(args[args.indexOf('--tools') + 1]).toContain('evidence')
-  const tool = registered[0]!
-  const result = JSON.parse((await tool.execute('call-1', { file: source, description: 'The preview shows the submitted screen.' })).content[0]!.text)
-  expect(result).toMatchObject({ ok: true, e2e: 'e1', name: 'preview.png', bytes: readFileSync(source).length })
-  expect(readdirSync(join(inbox, 'e2e', 'e1')).sort()).toEqual(['preview.md', 'preview.png'])
-  expect(readFileSync(join(inbox, 'e2e', 'e1', 'preview.md'), 'utf8')).toBe('The preview shows the submitted screen.\n')
+  const callEvidence = (tool: ReturnType<typeof createWorkerEvidenceTool>, id: string, input: Record<string, unknown>) =>
+    tool.execute!(input, { id, signal: new AbortController().signal, acceptsImages: false })
+  const result = await callEvidence(evidenceTool, 'call-1', { file: source, description: 'The preview shows the submitted screen.' })
+  expect(result).toMatchObject({ ok: true, ac: 'ac1', name: 'preview.png', bytes: readFileSync(source).length })
+  expect(readdirSync(join(inbox, 'ac', 'ac1')).sort()).toEqual(['preview.md', 'preview.png'])
+  expect(readFileSync(join(inbox, 'ac', 'ac1', 'preview.md'), 'utf8')).toBe('The preview shows the submitted screen.\n')
   const worktreeSource = join(worktree, 'agents.png')
   copyFileSync(new URL('../../../docs/images/agents.png', import.meta.url), worktreeSource)
-  const worktreeResult = JSON.parse((await tool.execute('call-worktree', { file: worktreeSource, description: 'The worktree preview is accepted.', name: 'worktree.png' })).content[0]!.text)
+  const worktreeResult = await callEvidence(evidenceTool, 'call-worktree', { file: worktreeSource, description: 'The worktree preview is accepted.', name: 'worktree.png' })
   expect(worktreeResult).toMatchObject({ ok: true, name: 'worktree.png' })
 
   const globalTmpSource = join(globalTmpRoot, 'global-tmp.png')
   copyFileSync(new URL('../../../docs/images/agents.png', import.meta.url), globalTmpSource)
-  await expect(tool.execute('call-global-tmp', { file: globalTmpSource, description: 'Global temporary source.' })).rejects.toThrow('Evidence 文件必须位于 Worker 工作树或单据 evidence 目录内。')
+  await expect(callEvidence(evidenceTool, 'call-global-tmp', { file: globalTmpSource, description: 'Global temporary source.' })).rejects.toThrow('Evidence 文件必须位于 Worker 工作树或单据 evidence 目录内。')
 
   const outsideSource = join(outsideRoot, 'outside.png')
   copyFileSync(new URL('../../../docs/images/agents.png', import.meta.url), outsideSource)
-  await expect(tool.execute('call-outside', { file: outsideSource, description: 'Outside source.' })).rejects.toThrow('Evidence 文件必须位于 Worker 工作树或单据 evidence 目录内。')
+  await expect(callEvidence(evidenceTool, 'call-outside', { file: outsideSource, description: 'Outside source.' })).rejects.toThrow('Evidence 文件必须位于 Worker 工作树或单据 evidence 目录内。')
   const escape = join(root, 'escape.png')
   symlinkSync(outsideSource, escape)
-  await expect(tool.execute('call-symlink', { file: escape, description: 'Symlink escape.' })).rejects.toThrow('Evidence 文件必须位于 Worker 工作树或单据 evidence 目录内。')
+  await expect(callEvidence(evidenceTool, 'call-symlink', { file: escape, description: 'Symlink escape.' })).rejects.toThrow('Evidence 文件必须位于 Worker 工作树或单据 evidence 目录内。')
 
-  await expect(tool.execute('call-2', { file: source, description: 'Invalid item.', e2e: 'e2' })).rejects.toThrow('Available E2E ids: e1')
+  await expect(callEvidence(evidenceTool, 'call-2', { file: source, description: 'Invalid item.', ac: 'ac2' })).rejects.toThrow('Available AC ids: ac1')
 
-  const multiple = join(root, 'multiple.mjs')
-  writeWorkerEvidenceExtension(multiple, inbox, ['e1', 'e2'], worktree)
-  const second: typeof registered = []
-  const secondModule = await import(pathToFileURL(multiple).href + `?${Date.now()}-multiple`)
-  secondModule.default({ registerTool: (tool: typeof registered[number] & { name: string }) => second.push(tool) })
-  await expect(second[0]!.execute('call-3', { file: source, description: 'Missing item.' })).rejects.toThrow('Available E2E ids: e1, e2')
+  const multipleTool = createWorkerEvidenceTool({ evidenceDir: inbox, acIds: ['ac1', 'ac2'], worktree })
+  await expect(callEvidence(multipleTool, 'call-3', { file: source, description: 'Missing item.' })).rejects.toThrow('Available AC ids: ac1, ac2')
 })
 
-it('normalizes a legacy direct E2E directory during acceptance capture', async () => {
-  const root = mkdtempSync(join(tmpdir(), 'worker-evidence-legacy-'))
+it('normalizes a direct AC directory during acceptance capture', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'worker-evidence-direct-'))
   onTestFinished(() => { vi.unstubAllEnvs(); rmSync(root, { recursive: true, force: true }) })
   vi.stubEnv('WRENYARD_STATE_HOME', root)
-  const ticket = { key: 'APP-1', acceptance: null, e2e: [{ id: 'e1', title: 'Preview', status: 'pending' as const, evidence: [], updated_at: '2026-12-22T00:00:00.000Z' }] }
+  const ticket = { key: 'APP-1', acceptance: null, ac: [{ id: 'ac1', title: 'Preview', status: 'pending' as const, evidence: [], updated_at: '2026-12-22T00:00:00.000Z' }] }
   const todoId = '12345678'
   const inbox = await workerMediaDir(ticket.key, todoId)
-  const legacy = join(inbox, 'e1')
-  mkdirSync(legacy, { recursive: true })
-  copyFileSync(new URL('../../../docs/images/agents.png', import.meta.url), join(legacy, 'preview.png'))
-  writeFileSync(join(legacy, 'preview.md'), 'Legacy preview')
+  const direct = join(inbox, 'ac1')
+  mkdirSync(direct, { recursive: true })
+  copyFileSync(new URL('../../../docs/images/agents.png', import.meta.url), join(direct, 'preview.png'))
+  writeFileSync(join(direct, 'preview.md'), 'Direct preview')
   const captured = await captureAcceptance({ ticket, todoId, worktree: root, attempt: 1, round: 0 })
-  expect(captured).toMatchObject([{ uri: 'state://evidence/APP-1/12345678/attempt-1-round-0/e2e/e1/preview.png' }])
-  expect(readdirSync(join(dirname(inbox), 'attempt-1-round-0', 'e2e', 'e1')).sort()).toEqual(['preview.md', 'preview.png'])
+  expect(captured).toMatchObject([{ uri: 'state://evidence/APP-1/12345678/attempt-1-round-0/ac/ac1/preview.png' }])
+  expect(readdirSync(join(dirname(inbox), 'attempt-1-round-0', 'ac', 'ac1')).sort()).toEqual(['preview.md', 'preview.png'])
 })

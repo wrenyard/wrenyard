@@ -1,12 +1,22 @@
-import { verifiedTicketArtifacts } from '@wrenyard/protocol/common';
 import type { EvidenceCardPayload } from '@wrenyard/protocol/channel';
+import type { TicketDeliveryMeta, TicketFile } from '@wrenyard/protocol/workspace';
 import type { WorkspaceResult } from './workspace-bridge';
 
-type Ticket = WorkspaceResult<'ticket.evidence'>;
-export type TicketArtifact = NonNullable<Ticket['meta']>['acceptance_evidence'][number];
+export type EvidenceTicket = { key: string; meta: Pick<TicketDeliveryMeta, 'acceptance_evidence' | 'todo_id' | 'candidate_commit'> | null };
+export type TicketArtifact = TicketDeliveryMeta['acceptance_evidence'][number];
 
-export async function ticketArtifacts(ticket: Pick<Ticket, 'key' | 'meta'>, readTodo: (id: string) => Promise<WorkspaceResult<'ticket.runtime.get'>>): Promise<TicketArtifact[]> {
-  return verifiedTicketArtifacts(ticket, readTodo);
+export function attachmentEvidence({ attachments }: WorkspaceResult<'ticket.attachments.list'>) {
+  const artifacts = attachments.toSorted((a, b) => a.added_at.localeCompare(b.added_at)).flatMap(({ kind, uri, mime, bytes, sha256, width, height }): TicketArtifact[] =>
+    kind === 'evidence' && sha256 && bytes !== undefined
+      ? [{ uri, bytes, sha256, width, height, kind: mime.startsWith('video/') ? 'video' : 'screenshot' }] : []);
+  return { attachments, artifacts };
+}
+
+export function criterionMedia(files: TicketFile[], criterion: { id: string; evidence: string[] }) {
+  const media = files.filter(file => file.mime.startsWith('image/') || file.mime.startsWith('video/'));
+  const byId = new Map(media.map(file => [file.id, file]));
+  const linked = criterion.evidence.map(id => byId.get(id)).filter(file => file !== undefined);
+  return linked.length ? linked : media.filter(file => file.ac_id === criterion.id);
 }
 
 export function ticketPreviewUrl(key: string, artifact: { sha256: string }) {

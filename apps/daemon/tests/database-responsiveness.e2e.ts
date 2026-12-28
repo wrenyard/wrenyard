@@ -33,7 +33,7 @@ beforeEach(async () => {
   for (const [key, value] of Object.entries({
     WRENYARD_CONFIG: configPath, WRENYARD_CONFIG_HOME: configRoot, WRENYARD_STATE_HOME: state,
     WRENYARD_WORKSPACE: undefined, WRENYARD_IPC_PATH: undefined, WRENYARD_WEB_PORT: '0',
-    WRENYARD_WEB_DIR: join(root, 'no-web'), PI_CODING_AGENT_DIR: join(root, 'pi'),
+    WRENYARD_WEB_DIR: join(root, 'no-web'), PI_CODING_AGENT_DIR: join(root, 'pi'), WRENYARD_PI_BIN: join(root, 'no-pi'),
   })) vi.stubEnv(key, value)
   daemon = await startWrenyardDaemon(loadWrenyardServiceConfig(configPath), {
     resourceSampler: { sample: async () => ({ machine: fixedMachine(), processes: [], stateDiskMB: 0 }) },
@@ -50,7 +50,7 @@ afterEach(async () => {
     client = undefined
     daemon = undefined
     vi.unstubAllEnvs()
-    await rm(root, { recursive: true, force: true })
+    await rm(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 })
   }
 })
 

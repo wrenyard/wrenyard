@@ -24,7 +24,7 @@ export function ActivityMenu({ open, setOpen, unread, children }: {
     <PopoverTrigger render={<RailButton aria-label="动态" title="动态" aria-description={unread ? `${unread} 条未读` : undefined} />}>
       <ActivityBell unreadCount={unread} />
     </PopoverTrigger>
-    <PopoverContent side="right" align="end" sideOffset={12} aria-label="动态" className="max-h-[80dvh] w-[360px] max-w-[calc(100vw-5rem)] gap-0 overflow-auto p-0">
+    <PopoverContent side="right" align="end" sideOffset={12} aria-label="动态" className="max-h-[min(640px,80dvh)] w-[360px] max-w-[calc(100vw-5rem)] gap-0 overflow-auto p-0 *:shrink-0">
       {children}
     </PopoverContent>
   </Popover>;
@@ -39,13 +39,26 @@ export function IconRail({ page, settingsOpen, workspace, unreadChannels, onSele
     <RailButton aria-label="啾啾工坊" title="啾啾工坊 · 工作" onClick={() => onSelect('work')}><Diamond /></RailButton>
     <div className="my-1 h-px w-5 bg-border" aria-hidden="true" />
     {PRIMARY_NAV.map(({ id, label, icon: Icon }) => {
+      const automation = workspace.automationStatus;
       const description = id === 'work' ? workCountDescription(workspace.unfinishedWorkCount, workspace.reviewCount)
-        : id === 'channel' && unreadChannels ? `${unreadChannels} 个未读频道` : undefined;
+        : id === 'channel' && unreadChannels ? `${unreadChannels} 个未读频道`
+        : id === 'automation' ? automation?.description : undefined;
       return <RailButton key={id} aria-label={label} title={description ? `${label} · ${description}` : label} aria-description={description}
         aria-current={primaryPage(page) === id ? 'page' : undefined} onClick={() => onSelect(id)}>
         <Icon aria-hidden="true" />
         {id === 'work' ? <WorkCountBadge unfinishedCount={workspace.unfinishedWorkCount} reviewCount={workspace.reviewCount} />
-          : id === 'channel' && unreadChannels > 0 && <span aria-hidden="true" data-entry-dot="channel" className="absolute right-1 top-1 size-1.5 rounded-full bg-destructive" />}
+          : id === 'channel' && unreadChannels > 0 ? <span aria-hidden="true" data-entry-dot="channel" className="absolute right-1 top-1 size-1.5 rounded-full bg-destructive" />
+          : id === 'automation' && automation?.dot && (
+            <span
+              aria-hidden="true"
+              data-entry-dot="automation"
+              data-automation-dot={automation.dot}
+              className={cn(
+                'absolute right-1 top-1 size-1.5 rounded-full',
+                automation.dot === 'running' ? 'bg-success animate-pulse' : 'bg-destructive',
+              )}
+            />
+          )}
       </RailButton>;
     })}
     <RailButton aria-label="搜索与跳转" aria-haspopup="dialog" title={`搜索与跳转 (${searchShortcut})`} onClick={openTicketQuickJump}><Search /></RailButton>

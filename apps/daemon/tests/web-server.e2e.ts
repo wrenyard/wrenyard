@@ -8,6 +8,7 @@ import { crc32, deflateSync } from 'node:zlib'
 import { afterEach, expect, it } from 'vitest'
 import { Sandbox, closeServer, listen } from '../../../tests/spec/_sandbox.ts'
 import { channelAttachmentUrl, MAX_CHANNEL_ATTACHMENT_BYTES, type ChannelMessagePostResult, type ChannelRecord } from '@wrenyard/protocol/channel'
+import { recordTestDelivery } from '../../../tests/spec/_web-daemon.ts'
 import { workspaceHash } from '@wrenyard/paths'
 import { renderTerminalPng } from '../lib/core/router/acceptance.mts'
 import type { DaemonStatusResult } from '../lib/protocol/methods/daemon.mts'
@@ -89,7 +90,7 @@ it('serves the SPA and dispatches RPC, SSE and verified evidence through the run
     const bytes = await renderTerminalPng(['Browser acceptance'])
     const sha = createHash('sha256').update(bytes).digest('hex')
     await writeFile(file, bytes)
-    await box.rpc('ticket.deliver', { key, evidence: [file] })
+    await recordTestDelivery(box.workspace, key, [file])
     const resource = `${url}/api/evidence/${key}/${sha}`
     const whole = await fetch(resource)
     expect(whole.headers.get('content-type')).toBe('image/png')
@@ -160,7 +161,7 @@ it('keeps serving verified evidence after clients disconnect before and during f
   // An uncompressed image keeps the transfer larger than the socket buffers.
   const bytes = solidPng(2048, 2048, [0, 0, 128])
   await writeFile(file, bytes)
-  await box.rpc('ticket.deliver', { key, evidence: [file] })
+  await recordTestDelivery(box.workspace, key, [file])
   const path = `/api/evidence/${key}/${createHash('sha256').update(bytes).digest('hex')}`
   const url = `${web!.url}${path}`
 

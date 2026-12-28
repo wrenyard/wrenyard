@@ -52,7 +52,7 @@ describe('a delivery to the local default branch', () => {
 
     await s.tickUntil(s.candidateReady('WY-1'))
     const candidate = { ticket: await s.show('WY-1'), todo: s.runtimeTodo(todoId), head: git(join(s.worktreesDir, todoId), 'rev-parse', 'HEAD'),
-      refusal: (await s.ticket('deliver', 'WY-1')).stderr }
+      refusal: (await s.ticket('transition', 'WY-1', 'done')).stderr }
 
     await s.tickUntil(s.statusIs('WY-1', 'done'))
     return { seed, before, todoId, pickup, candidate, delivered: { ...repositories(), ticket: await s.show('WY-1') } }
@@ -94,9 +94,7 @@ describe('a delivery to the local default branch', () => {
       expect(meta?.commit, tag).toMatch(/^[0-9a-f]{40}$/)
       expect(meta?.todo_id, tag).toMatch(TODO_ID_RE)
       expect(meta?.merged_branch, tag).toBe('main')
-      expect(meta?.remote_ref, tag).toBeNull()
       expect(meta?.merged_at, tag).toEqual(expect.any(String))
-      expect(meta?.pushed, tag).toBe(false)
       const todo = s.runtimeTodo(meta!.todo_id!)
       expect(todo.status, tag).toBe('done')
       expect(todo.merged_commit, tag).toBe(meta?.commit)
@@ -116,12 +114,11 @@ describe('a delivery to the local default branch', () => {
     async verify_WRK_2a(_d, tag) {
       const { s, candidate: { ticket, todo, head, refusal }, delivered } = scenario()
       expect(ticket.meta?.candidate_commit, tag).toBe(head)
-      expect(ticket.meta?.pushed, tag).toBe(false)
       expect(todo.status, tag).toBe('ready')
       expect(todo.candidate_commit, tag).toBe(ticket.meta?.candidate_commit)
       expect(transitions(ticket), tag).toEqual(['todo->in_progress'])
-      // A managed candidate delivers only through the Router: the ticket Bot approves it and the next ticks deliver without a review stop.
-      expect(refusal, tag).toContain('delivery_gate_unmet')
+      // A managed candidate delivers only through ticket.deliver: direct transition to done is refused.
+      expect(refusal, tag).toContain('invalid_transition')
       expect(delivered.ticket.status, tag).toBe('done')
       expect(delivered.ticket.history.some(entry => entry.to_status === 'in_review'), tag).toBe(false)
 
@@ -170,7 +167,7 @@ describe('two parallel deliveries to the local branch', () => {
   ], {
     verify_SMK_1a(_d, tag) {
       const { s, created, ticket } = scenario()
-      for (const entry of created) expect(entry, tag).toMatchObject({ status: 'todo', delivery_target: { branch: 'main', push: false }, labels: [] })
+      for (const entry of created) expect(entry, tag).toMatchObject({ status: 'todo', delivery_target: { branch: 'main', isDefault: true }, labels: [] })
       expect(ticket.status, tag).toBe('done')
       expect(ticket.resolution, tag).toBe('done')
       expect(transitions(ticket), tag).toEqual(['todo->in_progress', 'in_progress->done'])
@@ -214,8 +211,6 @@ describe('two parallel deliveries to the local branch', () => {
       expect(s.slotCount(), tag).toBe(0)
       expect(s.runtimeTodo(todoId).status, tag).toBe('done')
       expect(meta?.merged_branch, tag).toBe('main')
-      expect(meta?.remote_ref, tag).toBeNull()
-      expect(meta?.pushed, tag).toBe(false)
       expect(meta?.merged_at, tag).toBeTruthy()
       expect(meta?.attempts, tag).toBeGreaterThanOrEqual(1)
       expect(meta?.candidate_commit, tag).toMatch(/^[0-9a-f]{40}$/)
@@ -224,7 +219,7 @@ describe('two parallel deliveries to the local branch', () => {
 
     verify_DLV_1b(_d, tag) {
       const { s, seed, ticket: { meta } } = scenario()
-      expect(meta, tag).toMatchObject({ merged_branch: 'main', remote_ref: null, pushed: false })
+      expect(meta, tag).toMatchObject({ merged_branch: 'main' })
       expect(s.originMain(), tag).toBe(seed)
       expect(meta!.commit, tag).not.toBe(seed)
       expect(git(s.checkout, 'rev-parse', 'main'), tag).toBe(meta!.commit)
@@ -262,7 +257,7 @@ describe('a delivery in a project without a remote', () => {
   ], {
     verify_ACC_3c(_d, tag) {
       const { s, seed, base, tested, meta } = scenario()
-      expect(meta, tag).toMatchObject({ merged_branch: 'rsi', pushed: false, remote_ref: null })
+      expect(meta, tag).toMatchObject({ merged_branch: 'rsi' })
       expect(git(s.checkout, 'rev-parse', 'HEAD'), tag).toBe(meta.commit)
       expect(git(s.checkout, 'rev-parse', 'HEAD^'), tag).toBe(base)
       expect(meta.commit, tag).not.toBe(meta.candidate_commit)
@@ -275,7 +270,7 @@ describe('a delivery in a project without a remote', () => {
 
     verify_DLV_1a(_d, tag) {
       const { s, seed, meta } = scenario()
-      expect(meta, tag).toMatchObject({ merged_branch: 'rsi', remote_ref: null, pushed: false })
+      expect(meta, tag).toMatchObject({ merged_branch: 'rsi' })
       expect(git(s.checkout, 'rev-parse', 'rsi'), tag).toBe(meta.commit)
       expect(git(s.checkout, 'rev-parse', 'rsi~2'), tag).toBe(seed)
       expect(git(s.origin, 'rev-parse', 'rsi'), tag).toBe(seed)
@@ -359,7 +354,6 @@ describe('acceptance evidence', () => {
       expect(held.slots, tag).toBe(0)
       expect(held, tag).toMatchObject({ specRuns: null, captures: 'capture\n', originMain: seed })
       expect(held.ticket.status, tag).toBe('in_progress')
-      expect(held.ticket.meta?.pushed, tag).toBe(false)
 
       expect(delivered, tag).toMatchObject({ ticket: { status: 'done' }, specRuns: 'run\n', captures: 'capture\n' })
       expect(s.originMain(), tag).toBe(seed)
@@ -375,7 +369,7 @@ defineSpecSuite('ticket router closed loop', [
   ]),
   feature('ticket_delivery_target', [
     rule('DLV_1', 'Execution tickets deliver to the project default branch.', [
-      example('DLV_1c', 'Legacy project auto-push settings have no effect on default delivery'),
+      example('DLV_1c', 'Default delivery changes only the local branch'),
     ]),
   ]),
   feature('mvp_closed_loop_smoke', [
@@ -402,12 +396,12 @@ defineSpecSuite('ticket router closed loop', [
   },
 
   async verify_DLV_1c(_d, tag) {
-    const s = await createLoopSandbox({ autoPush: true })
+    const s = await createLoopSandbox()
     const seed = s.originMain()
     const { key } = await s.create('Publish to the project default', '--status', 'todo')
     await s.tickUntil(s.statusIs(key, 'done'))
     const ticket = await s.show(key)
-    expect(ticket, tag).toMatchObject({ delivery_target: { branch: 'main', push: false, isDefault: true }, meta: { pushed: false, worktree_id: null } })
+    expect(ticket, tag).toMatchObject({ delivery_target: { branch: 'main', isDefault: true }, meta: { worktree_id: null } })
     expect(ticket, tag).not.toHaveProperty('deliver_to')
     expect(git(s.checkout, 'rev-parse', 'main'), tag).toBe(ticket.meta!.commit)
     expect(s.originMain(), tag).toBe(seed)
@@ -434,7 +428,6 @@ defineSpecSuite('ticket router closed loop', [
     const done = await s.show('WY-1')
     expect(done.meta?.todo_id, tag).toBe(todoId)
     expect(done.meta?.attempts, tag).toBeGreaterThanOrEqual(2)
-    expect(done.meta?.pushed, tag).toBe(false)
     expect(git(s.checkout, 'rev-parse', 'main'), tag).toBe(done.meta?.commit)
     expect(existsSync(join(s.worktreesDir, todoId)), tag).toBe(false)
     expect(statSync(join(s.todosDir, `${todoId}.json`)).isFile(), tag).toBe(true)

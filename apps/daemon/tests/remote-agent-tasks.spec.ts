@@ -8,7 +8,8 @@ import { resolveRoleModel } from '../lib/config/endpoint.mts'
 import { normalizeWrenyardServiceConfig } from '../lib/config/normalize.mts'
 import { invalidateProjectCache } from '../lib/core/project/loader.mts'
 import { ProjectManager } from '../lib/core/project/manager.mts'
-import { PiRuntimeService, piArgs, type PiLaunchSpec, type PiRunResult } from '../lib/daemon/execution/pi-runtime-service.mts'
+import { AgentExecutor, type AgentRunOutcome, type AgentRunSpec } from '../lib/daemon/execution/index.mts'
+import { buildPiArgs } from '../lib/daemon/execution/drivers/pi/pi-args.mts'
 import { createBotDirectory } from '../lib/daemon/services/bot-agents/config.mts'
 import { createBotAgentKernel, type BotAgentKernel } from '../lib/daemon/services/bot-agents/kernel.mts'
 import {
@@ -38,7 +39,7 @@ const ids = {
 const acknowledgement = 'I will look into it and report back.'
 const findings = 'Retry ceiling is 4 in transport.ts:28.'
 const summary = 'Transport retries up to four times.'
-const current = (spec: PiLaunchSpec) => spec.prompt.split('\nCurrent message: ').at(-1)!
+const current = (spec: AgentRunSpec) => spec.prompt.split('\nCurrent message: ').at(-1)!
 
 const ports = new Map<string, string>()
 const cleanup: Array<() => Promise<void>> = []
@@ -90,7 +91,7 @@ function createVirtualClock(initial = Date.now()) {
   }
 }
 
-async function callTool(spec: PiLaunchSpec, name: string, args: object, id = name) {
+async function callTool(spec: AgentRunSpec, name: string, args: object, id = name) {
   const result = await fetch(spec.env!.WRENYARD_BOT_TOOL_URL, {
     method: 'POST',
     headers: { authorization: spec.env!.WRENYARD_BOT_TOOL_TOKEN },
@@ -109,7 +110,7 @@ interface NodeHarnessOptions {
   gateway?: boolean
   seed?: boolean
   lan?: boolean
-  respond?: (spec: PiLaunchSpec) => string | Promise<string>
+  respond?: (spec: AgentRunSpec) => string | Promise<string>
 }
 
 async function startNode(opts: NodeHarnessOptions) {
@@ -148,39 +149,42 @@ async function startNode(opts: NodeHarnessOptions) {
     reach: origin => ports.get(origin) ?? 'http://127.0.0.1:9',
   })!
 
-  const runtime = new PiRuntimeService({ readConfig })
-  const launches: Array<{ spec: PiLaunchSpec; model: string }> = []
-  const background = new Map<string, (outcome?: Partial<PiRunResult>, text?: string) => void>()
-  let respond: (spec: PiLaunchSpec) => string | Promise<string> = opts.respond ?? (async () => 'ok')
+  const runtime = new AgentExecutor({ readConfig })
+  const launches: Array<{ spec: AgentRunSpec; model: string }> = []
+  const background = new Map<string, (outcome?: Partial<AgentRunOutcome>, text?: string) => void>()
+  let respond: (spec: AgentRunSpec) => string | Promise<string> = opts.respond ?? (async () => 'ok')
 
-  vi.spyOn(runtime, 'launch').mockImplementation(async (spec, options) => {
-    const selectedModel = resolveRoleModel(readConfig(), spec.role ?? 'default').model
+  vi.spyOn(runtime, 'run').mockImplementation(async (spec, options) => {
+    const firstCandidate = spec.modelChain[0]
+    const selectedModel = (typeof firstCandidate === 'string' ? firstCandidate : firstCandidate?.model) ?? resolveRoleModel(readConfig(), 'default').model
     launches.push({ spec, model: selectedModel })
     const emit = (text: string) => options?.onEvent?.({
-      type: 'record',
-      runId: spec.runId,
+      type: 'turn.finished',
+      runId: spec.meta.runId,
       attempt: 0,
-      record: { type: 'message_end', message: { role: 'assistant', content: [{ type: 'text', text }] } },
+      ts: Date.now(),
+      finalText: text,
     })
-    const successful: PiRunResult = {
-      model: selectedModel, exitCode: 0, outputStarted: true, timedOut: false,
+    const successful: AgentRunOutcome = {
+      status: 'completed', finalText: '', model: selectedModel, exitCode: 0, outputStarted: true, timedOut: false,
       cancelled: false, reasoningEffort: 'default',
     }
-    const result = spec.owner?.kind === 'bot-task'
-      ? new Promise<PiRunResult>(resolve => {
-          background.set(spec.runId, (outcome = {}, text = findings) => {
-            if (!outcome.exitCode && !outcome.cancelled && !outcome.timedOut) emit(text)
-            resolve({ ...successful, ...outcome })
+    const result = spec.meta.owner?.kind === 'bot-task'
+      ? new Promise<AgentRunOutcome>(resolve => {
+          background.set(spec.meta.runId, (outcome = {}, text = findings) => {
+            const ok = !outcome.exitCode && !outcome.cancelled && !outcome.timedOut
+            if (ok) emit(text)
+            resolve({ ...successful, status: outcome.cancelled ? 'cancelled' : outcome.timedOut ? 'timed_out' : outcome.exitCode ? 'failed' : 'completed', finalText: ok ? text : '', ...outcome })
           })
         })
-      : Promise.resolve(respond(spec)).then(text => { emit(text); return successful })
+      : Promise.resolve(respond(spec)).then(text => { emit(text); return { ...successful, finalText: text } })
     return {
-      runId: spec.runId,
+      runId: spec.meta.runId,
       pid: 0,
       model: selectedModel,
       subscribe: () => () => {},
-      wait: () => result,
-      kill: async cancelReason => { background.get(spec.runId)?.({ cancelled: true, cancelReason }) },
+      result,
+      cancel: async cancelReason => { background.get(spec.meta.runId)?.({ cancelled: true, cancelReason }) },
     }
   })
   vi.spyOn(runtime, 'cancel').mockImplementation(async (id, cancelReason) => { background.get(id)?.({ cancelled: true, cancelReason }) })
@@ -246,9 +250,9 @@ async function startNode(opts: NodeHarnessOptions) {
     get kernel() { return kernel },
     launches,
     background,
-    taskRuns: () => launches.filter(entry => entry.spec.owner?.kind === 'bot-task'),
-    botTurns: () => launches.filter(entry => entry.spec.owner?.kind === 'bot-wake'),
-    setRespond: (fn: (spec: PiLaunchSpec) => string | Promise<string>) => { respond = fn },
+    taskRuns: () => launches.filter(entry => entry.spec.meta.owner?.kind === 'bot-task'),
+    botTurns: () => launches.filter(entry => entry.spec.meta.owner?.kind === 'bot-wake'),
+    setRespond: (fn: (spec: AgentRunSpec) => string | Promise<string>) => { respond = fn },
     setAcceptsAgentTasks: (value: boolean | undefined) => { acceptsAgentTasks = value },
     setWorkerTimeoutMs: (value: number) => { workerTimeoutMs = value },
     rename: (next: string) => {
@@ -299,7 +303,7 @@ beforeEach(async () => {
   checkoutBeta = join(root, 'checkout-beta')
   checkoutSharedA = join(root, 'checkout-shared-a')
   checkoutSharedB = join(root, 'checkout-shared-b')
-  vi.stubEnv('WRENYARD_STATE_HOME', join(root, 'global-state'))
+  vi.stubEnv('WRENYARD_STATE_HOME', join(root, 'global-state')); vi.stubEnv('WRENYARD_CONFIG_HOME', join(root, 'config'))
   vi.stubEnv('WRENYARD_WEB_PORT', '0')
   await Promise.all([
     mkdir(join(workspaceDir, 'projects', 'alpha'), { recursive: true }),
@@ -454,15 +458,16 @@ describe('ST-1: Device selection across in-process nodes', () => {
 
     // Target uses its own checkout directory and its own model configuration, with no bot credentials.
     const remoteRun = b.taskRuns()[0]
-    expect(remoteRun.model).toBe('fixture/node-b-bot')
-    expect(remoteRun.spec).toMatchObject({ cwd: checkoutBeta, role: 'bots', prompt: 'Inspect beta retries' })
-    expect(remoteRun.spec).not.toHaveProperty('bot')
-    expect(remoteRun.spec).not.toHaveProperty('env')
-    expect(piArgs({ ...remoteRun.spec, model: remoteRun.model, reasoningEffort: 'default' }))
+    expect(remoteRun.model).toBe('pi:fixture/node-b-bot')
+    expect(remoteRun.spec).toMatchObject({ cwd: checkoutBeta, prompt: 'Inspect beta retries' })
+    expect(remoteRun.spec).not.toHaveProperty('role')
+    expect(remoteRun.spec.tools?.customTools).toBeUndefined()
+    expect(remoteRun.spec.env).toBeUndefined()
+    expect(buildPiArgs({ spec: remoteRun.spec, candidate: { model: remoteRun.model, reasoningEffort: 'default' }, prompt: remoteRun.spec.prompt, systemPrompt: remoteRun.spec.systemPrompt, sessionDir: remoteRun.spec.session?.storageDir }))
       .toEqual(expect.arrayContaining(['--no-extensions', '--no-mcp', '--no-context-files', '--no-skills']))
 
     // Status payload returns only status and conclusion text, never local checkout paths or model config.
-    b.background.get(remoteRun.spec.runId)!()
+    b.background.get(remoteRun.spec.meta.runId)!()
     await expect.poll(async () => (await b.state()).remoteTasks[betaStart.taskId]?.status, poll).toBe('completed')
     const statusProbe = await a.mesh.calls.call(ids.b, REMOTE_TASK_METHODS.status, { taskId: betaStart.taskId })
     expect(statusProbe).toEqual({
@@ -482,8 +487,8 @@ describe('ST-1: Device selection across in-process nodes', () => {
     await expect.poll(() => toolResponses.sharedLocal, poll).toBeDefined()
     expect(JSON.parse(toolResponses.sharedLocal.text)).toMatchObject({ nodeId: ids.a })
     expect(a.taskRuns()[0].spec.cwd).toBe(checkoutSharedA)
-    expect(a.taskRuns()[0].model).toBe('fixture/node-a-bot')
-    a.background.get(a.taskRuns()[0].spec.runId)!()
+    expect(a.taskRuns()[0].model).toBe('pi:fixture/node-a-bot')
+    a.background.get(a.taskRuns()[0].spec.meta.runId)!()
     await expect.poll(async () => (await thread.replies()).length, poll).toBe(4)
 
     // 3. Explicit device name overrides local checkout and dispatches to B.
@@ -493,7 +498,7 @@ describe('ST-1: Device selection across in-process nodes', () => {
     const sharedRemote = JSON.parse(toolResponses.sharedRemote.text) as { taskId: string; nodeId: string }
     expect(sharedRemote.nodeId).toBe(ids.b)
     expect(b.taskRuns()[1].spec.cwd).toBe(checkoutSharedB)
-    b.background.get(b.taskRuns()[1].spec.runId)!()
+    b.background.get(b.taskRuns()[1].spec.meta.runId)!()
     await expect.poll(async () => (await b.state()).remoteTasks[sharedRemote.taskId]?.status, poll).toBe('completed')
     await expect.poll(() => clock.pendingCount(), poll).toBe(1)
     clock.advance(REMOTE_POLL_INTERVAL_MS)
@@ -506,7 +511,7 @@ describe('ST-1: Device selection across in-process nodes', () => {
     const workspaceRun = JSON.parse(toolResponses.workspaceById.text) as { taskId: string; nodeId: string }
     expect(workspaceRun.nodeId).toBe(ids.b)
     expect(b.taskRuns()[2].spec.cwd).toBe(workspaceDir)
-    b.background.get(b.taskRuns()[2].spec.runId)!()
+    b.background.get(b.taskRuns()[2].spec.meta.runId)!()
     await expect.poll(async () => (await b.state()).remoteTasks[workspaceRun.taskId]?.status, poll).toBe('completed')
     await expect.poll(() => clock.pendingCount(), poll).toBe(1)
     clock.advance(REMOTE_POLL_INTERVAL_MS)
@@ -548,7 +553,7 @@ describe('ST-2: Idempotent start, rename resilience and initiator restart recove
     await introduceLan(a, b)
 
     let taskId = ''
-    const respondOnA = async (spec: PiLaunchSpec) => {
+    const respondOnA = async (spec: AgentRunSpec) => {
       if (current(spec).startsWith('[wake:agent-task ')) return summary
       await callTool(spec, 'load_tools', { groups: ['agent'] })
       const res = await callTool(spec, 'agent', { op: 'start', task: 'Check beta retries', project: 'beta', node: 'node-b' }, 'call-dedup')
@@ -585,7 +590,7 @@ describe('ST-2: Idempotent start, rename resilience and initiator restart recove
 
     // Stop the initiator node while B finishes the task.
     await a.stop()
-    b.background.get(b.taskRuns()[0].spec.runId)!()
+    b.background.get(b.taskRuns()[0].spec.meta.runId)!()
     await expect.poll(async () => (await b.state()).remoteTasks[taskId]?.status, poll).toBe('completed')
 
     // Restart the initiator node; reconnect LAN and verify a late duplicate start still does not re-run.
@@ -683,7 +688,7 @@ describe('ST-3: Offline, refusal, mid-run disconnect and local independence', ()
     const bThread = await openThread(b)
     await bThread.send('Run locally on B')
     await expect.poll(() => b.taskRuns().length, poll).toBe(1)
-    b.background.get(b.taskRuns()[0].spec.runId)!()
+    b.background.get(b.taskRuns()[0].spec.meta.runId)!()
     await expect.poll(bThread.replies, poll).toEqual([acknowledgement, 'Local on B finished.'])
 
     // 2. Re-enable remote tasks on B; verify remote cancel works cleanly.
@@ -757,7 +762,7 @@ describe('ST-3: Offline, refusal, mid-run disconnect and local independence', ()
     await expect.poll(async () => (await thread.replies()).length, poll).toBe(replyCountBeforeLocal + 1)
     expect(JSON.parse(outcomes.localAlpha.text)).toMatchObject({ nodeId: ids.a })
     expect(a.taskRuns()[0].spec.cwd).toBe(checkoutAlpha)
-    a.background.get(a.taskRuns()[0].spec.runId)!()
+    a.background.get(a.taskRuns()[0].spec.meta.runId)!()
     await expect.poll(async () => (await thread.replies()).length, poll).toBe(replyCountBeforeLocal + 2)
     expect((await thread.replies()).at(-1)).toContain(findings)
   })

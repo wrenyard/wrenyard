@@ -1,6 +1,6 @@
 import type { BotActivity } from '../common/bot-activity.ts'
 import type { RichCardPayload } from '../channel.ts'
-import type { TicketReviewFocus, TicketSessionLink, TicketThreadEvent } from '../common/index.ts'
+import type { SessionPlanSummary, TicketReviewFocusSelection, TicketSessionLink, TicketThreadEvent } from '../common/index.ts'
 import type { AcceptanceArtifactMeta, ExternalSessionRole, SyncTaskLists, TicketMessageAttachments, TicketSessionRef } from './ticket-types.ts'
 
 interface TicketTarget { key: string; workspace?: string }
@@ -38,7 +38,7 @@ export interface TicketSessionParams {
   'ticket.chat.list': TicketChatListTarget
   'ticket.chat.send': TicketTarget & TicketMessageAttachments & { message: string }
   /** `role` selects the external Pi session: a person's working session (`manual`), a coding Worker or a read-only reviewer. */
-  'ticket.session.start': TicketTarget & { message: string; role?: ExternalSessionRole; focus?: TicketReviewFocus }
+  'ticket.session.start': TicketTarget & { message: string; role?: ExternalSessionRole; focus?: TicketReviewFocusSelection }
   'ticket.session.send': SessionTarget & { message: string }
   'ticket.session.list': TicketTarget
   'ticket.session.events': SessionTarget & TicketSessionEventOptions
@@ -71,6 +71,8 @@ export interface TicketSessionSummary extends TicketSessionRef {
   readonly toolCalls?: number
   /** Time from creation to completion, failure or interruption. */
   readonly elapsedMs?: number
+  /** Latest normalized step progress summary extracted from session events. */
+  readonly plan?: SessionPlanSummary
 }
 export interface TicketSessionResults {
   'ticket.chat.list': TicketChatListResult

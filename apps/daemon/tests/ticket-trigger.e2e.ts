@@ -41,17 +41,13 @@ beforeAll(async () => {
       prompt: 'Summarize the ticket report in one sentence including its full release reference.' },
   ]
   await mkdir(join(box.workspace, 'bots'), { recursive: true })
-  // Leave the formats owner inactive so the escalation case observes only the ticket assistant's message.
-  const formatsOwner = join(box.workspace, 'bots', 'formats-bot')
-  await createBotDirectory(formatsOwner, { name: 'Formats owner', body: 'Handle escalations for the formats project.' }, false)
-  await writeFile(join(formatsOwner, 'bot.json'), JSON.stringify({ enabled: false }))
   for (const bot of ['planning-bot', 'peer']) {
     const dir = join(box.workspace, 'bots', bot)
     await createBotDirectory(dir, { name: bot, body: 'Follow the configured ticket trigger instructions.' })
     await writeFile(join(dir, 'bot.json'), JSON.stringify({ enabled: true, triggers }))
   }
   await startTicketSandbox(box)
-  expect(await call('agent.list', {})).toMatchObject({ bots: [{ id: 'formats-bot', enabled: false }, { id: 'peer', enabled: true }] })
+  expect(await call('agent.list', {})).toMatchObject({ bots: [{ id: 'peer', enabled: true }] })
 }, 45_000)
 afterAll(() => box.dispose(), 50_000)
 
@@ -66,7 +62,7 @@ defineSpecSuite({ name: 'channel_bot_ticket_triggers_e2e', requireItemIds: true,
     ]),
     rule('ESC_1', 'Ticket-local repair and owner escalation', [
       example('ESC_1a', 'Retained changes and a failing spec are repaired in the original worktree'),
-      example('ESC_1b', 'The anonymous assistant can escalate only to the project channel'),
+      example('ESC_1b', 'The anonymous assistant reports privately to the project owner'),
     ]),
   ]),
 ] }, { verify_TRG_2a, verify_TRG_2b, verify_TRG_2c, verify_ESC_1a, verify_ESC_1b }, ['ESC_1a'])
@@ -102,18 +98,15 @@ async function verify_ESC_1b(_data: unknown, _tag: string, expect: ExpectStatic)
   expect(await call('agent.list', {})).toMatchObject({ bots: [{ id: 'peer', enabled: true }] })
   const { key } = await call('ticket.create', { project, title: 'Choose the wire format', status: 'todo', sourceChannelId: channelId })
   await call('ticket.transition', { key, to: 'in_progress' })
-  await call('ticket.chat.send', { key, message: 'Call message with to "#formats" and text "The project owner must choose CSV or JSON before work can proceed."' })
+  await call('ticket.chat.send', { key, message: 'Call message with to "@formats-bot" and text "The project owner must choose CSV or JSON before work can proceed."' })
   const root = (await call('channel.list', {})).channels.find(c => c.rootProject === project)!
-  const feed = (await call('channel.message.list', { channelId: root.id })).messages
-  expect(feed).toMatchObject([{ cards: [{ ticketKey: key }] }])
-  const thread = await call('channel.thread.list', { channelId: root.id, threadRootId: feed[0].id })
-  expect(thread.replies).toMatchObject([{ authorKind: 'bot', authorId: `ticket-bot:${key}`, text: expect.stringContaining('CSV'), cards: [{ ticketKey: key }] }])
-  expect((await messages()).filter(m => m.cards?.some(card => card.ticketKey === key))).toHaveLength(1)
+  await expect.poll(() => chat(key), wait).toContainEqual(expect.objectContaining({ authorId: '#formats', text: 'Use CSV.' }))
+  expect((await call('channel.message.list', { channelId: root.id })).messages).toEqual([])
+  expect((await messages()).filter(m => m.cards?.some(card => card.ticketKey === key))).toEqual([])
 }
 
 async function verify_TRG_2c(_data: unknown, _tag: string, expect: ExpectStatic) {
-  const parent = await call('ticket.create', { title: 'Release review', status: 'todo', sourceChannelId: channelId })
-  const root = (await messages()).find(m => m.cards?.some(card => card.ticketKey === parent.key))!
+  const { message: root } = await call('channel.message.post', { channelId, authorKind: 'bot', authorId: 'planning-bot', text: 'Release review' })
   const thread = { channelId, threadRootId: root.id }
   const { key } = await call('ticket.create', { title: 'Share the release reference', labels: ['report'], sourceChannelId: channelId, sourceThreadId: root.id })
   const reply = await call('ticket.chat.send', { key, message: `Reply with the full release reference: ${reference}` })
@@ -121,7 +114,6 @@ async function verify_TRG_2c(_data: unknown, _tag: string, expect: ExpectStatic)
   expect(await chat(key)).toContainEqual(reply)
   const replies = async () => (await call('channel.thread.list', thread)).replies
   await expect.poll(replies, wait).toMatchObject([
-    { authorKind: 'system', cards: [{ kind: 'ticket', ticketKey: key }] },
     { authorKind: 'bot', authorId: 'planning-bot', text: expect.stringContaining(reference) },
   ])
 }

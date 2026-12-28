@@ -10,7 +10,7 @@ import type { ActivityReadState, TicketActivityResult } from '@wrenyard/protocol
 import { workspaceHash } from '@wrenyard/paths'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { normalizeWrenyardServiceConfig } from '../lib/config/normalize.mts'
-import { PiRuntimeService } from '../lib/daemon/execution/pi-runtime-service.mts'
+import { AgentExecutor } from "../lib/daemon/execution/index.mts"
 import { ActivityReadStateStore } from '../lib/daemon/services/activity-read-state.mts'
 import { TicketRouterService } from '../lib/daemon/services/ticket-router-service.mts'
 import { registerTicketHandlers } from '../lib/server/handlers/ticket.mts'
@@ -24,14 +24,14 @@ let root: string
 let workspace: string
 let stateRoot: string
 let budget: Awaited<ReturnType<typeof fixedBudget>>
-const opened: { service: TicketRouterService; runtime: PiRuntimeService; rpc: RpcRouter }[] = []
+const opened: { service: TicketRouterService; runtime: AgentExecutor; rpc: RpcRouter }[] = []
 
 const cursorFile = (ws = workspace) => join(stateRoot, 'activity', workspaceHash(ws), 'read-state.json')
 
 /** One daemon workspace binding, as the daemon opens it; every binding shares the device state root. */
 function open(ws: string) {
   const config = () => normalizeWrenyardServiceConfig({ envName: 'Studio', workspace: { root: ws } }, { configDir: ws })
-  const runtime = new PiRuntimeService({ readConfig: config })
+  const runtime = new AgentExecutor({ readConfig: config })
   const service = new TicketRouterService(ws, config, budget, runtime)
   const rpc = new RpcRouter()
   registerTicketHandlers(rpc, service, runtime, config)
@@ -64,8 +64,9 @@ it('keeps the read cursor in the device state directory, isolated per workspace 
   git(workspace, 'init', '-qb', 'main')
   git(workspace, 'config', 'user.name', 'Fixture')
   git(workspace, 'config', 'user.email', 'noreply@github.com')
-  const { key } = await rpc.invoke('ticket.create', { title: 'Duplicate report' }) as { key: string }
-  await rpc.invoke('ticket.transition', { key, to: 'done', resolution: 'duplicate', close: true })
+  const { key } = await rpc.invoke('ticket.create', { title: 'Release', type: 'epic', status: 'todo' }) as { key: string }
+  await rpc.invoke('ticket.transition', { key, to: 'in_progress' })
+  await rpc.invoke('ticket.close', { key })
   const head = commit(workspace, 'chore: tickets', 'tickets')
   expect(git(workspace, 'status', '--porcelain', '--untracked-files=all')).toBe('')
 

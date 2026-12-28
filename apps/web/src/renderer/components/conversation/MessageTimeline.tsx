@@ -2,6 +2,12 @@ import { memo, useMemo } from 'react';
 import { MessageScrollerItem } from '@/renderer/components/ui/message-scroller';
 import { useNow } from '@/renderer/hooks/use-now';
 import { formatDivider } from '@/renderer/lib/format';
+import {
+  formatBareModelName,
+  formatModelDisplayParts,
+  useModelDisplayCatalog,
+  type ModelDisplayCatalog,
+} from '@/renderer/lib/model-display';
 import { attachmentFileIdentity } from '@/renderer/components/markdown';
 import { DIVIDER_GAP_MS } from '@/renderer/lib/conversation/dividers';
 import { userSpeakerLabel } from '@/renderer/lib/conversation/describe';
@@ -101,13 +107,22 @@ function reasoningModelId(turn: TurnModel): string | undefined {
   return serving?.model;
 }
 
-/** Catalog display name of a public model id, else its bare model id. */
-function modelDisplayName(publicId: string | undefined, models: readonly ModelEntry[] | undefined): string | undefined {
+/** Unified simplified model name for a reply footer via `model-display.ts`. */
+function modelDisplayName(
+  publicId: string | undefined,
+  models: readonly ModelEntry[] | undefined,
+  catalog: ModelDisplayCatalog | undefined,
+): string | undefined {
   if (publicId === undefined) return undefined;
   const entry = models?.find((candidate) => candidate.publicId === publicId);
-  if (entry !== undefined) return entry.displayName;
-  const separator = publicId.indexOf('/');
-  return separator === -1 ? publicId : publicId.slice(separator + 1);
+  if (entry !== undefined && entry.displayName.trim() !== '') {
+    const fromEntry = formatModelDisplayParts(entry.displayName, catalog)?.model
+      ?? formatBareModelName(entry.displayName);
+    if (fromEntry) return fromEntry;
+  }
+  const parts = formatModelDisplayParts(publicId, catalog);
+  if (parts !== undefined) return parts.model;
+  return formatBareModelName(publicId) || publicId;
 }
 
 /** Global chronological order; equal stamps keep their insertion order. */
@@ -184,6 +199,7 @@ function dividerLabelFor(at: string, previousAt: string | undefined, now: number
 interface EntryContext {
   sessionId?: string;
   models?: readonly ModelEntry[];
+  modelCatalog?: ModelDisplayCatalog;
   attachmentFiles: readonly SessionFile[];
   botNames: ReadonlyMap<string, string>;
   /** Ticket keys in the messages link to their ticket on the local board; absent leaves every key as text. */
@@ -195,7 +211,7 @@ interface EntryContext {
 }
 
 /** The body of one timeline row, without its scroller item or divider. */
-function EntryContent({ entry, sessionId, models, attachmentFiles, botNames, ticketLinks, onRetry, onRemove, onJump, onReply }: EntryContext & { entry: MessageTimelineEntry }) {
+function EntryContent({ entry, sessionId, models, modelCatalog, attachmentFiles, botNames, ticketLinks, onRetry, onRemove, onJump, onReply }: EntryContext & { entry: MessageTimelineEntry }) {
   switch (entry.kind) {
     case 'user': {
       const attachments = (entry.turn.user.attachments ?? []).map(fromSessionFile);
@@ -232,7 +248,7 @@ function EntryContent({ entry, sessionId, models, attachmentFiles, botNames, tic
         <AssistantMessage
           turn={entry.turn}
           reply={entry.reply}
-          model={modelDisplayName(reasoningModelId(entry.turn), models)}
+          model={modelDisplayName(reasoningModelId(entry.turn), models, modelCatalog)}
           attachmentFiles={attachmentFiles}
           onReply={() => onReply(excerpt(entry.reply.text))}
           {...(ticketLinks === undefined ? {} : { ticketLinks })}
@@ -263,6 +279,8 @@ export interface MessageTimelineProps {
   ticketLinks?: TicketLinkSource;
   /** Set to false when the caller renders the shared Bot typing indicator instead of TurnStatus. */
   showTurnStatus?: boolean;
+  /** Message id temporarily highlighted after jumping from a notification or deep link. */
+  highlightedMessageId?: string;
   onRetry: (text: string, attachments: DraftAttachment[]) => void;
   onRemove: (localId: string) => void;
   onReply: (quote: string) => void;
@@ -283,11 +301,13 @@ export const MessageTimeline = memo(function MessageTimeline({
   botNames = EMPTY_BOT_NAMES,
   ticketLinks,
   showTurnStatus = true,
+  highlightedMessageId,
   onRetry,
   onRemove,
   onReply,
 }: MessageTimelineProps) {
   const now = useNow();
+  const modelCatalog = useModelDisplayCatalog();
   const attachmentFiles = useMemo(() => taskAttachmentDirectory(turns), [turns]);
 
   const writingTurns = showTurnStatus ? turns.filter(isWritingReply) : [];
@@ -303,19 +323,24 @@ export const MessageTimeline = memo(function MessageTimeline({
         const previous = index > 0 ? timeline[index - 1] : undefined;
         const divider = dividerLabelFor(entry.at, previous?.at, now);
         const turnId = entry.kind === 'pending' ? undefined : entry.turn.id;
+        const alertMessageId = entry.kind === 'reply' && entry.turn.wakeId ? `alert:${entry.turn.wakeId}` : undefined;
+        const highlighted = Boolean(highlightedMessageId && alertMessageId === highlightedMessageId);
         return (
           <MessageScrollerItem
             key={entry.id}
             messageId={entry.id}
             id={`session-message:${sessionId ?? 'draft'}:${entry.id}`}
             data-turn-id={turnId}
-            className="flex flex-col gap-2"
+            data-message-id={alertMessageId}
+            data-highlighted={highlighted ? 'true' : undefined}
+            className={highlighted ? 'flex flex-col gap-2 rounded-lg bg-primary/10 ring-1 ring-primary/30 transition-colors' : 'flex flex-col gap-2'}
           >
             {divider !== undefined && <TimeDivider label={divider} />}
             <EntryContent
               entry={entry}
               sessionId={sessionId}
               models={models}
+              modelCatalog={modelCatalog}
               attachmentFiles={attachmentFiles}
               botNames={botNames}
               {...(ticketLinks === undefined ? {} : { ticketLinks })}

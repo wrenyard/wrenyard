@@ -6,17 +6,20 @@ import { useTicketOffline } from '../../lib/queries';
 import { cn } from 'cn';
 import { useEffect, useEffectEvent, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { TranscriptCopy, TranscriptDivider, TranscriptRunning, TranscriptSource, TranscriptTurn } from '../../components/ai-elements/transcript';
+import { ClientIcon } from '../../components/ClientIcon';
 import { StatusLabel } from '../../components/status-label';
 import { Button } from '../../components/ui/button';
 import { useShellLayout } from '../../lib/layout';
+import { useFormattedModelParts } from '../../lib/model-display';
 import { requestFailure } from '../../lib/offline-owner';
-import { ticketSessionStatuses } from '@wrenyard/protocol/common';
+import { extractLatestPlanSteps, ticketSessionStatuses } from '@wrenyard/protocol/common';
 import { manualPromptQuery, sessionTitle } from './session-title';
 import { countNewContent, transcriptBlocks } from './transcript-blocks';
 import { normalizeTranscript } from './transcript-model';
 import { anchorAfterPrepend, isNearBottom } from './transcript-scroll';
 import { OfflineOwnerNotice } from './OfflineOwnerNotice';
 import { sessionTone } from './TicketSessionCard';
+import { TranscriptPlanBar } from './TranscriptPlanBar';
 import { useTranscriptStream, type TranscriptTarget } from './use-transcript-stream';
 
 const startMargin = 600;
@@ -41,6 +44,7 @@ function Transcript(target: TranscriptTarget) {
   const compact = useShellLayout() === 'compact';
   const { window, session, running, tail, loadOlder, olderPending, olderError, liveError, liveUpdate, offline } = useTranscriptStream(target);
   const blocks = useMemo(() => transcriptBlocks(normalizeTranscript(window?.events ?? [], window?.offsets)), [window?.events, window?.offsets]);
+  const planSteps = useMemo(() => extractLatestPlanSteps(window?.events ?? []), [window?.events]);
   const viewport = useRef<HTMLDivElement>(null);
   const content = useRef<HTMLDivElement>(null);
   const sentinel = useRef<HTMLDivElement>(null);
@@ -124,15 +128,24 @@ function Transcript(target: TranscriptTarget) {
   const live = running && !offline;
   const last = blocks.at(-1);
   const activeRun = !live ? -1 : last?.kind === 'tools' ? blocks.length - 1
-    : last?.message.role === 'assistant' && blocks.at(-2)?.kind === 'tools' ? blocks.length - 2 : -1;
+    : last?.kind === 'message' && last.message.role === 'assistant' && blocks.at(-2)?.kind === 'tools' ? blocks.length - 2 : -1;
   const prompt = useQuery(manualPromptQuery(target, !offline && session?.kind === 'manual')).data;
   const title = session && sessionTitle(session, undefined, prompt);
+  const modelParts = useFormattedModelParts(session?.model);
+  const modelLabel = modelParts?.label ?? '';
   return <section className="flex h-full min-h-0 min-w-0 flex-col" aria-label="Transcript">
     <header className="flex h-10 shrink-0 items-center gap-2 border-b border-border/60 px-4">
       {session && <>
         <StatusLabel className="shrink-0 text-xs" tone={sessionTone(session.status, !!offline)} label={ticketSessionStatuses[session.status]} />
-        <p className="min-w-0 flex-1 truncate text-xs text-muted-foreground" title={`${title} · ${session.model}`}>
-          {title}<span className="hidden font-mono min-[360px]:inline"> · {session.model}</span>
+        <p className="flex min-w-0 flex-1 items-center text-xs text-muted-foreground" title={modelLabel ? `${title} · ${modelLabel}` : title}>
+          <span className="min-w-0 shrink truncate">{title}</span>
+          {modelParts && (
+            <span className="hidden min-w-0 shrink items-center min-[360px]:inline-flex">
+              <span aria-hidden="true" className="shrink-0 whitespace-pre"> · </span>
+              <ClientIcon client={modelParts.clientId} size={14} className="mr-1 shrink-0" />
+              <span className="min-w-0 truncate">{modelParts.label}</span>
+            </span>
+          )}
         </p>
       </>}
       {liveError && !offline && <span role="status"><StatusLabel tone="warning" label="连接中断，正在重试" /></span>}
@@ -164,12 +177,16 @@ function Transcript(target: TranscriptTarget) {
                 {olderError && <>加载失败<Button variant="ghost" size="sm" onClick={() => requestOlder(true)}>重试</Button></>}
               </div>}
             {!blocks.length && <p className="py-6 text-center text-sm text-muted-foreground">暂无会话消息</p>}
-            <TranscriptSource value={offline ? undefined : target}><ol className="space-y-5">{blocks.map((block, i) => {
-              const prior = blocks[i - 1];
-              const previousTime = prior?.kind === 'tools' ? prior.endTimestamp : prior?.timestamp;
-              const newTime = previousTime !== undefined && block.timestamp !== undefined && block.timestamp - previousTime > 300_000;
-              return <TranscriptTurn key={block.key} block={block} compact={compact} newTime={newTime} live={i === activeRun} />;
-            })}</ol></TranscriptSource>
+            <TranscriptSource value={offline ? undefined : target}><ol className="space-y-5">{(() => {
+              let previousTime: number | undefined;
+              return blocks.map((block, i) => {
+                const newTime = block.kind !== 'interrupted' && previousTime !== undefined && block.timestamp !== undefined && block.timestamp - previousTime > 300_000;
+                const blockTime = block.kind === 'tools' ? block.endTimestamp : block.timestamp;
+                if (blockTime !== undefined) previousTime = blockTime;
+                const isLive = block.kind === 'interrupted' ? live && i === blocks.length - 1 : i === activeRun;
+                return <TranscriptTurn key={block.key} block={block} compact={compact} newTime={newTime} live={isLive} />;
+              });
+            })()}</ol></TranscriptSource>
             {live && activeRun < 0 && <TranscriptRunning compact={compact} />}
           </>}
         </div>
@@ -187,5 +204,6 @@ function Transcript(target: TranscriptTarget) {
           setAway(false);
         }}><ArrowDown aria-hidden="true" />{unseen ? <><span className="font-mono tabular-nums">{unseen}</span> 条新内容</> : '回到底部'}</Button>}
     </div>
+    {planSteps.length > 0 && <TranscriptPlanBar steps={planSteps} running={live} compact={compact} />}
   </section>;
 }

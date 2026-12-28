@@ -12,7 +12,7 @@ import { workerFiles } from '../lib/core/router/state-store.mts'
 import type { RuntimeTodoRecord } from '../lib/core/router/types.mts'
 import { TicketBoard } from '../lib/core/ticket/store.mts'
 import type { TicketView } from '../lib/core/ticket/types.mts'
-import { PiRuntimeService } from '../lib/daemon/execution/pi-runtime-service.mts'
+import { AgentExecutor } from "../lib/daemon/execution/index.mts"
 import { createDocumentAuthority } from '../lib/daemon/services/document-authority.mts'
 import { TicketSessionService } from '../lib/daemon/services/ticket-session-service.mts'
 import { TicketRouterService } from '../lib/daemon/services/ticket-router-service.mts'
@@ -97,14 +97,14 @@ describe('Ticket spec paths', () => {
       "} else { answer('hello from pi'); process.exit(0) }",
     ].join('\n')}\n`, { mode: 0o755 })
     const budget = await fixedBudget()
-    const runtime = new PiRuntimeService({ readConfig, budget, resolveExecutable: async () => pi,
+    const runtime = new AgentExecutor({ readConfig, budget, resolveExecutable: async () => pi,
       env: { ...process.env, FAKE_PI_ARGV_LOG: join(root, 'argv.jsonl'), WY_SPEC_PATH: legacySpec } })
     const router = new TicketRouterService(root, readConfig, budget, runtime)
     const rpc = new RpcRouter()
     registerTicketHandlers(rpc, router, runtime, readConfig)
     const argv = (): string[][] => readFileSync(join(root, 'argv.jsonl'), 'utf8').trim().split('\n').map(line => JSON.parse(line) as string[])
     try {
-      const launch = vi.spyOn(runtime, 'launch').mockResolvedValueOnce({ pid: 0 } as never)
+      const launch = vi.spyOn(runtime, 'run').mockResolvedValueOnce({ pid: 0 } as never)
       await startWorker(root, view, todo, runtime)
       launch.mockRestore()
       expect(readFileSync(join(dirname(files.result_file), 'worker-prompt.md'), 'utf8')).toContain(`\n\n## Spec paths\n${relocatedSpec}`)

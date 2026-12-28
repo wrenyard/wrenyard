@@ -56,8 +56,10 @@ export interface ProjectBrief {
 
 export interface TurnModel {
   id: number;
+  /** Durable wake/turn identifier from `turn.started` (e.g. used to locate alert replies). */
+  wakeId?: string;
   /** User text comes from `turn.started`; attachments from following `files` events. */
-  user: { text: string; at: string; attachments?: SessionFile[]; sender?: { botId: string }; origin?: MessageOrigin };
+  user: { text: string; at: string; seq?: number; attachments?: SessionFile[]; sender?: { botId: string }; origin?: MessageOrigin };
   model: { provider: string; model: string; reasoningEffort?: string; autoSelected?: boolean };
   status: TurnStatus;
   phase?: Phase;
@@ -221,6 +223,7 @@ export type ReplyKind = 'progress' | 'final';
 export interface ReplyModel {
   text: string;
   at: string;
+  seq?: number;
   cycle?: number;
   /**
    * Records how the reply was produced: `progress` for an intermediate process

@@ -108,7 +108,7 @@ afterEach(async () => {
 });
 
 describe('Responsive intent tree rows', () => {
-  it('keeps only the type icon and a single full-width title beside the compact disclosure slot', async () => {
+  it('keeps only the type icon, full-width title and rightmost progress ring beside the compact disclosure slot', async () => {
     await mount();
     for (const { title, key, type } of Object.values(tickets)) {
       const item = row(title);
@@ -116,7 +116,7 @@ describe('Responsive intent tree rows', () => {
       expect([...item.classList]).toEqual(expect.arrayContaining(['h-11', 'flex-nowrap', 'items-center']));
       expect(item.children).toHaveLength(3);
       expect(item.children[1]).toBe(headline);
-      expect(item.lastElementChild).toBe(button(item, `状态 ${key}：未启动`));
+      expect(item.lastElementChild?.querySelector('[data-progress-ring]')).toBeTruthy();
       expect([...headline.classList]).toEqual(expect.arrayContaining(['h-full', 'flex-1', 'min-w-0', 'after:inset-0',
         type === 'epic' ? 'font-semibold' : 'font-normal']));
       expect(headline.children).toHaveLength(2);
@@ -124,7 +124,7 @@ describe('Responsive intent tree rows', () => {
       expect(headline.lastElementChild?.classList).toContain('truncate');
       expect(headline.lastElementChild?.textContent).toBe(title);
       expect(item.textContent).not.toContain(key);
-      expect(item.querySelector('[role="progressbar"], [data-sync-state], [aria-label^="锁定"]')).toBeNull();
+      expect(item.querySelector('[role="progressbar"], [data-sync-state], [aria-label^="锁定"], [aria-label^="状态 "]')).toBeNull();
     }
   });
 
@@ -156,7 +156,7 @@ describe('Responsive intent tree rows', () => {
     expect([...fourthLevel.classList]).not.toContain('border-l');
   });
 
-  it('MIT_1f makes the regular row horizontal at the 42rem container breakpoint and keeps status and create controls aligned', async () => {
+  it('MIT_1f makes the regular row horizontal at the 42rem container breakpoint with hover start button and rightmost progress ring', async () => {
     await mount('regular');
     const { title, key } = tickets.long;
     const headline = titleButton(title)!;
@@ -164,13 +164,16 @@ describe('Responsive intent tree rows', () => {
     expect([...headline.parentElement!.classList]).toEqual(expect.arrayContaining(['flex-wrap', '@2xl/main:flex-nowrap']));
     expect([...headline.classList]).toEqual(expect.arrayContaining(['w-full', '@2xl/main:w-auto']));
     expect([...headline.classList]).not.toContain('@2xl/main:flex-1');
-    expect([...meta.classList]).toEqual(expect.arrayContaining(['flex-nowrap', 'pl-5.5', '@2xl/main:contents', '@2xl/main:pl-0']));
+    expect([...meta.classList]).toEqual(expect.arrayContaining(['flex-nowrap', 'pl-7', '@2xl/main:contents', '@2xl/main:pl-0']));
     expect([...meta.firstElementChild!.classList]).not.toContain('ml-6');
-    expect(button(row(title), `状态 ${key}：未启动`)).toBeTruthy();
-    expect(button(row(title), `在 ${key} 下新建子单`)).toBeTruthy();
+    expect(button(row(title), `状态 ${key}：未启动`)).toBeNull();
+    expect(button(row(title), `在 ${key} 下新建子单`)).toBeNull();
+    expect(button(row(title), `开工 ${key}`)).toBeTruthy();
+    expect(button(row(tickets.epic.title), `开工 ${tickets.epic.key}`)).toBeNull();
+    expect(row(title).lastElementChild?.querySelector('[data-progress-ring]')).toBeTruthy();
   });
 
-  it('keeps the offline notice on regular rows and omits agent icons in both layouts', async () => {
+  it('keeps the offline notice off regular rows and omits agent icons and horizontal bars in both layouts', async () => {
     const offlineTask = await api.ticket.create({ title: '离线设备任务', type: 'task', parent: tickets.short.key, project: 'demo', env: 'peer-offline' });
     const busyTask = await api.ticket.create({ title: '多路并行任务', type: 'task', parent: tickets.long.key, project: 'demo', env: 'local-host' });
     TicketBoard.run(dir, false, board => {
@@ -192,7 +195,8 @@ describe('Responsive intent tree rows', () => {
     const media = window.matchMedia.bind(window);
     vi.stubGlobal('matchMedia', (query: string) => query === '(hover: none)' ? { matches: true } : media(query));
     await mount('regular');
-    expect(metaRow(tickets.long.title).querySelector('[role="progressbar"]')).toBeTruthy();
+    expect(row(tickets.long.title).querySelector('[role="progressbar"]')).toBeNull();
+    expect(row(tickets.long.title).querySelector('[data-progress-ring]')).toBeTruthy();
     expect(document.querySelector('[data-slot="hover-card-trigger"]')).toBeNull();
     expect(metaRow(tickets.short.title).querySelector('[data-device-offline]')).toBeNull();
     expect(metaRow(tickets.long.title).querySelector('[data-working-agents]')).toBeNull();
@@ -218,6 +222,53 @@ describe('Responsive intent tree rows', () => {
     const toolbar = toolsSlot.parentElement!;
     expect([...toolbar.classList]).toEqual(expect.arrayContaining(['pl-1.5', 'pr-4']));
     expect([...toolbar.classList]).not.toContain('px-2');
-    expect(Array.from(toolsSlot.querySelectorAll('button'), el => el.getAttribute('aria-label'))).toEqual(['显示已归档', '全部收起']);
+    expect(Array.from(toolsSlot.querySelectorAll('button'), el => el.getAttribute('aria-label'))).toEqual(['显示全部', '全部收起']);
+  });
+
+  it.each(['compact', 'regular'] as const)('aligns project group, depth-0 Epic, and no-Epic icon slots and title columns in %s layout', async layout => {
+    await api.ticket.create({ title: '独立故事', type: 'story', project: 'demo' });
+    await mount(layout);
+
+    const groupButton = button(document, '折叠 demo 项目')!;
+    const projectIcon = groupButton.querySelector<HTMLElement>('[data-project-icon]')!;
+    const projectIconGroup = projectIcon.parentElement!;
+    const epicButton = titleButton(tickets.epic.title)!;
+    const epicIconSlot = epicButton.querySelector<HTMLElement>('[data-icon-slot]')!;
+    const noEpicRow = button(document, '折叠 demo 未分类')!.closest('li')!.firstElementChild as HTMLElement;
+    const noEpicIconSlot = noEpicRow.querySelector<HTMLElement>('[data-icon-slot]')!;
+    const noEpicIconContainer = noEpicIconSlot.parentElement!;
+
+    // All three use a unified 20px centered icon slot (size-5) and gap-2 between icon and title.
+    for (const slot of [projectIcon, epicIconSlot, noEpicIconSlot]) {
+      expect([...slot.classList]).toEqual(expect.arrayContaining(['inline-flex', 'size-5', 'shrink-0', 'items-center', 'justify-center']));
+    }
+    for (const container of [projectIconGroup, epicButton, noEpicIconContainer]) {
+      expect([...container.classList]).toContain('gap-2');
+      expect([...container.classList]).not.toContain('gap-1.5');
+    }
+
+    // Starting left offsets and chevron-to-icon spacing match across all three rows.
+    const epicRow = row(tickets.epic.title) as HTMLElement;
+    if (layout === 'compact') {
+      expect([...groupButton.classList]).toEqual(expect.arrayContaining(['pl-4', 'gap-2.5']));
+      expect([...epicRow.classList]).toEqual(expect.arrayContaining(['pl-4', 'gap-2.5']));
+      expect([...noEpicRow.classList]).toEqual(expect.arrayContaining(['pl-4', 'gap-2.5']));
+    } else {
+      expect([...groupButton.classList]).toEqual(expect.arrayContaining(['pl-4', 'gap-2']));
+      expect([...epicRow.classList]).toEqual(expect.arrayContaining(['ml-2', 'pl-2', 'gap-2']));
+      expect([...noEpicRow.classList]).toEqual(expect.arrayContaining(['ml-2', 'pl-2', 'gap-2']));
+    }
+  });
+
+  it.each(['compact', 'regular'] as const)('keeps sticky project headers clear of the right-edge overlay scrollbar lane in %s layout', async layout => {
+    await mount(layout);
+    const rootList = document.querySelector<HTMLUListElement>('ul[aria-label="项目页面"]')!;
+    const header = rootList.querySelector<HTMLElement>('[data-project-header]')!;
+    const epicRow = row(tickets.epic.title) as HTMLElement;
+
+    expect([...rootList.classList]).toContain('pr-3.5');
+    expect([...header.classList]).toEqual(expect.arrayContaining(['sticky', 'top-0', 'z-[1]', 'bg-surface-canvas']));
+    expect([...header.classList]).not.toContain('z-10');
+    expect([...epicRow.classList]).toContain('isolate');
   });
 });

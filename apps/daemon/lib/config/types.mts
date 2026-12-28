@@ -1,14 +1,10 @@
 import type { EffectiveModelChoice, LegacyBotSlot, ModelConfigSlot } from '@wrenyard/protocol'
 import type { WorktreeRootConfig } from './worktree-roots.mts'
 
-/** Default work timeout of one external Pi session: a coding Worker or a read-only reviewer. */
+/** Default hard timeout of every agent run and session (Worker, Reviewer, Planner, Bot, interactive). */
 export const DEFAULT_PI_SESSION_TIMEOUT_MS = 2 * 60 * 60 * 1000
-
-/** Default timeout of one Bot turn: the ticket channel Bot and a channel Bot. */
-export const DEFAULT_BOT_TURN_TIMEOUT_MS = 30 * 60_000
-
-/** Default auto-compaction context threshold for every Pi session (Worker, Reviewer, Planner, Bot, interactive). */
-export const DEFAULT_COMPACTION_THRESHOLD_TOKENS = 200_000
+/** Default minimum free disk space floor (5 GiB = 5120 MiB) required before creating a new worktree. */
+export const DEFAULT_ROUTER_MIN_FREE_DISK_MB = 5 * 1024
 
 export const DEFAULT_WORKSPACE_SYNC_INTERVAL_MS = 5 * 60_000
 export const MIN_WORKSPACE_SYNC_INTERVAL_MS = 60_000
@@ -20,18 +16,18 @@ export interface WorkspaceSyncConfig {
   intervalMs?: number
 }
 
-/** The daemon's Chat Base URL and bearer credential. */
-export type WrenyardEndpointConfig = {
-  url: string
-  token: string
-}
-
 export type ConfiguredModelChoice = Omit<EffectiveModelChoice, 'reasoningEffort'> & { reasoningEffort?: EffectiveModelChoice['reasoningEffort'] }
 export type ModelChoice = EffectiveModelChoice
 /** The model of one slot: an effort can be omitted so the target role supplies its default. */
 export type ModelSlotConfig = ConfiguredModelChoice
 
 export type WrenyardModelsConfig = Partial<Record<ModelConfigSlot, ModelSlotConfig>>
+
+/** Custom ACP clients added through `acp.clients`, merged into the built-in discovery registry. */
+export interface AcpConfig {
+  /** Validated entries by client id, in the shape the discovery registry merges (a custom id replaces a builtin). */
+  clients?: Record<string, { command: string; args: string[]; displayName: string }>
+}
 
 /** The hosted Web App: the only origin allowed when `web.allowedOrigins` is not configured. */
 export const hostedWebOrigin = 'https://app.wrenyard.com'
@@ -92,14 +88,13 @@ export interface WrenyardServiceConfig {
       path?: string
     }
   }
-  endpoint?: WrenyardEndpointConfig
   /** Device name reported by `daemon.status` and `/api/health`; defaults to the host name. */
   envName?: string
   workspaceSync?: WorkspaceSyncConfig
   models?: WrenyardModelsConfig
-  bots?: { turnTimeoutMs: number }
-  /** `workerTimeoutMs` limits every external Pi session; `botTimeoutMs` limits one ticket channel Bot turn; `compactionThresholdTokens` sets the auto-compaction threshold for every Pi session (default 200,000). */
-  router?: ({ intervalMs?: number; workerTimeoutMs?: number; botTimeoutMs?: number; maxWorkerRounds?: number; reviewerMaxToolCalls?: number; compactionThresholdTokens?: number; pauseGraceMs?: number; drainMode?: 'turn' | 'instant' } & WorktreeRootConfig)
+  acp?: AcpConfig
+  /** `workerTimeoutMs` (or alias `sessionTimeoutMs`) limits every agent run and session (default 2 hours). */
+  router?: ({ intervalMs?: number; workerTimeoutMs?: number; maxWorkerRounds?: number; pauseGraceMs?: number; drainMode?: 'turn' | 'instant'; acpInitializeTimeoutMs?: number; minFreeDiskMb?: number } & WorktreeRootConfig)
   workspaceRoot: string
   /** The config directory was used because no workspace was selected. */
   workspaceFallback?: boolean

@@ -62,7 +62,7 @@ const humanChat = process.env.TEST_HUMAN_CHAT_CRASH
 if (humanChat === 'before-trigger' || humanChat === 'after-trigger') {
   const enqueue = TicketChannel.prototype.enqueue
   TicketChannel.prototype.enqueue = async function (trigger) {
-    const human = trigger.kind === 'human.message' && !trigger.instruction
+    const human = trigger.kind === 'human.message'
     if (human && humanChat === 'before-trigger') process.kill(process.pid, 'SIGKILL')
     const queued = await enqueue.call(this, trigger)
     if (human) process.kill(process.pid, 'SIGKILL')

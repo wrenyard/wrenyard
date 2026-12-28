@@ -49,7 +49,6 @@ export function registerProjectHandlers(router: RpcRouter, options: ProjectRpcHa
     return Array.from(await projects(), ([name, { config }]) => ({
       name,
       defaultBranch: config.git?.default_branch ?? 'main',
-      autoPush: false,
     }))
   })
   router.register('project.describe', async (params) => {

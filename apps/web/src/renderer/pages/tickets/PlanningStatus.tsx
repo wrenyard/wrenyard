@@ -1,10 +1,11 @@
-import { ticketStatusDestinations } from '@wrenyard/protocol/common';
+import { canPlanTicket, ticketStatusDestinations } from '@wrenyard/protocol/common';
 import { ChevronDown } from 'lucide-react';
 import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { cn } from 'cn';
 import type { WorkspaceBridge, WorkspaceResult } from '../../../workspace-bridge';
 import { Button } from '../../components/ui/button';
 import { Popover, PopoverContent, PopoverTrigger } from '../../components/ui/popover';
+import { useConfirm } from '../../hooks/use-confirm';
 import { useShellLayout } from '../../lib/layout';
 import { columnLabels } from '../board/model';
 import { statusTone } from '../board/status';
@@ -30,7 +31,10 @@ export function PlanningStatus({ api, generation, node, children, className }: {
   node: Pick<WorkspaceResult<'ticket.get'>, 'key' | 'type' | 'status'>;
   className?: string;
 }) {
-  const destinations = ticketStatusDestinations(node.type, node.status)
+  const closed = node.status === 'done' || node.status === 'cancelled';
+  const destinations = canPlanTicket(node.type) ? ticketStatusDestinations(node.type, node.status).filter(to =>
+    closed || to === 'done' || to === 'cancelled' || (node.type === 'story' && to === 'in_progress')) : [];
+  const confirm = useConfirm();
   const [open, setOpen] = useState(() => Boolean(planningFailures.get(node.key)));
   const [cancelling, setCancelling] = useState(false);
   const [reason, setReason] = useState('');
@@ -38,8 +42,24 @@ export function PlanningStatus({ api, generation, node, children, className }: {
   const transitionCloseRef = useRef<'pending' | 'failed' | false>(false);
   const cancellationReason = reason.trim();
   const compact = useShellLayout() === 'compact';
-  const transition = usePlanningMutation(generation, ({ to, reason }: { to: 'backlog' | 'in_progress' | 'done' | 'cancelled'; reason?: string }) =>
-    api.transition({ key: node.key, to, reason }));
+  const transition = usePlanningMutation(generation, async ({ to, reason }: { to: 'backlog' | 'in_progress' | 'done' | 'cancelled'; reason?: string }) => {
+    if (to === 'done') {
+      const { open_descendant_count: count, title } = await api.get({ key: node.key });
+      if (count) {
+        setOpen(false);
+        const confirmed = await confirm({
+          title: '一并完成子规划单？',
+          description: `「${title}」下还有 ${count} 个未完结的子单。确认后将一并完成未完结的规划单。如有执行单尚未合入或取消，本次操作将停止。`,
+          confirmLabel: '一并完成',
+        });
+        if (!confirmed) return;
+        return api.close({ key: node.key, status: to, recursive: true });
+      }
+    }
+    if (to === 'done' || to === 'cancelled') return api.close({ key: node.key, status: to, reason });
+    if (closed) return api.reopen({ key: node.key, to, reason });
+    return api.start({ key: node.key, reason });
+  });
   useEffect(() => {
     const failure = planningFailures.get(node.key);
     if (failure) {
@@ -95,7 +115,7 @@ export function PlanningStatus({ api, generation, node, children, className }: {
     setOpen(next);
   }}>
     <PopoverTrigger aria-label={`状态 ${node.key}：${label}`}
-      className={cn('group/status inline-flex shrink-0 items-center rounded-md px-2 text-muted-foreground transition-colors hover:bg-surface-container hover:text-foreground focus-visible:bg-surface-container focus-visible:text-foreground aria-expanded:bg-surface-container aria-expanded:text-foreground', touch, className)}>
+      className={cn('group/status inline-flex shrink-0 items-center rounded-md text-muted-foreground transition-colors outline-none focus-visible:ring-3 focus-visible:ring-ring/30', touch, className)}>
       {children}
     </PopoverTrigger>
     <PopoverContent aria-label="流转状态" align="start" className="min-w-44 max-w-[calc(100vw-2rem)] gap-1.5 p-1">

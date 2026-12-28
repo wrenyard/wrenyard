@@ -1,4 +1,5 @@
-import type { CiCommand } from '@wrenyard/protocol/project'
+import type { PipelineConfig } from '@wrenyard/protocol/pipeline'
+import type { DeliveryCheck } from '@wrenyard/protocol/project'
 import type { WorktreeRootConfig } from '../../config/worktree-roots.mts'
 import type { CowRuntime } from './worktree-cow.mts'
 
@@ -11,10 +12,11 @@ export interface FmprojConfig {
   displayName?: string
   git?: { remote: string; default_branch?: string }
   hosts?: Record<string, string>
-  automation?: { ci: CiCommand[] }
+  delivery?: { checks: DeliveryCheck[] }
+  automation?: { pipelines: PipelineConfig[] }
   /** Variables for gate and Worker commands, before inheritance and placeholder expansion. */
   env?: Record<string, string>
-  worktree?: { pool?: number; prewarm?: string[]; bootstrap?: { copy?: string[]; symlink?: string[] } }
+  worktree?: { pool?: number; estimatedSizeMb?: number; prewarm?: string[]; bootstrap?: { copy?: string[]; symlink?: string[] } }
 }
 
 export interface ProjectNode {
@@ -37,10 +39,11 @@ export interface ProjectEntry {
   displayName?: string
   noWorktree?: boolean
   worktreePool?: number
+  worktreeEstimatedSizeMb?: number
   prewarm?: string[]
   gitRemote?: string
   defaultBranch?: string
-  automation?: FmprojConfig['automation']
+  delivery?: FmprojConfig['delivery']
   implicit?: boolean
 }
 

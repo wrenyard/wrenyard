@@ -7,7 +7,7 @@ import { isMissing } from '../workspace/file-io.mts'
 import { commitMessagePrompt } from '../project/commit-hygiene.mts'
 import { TicketError, type Ticket } from '../ticket/types.mts'
 import { attachmentPrompt, type AttachmentSource } from '../ticket/attachments.mts'
-import { declaresE2E, needsE2EMedia } from '../ticket/e2e.mts'
+import { declaresAC, needsACMedia } from '../ticket/ac.mts'
 import { workspaceSkills } from '../workspace/skills.mts'
 
 export const workerDeliveryPolicy = [
@@ -85,13 +85,13 @@ export function evidenceArchivePath(root: string, attempt: number, round: number
   return join(root, `attempt-${attempt}-round-${round}`)
 }
 
-function workerVisualEvidencePrompt(ticket: Pick<Ticket, 'e2e'>): string[] {
-  const fresh = needsE2EMedia(ticket)
-  const declared = declaresE2E(ticket)
+function workerVisualEvidencePrompt(ticket: Pick<Ticket, 'ac'>): string[] {
+  const fresh = needsACMedia(ticket)
+  const declared = declaresAC(ticket)
   if (!declared) return ['Only capture product media on explicit human request. When requested, call the `evidence` tool with the captured file and a Markdown description. Any resolution is acceptable as long as the content is clearly observable. Never use commit history as visual evidence.']
   const capture = [
-    `For the declared E2E items (${ticket.e2e!.map(item => `${item.id}: ${item.title}`).join(', ')}), capture real product screenshots or demonstration videos, then call the \`evidence\` tool with file, description and the matching e2e id.`,
-    ...(fresh ? ['Capture fresh product media for the unpassed E2E items without passing evidence.'] : []),
+    `For the declared AC items (${ticket.ac!.map(item => `${item.id}: ${item.title}`).join(', ')}), capture real product screenshots or demonstration videos, then call the \`evidence\` tool with file, description and the matching ac id.`,
+    ...(fresh ? ['Capture fresh product media for the unpassed AC items without passing evidence.'] : []),
     'Any screenshot or video resolution is acceptable as long as the content is clearly observable and proves the item.',
   ]
   return [
@@ -101,18 +101,18 @@ function workerVisualEvidencePrompt(ticket: Pick<Ticket, 'e2e'>): string[] {
   ]
 }
 
-type WorkerTicket = Pick<Ticket, 'key' | 'project' | 'labels' | 'meta' | 'attachments' | 'e2e'> & Partial<Pick<Ticket, 'spec_tests' | 'acceptance'>>
+type WorkerTicket = Pick<Ticket, 'key' | 'project' | 'labels' | 'meta' | 'attachments' | 'ac'> & Partial<Pick<Ticket, 'spec_tests' | 'acceptance'>>
 
 export async function readWorkerContext(workspace: string, projectId: string | null) {
-  const project = projectId && (await discoverProjectsAsync(workspace)).get(projectId)
+  const project = projectId ? (await discoverProjectsAsync(workspace)).get(projectId) : undefined
   const projectDirs = project ? getAncestorChain(project).map(node => node.dirPath) : []
   const agents = projectDirs.map(dir => join(dir, 'AGENTS.md'))
   const memoryIndex = join(workspace, 'MEMORY.md')
   const memory = await lstat(memoryIndex).catch(error => {
     if (!isMissing(error)) throw error
   })
-  const ci = project ? project.config.automation?.ci ?? [] : []
-  return { agents, ci, rootContextFiles: memory?.isFile() ? [...agents, memoryIndex] : agents, skills: await workspaceSkills(workspace, projectId) }
+  const checks = project?.config.delivery?.checks ?? []
+  return { agents, checks, rootContextFiles: memory?.isFile() ? [...agents, memoryIndex] : agents, skills: await workspaceSkills(workspace, projectId) }
 }
 
 export async function workerContext(workspace: string, ticket: WorkerTicket, evidenceDir: string, attachments: AttachmentSource[] = [ticket], tempDir?: string) {
@@ -120,7 +120,7 @@ export async function workerContext(workspace: string, ticket: WorkerTicket, evi
 }
 
 export function formatWorkerContext(workspace: string, ticket: WorkerTicket, evidenceDir: string, attachments: AttachmentSource[],
-  { agents, ci, rootContextFiles, skills }: Awaited<ReturnType<typeof readWorkerContext>>, tempDir?: string) {
+  { agents, checks, rootContextFiles, skills }: Awaited<ReturnType<typeof readWorkerContext>>, tempDir?: string) {
   const env = {
     WRENYARD_AGENT_ACTOR: `worker:${ticket.meta?.todo_id ?? ticket.key}`,
     WRENYARD_SCOPE: 'ticket', WRENYARD_TICKET_KEY: ticket.key, WRENYARD_WORKSPACE: workspace,
@@ -134,7 +134,9 @@ export function formatWorkerContext(workspace: string, ticket: WorkerTicket, evi
     ...(tempDir ? workerTempPrompt(tempDir) : []),
     'Before committing, run only the smallest checks needed for your changes, such as affected unit tests or a targeted type check. Leave full CI to the system.',
     'The system automatically runs the configured checks before merge and will notify you of failures to fix.',
-    ...ci.map(item => `- automation.ci: ${item.command}`),
+    'Every automated check configured for this ticket (project CI checks in automation.ci / delivery.checks and this ticket’s spec_tests) is a mandatory delivery obligation of this ticket. Never dismiss, ignore, or evade a failing check as unrelated to this ticket.',
+    'Fix failures within this ticket’s scope directly. If a failure is genuinely caused by a broken check command or a pre-existing main-branch baseline failure outside your context, do not blindly edit unrelated code; report it to the ticket Bot with concrete reproduction evidence (the failing command, error output, and why it is a command or baseline issue) so it can escalate to the project Bot.',
+    ...checks.map(item => `- delivery.checks: ${item.command}`),
     ...(ticket.spec_tests ?? []).filter(test => test.command?.trim()).map(test => `- spec_tests ${test.id}: ${test.command}`),
     ...(ticket.acceptance?.command?.trim() ? [`- acceptance: ${ticket.acceptance.command}`] : []), '',
     'Use state://evidence/ references or relative descriptions in ticket reports. Keep absolute paths for local tool calls.',

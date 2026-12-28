@@ -25,7 +25,7 @@ describe('local progression', () => {
   it.each([
     ['missing record', undefined, { kind: 'wait', reason: 'execution_binding' }],
     ['old generation', { attempt: 1 }, { kind: 'wait', reason: 'execution_binding' }],
-    ['pending verification', { spec_retry: { id: 'retry' } }, { kind: 'run', action: 'reverify' }],
+    ['pending verification', { spec_retry: { id: 'retry' } }, { kind: 'run', action: 'review' }],
     ['delivery receipt', { delivery_intent: { step: 'applied' } }, { kind: 'run', action: 'delivery' }],
     ['orphan review', { status: 'ready' }, { kind: 'wait', reason: 'recovery_required' }],
     ['queued worker', { status: 'queued' }, { kind: 'run', action: 'dispatch' }],
@@ -52,7 +52,7 @@ describe('local progression', () => {
     expect(nextStep(waiting, held, observation)).toMatchObject({ kind: 'wait', reason: 'decision', owner: 'project' })
   })
 
-  it.each(['system', 'ticket-bot'])('keeps a delivery intent held by %s until a current approval', async actor => {
+  it.each(['system', 'ticket-bot'])('keeps a delivery intent held by %s until explicit delivery', async actor => {
     const root = await realpath(await mkdtemp(join(tmpdir(), 'held-delivery-')))
     const workspace = join(root, 'workspace')
     vi.stubEnv('WRENYARD_STATE_HOME', join(root, 'state'))
@@ -87,14 +87,9 @@ describe('local progression', () => {
       expect(deliver).not.toHaveBeenCalled()
       expect((await read()).meta?.awaiting_decision).toMatchObject({ actor })
 
-      const gate = () => TicketBoard.mutateAsync(workspace, board => board.delivery(key, {}, false, true))
-      await expect(gate()).rejects.toMatchObject({ code: 'instruction_required' })
-      // An approval answers a submitted review.
-      stored.meta.review_summary = { whatChanged: 'Change', whatVerified: 'Checks', decisionNeeded: true,
-        candidate_commit: candidate, intent_hash: reviewIntentHash(held) }
-      await writeFile(file, JSON.stringify(stored))
-      await TicketBoard.mutateAsync(workspace, board => board.instruct(key, { kind: 'approve', text: 'Deliver it' }, 'local'))
-      await expect(gate()).resolves.toMatchObject({ key })
+      const gate = (actor?: string) => TicketBoard.mutateAsync(workspace, board => board.delivery(key, { actor }))
+      await expect(gate()).rejects.toMatchObject({ code: 'delivery_gate_unmet' })
+      await expect(gate('bot:app-bot')).resolves.toMatchObject({ key })
     } finally {
       await budget.close()
       vi.restoreAllMocks()

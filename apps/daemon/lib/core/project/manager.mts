@@ -5,9 +5,10 @@ import { hostname as osHostname } from 'node:os'
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { stringify } from 'yaml'
 import { isPortablePathSegment, resolveWrenyardStateRoot } from '@wrenyard/paths'
-import type { ReadScope } from '@wrenyard/protocol/common'
+import { isNonLocalBranch, type ReadScope } from '@wrenyard/protocol/common'
 import { loadWorktreeRootConfig } from '../../config/reader.mts'
 import { configuredWorktreeRoots, managedWorktreeRoots, managedWorktreeRootsAsync, matchesWorktreePath, nativeRealpath, nativeRealpathAsync, resolveWorktreeRoot, sameResolvedPath, type ManagedWorktreeRoot, type WorktreeRootConfig } from '../../config/worktree-roots.mts'
+import { publishGitBranchUpdated } from '../../events/event-bus.mts'
 import { canonicalizeNearestExisting } from '../workspace/file-io.mts'
 import { WORKTREE_METADATA_DIR } from '../storage/legacy-state.mts'
 import { discoverProjects, discoverProjectsAsync, findProject as findFmprojProject, invalidateProjectCache, resolveHostPath } from './loader.mts'
@@ -342,11 +343,12 @@ export class ProjectManager {
       name: projectName,
       path: resolve(hostPath),
       ...(node.config.displayName ? { displayName: node.config.displayName } : {}),
-      ...(node.config.automation ? { automation: node.config.automation } : {}),
+      ...(node.config.delivery ? { delivery: node.config.delivery } : {}),
       ...(node.config.git?.remote ? { gitRemote: node.config.git.remote } : {}),
       ...(node.config.git?.default_branch ? { defaultBranch: node.config.git.default_branch } : {}),
       ...(!node.config.git ? { noWorktree: true } : {}),
       ...(node.config.worktree?.pool !== undefined ? { worktreePool: node.config.worktree.pool } : {}),
+      ...(node.config.worktree?.estimatedSizeMb !== undefined ? { worktreeEstimatedSizeMb: node.config.worktree.estimatedSizeMb } : {}),
       ...(node.config.worktree?.prewarm ? { prewarm: node.config.worktree.prewarm } : {}),
       implicit: false,
     }
@@ -1283,6 +1285,13 @@ export class ProjectManager {
     }
 
     const afterSha = await this.revParse(project.path, `refs/heads/${targetBranch}`) ?? undefined
+    void publishGitBranchUpdated({
+      workspace: this.workspaceRoot,
+      project: project.name,
+      branch: targetBranch,
+      beforeSha,
+      afterSha,
+    }, 'project-merge')
     const removeResult = await this.removeWorktreeAtId(id, metadata)
     if (!removeResult.removed) {
       return targetBase({
@@ -2554,6 +2563,9 @@ export class ProjectManager {
       }
     }
 
+    if (defaultBranch && isNonLocalBranch(defaultBranch)) {
+      throw new ProjectConfigError('invalid_branch', 'Choose a local Git branch.')
+    }
     const yamlValue: Record<string, unknown> = { name: project.slice(project.lastIndexOf('/') + 1) }
     const displayName = input.display_name?.trim()
     if (displayName) yamlValue.display_name = displayName
@@ -2642,7 +2654,7 @@ function validateWorktreeId(value: string): string {
 function validateManagedBranchName(value: string): string {
   const name = value.trim()
   if (!name) throw new Error('branch must not be empty')
-  if (name.startsWith('origin/') || name.startsWith('refs/')) {
+  if (isNonLocalBranch(name)) {
     throw new Error(`branch '${name}' must not be a remote-tracking or fully qualified ref`)
   }
   if (name === 'main' || name === 'master') {

@@ -22,7 +22,13 @@ export function receiptWins(receipt: TicketReceipt, row: Partial<TicketView> | u
     JSON.stringify(row[field]) !== JSON.stringify(receipt.ticket[field]));
 }
 
-export function optimisticTicket(method: string, params: Record<string, unknown>): TicketPatch {
+export function optimisticTicket(method: string, params: Record<string, unknown>, planning = true): TicketPatch {
+  if (method === 'ticket.start') return { status: 'in_progress', cancelled_reason: null };
+  if (method === 'ticket.reopen') return { status: params.to === 'backlog' ? 'backlog' : planning ? 'in_progress' : 'todo', cancelled_reason: null };
+  if (method === 'ticket.close') {
+    const cancelled = !planning || params.status === 'cancelled';
+    return { status: cancelled ? 'cancelled' : 'done', cancelled_reason: cancelled ? String(params.reason ?? '') : null };
+  }
   if (method === 'ticket.transition') return { status: currentTicketStatus(String(params.to)) as TicketView['status'],
     cancelled_reason: params.to === 'cancelled' ? String(params.reason ?? '') : null };
   const patch: TicketPatch = {};
@@ -57,8 +63,8 @@ export function ticketOrder(a: TicketSummary, b: TicketSummary) {
 }
 
 export function patchTree(tree: IntentTree, patch: (key: string) => TicketPatch | undefined): IntentTree {
-  const visit = (node: IntentTree['roots'][number]): IntentTree['roots'][number] => ({ ...node, ...patch(node.key), status: currentTicketStatus(node.status), children: node.children.map(visit) });
-  return { ...tree, roots: tree.roots.map(visit), bugs: tree.bugs?.map(bug => ({ ...bug, ...patch(bug.key), status: currentTicketStatus(bug.status) })) ?? [] };
+  const visit = (node: IntentTree['roots'][number]): IntentTree['roots'][number] => ({ ...node, status: currentTicketStatus(node.status), ...patch(node.key), children: node.children.map(visit) });
+  return { ...tree, roots: tree.roots.map(visit), bugs: tree.bugs?.map(bug => ({ ...bug, status: currentTicketStatus(bug.status), ...patch(bug.key) })) ?? [] };
 }
 
 export function mergeMessages(messages: ChannelMessage[], added: readonly ChannelMessage[]) {

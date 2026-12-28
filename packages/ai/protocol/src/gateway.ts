@@ -56,10 +56,13 @@ export interface GatewayModel {
   pricing?: GatewayModelPricing;
 }
 
-export interface GatewayConnection {
+export interface GatewayModelDirectory {
+  models: GatewayModel[];
+}
+
+export interface GatewayConnection extends GatewayModelDirectory {
   openaiChatBaseUrl: string;
   openaiResponsesBaseUrl: string;
   anthropicBaseUrl: string;
   token: string;
-  models: GatewayModel[];
 }

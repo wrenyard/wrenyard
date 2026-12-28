@@ -11,6 +11,7 @@ import { shell } from '../src/renderer/lib/desktop';
 import { LayoutProvider, type ShellLayout } from '../src/renderer/lib/layout';
 import { navigate } from '../src/renderer/lib/navigation';
 import { transport } from '../src/renderer/lib/node-transport';
+import { closeSettingsModal } from '../src/renderer/lib/settings-modal';
 import { restoreDetail } from '../src/renderer/lib/side-panel';
 import { ticketSummaryKey } from '../src/renderer/lib/ticket-queries';
 import { agentKeys } from '../src/renderer/pages/agents/queries';
@@ -26,9 +27,10 @@ vi.mock('../src/renderer/lib/web-transport', async original => ({
     if (method === 'ticket.activity') return { items: [] };
     if (method === 'channel.list') return { channels: [], decisions: [], unreadChannelIds: [] };
     if (method === 'channel.message.list') return { messages: [], threads: [] };
-    if (method === 'agent.list') return { bots: [] };
+    if (method === 'agent.list' || method === 'agent.permissions.list') return { bots: [] };
+    if (method === 'connector.list') return { connectors: [] };
     if (method === 'router.status') return { active: 0, queued: 0 };
-    if (method === 'config.models.get') return { effective: {} };
+    if (method === 'config.models.get') return { slots: {}, effective: {}, piReady: false, piStatus: 'no_auth', availableModels: [] };
     return {};
   },
 }));
@@ -63,7 +65,7 @@ describe('AppShell list layout', () => {
     cache.setQueryData(agentKeys.list, { bots: [] });
     cache.setQueryData(['ticket-activity', generation], { items: [] });
     cache.setQueryData(['workspace', generation, 'router'], { active: 0, queued: 0 });
-    cache.setQueryData(['config', 'models'], { effective: {} });
+    cache.setQueryData(['config', 'models'], { slots: {}, effective: {}, piReady: false, piStatus: 'no_auth', availableModels: [] });
     vi.spyOn(transport, 'settled').mockReturnValue(true);
     vi.spyOn(transport, 'nodes').mockReturnValue([{ name: 'Worker-A', online: false, isSelf: false }]);
     const offline = [{ device: 'Worker-A', offline: true, at: Date.now() }];
@@ -76,6 +78,7 @@ describe('AppShell list layout', () => {
   afterEach(async () => {
     await act(() => root.unmount());
     host.remove();
+    closeSettingsModal();
     restoreDetail();
     cache.clear();
     notifyManager.setScheduler(defaultScheduler);
@@ -105,7 +108,7 @@ describe('AppShell list layout', () => {
     expect(channel.textContent).not.toMatch(/设备离线|上次同步/);
   });
 
-  it('keeps project tools next to the title and only creation on the right while loading', async () => {
+  it('keeps project title and count subtitle on the left and three equal-width action buttons on the right while loading', async () => {
     cache.removeQueries({ queryKey: ['workspace', generation, 'intent-tree'] });
     const pending = Promise.withResolvers<never>();
     vi.spyOn(shell.ticket, 'tree').mockReturnValueOnce(pending.promise);
@@ -114,11 +117,13 @@ describe('AppShell list layout', () => {
     const projects = host.querySelector('[data-page="projects"]')!;
     expect(projects.querySelector('[role="status"]')?.textContent).toBe('正在加载项目页面…');
     const header = projects.querySelector('[data-column-header]')!;
-    expect(Array.from(header.querySelectorAll('h1, button, .tabular-nums'), el => el.getAttribute('aria-label') ?? el.textContent))
-      .toEqual(['项目', '显示已归档', '全部展开', '0 张单据', '新建单据']);
-    const right = header.querySelector('.ml-auto')!;
-    expect(right.children).toHaveLength(1);
-    expect(right.firstElementChild?.getAttribute('aria-label')).toBe('新建单据');
+    const left = header.querySelector('header')!;
+    expect(Array.from(left.querySelectorAll('h1, [data-project-count]'), el => el.textContent)).toEqual(['项目', '0 张单据']);
+    expect(left.querySelector('button')).toBeNull();
+    const toolbar = header.querySelector('[data-project-toolbar]')!;
+    expect([...toolbar.classList]).toEqual(expect.arrayContaining(['grid', 'grid-cols-3']));
+    expect(Array.from(toolbar.querySelectorAll('button'), el => el.getAttribute('aria-label') ?? el.textContent))
+      .toEqual(['显示全部', '全部展开', '新建单据']);
   });
 
   it('shows loading and read errors as the only queue content when no work is available', async () => {
@@ -135,11 +140,13 @@ describe('AppShell list layout', () => {
   it.each(['regular', 'compact'] as const)('tracks onboarding on both empty pages in %s layout', async layout => {
     cache.setQueryData(['shell', 'settings'], { service: { workspace: { generation, status: 'missing' } } });
     cache.setQueryData(['workspace', generation, 'project-catalog'], []);
+    const availableModels = [{ id: 'example/model', displayName: 'Example' }];
+    cache.setQueryData(['config', 'models'], { slots: {}, effective: {}, piReady: false, piStatus: 'probe_failed', availableModels });
     const checklist = () => host.querySelector('[aria-label="首次使用"]')!;
     await mount(layout);
     expect(checklist().textContent).toContain('已完成 0 / 3');
     expect([...checklist().querySelectorAll('button')].map(item => item.textContent)).toEqual([
-      '1选择或初始化工作区待完成', '2连接模型端点待完成',
+      '1选择或初始化工作区待完成', '2连接本机 Pi 模型待完成',
     ]);
     const projectStep = checklist().querySelector('li:last-child')!;
     expect(projectStep.textContent).toContain('3添加第一个 Git 项目待完成');
@@ -157,13 +164,21 @@ describe('AppShell list layout', () => {
     expect(projects.textContent).toContain('已完成 2 / 3');
     expect(projects.textContent).not.toContain('wrenyard project add');
     expect(projects.querySelector('[aria-label="折叠 demo 项目"]')).toBeNull();
-    expect(projects.textContent).toContain('连接模型端点待完成');
-    await act(async () => { cache.setQueryData(['config', 'models'], { effective: {}, endpointConfigured: true }); });
+    expect(projects.textContent).toContain('连接本机 Pi 模型待完成');
+    await act(async () => { cache.setQueryData(['config', 'models'], { slots: {}, effective: {}, piReady: true, piStatus: 'ready', availableModels }); });
     expect(projects.querySelector('[aria-label="首次使用"]')).toBeNull();
     const create = [...projects.querySelectorAll('button')].find(el => el.textContent === '创建你的第一张任务单')!;
     await act(async () => create.click());
     expect(document.querySelector<HTMLSelectElement>('[role="dialog"] select')?.value).toBe('task');
     expect(document.querySelector<HTMLInputElement>('[role="dialog"] [name="project"]')?.value).toBe('demo');
+  });
+
+  it('opens model settings from the second onboarding step', async () => {
+    cache.setQueryData(['shell', 'settings'], { service: { workspace: { generation, status: 'configured' } } });
+    await mount();
+    const button = host.querySelector<HTMLButtonElement>('[aria-label="首次使用"] li:nth-child(2) button')!;
+    await act(async () => button.click());
+    expect(document.querySelector('[data-settings-dialog] [data-page="settings"] header h1')?.textContent).toBe('模型');
   });
 
   it('preserves the compact empty state while a device is offline', async () => {

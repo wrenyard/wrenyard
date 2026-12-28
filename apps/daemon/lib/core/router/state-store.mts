@@ -11,10 +11,9 @@ import type { TicketLiveStage } from '@wrenyard/protocol/workspace'
 import { publishTicketBoardChanged } from '../../events/event-bus.mts'
 import { sameExecution } from './progression.mts'
 import { KEY_PATTERN, persist, persistAsync, readJson, readJsonIfPresent, underLockAsync } from '../ticket/persistence.mts'
-import { normalizeDeliveryIntent } from '../ticket/delivery-migration.mts'
 import { FileMutationQueue } from '../workspace/file-io.mts'
 import { TicketError } from '../ticket/types.mts'
-import { ownerAlive, processIdentity, type ProcessIdentity } from '../../daemon/execution/run-registry.mts'
+import { ownerAlive, processIdentity, type ProcessIdentity } from '../../daemon/execution/index.mts'
 import type { CiProgress, DeliveryIntent, RouterHeartbeat, RuntimeTodoRecord, SlotLease } from './types.mts'
 
 export function todoFileName(id: string): string {
@@ -34,8 +33,9 @@ export function workerFiles(ticketKey: string, todoId: string, attempt?: number,
 }
 
 /**
- * The event copy a Worker run kept before transcripts read the session pi stores. Nothing writes it any more:
- * the transcript of a session pi stored nothing for reads the copies its earlier runs left, by this same rule.
+ * The event copy of a Worker run. ACP runs write their normalized records here (no pi session stores them); for
+ * pi runs nothing writes it any more, and the transcript of a session pi stored nothing for reads the copies its
+ * earlier runs left, by this same rule.
  */
 export function workerEventsCopy(ticketKey: string, todoId: string, attempt?: number, resume?: number): string {
   return join(resolveWrenyardEvidenceDir(), ticketKey, todoId, `worker-events${workerSuffix(attempt, resume)}.jsonl`)
@@ -51,7 +51,10 @@ function normalizeTodo(todo: RuntimeTodoRecord): RuntimeTodoRecord {
   if (!todo.worker.result_file) Object.assign(todo.worker, workerFiles(todo.ticket_key, todo.id))
   for (const key of Object.keys(todo)) if (key.startsWith('repair_')) delete (todo as unknown as Record<string, unknown>)[key]
   if (todo.paused && !['worker', 'acceptance', 'review', 'delivery'].includes(todo.paused.phase)) delete todo.paused
-  if (todo.delivery_intent) normalizeDeliveryIntent(todo.delivery_intent)
+  if (todo.delivery_intent) {
+    Reflect.deleteProperty(todo.delivery_intent, 'push')
+    Reflect.deleteProperty(todo.delivery_intent, 'mode')
+  }
   return todo
 }
 
@@ -434,13 +437,12 @@ export class RouterStateStore {
   readManualDelivery(key: string): DeliveryIntent | undefined {
     if (!KEY_PATTERN.test(key)) throw new TicketError('invalid_argument', 'Invalid ticket key.')
     const path = join(this.manualDeliveriesDir, `${key}.json`)
-    return existsSync(path) ? normalizeDeliveryIntent(readJson(path) as DeliveryIntent) : undefined
+    return existsSync(path) ? readJson(path) as DeliveryIntent : undefined
   }
 
   async readManualDeliveryAsync(key: string): Promise<DeliveryIntent | undefined> {
     if (!KEY_PATTERN.test(key)) throw new TicketError('invalid_argument', 'Invalid ticket key.')
-    const intent = await readJsonIfPresent(join(this.manualDeliveriesDir, `${key}.json`)) as DeliveryIntent | undefined
-    return intent && normalizeDeliveryIntent(intent)
+    return await readJsonIfPresent(join(this.manualDeliveriesDir, `${key}.json`)) as DeliveryIntent | undefined
   }
 
   async writeManualDelivery(key: string, intent?: DeliveryIntent): Promise<void> {

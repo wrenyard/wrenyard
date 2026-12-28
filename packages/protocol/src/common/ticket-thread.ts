@@ -1,4 +1,5 @@
 import { TICKET_STATUS_LABELS, type TicketStatus } from './ticket-status.ts'
+import { ticketAcStatusText, type TicketAcStatus } from './ticket-ac.ts'
 import type { TicketSessionLink } from './ticket-session.ts'
 
 /**
@@ -19,21 +20,62 @@ export type TicketThreadEvent =
     failed?: { command: string; source: 'ticket' | 'project'; index: number; exit?: number | 'timeout' }
   }
   | { kind: 'integration_failed'; code: string; summary: string; command?: string }
-  | { kind: 'merged'; target: string; pushed?: string }
+  | { kind: 'merged'; target: string }
   | { kind: 'commit'; sha: string; subject: string }
   | { kind: 'worktree'; action: 'created' | 'removed'; branch: string; kept?: boolean }
   | { kind: 'proposal'; decision: 'submitted' | 'accept' | 'reject' | 'stale'; summary: string }
-  | { kind: 'e2e'; title: string; status: 'passed' | 'failed' }
+  | { kind: 'ac'; title: string; status: TicketAcStatus; story?: true }
+  /** Legacy event kind emitted by older daemons; rendered identically to `ac`. */
+  | { kind: 'e2e'; title: string; status: TicketAcStatus; story?: true }
   /** A retired repair round. The original text stays on the message for the record view. */
   | { kind: 'archived'; summary: string }
   | { kind: 'notice'; summary: string }
   | { kind: 'round'; round: number; session: TicketSessionLink; absorbed: string[] }
   | { kind: 'session'; session: TicketSessionLink }
 
-export const TICKET_REVIEW_FOCUS_LABELS = { code: '代码', alignment: '对齐', evidence: '证据' } as const
+export const TICKET_REVIEW_FOCUS_LABELS = {
+  code: '代码',
+  alignment: '对齐',
+  evidence: '证据',
+  security: '安全',
+  privacy: '隐私',
+} as const
 export const TICKET_REVIEW_FOCUSES = Object.keys(TICKET_REVIEW_FOCUS_LABELS) as (keyof typeof TICKET_REVIEW_FOCUS_LABELS)[]
-/** What a read-only reviewer session checks: the candidate code, its alignment with the Story, or the evidence. */
+/** One dimension a read-only reviewer session checks. */
 export type TicketReviewFocus = keyof typeof TICKET_REVIEW_FOCUS_LABELS
+/** Single or combined review focus passed to and persisted on a reviewer session or report. */
+export type TicketReviewFocusSelection = TicketReviewFocus | readonly TicketReviewFocus[]
+
+export function isSingleTicketReviewFocus(value: unknown): value is TicketReviewFocus {
+  return typeof value === 'string' && (TICKET_REVIEW_FOCUSES as readonly string[]).includes(value)
+}
+
+export function normalizeTicketReviewFocus(value: unknown): TicketReviewFocus | TicketReviewFocus[] | undefined {
+  if (isSingleTicketReviewFocus(value)) return value
+  if (!Array.isArray(value) || value.length === 0) return undefined
+  const seen = new Set<TicketReviewFocus>()
+  const list: TicketReviewFocus[] = []
+  for (const item of value) {
+    if (!isSingleTicketReviewFocus(item)) return undefined
+    if (!seen.has(item)) {
+      seen.add(item)
+      list.push(item)
+    }
+  }
+  return list.length === 1 ? list[0] : list
+}
+
+export function isTicketReviewFocusSelection(value: unknown): value is TicketReviewFocusSelection {
+  return normalizeTicketReviewFocus(value) !== undefined
+}
+
+export function ticketReviewFocusList(focus: TicketReviewFocusSelection): TicketReviewFocus[] {
+  return typeof focus === 'string' ? [focus] : [...focus]
+}
+
+export function ticketReviewFocusLabel(focus: TicketReviewFocusSelection): string {
+  return ticketReviewFocusList(focus).map(item => TICKET_REVIEW_FOCUS_LABELS[item]).join('、')
+}
 
 /** Short elapsed time for one-line summaries: `12 秒`, `4 分 12 秒`, `1 小时 3 分`. */
 export function ticketElapsedLabel(milliseconds: number): string {
@@ -64,13 +106,14 @@ export function ticketEventText(event: TicketThreadEvent): string {
       return `${label} CI 未通过：\`${event.failed.command}\` ${outcome}`
     }
     case 'integration_failed': return event.summary
-    case 'merged': return `已合入 ${event.target}${event.pushed ? `，已推送 ${event.pushed}` : ''}`
+    case 'merged': return `已合入 ${event.target}`
     case 'commit': return `提交 ${event.sha.slice(0, 7)}${event.subject ? ` ${event.subject}` : ''}`
     case 'worktree':
       if (event.action === 'created') return event.branch ? `工作树已创建 \`${event.branch}\`` : '工作树已创建'
       return event.kept ? `工作树已回收，未合入的分支 \`${event.branch}\` 保留` : '工作树已回收'
     case 'proposal': return `${proposalDecisions[event.decision]}：${event.summary}`
-    case 'e2e': return `E2E「${event.title}」${event.status === 'passed' ? '已通过' : '未通过'}`
+    case 'ac':
+    case 'e2e': return `AC「${event.title}」${ticketAcStatusText[event.status]}`
     case 'archived': return '历史自动修复记录（已折叠）'
     case 'notice': return event.summary
     case 'round': return event.round === 1 ? '系统开工' : `系统开工 · 第 ${event.round} 轮`

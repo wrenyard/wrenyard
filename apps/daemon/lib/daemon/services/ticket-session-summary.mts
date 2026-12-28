@@ -1,132 +1,172 @@
-import { createReadStream } from 'node:fs'
-import { readdir, realpath, stat } from 'node:fs/promises'
-import { homedir } from 'node:os'
 import { join } from 'node:path'
-import { createInterface } from 'node:readline'
-import { todoFileName, workerFiles } from '../../core/router/state-store.mts'
+import type { SessionPlanSummary } from '@wrenyard/protocol/common'
+import { workerEventsCopy, workerFiles } from '../../core/router/state-store.mts'
 import { readJsonIfPresent } from '../../core/ticket/persistence.mts'
 import { logicalSessionId, routerSessionAttempt, type TicketSessionRef } from '../../core/ticket/types.mts'
-import { parsePiEntry } from '../execution/pi-session-transcript.mts'
-import { runFileName, type RunRecord } from '../execution/run-registry.mts'
+import {
+  canonicalLogFingerprint,
+  countCanonicalToolCalls,
+  readCanonicalSessionStats,
+  runFileName,
+  type RunRecord,
+} from '../execution/index.mts'
 
-export function endedSessionElapsedMs(session: TicketSessionRef): number | undefined {
+export interface SessionSummaryStats {
+  readonly toolCalls: number
+  readonly elapsedMs?: number
+  readonly plan?: SessionPlanSummary
+}
+
+export function endedSessionElapsedMs(session: TicketSessionRef, canonicalElapsedMs?: number): number | undefined {
   if (session.status === 'running' || session.status === 'queued') return undefined
   const elapsedMs = Date.parse(session.updatedAt) - Date.parse(session.createdAt)
-  return Number.isFinite(elapsedMs) ? Math.max(0, elapsedMs) : undefined
+  if (Number.isFinite(elapsedMs)) return Math.max(0, elapsedMs)
+  return canonicalElapsedMs !== undefined && Number.isFinite(canonicalElapsedMs)
+    ? Math.max(0, canonicalElapsedMs)
+    : undefined
 }
 
-export function toolCallsInLine(line: string): number {
-  const entry = parsePiEntry(line)
-  if (typeof entry?.type !== 'string') throw new Error('Invalid pi session entry')
-  if (entry.type !== 'message') return 0
-  const message = entry.message as { role?: string; content?: unknown } | undefined
-  if (!message?.role) throw new Error('Invalid pi session message')
-  if (message.role !== 'assistant' || !Array.isArray(message.content)) return 0
-  return message.content.filter(block => block?.type === 'toolCall').length
-}
-
-async function countFile(path: string): Promise<number> {
-  const input = createReadStream(path, { encoding: 'utf8' })
-  const lines = createInterface({ input, crlfDelay: Infinity })
-  let calls = 0
-  try {
-    for await (const line of lines) if (line.trim()) calls += toolCallsInLine(line)
-    return calls
-  } finally {
-    lines.close()
-    input.destroy()
-  }
-}
-
-async function piFiles(dir: string, id?: string): Promise<string[]> {
-  const suffix = id ? `_${id}.jsonl` : '.jsonl'
-  try {
-    return (await readdir(dir)).filter(name => name.endsWith(suffix) && !name.endsWith('.pre-repair.jsonl')).sort().map(name => join(dir, name))
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return []
-    throw error
-  }
-}
-
-/** Active runs and older results identify their file by session ID in pi's working directory. */
-async function findSession(cwd: string, id: string): Promise<string | undefined> {
-  const root = process.env.PI_CODING_AGENT_DIR || join(homedir(), '.pi', 'agent')
-  for (const path of new Set([cwd, await realpath(cwd).catch(() => cwd)])) {
-    const dir = join(root, 'sessions', `--${path.replace(/^[/\\]+/, '').replace(/[/\\:]/g, '-')}--`)
-    const file = (await piFiles(dir, id)).at(-1)
-    if (file) return file
-  }
+/** Count tool calls in a canonical `events.jsonl` log through `canonical-log.mts`. */
+export async function toolCallsInEventsLog(path: string): Promise<number> {
+  return (await countCanonicalToolCalls({ path })) ?? 0
 }
 
 interface WorkerResult {
-  attempts?: { pi_session_file?: string | null }[]
-  pi_session_file?: string | null
-  pi_session_id?: string
+  attempts?: { events_log?: string | null }[]
+  events_log?: string | null
+  session_handle?: string | null
+  driver?: string
 }
 
-interface FileCount { size: number; mtimeMs: number; at: number; calls: Promise<number> }
+interface CachedStats {
+  fingerprint: string
+  at: number
+  stats: Promise<SessionSummaryStats | undefined>
+}
+
+interface SessionLogSources {
+  readonly paths: string[]
+  readonly resultFiles: string[]
+  readonly sessionRootDir?: string
+  readonly legacyDir?: string
+}
+
+function appendUnique(target: string[], candidate: string | null | undefined): void {
+  if (typeof candidate === 'string' && candidate && !target.includes(candidate)) target.push(candidate)
+}
 
 export class SessionToolCalls {
-  private readonly counts = new Map<string, FileCount>()
+  private readonly cache = new Map<string, CachedStats>()
 
   constructor(private readonly stateRoot: string, private readonly workspaceId: string) {}
 
-  /** Follow the same native run chain as the transcript, including resumes that share a file. */
-  private async workerPaths(key: string, sessionId: string): Promise<string[]> {
+  /**
+   * Resolve canonical `events.jsonl` paths and result-file pointers across a
+   * Router Worker's resume chain; any read-only legacy fallback stays private
+   * inside `canonical-log.mts`.
+   */
+  private async workerSources(key: string, sessionId: string): Promise<SessionLogSources> {
     const worker = routerSessionAttempt(sessionId)
-    if (!worker) return []
+    if (!worker) return { paths: [], resultFiles: [] }
     const { todoId, attempt } = worker
     const paths: string[] = []
+    const resultFiles: string[] = []
+    let legacyDir: string | undefined
+
     for (let resume = 0; ; resume++) {
-      const result = await readJsonIfPresent(workerFiles(key, todoId, attempt, resume).result_file) as WorkerResult | undefined
-      const files = result?.attempts?.flatMap(item => item.pi_session_file || []) ?? []
-      if (result?.pi_session_file) files.push(result.pi_session_file)
-      if (files.length) {
-        paths.push(...files)
-        continue
-      }
+      const resultFile = workerFiles(key, todoId, attempt, resume).result_file
+      const result = await readJsonIfPresent(resultFile) as WorkerResult | undefined
       const runId = resume ? `${sessionId}-r${resume}` : sessionId
       const run = await readJsonIfPresent(join(this.stateRoot, 'runs', this.workspaceId, `${runFileName(runId)}.json`)) as RunRecord | undefined
-      if (!result && !run) break
-      const id = result?.pi_session_id ?? run?.session.id
-      let file: string | undefined
-      if (run?.session.dir) file = (await piFiles(run.session.dir, id)).at(-1)
-      else if (id) {
-        const todoPath = join(this.stateRoot, 'todos', this.workspaceId, todoFileName(todoId))
-        const cwd = run?.cwd ?? (await readJsonIfPresent(todoPath) as { worktree_path?: string } | undefined)?.worktree_path
-        if (cwd) file = await findSession(cwd, id)
+      if (!result && !run) {
+        if (resume === 0) appendUnique(paths, workerEventsCopy(key, todoId, attempt, 0))
+        break
       }
-      if (!file) throw new Error('Missing pi session for worker run')
-      paths.push(file)
+      if (result) appendUnique(resultFiles, resultFile)
+      appendUnique(paths, result?.events_log)
+      for (const item of result?.attempts ?? []) appendUnique(paths, item.events_log)
+      appendUnique(paths, run?.events_log)
+      appendUnique(paths, workerEventsCopy(key, todoId, attempt, resume))
+      if (!legacyDir && run?.session.dir) legacyDir = run.session.dir
     }
-    return paths
+
+    return { paths, resultFiles, ...(legacyDir ? { legacyDir } : {}) }
   }
 
-  /** Store the pending read too, so concurrent polls share a single scan. */
-  private async countPath(path: string, running: boolean): Promise<number> {
-    const { size, mtimeMs } = await stat(path)
-    const previous = this.counts.get(path)
+  private async resolveSources(
+    key: string,
+    session: TicketSessionRef,
+    sessionRootDir?: string,
+    eventsLog?: string,
+  ): Promise<SessionLogSources> {
+    const paths: string[] = []
+    const resultFiles: string[] = []
+    let legacyDir: string | undefined
+
+    if (session.kind === 'router-worker' || session.kind === 'story-bot') {
+      const worker = await this.workerSources(key, logicalSessionId(session.sessionId))
+      for (const candidate of worker.paths) appendUnique(paths, candidate)
+      for (const candidate of worker.resultFiles) appendUnique(resultFiles, candidate)
+      if (worker.legacyDir) legacyDir = worker.legacyDir
+    }
+    appendUnique(paths, eventsLog)
+
+    return {
+      paths,
+      resultFiles,
+      ...(sessionRootDir ? { sessionRootDir } : {}),
+      ...(legacyDir ? { legacyDir } : {}),
+    }
+  }
+
+  /**
+   * Compute tool-call count and canonical elapsed duration exclusively via
+   * `canonical-log.mts`, with metadata caching and 5s throttling for running sessions.
+   */
+  async summarize(
+    key: string,
+    session: TicketSessionRef,
+    sessionRootDir?: string,
+    eventsLog?: string,
+  ): Promise<SessionSummaryStats | undefined> {
+    const sources = await this.resolveSources(key, session, sessionRootDir, eventsLog)
+    const options = {
+      paths: sources.paths,
+      ...(sources.sessionRootDir ? { sessionRootDir: sources.sessionRootDir } : {}),
+      ...(sources.legacyDir ? { legacyPiDir: sources.legacyDir } : {}),
+      ...(sources.resultFiles.length ? { resultFiles: sources.resultFiles } : {}),
+    }
+    const fingerprint = await canonicalLogFingerprint(options)
+    if (!fingerprint) return undefined
+
+    const cacheKey = JSON.stringify([key, logicalSessionId(session.sessionId), sources.paths, sources.sessionRootDir ?? '', sources.legacyDir ?? '', sources.resultFiles])
+    const previous = this.cache.get(cacheKey)
     const now = Date.now()
     if (previous) {
-      if (previous.size === size && previous.mtimeMs === mtimeMs) return previous.calls
-      if (running && now - previous.at < 5_000) return previous.calls
+      if (previous.fingerprint === fingerprint) return previous.stats
+      if (session.status === 'running' && now - previous.at < 5_000) return previous.stats
     }
-    const calls = countFile(path)
-    this.counts.set(path, { size, mtimeMs, at: now, calls })
-    try { return await calls } catch (error) {
-      if (this.counts.get(path)?.calls === calls) this.counts.delete(path)
+
+    const stats = readCanonicalSessionStats(options).then((result): SessionSummaryStats | undefined => (
+      result.source === 'empty'
+        ? undefined
+        : {
+            toolCalls: result.toolCalls,
+            ...(result.elapsedMs !== undefined ? { elapsedMs: result.elapsedMs } : {}),
+            ...(result.plan ? { plan: result.plan } : {}),
+          }
+    ))
+    this.cache.set(cacheKey, { fingerprint, at: now, stats })
+    try {
+      return await stats
+    } catch (error) {
+      if (this.cache.get(cacheKey)?.stats === stats) this.cache.delete(cacheKey)
       throw error
     }
   }
 
-  async count(key: string, session: TicketSessionRef, piDir: string): Promise<number | undefined> {
-    const paths = await piFiles(piDir)
-    if (session.kind === 'router-worker' || session.kind === 'story-bot') {
-      paths.push(...await this.workerPaths(key, logicalSessionId(session.sessionId)))
-    }
-    if (!paths.length) return undefined
-    let calls = 0
-    for (const path of new Set(paths)) calls += await this.countPath(path, session.status === 'running')
-    return calls
+  /** Tool-call count of a session via `canonical-log.mts`. */
+  async count(key: string, session: TicketSessionRef, sessionRootDir?: string, eventsLog?: string): Promise<number | undefined> {
+    return (await this.summarize(key, session, sessionRootDir, eventsLog))?.toolCalls
   }
 }

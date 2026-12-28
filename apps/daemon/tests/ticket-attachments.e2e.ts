@@ -10,9 +10,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { normalizeWrenyardServiceConfig } from '../lib/config/normalize.mts'
 import { verifyAcceptanceArtifact } from '../lib/core/router/acceptance.mts'
 import { reviewIntentHash } from '../lib/core/ticket/intent-tree.mts'
-import { viewEvidenceUpload } from '../lib/core/router/evidence-view.mts'
 import { TicketBoard } from '../lib/core/ticket/store.mts'
-import { PiRuntimeService } from '../lib/daemon/execution/pi-runtime-service.mts'
+import { AgentExecutor } from "../lib/daemon/execution/index.mts"
 import { fixedBudget } from './resource-fixtures.ts'
 import { TicketRouterService } from '../lib/daemon/services/ticket-router-service.mts'
 import type { WrenyardMethod, MethodParams, MethodResult } from '../lib/protocol/registry.mts'
@@ -28,7 +27,7 @@ describe('Ticket attachments', () => {
   let root: string
   let workspace: string
   let rpc: RpcRouter
-  let runtime: PiRuntimeService
+  let runtime: AgentExecutor
   let service: TicketRouterService
   const call = <M extends WrenyardMethod>(method: M, params: MethodParams<M>) => rpc.invoke(method, params) as Promise<MethodResult<M>>
   const upload = (name = 'screen.png', bytes = png) => call('ticket.attachment.upload', { name, data: bytes.toString('base64') })
@@ -42,7 +41,7 @@ describe('Ticket attachments', () => {
     vi.stubEnv('WRENYARD_STATE_HOME', join(root, 'state'))
     const readConfig = () => normalizeWrenyardServiceConfig({ workspace: { root: workspace }, models: { default: { model: 'ok/fixture', reasoningEffort: 'low' } } }, { configDir: root })
     const executable = installFakePi(root)
-    runtime = new PiRuntimeService({ readConfig, resolveExecutable: async () => executable, env: { ...process.env, FAKE_PI_ARGV_LOG: join(root, 'argv.jsonl') } })
+    runtime = new AgentExecutor({ readConfig, resolveExecutable: async () => executable, env: { ...process.env, FAKE_PI_ARGV_LOG: join(root, 'argv.jsonl') } })
     service = new TicketRouterService(workspace, readConfig, await fixedBudget(), runtime)
     rpc = new RpcRouter()
     registerTicketHandlers(rpc, service, runtime, readConfig)
@@ -115,10 +114,10 @@ describe('Ticket attachments', () => {
     ]))
   })
 
-  it('ATT_1e returns a contact sheet for an uploaded video through evidence_view', async () => {
+  it('ATT_1e returns a contact sheet for an uploaded video through ticket.attachments.view', async () => {
     const { token } = await upload('clip.webm', readFileSync(reviewClipPath()))
     const ticket = await call('ticket.create', { title: 'Inspect the uploaded recording', uploads: [token] })
-    const result = await viewEvidenceUpload(ticket.attachments![0], workspace, ticket.key, { id: ticket.attachments![0].id }, true, new AbortController().signal)
+    const result = await call('ticket.attachments.view', { key: ticket.key, id: ticket.attachments![0].id })
     expect(result.result).toHaveLength(2)
     const [metadata, image] = result.result as { type: string; text?: string; data?: string }[]
     expect(JSON.parse(metadata.text!)).toMatchObject({ id: ticket.attachments![0].id, mime: 'video/webm', imageStatus: 'available', durationMs: expect.any(Number) })

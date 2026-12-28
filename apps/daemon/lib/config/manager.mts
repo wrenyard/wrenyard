@@ -97,12 +97,25 @@ export class JsonWrenyardConfigStore implements WrenyardConfigStore {
   }
 }
 
+export interface WatchServiceConfigOptions {
+  /** Polling interval in milliseconds for detecting external edits; defaults to 1,000 ms. */
+  readonly intervalMs?: number
+  /** Invoked once whenever a validated reload observes a different configuration. */
+  readonly onChange?: (config: WrenyardServiceConfig, previous: WrenyardServiceConfig) => void
+}
+
 /** Refresh the daemon's validated config asynchronously, including external edits. */
-export function watchServiceConfig(configPath: string, initial: WrenyardServiceConfig) {
+export function watchServiceConfig(
+  configPath: string,
+  initial: WrenyardServiceConfig,
+  options?: WatchServiceConfigOptions,
+) {
   const manager = new WrenyardConfigManager()
   let current = initial
+  let lastSerialized = JSON.stringify(initial)
   let pending: Promise<void> | undefined
   let closed = false
+  let onChange = options?.onChange
   async function refresh(): Promise<void> {
     if (pending) {
       await pending
@@ -110,17 +123,29 @@ export function watchServiceConfig(configPath: string, initial: WrenyardServiceC
     }
     if (closed) return
     pending = manager.loadServiceConfigAsync(configPath).then(({ config }) => {
-      if (!closed) current = config
+      if (closed) return
+      const previous = current
+      const nextSerialized = JSON.stringify(config)
+      current = config
+      if (nextSerialized !== lastSerialized) {
+        lastSerialized = nextSerialized
+        try {
+          onChange?.(config, previous)
+        } catch {
+          // Listener failures never break config watching.
+        }
+      }
     }).catch(() => {
       // Retain the last validated snapshot during incomplete or invalid edits.
     }).finally(() => { pending = undefined })
     await pending
   }
-  const timer = setInterval(() => { if (!pending) void refresh() }, 1_000)
+  const timer = setInterval(() => { if (!pending) void refresh() }, options?.intervalMs ?? 1_000)
   timer.unref()
   return {
     read: () => current,
     refresh,
+    setOnChange: (listener?: WatchServiceConfigOptions['onChange']) => { onChange = listener },
     close: () => { closed = true; clearInterval(timer) },
   }
 }

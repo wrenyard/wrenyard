@@ -12,7 +12,7 @@ import { handleTicket } from '../../cli/src/commands/ticket.mts'
 import { createWorkspaceBridge, type WorkspaceResult } from '../../web/src/workspace-bridge.ts'
 import { normalizeWrenyardServiceConfig } from '../lib/config/normalize.mts'
 import { createIpcServer, type IpcServer } from '../lib/control/ipc-server.mts'
-import { PiRuntimeService } from '../lib/daemon/execution/pi-runtime-service.mts'
+import { AgentExecutor } from "../lib/daemon/execution/index.mts"
 import { createAgentToolRunner, type AgentToolContext } from '../lib/daemon/services/bot-agents/tools.mts'
 import { ChannelStore } from '../lib/daemon/services/channel-store.mts'
 import { ChannelTicketBridge } from '../lib/daemon/services/channel-ticket-bridge.mts'
@@ -26,7 +26,7 @@ import { registerTicketHandlers } from '../lib/server/handlers/ticket.mts'
 import { RpcRouter } from '../lib/server/rpc-router.mts'
 
 let root: string, rpc: RpcRouter, ipc: IpcServer | undefined, channels: ChannelStore, channel: ChannelRecord
-let bridge: ChannelTicketBridge, tickets: TicketRouterService, runtime: PiRuntimeService, key: string
+let bridge: ChannelTicketBridge, tickets: TicketRouterService, runtime: AgentExecutor, key: string
 const role = { model: 'example/worker', reasoningEffort: 'low' }
 const config = () => normalizeWrenyardServiceConfig({ workspace: { root }, models: { default: role, worker: role, bots: role } }, { configDir: root })
 const spec = { id: 'CSV', feature: 'Export', rule: 'Format', example: 'Comma separated', kind: 'example' as const, status: 'pending' as const }
@@ -57,7 +57,7 @@ beforeEach(async () => {
   mkdirSync(project, { recursive: true })
   const checkout = join(root, 'checkout')
   writeFileSync(join(project, 'reports.fmproj'), JSON.stringify({ name: 'reports', description: 'Reports', hosts: { [hostname()]: checkout }, git: { remote: checkout, default_branch: 'main' } }))
-  runtime = new PiRuntimeService({ readConfig: config, resolveExecutable: async () => join(root, 'model.mjs') })
+  runtime = new AgentExecutor({ readConfig: config, resolveExecutable: async () => join(root, 'model.mjs') })
   bind()
   await channels.reconcileProjectChannels(['reports'])
   channel = (await channels.getChannelByRootProject('reports'))!
@@ -76,12 +76,11 @@ afterEach(async () => {
 
 it('ILP_1h allows human edits and lets the Bot update Epic execution fields', async () => {
   const { key } = await call('ticket.create', { type: 'epic', title: '报告计划', project: 'reports', spec_tests: [spec] })
-  // Epics and Stories have no todo state (Story four-state lifecycle spec): the Bot starts the Epic instead.
-  expect(await tool('ticket_transition', { key, to: 'in_progress' }, 'routine')).toMatchObject({ status: 'done' })
+  expect(await tool('ticket_start', { key }, 'routine')).toMatchObject({ status: 'failed' })
   expect(await tool('ticket_comment', { key, body: '已核对报告范围' }, 'routine')).toMatchObject({ status: 'done' })
   expect(await tool('ticket_update', { key, addLabels: ['report'] }, 'routine')).toMatchObject({ status: 'done' })
   expect(await tool('ticket_spec', { key, specs: { changes: [{ id: spec.id, status: 'passed' }] } }, 'routine')).toMatchObject({ status: 'done' })
-  expect(await call('ticket.get', { key })).toMatchObject({ status: 'in_progress', labels: ['report'],
+  expect(await call('ticket.get', { key })).toMatchObject({ status: 'backlog', labels: ['report'],
     comments: [{ body: '已核对报告范围', author: 'bot:reports-bot' }], spec_tests: [{ id: spec.id, status: 'passed' }] })
 
   const ui = createWorkspaceBridge((method, params) => rpc.invoke(method, params) as Promise<WorkspaceResult<typeof method>>)
@@ -124,7 +123,7 @@ it('ILP_1b and ILP_1h enforce worker identity in CLI calls and deny the Bot shel
   const tick = await call('router.tick', {})
   expect(tick.picked_up, (await call('ticket.get', { key: task.key })).meta?.last_failure?.detail).toEqual([task.key])
   const [todo] = tickets.engine.state.listTodos()
-  await runtime.get(todo.worker.run_id!)?.wait()
+  await runtime.get(todo.worker.run_id!)?.result
   const tree = await tickets.engine.projects.createWorktree('reports')
   const followUp = await call('ticket.create', { project: 'reports', title: '检查报告' })
   await call('ticket.update', { key: followUp.key, worktree_id: tree.worktree_id })

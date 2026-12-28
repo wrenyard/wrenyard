@@ -19,7 +19,7 @@ import { startWorker } from '../lib/core/router/worker-runner.mts'
 import { TicketBoard } from '../lib/core/ticket/store.mts'
 import type { SpecTestItem } from '../lib/core/ticket/types.mts'
 import { runGit } from '../lib/core/vcs/git.mts'
-import { PiRuntimeService, type PiLaunchSpec } from '../lib/daemon/execution/pi-runtime-service.mts'
+import { AgentExecutor, type AgentRunSpec } from '../lib/daemon/execution/index.mts'
 import * as registry from '../lib/daemon/execution/run-registry.mts'
 import { TicketSessionService } from '../lib/daemon/services/ticket-session-service.mts'
 
@@ -147,12 +147,12 @@ it('launches Router Workers and ticket coding sessions with the project variable
   register({ HARBOR_ROOT: '${worktree}' }, { PATH: '/harbor/bin' })
   const readConfig = () => normalizeWrenyardServiceConfig({ workspace: { root: workspace },
     models: { default: { model: 'fixture/model' } } }, { configDir: root })
-  const runtime = new PiRuntimeService({ readConfig })
-  const launches: PiLaunchSpec[] = []
-  vi.spyOn(runtime, 'launch').mockImplementation(async spec => {
+  const runtime = new AgentExecutor({ readConfig })
+  const launches: AgentRunSpec[] = []
+  vi.spyOn(runtime, 'run').mockImplementation(async spec => {
     launches.push(spec)
-    return { runId: spec.runId, pid: 1, model: 'fixture/model', subscribe: () => () => {}, kill: async () => {},
-      wait: async () => ({ exitCode: 0, model: 'fixture/model', reasoningEffort: 'default', outputStarted: true, timedOut: false, cancelled: false }) }
+    return { runId: spec.meta.runId, pid: 1, model: 'fixture/model', subscribe: () => () => {}, cancel: async () => {},
+      result: Promise.resolve({ status: 'completed' as const, finalText: '', exitCode: 0, model: 'fixture/model', reasoningEffort: 'default', outputStarted: true, timedOut: false, cancelled: false }) }
   })
   const projects = new ProjectManager({ workspaceRoot: workspace })
   const sessions = new TicketSessionService(workspace, projects, runtime, readConfig)
@@ -177,7 +177,8 @@ it('launches Router Workers and ticket coding sessions with the project variable
     const evidence = join(root, 'state', 'evidence', key, todoId, 'current')
     const temp = join(root, 'state', 'worker-tmp', todoId)
     const [router, session, manual, reviewer] = launches
-    expect(launches.map(spec => spec.role)).toEqual(['worker', 'worker', undefined, 'reviewer'])
+    for (const spec of launches) expect(spec).not.toHaveProperty('role')
+    expect(launches.map(spec => spec.meta.owner?.kind)).toEqual(['worker', 'session', undefined, 'reviewer'])
     for (const spec of [router, session, manual]) {
       expect(spec!.env).toMatchObject({ HARBOR_ROOT: worktree, PATH: '/harbor/bin', WRENYARD_SCOPE: 'ticket', WRENYARD_TICKET_KEY: key, WRENYARD_EVIDENCE_DIR: evidence })
       const windows = mergeEnv({ Path: 'C:\\Windows', TEMP: 'C:\\Temp' }, spec!.env, 'win32')

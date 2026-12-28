@@ -20,6 +20,7 @@ const PI = String.raw`
 const fs = require('node:fs')
 const path = require('node:path')
 const args = process.argv.slice(2)
+if (args[0] === '--list-models') process.exit(0)
 const resume = args.includes('--session') ? args[args.indexOf('--session') + 1] : undefined
 const cwd = process.cwd()
 const root = process.env.TEST_ROOT

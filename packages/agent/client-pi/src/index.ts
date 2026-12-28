@@ -5,3 +5,5 @@ export {
 export type { PiCandidate, PiExecutableSource, ResolvePiOptions, ResolvedPiExecutable } from './discovery.ts';
 export { inspectPi } from './installation.ts';
 export { piLaunchCommand } from './launch.ts';
+export { listPiModels, matchPiModel, parsePiListModelsOutput } from './models.ts';
+export type { ListPiModelsOptions, PiAvailableModel, PiModelList } from './models.ts';

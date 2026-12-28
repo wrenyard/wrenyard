@@ -10,6 +10,7 @@ export function usePlanningMutation<T>(generation: number, mutationFn: (input: T
     onSuccess: () => Promise.all([
       cache.invalidateQueries({ queryKey: [...scope, 'intent-tree'] }),
       cache.invalidateQueries({ queryKey: [...scope, 'tickets'] }),
+      cache.invalidateQueries({ queryKey: [...scope, 'ticket-summaries'] }),
       // A planning change can update an ancestor's lifecycle or completion counts.
       cache.invalidateQueries({ queryKey: [...scope, 'ticket'], predicate: query => query.queryKey.length === 4 }),
     ]),

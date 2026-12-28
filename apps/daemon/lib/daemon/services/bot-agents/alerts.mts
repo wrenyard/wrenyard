@@ -3,7 +3,32 @@ import type { BotAlertActivity } from '@wrenyard/protocol/daemon'
 import type { BotAlertsConfig } from '../../../config/types.mts'
 import { KEY_PATTERN } from '../../../core/ticket/persistence.mts'
 import { publishWrenyardEvent } from '../../../events/event-bus.mts'
-import { redactDiagnosticText } from '../../execution/redaction.mts'
+import { redactDiagnosticText } from '../../execution/index.mts'
+import {
+  BarkDeliveryError,
+  parseBarkUrl,
+  redactBarkUrl,
+  sendBarkNotification,
+  testBark,
+  type BarkDeliveryResult,
+  type BarkLevel,
+  type BarkLog,
+  type BarkNotificationInput,
+  type BarkSendOptions,
+} from '../bark.mts'
+
+export {
+  BarkDeliveryError,
+  parseBarkUrl,
+  redactBarkUrl,
+  sendBarkNotification,
+  testBark,
+  type BarkDeliveryResult,
+  type BarkLevel,
+  type BarkLog,
+  type BarkNotificationInput,
+  type BarkSendOptions,
+}
 
 export type UserAlert = Pick<BotAlertActivity, 'title' | 'severity' | 'ticketKey'> & { text: string }
 
@@ -48,39 +73,20 @@ export function externalAlertText(alert: UserAlert): string {
   return `${[title, alert.ticketKey].filter(Boolean).join(' · ')}\n${body}`
 }
 
-export async function sendBark(alert: UserAlert, bark: BotAlertsConfig['bark']): Promise<void> {
+export async function sendBark(
+  alert: UserAlert,
+  bark: BotAlertsConfig['bark'],
+  log?: BarkLog,
+): Promise<BarkDeliveryResult | undefined> {
   if (!bark?.enabled || !bark.url || rank[alert.severity] < rank[bark.minSeverity ?? 'warning']) return
-  await postBark(bark.url, alertPreview(alert.title, 24, '工坊巡检提醒'), alertPreview(alert.text, 48, '请打开工坊私聊查看详情。'))
-}
-
-export async function testBark(address: string): Promise<void> {
-  const response = await postBark(address, 'Wrenyard 测试通知', 'Bark 推送已连通。')
-  const result = await response.json().catch(() => null)
-  if (result?.code !== 200) throw new Error('Bark did not confirm delivery')
-}
-
-function isLoopbackHost(hostname: string): boolean {
-  return hostname === 'localhost' || hostname === '127.0.0.1' || hostname === '[::1]' || hostname === '::1'
-}
-
-export function parseBarkUrl(address: string | undefined): URL {
-  const trimmed = address?.trim()
-  const url = trimmed ? URL.parse(trimmed) : null
-  if (!url || url.username || url.password) throw new Error('Invalid Bark URL')
-  if (url.protocol !== 'https:' && !(url.protocol === 'http:' && isLoopbackHost(url.hostname))) {
-    throw new Error('Bark URL must use HTTPS')
-  }
-  return url
-}
-
-async function postBark(address: string, title: string, body: string) {
-  const url = parseBarkUrl(address)
-  const response = await fetch(url, { method: 'POST', redirect: 'error', signal: AbortSignal.timeout(5000),
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ title, body }),
-  })
-  if (!response.ok) throw new Error('Bark delivery failed')
-  return response
+  return sendBarkNotification(
+    {
+      url: bark.url,
+      title: alertPreview(alert.title, 24, '工坊巡检提醒'),
+      body: alertPreview(alert.text, 48, '请打开工坊私聊查看详情。'),
+    },
+    { log },
+  )
 }
 
 export function publishAlert(workspace: string, item: BotAlertActivity, app = true) {

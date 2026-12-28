@@ -1,7 +1,19 @@
 import { readFileSync, readdirSync, type Dirent } from 'node:fs'
 import { readFile, readdir } from 'node:fs/promises'
 import { dirname, join, relative, resolve, win32 } from 'node:path'
+import { isPortablePathSegment } from '@wrenyard/paths'
+import { isNonLocalBranch } from '@wrenyard/protocol/common'
+import {
+  isValidLocalBranchName,
+  PIPELINE_NOTIFY_POLICIES,
+  PIPELINE_REVIEW_KINDS,
+  type PipelineConfig,
+  type PipelineNotifyPolicy,
+  type PipelineReviewKind,
+  type PipelineTrigger,
+} from '@wrenyard/protocol/pipeline'
 import { parse as parseYaml } from 'yaml'
+import { parseSchedule } from '../../daemon/services/bot-agents/routine-schedule.mts'
 import { fileIdentity, fileIdentityAsync } from '../file-identity.mts'
 import type { FmprojConfig, ProjectNode } from './types.mts'
 
@@ -95,9 +107,16 @@ export function isProjectDefinitionFile(fileName: string): boolean {
   return projectFileStem(fileName) !== null
 }
 
+// A damaged definition still owns its children's namespace, even without a loaded node.
+interface ProjectScope {
+  id: string
+  node: ProjectNode | null
+}
+
 interface Discovery {
   root: string
   projects: Map<string, ProjectNode>
+  invalidRoots: Set<string>
   siblingNames: Map<string, Set<string>>
   inputs: Map<string, string | undefined>
 }
@@ -107,7 +126,12 @@ let cacheRevision = 0
 const pendingDiscoveries = new Map<string, Promise<Map<string, ProjectNode>>>()
 
 function newDiscovery(root: string): Discovery {
-  return { root, projects: new Map(), siblingNames: new Map(), inputs: new Map() }
+  return { root, projects: new Map(), invalidRoots: new Set(), siblingNames: new Map(), inputs: new Map() }
+}
+
+/** Only failed definitions at projects/<root>/<root>.* in the current scan. */
+export function invalidProjectRoots(workspaceRoot: string): ReadonlySet<string> {
+  return cached?.root === resolve(workspaceRoot) ? cached.invalidRoots : new Set()
 }
 
 export function discoverProjects(workspaceRoot: string, verify = false): Map<string, ProjectNode> {
@@ -190,7 +214,7 @@ export function getAncestorChain(project: ProjectNode): ProjectNode[] {
   return chain
 }
 
-function scanDirectory(dir: string, parent: ProjectNode | null, discovery: Discovery): void {
+function scanDirectory(dir: string, parent: ProjectScope | null, discovery: Discovery): void {
   const identity = fileIdentity(dir)
   discovery.inputs.set(dir, identity)
   if (identity === undefined) return
@@ -202,19 +226,18 @@ function scanDirectory(dir: string, parent: ProjectNode | null, discovery: Disco
     if ((error as NodeJS.ErrnoException).code === 'ENOENT') return
     throw error
   }
-  const nodes: ProjectNode[] = []
-  for (const { file, replacedBy } of projectDefinitions(dir, entries)) {
+  const definitions = projectDefinitions(dir, entries)
+  for (const { file, replacedBy } of definitions) {
     discovery.inputs.set(file, fileIdentity(file))
     if (ignoredLegacyFile(file, replacedBy, discovery.root)) continue
     try {
-      const node = loadProjectFromFile(file, readFileSync(file, 'utf-8'), parent, discovery)
-      if (node) nodes.push(node)
-    } catch (error) { reportInvalidProject(file, error) }
+      loadProjectFromFile(file, readFileSync(file, 'utf-8'), parent, discovery)
+    } catch (error) { reportInvalidProject(discovery, file, error) }
   }
-  for (const child of childDirectories(dir, entries, nodes, parent)) scanDirectory(child.path, child.parent, discovery)
+  for (const child of childDirectories(dir, entries, definitions, parent, discovery)) scanDirectory(child.path, child.parent, discovery)
 }
 
-async function scanDirectoryAsync(dir: string, parent: ProjectNode | null, discovery: Discovery): Promise<void> {
+async function scanDirectoryAsync(dir: string, parent: ProjectScope | null, discovery: Discovery): Promise<void> {
   const identity = await fileIdentityAsync(dir)
   discovery.inputs.set(dir, identity)
   if (identity === undefined) return
@@ -226,16 +249,15 @@ async function scanDirectoryAsync(dir: string, parent: ProjectNode | null, disco
     if ((error as NodeJS.ErrnoException).code === 'ENOENT') return
     throw error
   }
-  const nodes: ProjectNode[] = []
-  for (const { file, replacedBy } of projectDefinitions(dir, entries)) {
+  const definitions = projectDefinitions(dir, entries)
+  for (const { file, replacedBy } of definitions) {
     discovery.inputs.set(file, await fileIdentityAsync(file))
     if (ignoredLegacyFile(file, replacedBy, discovery.root)) continue
     try {
-      const node = loadProjectFromFile(file, await readFile(file, 'utf-8'), parent, discovery)
-      if (node) nodes.push(node)
-    } catch (error) { reportInvalidProject(file, error) }
+      loadProjectFromFile(file, await readFile(file, 'utf-8'), parent, discovery)
+    } catch (error) { reportInvalidProject(discovery, file, error) }
   }
-  for (const child of childDirectories(dir, entries, nodes, parent)) await scanDirectoryAsync(child.path, child.parent, discovery)
+  for (const child of childDirectories(dir, entries, definitions, parent, discovery)) await scanDirectoryAsync(child.path, child.parent, discovery)
 }
 
 function projectDefinitions(dir: string, entries: Dirent[]) {
@@ -245,7 +267,7 @@ function projectDefinitions(dir: string, entries: Dirent[]) {
   })
   const primary = new Set(definitions.filter(({ name }) => name.endsWith(WYPROJ_EXT)).map(({ stem }) => stem))
   return definitions.map(({ name, stem }) => ({
-    file: join(dir, name),
+    stem, file: join(dir, name),
     replacedBy: name.endsWith(FMPROJ_EXT) && primary.has(stem) ? join(dir, `${stem}${WYPROJ_EXT}`) : undefined,
   }))
 }
@@ -256,51 +278,44 @@ function ignoredLegacyFile(file: string, replacement: string | undefined, root: 
   return true
 }
 
-function childDirectories(dir: string, entries: Dirent[], nodes: ProjectNode[], parent: ProjectNode | null) {
-  const byName = new Map(nodes.map(node => [node.flatName, node]))
-  const implicitParent = nodes.length === 1 ? nodes[0] : parent
+function childDirectories(dir: string, entries: Dirent[], definitions: ReturnType<typeof projectDefinitions>, parent: ProjectScope | null, discovery: Discovery) {
+  const byName = new Map<string, ProjectScope>()
+  for (const { stem, replacedBy } of definitions) {
+    if (replacedBy) continue
+    const id = buildProjectId(dir, stem, discovery.root)
+    byName.set(stem, { id, node: discovery.projects.get(id) ?? parent?.node ?? null })
+  }
+  const implicitParent = byName.size === 1 ? byName.values().next().value! : parent
   return entries.filter(entry => entry.isDirectory() && !SKIP_DIRS.has(entry.name))
     .map(entry => ({ path: join(dir, entry.name), parent: byName.get(entry.name) ?? implicitParent }))
 }
 
-function reportInvalidProject(file: string, error: unknown): void {
+function reportInvalidProject(discovery: Discovery, file: string, error: unknown): void {
   if ((error as NodeJS.ErrnoException).code === 'ENOENT') return
-  console.error(`Skipping invalid project ${file}: ${(error as Error).message}`)
+  const path = relative(discovery.root, file).replaceAll('\\', '/')
+  const parts = path.split('/')
+  if (parts.length === 3 && projectFileStem(parts[2]) === parts[1]) discovery.invalidRoots.add(parts[1])
+  console.error(`Skipping invalid project ${path}: ${(error as Error).message}`)
 }
 
-function loadProjectFromFile(filePath: string, source: string, parent: ProjectNode | null, discovery: Discovery): ProjectNode | null {
+function loadProjectFromFile(filePath: string, source: string, scope: ProjectScope | null, discovery: Discovery): void {
   const { root: workspaceRoot, projects, siblingNames } = discovery
   const fileName = filePath.replace(/^.*[\\/]/u, '')
   const expectedName = projectFileStem(fileName)
-  let raw: unknown
-  try {
-    raw = parseYaml(source)
-  } catch (error) {
-    throw new Error(`Failed to parse ${filePath}: ${(error as Error).message}`)
-  }
-  if (!isRecord(raw)) {
-    console.error(`Skipping invalid project ${fileName} (YAML must be an object)`)
-    return null
-  }
+  const raw: unknown = parseYaml(source, { prettyErrors: false })
+  if (!isRecord(raw)) throw new Error('YAML must be an object')
 
   const name = typeof raw.name === 'string' ? raw.name.trim() : ''
   const description = typeof raw.description === 'string' ? raw.description.trim() : ''
   const displayName = parseOptionalDisplayName(fileName, raw.display_name)
 
-  if (!name) {
-    console.error(`Skipping invalid project ${fileName} (missing name)`)
-    return null
-  }
-  if (!description) {
-    console.error(`Skipping invalid project ${fileName} (missing description)`)
-    return null
-  }
+  if (!name) throw new Error('missing name')
+  if (!description) throw new Error('missing description')
   if (!FLAT_NAME_RE.test(name)) {
     throw new Error(`Invalid project name '${name}' in ${fileName}`)
   }
   if (name !== expectedName) {
-    console.error(`Project name '${name}' does not match filename '${expectedName}' in ${fileName}`)
-    return null
+    throw new Error(`Project name '${name}' does not match filename '${expectedName}' in ${fileName}`)
   }
 
   const git = parseGit(raw.git)
@@ -310,9 +325,10 @@ function loadProjectFromFile(filePath: string, source: string, parent: ProjectNo
     console.error(`Ignoring worktree config in ${projectFile}: pure group project has no git config`)
   }
   const worktree = git ? parseWorktree(raw.worktree, projectFile) : undefined
+  const delivery = parseDelivery(raw, projectFile)
   const automation = parseAutomation(raw.automation)
   const env = parseEnv(raw.env, projectFile)
-  const parentScope = parent ? parent.id : ROOT_SCOPE
+  const parentScope = scope?.id ?? ROOT_SCOPE
   const siblings = siblingNames.get(parentScope) ?? new Set<string>()
   if (siblings.has(name)) {
     throw new Error(`Duplicate project name '${name}' under the same parent`)
@@ -326,6 +342,7 @@ function loadProjectFromFile(filePath: string, source: string, parent: ProjectNo
     description,
     ...(displayName ? { displayName } : {}),
     ...(worktree ? { worktree } : {}),
+    ...(delivery ? { delivery } : {}),
     ...(automation ? { automation } : {}),
     ...(env ? { env } : {}),
     git,
@@ -339,6 +356,7 @@ function loadProjectFromFile(filePath: string, source: string, parent: ProjectNo
     throw new Error(`Duplicate project '${projectId}' found in ${fileName}`)
   }
 
+  const parent = scope?.node ?? null
   const project: ProjectNode = {
     id: projectId,
     flatName: name,
@@ -351,7 +369,6 @@ function loadProjectFromFile(filePath: string, source: string, parent: ProjectNo
 
   projects.set(projectId, project)
   if (parent) parent.children.push(project)
-  return project
 }
 
 /** The project id is the directory path under `projects/` when it already ends with the project name. */
@@ -371,24 +388,179 @@ function parseGit(raw: unknown): FmprojConfig['git'] {
 
   const remote = typeof raw.remote === 'string' ? raw.remote.trim() : ''
   const defaultBranch = typeof raw.default_branch === 'string' ? raw.default_branch.trim() : ''
+  if (isNonLocalBranch(defaultBranch)) throw new Error('git.default_branch must name a local branch')
   return {
     remote,
     ...(defaultBranch ? { default_branch: defaultBranch } : {}),
   }
 }
 
-function parseAutomation(raw: unknown): FmprojConfig['automation'] {
+function parseDelivery(project: UnknownRecord, file: string): FmprojConfig['delivery'] {
+  let raw = project.delivery
+  let field = 'delivery.checks'
+  if (isRecord(project.automation) && 'ci' in project.automation) {
+    console.warn(`[wrenyard] ${file}: automation.ci is deprecated. Use delivery.checks instead. Delivery settings take precedence.`)
+    if (raw === undefined) {
+      raw = { checks: project.automation.ci }
+      field = 'automation.ci'
+    }
+  }
   if (raw === undefined) return undefined
-  if (!isRecord(raw)) throw new Error('automation must be an object')
-  if (!Array.isArray(raw.ci)) throw new Error('automation.ci must be an array')
-  return { ci: raw.ci.map((item: unknown, index) => {
-    const path = `automation.ci[${index}]`
+  if (!isRecord(raw)) throw new Error('delivery must be an object')
+  if (!Array.isArray(raw.checks)) throw new Error(`${field} must be an array`)
+  return { checks: raw.checks.map((item: unknown, index) => {
+    const path = `${field}[${index}]`
     if (!isRecord(item)) throw new Error(`${path} must be an object`)
     const { command, name } = item
     if (typeof command !== 'string' || !command.trim() || command.includes('\0')) throw new Error(`${path}.command must be a non-empty shell command`)
     if (name !== undefined && (typeof name !== 'string' || !name.trim())) throw new Error(`${path}.name must be a non-empty string`)
     return { command, ...(name !== undefined && { name: name.trim() }) }
   }) }
+}
+
+function parseAutomation(raw: unknown): FmprojConfig['automation'] {
+  if (raw === undefined) return undefined
+  if (!isRecord(raw)) throw new Error('automation must be an object')
+  if (raw.pipelines === undefined) return undefined
+  if (!Array.isArray(raw.pipelines)) throw new Error('automation.pipelines must be an array')
+
+  const seenIds = new Set<string>()
+  const pipelines: PipelineConfig[] = raw.pipelines.map((item: unknown, index) => {
+    const path = `automation.pipelines[${index}]`
+    if (!isRecord(item)) throw new Error(`${path} must be an object`)
+
+    if (typeof item.id !== 'string' || !item.id || item.id !== item.id.trim() || !isPortablePathSegment(item.id)) {
+      throw new Error(`${path}.id must be a non-empty portable path segment`)
+    }
+    const id = item.id
+    const normalizedId = id.toLowerCase()
+    if (seenIds.has(normalizedId)) {
+      throw new Error(`Duplicate pipeline id '${id}' at ${path}.id`)
+    }
+    seenIds.add(normalizedId)
+
+    const name = typeof item.name === 'string' ? item.name.trim() : ''
+    if (!name || /[\r\n\0]/u.test(name)) {
+      throw new Error(`${path}.name must be a non-empty single-line string`)
+    }
+
+    const env = typeof item.env === 'string' ? item.env.trim() : ''
+    if (!env || /[\r\n\0]/u.test(env)) {
+      throw new Error(`${path}.env must be a non-empty single-line string`)
+    }
+
+    if (item.enabled !== undefined && typeof item.enabled !== 'boolean') {
+      throw new Error(`${path}.enabled must be a boolean`)
+    }
+    const enabled = item.enabled ?? true
+
+    const trigger = parsePipelineTrigger(item.trigger, `${path}.trigger`)
+
+    const review = parsePipelineReview(item.review, `${path}.review`)
+
+    if (typeof item.command !== 'string' || !item.command.trim() || item.command.includes('\0')) {
+      throw new Error(`${path}.command must be a non-empty shell command`)
+    }
+    const command = item.command
+
+    if (item.detached !== undefined && typeof item.detached !== 'boolean') {
+      throw new Error(`${path}.detached must be a boolean`)
+    }
+    const detached = item.detached ?? false
+
+    if (item.notify !== undefined && (typeof item.notify !== 'string' || !(PIPELINE_NOTIFY_POLICIES as readonly string[]).includes(item.notify))) {
+      throw new Error(`${path}.notify must be 'failure', 'always', or 'none'`)
+    }
+    const notify = (item.notify ?? 'failure') as PipelineNotifyPolicy
+
+    if (item.escalate_on_failure !== undefined && typeof item.escalate_on_failure !== 'boolean') {
+      throw new Error(`${path}.escalate_on_failure must be a boolean`)
+    }
+    const escalateOnFailure = item.escalate_on_failure
+
+    return {
+      id,
+      name,
+      env,
+      enabled,
+      trigger,
+      review,
+      command,
+      detached,
+      notify,
+      ...(escalateOnFailure !== undefined ? { escalate_on_failure: escalateOnFailure } : {}),
+    }
+  })
+
+  return { pipelines }
+}
+
+function parsePipelineTrigger(raw: unknown, path: string): PipelineTrigger {
+  if (!isRecord(raw)) throw new Error(`${path} must be an object`)
+  const { kind } = raw
+  if (kind === 'branch_change') {
+    for (const key of Object.keys(raw)) {
+      if (key !== 'kind' && key !== 'branch' && key !== 'on_rewrite') {
+        throw new Error(`${path}.${key} is not supported for branch_change trigger`)
+      }
+    }
+    if (typeof raw.branch !== 'string' || !isValidLocalBranchName(raw.branch)) {
+      throw new Error(`${path}.branch must be a valid local Git branch name`)
+    }
+    if (raw.on_rewrite !== undefined && raw.on_rewrite !== 'run' && raw.on_rewrite !== 'ignore') {
+      throw new Error(`${path}.on_rewrite must be 'run' or 'ignore'`)
+    }
+    return {
+      kind: 'branch_change',
+      branch: raw.branch,
+      on_rewrite: raw.on_rewrite ?? 'run',
+    }
+  }
+  if (kind === 'schedule') {
+    if ('intervalMinutes' in raw || 'window' in raw) {
+      throw new Error(`${path} only supports 'at' or 'cron' schedules`)
+    }
+    for (const key of Object.keys(raw)) {
+      if (key !== 'kind' && key !== 'at' && key !== 'cron' && key !== 'days') {
+        throw new Error(`${path}.${key} is not supported for schedule trigger`)
+      }
+    }
+    let parsed: ReturnType<typeof parseSchedule>
+    try {
+      parsed = parseSchedule({ at: raw.at, cron: raw.cron, days: raw.days })
+    } catch (error) {
+      throw new Error(`${path}: ${(error as Error).message}`)
+    }
+    return {
+      kind: 'schedule',
+      ...(parsed.at !== undefined ? { at: Array.isArray(parsed.at) ? parsed.at : [parsed.at] } : {}),
+      ...(parsed.days !== undefined ? { days: parsed.days } : {}),
+      ...(parsed.cron !== undefined ? { cron: parsed.cron } : {}),
+    }
+  }
+  if (kind === 'manual') {
+    for (const key of Object.keys(raw)) {
+      if (key !== 'kind') {
+        throw new Error(`${path}.${key} is not supported for manual trigger`)
+      }
+    }
+    return { kind: 'manual' }
+  }
+  throw new Error(`${path}.kind must be 'branch_change', 'schedule', or 'manual'`)
+}
+
+function parsePipelineReview(raw: unknown, path: string): PipelineReviewKind[] {
+  if (raw === undefined) return []
+  if (!Array.isArray(raw)) throw new Error(`${path} must be an array`)
+  const seen = new Set<PipelineReviewKind>()
+  for (let index = 0; index < raw.length; index++) {
+    const value = raw[index]
+    if (typeof value !== 'string' || !(PIPELINE_REVIEW_KINDS as readonly string[]).includes(value)) {
+      throw new Error(`${path}[${index}] must be 'security' or 'privacy'`)
+    }
+    seen.add(value as PipelineReviewKind)
+  }
+  return [...seen]
 }
 
 /** A bad entry is dropped on its own, so a typo cannot take the project offline. Values may be private and are never logged. */
@@ -426,6 +598,13 @@ function parseWorktree(raw: unknown, projectFile: string): FmprojConfig['worktre
       worktree.pool = raw.pool
     } else {
       console.error(`Ignoring worktree.pool in ${projectFile}: must be an integer from 1 to 16`)
+    }
+  }
+  if (raw.estimatedSizeMb !== undefined) {
+    if (typeof raw.estimatedSizeMb === 'number' && Number.isSafeInteger(raw.estimatedSizeMb) && raw.estimatedSizeMb >= 1) {
+      worktree.estimatedSizeMb = raw.estimatedSizeMb
+    } else {
+      console.error(`Ignoring worktree.estimatedSizeMb in ${projectFile}: must be a positive integer`)
     }
   }
   if (raw.prewarm !== undefined) {

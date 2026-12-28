@@ -105,10 +105,7 @@ describe('structured Epic and Story fields', () => {
     expect(write(board => board.recordSpecResults(story.key, [{ id: spec.id!, status: 'passed', evidence: '已验证' }]))).toMatchObject({
       spec_tests: [{ id: spec.id, status: 'passed', evidence: '已验证' }],
     })
-    const marked = write(board => board.markStoryAc(story.key, 'ac1', 'passed', '人工验收通过'))
-    expect(marked.story_fields?.acceptance_criteria.find(item => item.id === 'ac1')).toMatchObject({
-      id: 'ac1', status: 'passed', note: '人工验收通过',
-    })
+    expect(error(() => write(board => board.markAc(story.key, 'ac1', 'passed', '人工验收通过', 'local'))).code).toBe('forbidden_actor')
   })
 
   it('ST-6 restricts Epic creation and does not create enrichment metadata', () => {

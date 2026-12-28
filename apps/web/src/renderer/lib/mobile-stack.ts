@@ -10,7 +10,7 @@ export function stackHistoryPlan(previousDepth: number, nextDepth: number) {
   return { kind: 'none' } as const;
 }
 
-export interface ConversationLocation { page: 'channel' | 'dm'; id: string }
+export interface ConversationLocation { page: 'channel' | 'dm'; id: string; messageId?: string; draft?: string }
 interface StackBase {
   page: ShellPage;
   generation: number;
@@ -35,8 +35,10 @@ function savedAt(generation: number, state = history.state): StackLocation | und
 function currentBase(generation: number, conversation?: ConversationLocation): StackBase {
   const url = detailBaseUrl(new URL(window.location.href));
   const { page } = readWorkspaceRoute(url);
-  if (conversation?.page === page) url.searchParams.set('id', conversation.id);
-  else conversation = undefined;
+  if (conversation?.page === page) {
+    url.searchParams.set('id', conversation.id);
+    if (conversation.messageId) url.searchParams.set('message', conversation.messageId);
+  } else conversation = undefined;
   return { page, generation, baseUrl: url.href, baseDepth: 0, conversation };
 }
 
@@ -82,11 +84,15 @@ export function seedDetailHistory(generation: number, page: ShellPage, detail: D
   conversation?: ConversationLocation, mobileConversation = false) {
   const current = new URL(window.location.href);
   const baseUrl = readWorkspaceRoute(current).fullscreen ? workspacePageUrl(page, current) : detailBaseUrl(current);
-  if (conversation) baseUrl.searchParams.set('id', conversation.id);
+  if (conversation) {
+    baseUrl.searchParams.set('id', conversation.id);
+    if (conversation.messageId) baseUrl.searchParams.set('message', conversation.messageId);
+  }
   const base: StackBase = { generation, page, baseUrl: baseUrl.href, baseDepth: Number(mobileConversation), conversation };
   if (mobileConversation) {
     const directory = new URL(baseUrl);
     directory.searchParams.delete('id');
+    directory.searchParams.delete('message');
     history.replaceState(null, '', directory);
     write(base, EMPTY_DETAIL);
   } else if (detail.stack.length) {
@@ -172,7 +178,7 @@ export function recordMobileDestination(generation: number, page: ShellPage, con
   const activeCategory = page === 'settings' ? category : undefined;
   if (getSidePanelState().stack.length || (!activeConversation && !activeCategory)) return;
   const saved = savedAt(generation);
-  if (saved?.conversation?.id === activeConversation?.id && saved?.category === activeCategory && saved?.page === page && saved.baseDepth) return;
+  if (saved?.conversation?.id === activeConversation?.id && saved?.conversation?.messageId === activeConversation?.messageId && saved?.category === activeCategory && saved?.page === page && saved.baseDepth) return;
   const base = { ...currentBase(generation, activeConversation), page, baseDepth: 1, category: activeCategory };
   const previous = saved?.baseDepth ?? Number(history.state?.wyStack ?? 0);
   write(base, EMPTY_DETAIL, stackHistoryPlan(previous, 1).kind === 'none');

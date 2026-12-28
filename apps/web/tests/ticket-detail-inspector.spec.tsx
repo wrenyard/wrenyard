@@ -2,6 +2,7 @@
 // @vitest-environment-options {"url":"app://localhost/index.html"}
 import { defaultScheduler, notifyManager, QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import type { TicketQueueRow } from '@wrenyard/protocol/workspace';
+import { ticketElapsedLabel } from '@wrenyard/protocol/common';
 import React, { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -9,16 +10,18 @@ import { TicketSubtitle } from '../src/renderer/pages/tickets/TicketSubtitle';
 import { TicketWorkbench } from '../src/renderer/pages/tickets/TicketWorkbench';
 import { createWorkspaceBridge, type WorkspaceResult } from '../src/workspace-bridge';
 import { renderPanelContent } from '../src/renderer/app/side-panel/views';
+import { LayoutProvider, type ShellLayout } from '../src/renderer/lib/layout';
 import { getSidePanelState, closeSidePanel } from '../src/renderer/lib/side-panel';
 
 type Ticket = WorkspaceResult<'ticket.get'>;
 const at = new Date().toISOString();
+const base = Date.now();
 const changes: WorkspaceResult<'ticket.changes'> = { source: 'worktree', base: '0'.repeat(40), head: 'b'.repeat(40), target: 'rsi', branch: 'wrenyard/1234abcd',
   worktree: { state: 'dirty', uncommitted: 1, untracked: 0 }, totals: { files: 1, additions: 2, deletions: 1 }, fingerprint: 'f'.repeat(16),
   files: [{ path: 'src/app.ts', status: 'modified', additions: 2, deletions: 1 }],
   uncommittedFiles: [{ path: 'src/app.ts', status: 'modified', additions: 2, deletions: 1 }], commits: [] };
 const session = { sessionId: 'worker-1', kind: 'router-worker' as const, model: 'fixture/worker', status: 'running' as const,
-  createdAt: new Date(Date.now() - 60_000).toISOString(), updatedAt: at, round: 2, toolCalls: 12 };
+  createdAt: new Date(base - 60_000).toISOString(), updatedAt: at, round: 2, toolCalls: 12 };
 let detail: Ticket;
 let cache: QueryClient;
 let root: Root;
@@ -30,10 +33,10 @@ function ticket(fields: Partial<Ticket> = {}): Ticket {
   return { key: 'DEM-1', type: 'task', title: 'Build the canvas', status: 'in_progress', project: 'demo', env: 'local', priority: 'high',
     parent: 'DEM-0', story_key: null, assignee: null, reporter: 'local', labels: ['ui'], blocks: [], blocked_by: [], blocked_reason: null,
     resolution: null, description: Array.from({ length: 20 }, (_, index) => `Requirement ${index + 1}`).join('\n\n'), spec_paths: [], spec_tests: [],
-    e2e: [{ id: 'e1', title: 'Wide canvas', description: 'Everything is visible', status: 'pending', evidence: [] }],
+    ac: [{ id: 'ac1', title: 'Wide canvas', description: 'Everything is visible', status: 'pending', evidence: [] }],
     attachments: [], comments: [{ id: 'c1', author: 'local', body: 'Please continue.', created_at: at }], history: [],
     sessions: [session], meta: { todo_id: '1234abcd', worktree_id: '1234abcd', candidate_commit: null, attempts: 2 },
-    delivery_target: { branch: 'main', push: false, isDefault: true }, comment_count: 1,
+    delivery_target: { branch: 'main', isDefault: true }, comment_count: 1,
     spec_summary: { pending: 1, passed: 0, failed: 1, skipped: 0, total: 2 }, created_at: at, updated_at: at, children: [],
     ci: { passed: 1, total: 2, items: [
       { source: 'ticket', command: 'pnpm test', state: 'passed', duration_ms: 1000 },
@@ -65,12 +68,18 @@ function bridge() {
   return createWorkspaceBridge(invoke as never);
 }
 
-async function render(nextWidth = width, api = bridge()) {
+async function render(nextWidth = width, api = bridge(), layout: ShellLayout = 'regular') {
   width = nextWidth;
   const key = ['workspace', 1, 'ticket', detail.key];
   cache.setQueryData(key, detail);
   if (detail.type === 'task') cache.setQueryData([...key, 'chat'], await api.ticket.chat.list({ key: detail.key }));
-  await act(() => root.render(<QueryClientProvider client={cache}><TicketWorkbench api={api} generation={1} ticketKey={detail.key} /></QueryClientProvider>));
+  await act(() => root.render(
+    <QueryClientProvider client={cache}>
+      <LayoutProvider value={layout}>
+        <TicketWorkbench api={api} generation={1} ticketKey={detail.key} />
+      </LayoutProvider>
+    </QueryClientProvider>,
+  ));
   await act(() => resize(width));
   return { api, article: host.querySelector('article')! };
 }
@@ -104,7 +113,7 @@ describe('Ticket subtitle', () => {
     const target = `release/${'long-name-'.repeat(6)}stable`;
     const record = ticket({
       status: merged ? 'done' : 'in_progress',
-      delivery_target: { branch: merged ? 'main' : target, push: false, isDefault: false },
+      delivery_target: { branch: merged ? 'main' : target, isDefault: false },
       meta: { ...detail.meta!, branch: 'wrenyard/preview', merged_branch: merged ? target : null },
     });
     await act(() => root.render(<QueryClientProvider client={cache}><TicketSubtitle ticket={record} api={bridge()} generation={1} /></QueryClientProvider>));
@@ -182,7 +191,7 @@ describe('Ticket detail canvas', () => {
   });
 
   it('counts down in the thread and opens the indicated transcript alongside running sessions', async ({ onTestFinished }) => {
-    vi.useFakeTimers();
+    vi.useFakeTimers({ now: base });
     onTestFinished(() => vi.useRealTimers());
     detail = ticket({ live_stage: { kind: 'waiting_backoff', label: '等待重试', retry_at: new Date(Date.now() + 9000).toISOString(), inspect: { kind: 'discussion' } } });
     const { article, api } = await render(1200);
@@ -194,13 +203,16 @@ describe('Ticket detail canvas', () => {
     await click(event.querySelector('button')!);
     expect(scroll).toHaveBeenCalledWith({ block: 'start' });
     const started_at = new Date(Date.now() - 5000).toISOString();
+    // The running card ticks from the session's start like the sessions tab; a stage that restarted later does not reset it.
     detail = ticket({ live_stage: { kind: 'worker', label: 'Worker 正在执行', started_at, inspect: { kind: 'session', sessionId: session.sessionId } } });
     await render(1200, api);
     expect(article.querySelector('ol > li[data-event="live"]')).toBeNull();
     const card = article.querySelector<HTMLButtonElement>('ol button[aria-label="编码实施 · 运行中"]')!;
-    expect(card.textContent).toContain('5 秒');
+    // Measured from the session's start, never from the later stage start.
+    expect(card.textContent).toContain(ticketElapsedLabel(Date.now() - (base - 60_000)));
+    expect(card.textContent).not.toContain('5 秒');
     await act(async () => { await vi.advanceTimersByTimeAsync(1000); });
-    expect(card.textContent).toContain('6 秒');
+    expect(card.textContent).toContain(ticketElapsedLabel(Date.now() - (base - 60_000)));
     await click(card);
     expect(getSidePanelState()).toMatchObject({ view: 'transcript', sessionId: session.sessionId });
 
@@ -208,7 +220,7 @@ describe('Ticket detail canvas', () => {
     vi.spyOn(api.ticket.chat, 'list').mockResolvedValue({ ...chat, messages: [...chat.messages,
       { id: 'reply', authorId: 'local', authorKind: 'user', authorName: 'You', text: 'I have another update.', createdAt: at }], });
     await render(1200, api);
-    expect(article.querySelector('ol > li[data-event="live"]')?.textContent).toContain('Worker 正在执行');
+    expect(article.querySelector('ol > li[data-event="live"]')?.textContent).toContain('执行员正在执行');
   });
   it('keeps one Bot status above the sticky composer while other work stays in the thread', async () => {
     detail = ticket({ live_stage: { kind: 'ticket_bot', label: '单据助手正在处理' } });
@@ -248,7 +260,15 @@ describe('Ticket detail canvas', () => {
     expect(article.querySelector('[role="complementary"]')?.className).not.toContain('border');
     const sessionRow = article.querySelector('[data-session-id="worker-1"]')!;
     expect(sessionRow.textContent).toContain('编码实施');
-    expect(sessionRow.textContent).toContain('Worker · 12 次工具调用');
+    const sessionIdentity = sessionRow.querySelector('[data-slot="session-identity"]')!;
+    expect(sessionIdentity.querySelector('[data-client-icon="pi"]')?.getAttribute('aria-label')).toBe('Pi');
+    expect(sessionIdentity.querySelector('[data-slot="session-model"]')?.textContent).toBe('Worker');
+    expect(sessionIdentity.querySelector('[data-slot="session-model"]')?.getAttribute('title')).toBe('Pi · Worker');
+    expect(sessionIdentity.textContent).not.toContain('次工具');
+    const workerTools = sessionRow.querySelector('[data-slot="session-tool-calls"]')!;
+    expect(workerTools.textContent).toBe('12');
+    expect(workerTools.getAttribute('aria-label')).toBe('12 次工具调用');
+    expect(workerTools.getAttribute('title')).toBe('12 次工具调用');
     expect(sessionRow.textContent).not.toContain('第 2 轮');
     expect(sessionRow.querySelector('[data-session-running]')).toBeTruthy();
     const failed = article.querySelectorAll<HTMLDetailsElement>('[data-ci-command]')[0];
@@ -305,7 +325,10 @@ describe('Ticket detail canvas', () => {
     expect(buttons()).toHaveLength(rows.length);
     expect(buttons()[0].textContent).toContain(draw.title);
     expect(buttons()[0].querySelector('svg[aria-label="任务"]')).toBeTruthy();
-    for (const button of buttons()) expect(button.firstElementChild?.className).toContain('size-5 shrink-0');
+    for (const button of buttons()) {
+      expect(button.firstElementChild?.classList).toContain('size-6');
+      expect(button.firstElementChild?.classList).toContain('shrink-0');
+    }
     pending.resolve(rows);
     await act(async () => vi.waitFor(() => expect(buttons()[0].textContent).toContain('待验收')));
     expect(buttons().map(button => button.firstElementChild?.getAttribute('aria-label'))).toEqual([
@@ -317,7 +340,10 @@ describe('Ticket detail canvas', () => {
       const row = ordered[index];
       expect(button.children).toHaveLength(2);
       const [icon, text] = button.children;
-      expect(icon.className).toContain('grid size-5 shrink-0 place-items-center');
+      expect(icon.classList).toContain('grid');
+      expect(icon.classList).toContain('size-6');
+      expect(icon.classList).toContain('shrink-0');
+      expect(icon.classList).toContain('place-items-center');
       expect(icon.querySelector('svg')?.getAttribute('width')).toBe('17');
       const [title, subtitle] = text.children;
       expect(title.getAttribute('title')).toBe(row.title);
@@ -331,6 +357,33 @@ describe('Ticket detail canvas', () => {
     expect([...related.querySelectorAll('li > button[aria-label]')].map(button => button.getAttribute('aria-label'))).toEqual([
       '查看 DEM-8 的验收证据', '查看 DEM-4 的验收证据',
     ]);
+  });
+
+  it('aligns attachment rows with related ticket group headings and rows on a shared inset and icon slot', async () => {
+    const parentRow: TicketQueueRow = { key: 'DEM-0', title: 'Parent epic', type: 'epic', status: 'in_progress', project: 'demo',
+      env: 'local', priority: 'high', labels: [], updated_at: at, activeSessions: 0 };
+    const api = bridge();
+    vi.spyOn(api.ticket, 'summaries').mockResolvedValue([parentRow]);
+    const { article } = await render(1200, api);
+    const attachmentButton = article.querySelector<HTMLButtonElement>('[data-section="附件"] [aria-label="附件文件"] li > button')!;
+    const relatedSection = article.querySelector('[data-section="相关单据"]')!;
+    const relatedHeading = relatedSection.querySelector<HTMLHeadingElement>('h4')!;
+    const relatedButton = relatedSection.querySelector<HTMLButtonElement>('li > button:first-child')!;
+
+    await act(async () => vi.waitFor(() => expect(relatedButton.firstElementChild?.getAttribute('aria-label')).toBeTruthy()));
+
+    for (const element of [attachmentButton, relatedHeading, relatedButton]) {
+      expect(element.classList).toContain('px-1');
+      expect(element.classList).not.toContain('px-2');
+    }
+    for (const button of [attachmentButton, relatedButton]) {
+      expect(button.classList).toContain('gap-2');
+      const iconSlot = button.firstElementChild!;
+      expect(iconSlot.classList).toContain('grid');
+      expect(iconSlot.classList).toContain('size-6');
+      expect(iconSlot.classList).toContain('shrink-0');
+      expect(iconSlot.classList).toContain('place-items-center');
+    }
   });
 
   it.each([false, true])('opens a related task on the requested narrow tab with shortcut=%s', async shortcut => {
@@ -434,7 +487,7 @@ describe('Ticket detail canvas', () => {
     const command = `node -e "console.log('${'x'.repeat(300)}')"`;
     const description = `Check the screenshot at ${'a'.repeat(240)}.png and verify the right edge.`;
     detail.ci.items[0].command = command;
-    detail.e2e![0].description = description;
+    detail.ac![0].description = description;
     const { article } = await render(320);
     await click(article.querySelector('[role="tab"][id$="-verification"]')!);
     const panel = article.querySelector('[id$="-verification-panel"]')!;
@@ -578,9 +631,14 @@ describe('Ticket detail canvas', () => {
     expect(invoke.mock.calls.map(call => call[0])).not.toContain('ticket.chat.list');
     const row = article.querySelector('[data-session-id="planner-1"]')!;
     expect(row.textContent).toContain('规划拆单');
-    expect(row.textContent).toContain('规划员 · 5 次工具调用');
+    const plannerIdentity = row.querySelector('[data-slot="session-identity"]')!;
+    expect(plannerIdentity.querySelector('[data-client-icon="pi"]')?.getAttribute('aria-label')).toBe('Pi');
+    expect(plannerIdentity.querySelector('[data-slot="session-model"]')?.textContent).toBe('Planner');
+    expect(plannerIdentity.querySelector('[data-slot="session-model"]')?.getAttribute('title')).toBe('Pi · Planner');
+    expect(row.querySelector('[data-slot="session-metrics"]')?.textContent).toMatch(/1 分 \d+ 秒/);
+    expect(row.querySelector('[data-slot="session-tool-calls"]')?.textContent).toBe('5');
+    expect(row.querySelector('[data-slot="session-tool-calls"]')?.getAttribute('aria-label')).toBe('5 次工具调用');
     expect(row.textContent).not.toContain('Worker');
-    expect(row.textContent).toMatch(/1 分 \d+ 秒$/);
     expect(row.querySelector('[data-session-running]')).toBeTruthy();
     expect(article.querySelector('[aria-label="讨论"], [data-event="live"]')).toBeNull();
     expect(article.querySelector('[data-composer]')).toBeNull();
@@ -635,5 +693,246 @@ describe('Ticket detail canvas', () => {
     expect(remove.disabled).toBe(false);
     await click(remove);
     await vi.waitFor(() => expect(update).toHaveBeenCalledWith({ key: 'DEM-1', removeLabels: ['ui'] }));
+  });
+
+  it('displays compact icon metrics, todo hover preview on desktop, and omits todos for plain Pi sessions', async () => {
+    const steps = [
+      { title: '盘点会话摘要缓存', status: 'done' as const },
+      { title: '图标化待办与工具数', status: 'done' as const },
+      { title: '实现悬停待办清单卡片', status: 'in_progress' as const },
+      { title: '补充失败态示例', status: 'failed' as const },
+      { title: '跳过旧版兼容路径', status: 'skipped' as const },
+      { title: '补充端到端验收截图', status: 'pending' as const },
+    ];
+    const withPlan = {
+      ...session,
+      sessionId: 'worker-plan',
+      model: 'acp:agy/gemini-helium',
+      toolCalls: 14,
+      plan: { completed: 2, total: 6, current: '实现悬停待办清单卡片', steps },
+    };
+    const withoutPlan = {
+      ...session,
+      sessionId: 'reviewer-no-plan',
+      kind: 'reviewer' as const,
+      focus: 'code' as const,
+      model: 'magpie/group/astra-6.3',
+      status: 'completed' as const,
+      elapsedMs: 42_000,
+      toolCalls: 6,
+    };
+    detail = ticket({
+      sessions: [withPlan, withoutPlan],
+      live_stage: {
+        kind: 'worker',
+        label: 'Worker 正在执行',
+        detail: 'acp:agy/gemini-helium',
+        plan: withPlan.plan,
+        started_at: new Date(base - 30_000).toISOString(),
+        inspect: { kind: 'session', sessionId: withPlan.sessionId },
+      },
+    });
+    const api = bridge();
+    vi.spyOn(api.ticket.session, 'list').mockResolvedValue([withPlan, withoutPlan]);
+    const { article } = await render(1200, api);
+
+    const planRow = article.querySelector('[data-session-id="worker-plan"]')!;
+    const planIdentity = planRow.querySelector('[data-slot="session-identity"]')!;
+    expect(planIdentity.textContent).toBe('编码实施执行员·Helium');
+    expect(planIdentity.querySelector('[data-client-icon="agy"]')?.getAttribute('aria-label')).toBe('Antigravity');
+    expect(planIdentity.querySelector('[data-slot="session-model"]')?.getAttribute('title')).toBe('Antigravity · Helium');
+    const planMetrics = planRow.querySelector('[data-slot="session-metrics"]')!;
+    expect(planMetrics.textContent).not.toContain('步');
+    expect(planMetrics.textContent).not.toContain('次工具');
+    const todoTrigger = planRow.querySelector<HTMLElement>('[data-session-todo]')!;
+    expect(todoTrigger.textContent).toBe('2/6');
+    expect(todoTrigger.getAttribute('aria-label')).toBe('待办 2/6');
+    expect(todoTrigger.getAttribute('title')).toBe('待办 2/6');
+    expect(todoTrigger.getAttribute('data-slot')).toBe('hover-card-trigger');
+    expect(todoTrigger.querySelector('svg')).toBeTruthy();
+    const planTools = planRow.querySelector('[data-slot="session-tool-calls"]')!;
+    expect(planTools.textContent).toBe('14');
+    expect(planTools.getAttribute('aria-label')).toBe('14 次工具调用');
+    expect(planTools.getAttribute('title')).toBe('14 次工具调用');
+    expect(planTools.querySelector('svg')).toBeTruthy();
+
+    // Hovering desktop todo indicator opens HoverCard with all statuses.
+    await act(() => {
+      todoTrigger.dispatchEvent(new MouseEvent('mouseenter'));
+    });
+    await vi.waitFor(() => {
+      const card = document.querySelector('[data-slot="hover-card-content"]');
+      expect(card).toBeTruthy();
+      expect(card?.textContent).toContain('待办清单');
+      expect(card?.textContent).toContain('2/6');
+      const items = [...(card?.querySelectorAll('ol[aria-label="待办清单"] > li') ?? [])];
+      expect(items).toHaveLength(6);
+      expect(items.map(item => item.getAttribute('data-step-status'))).toEqual(['done', 'done', 'in_progress', 'failed', 'skipped', 'pending']);
+      expect(card?.textContent).toContain('实现悬停待办清单卡片');
+      expect(card?.textContent).toContain('补充端到端验收截图');
+    });
+
+    const plainRow = article.querySelector('[data-session-id="reviewer-no-plan"]')!;
+    const plainIdentity = plainRow.querySelector('[data-slot="session-identity"]')!;
+    expect(plainIdentity.textContent).toBe('代码评审评审员·Astra 6.3');
+    expect(plainIdentity.querySelector('[data-client-icon="pi"]')?.getAttribute('aria-label')).toBe('Pi');
+    expect(plainIdentity.querySelector('[data-slot="session-model"]')?.getAttribute('title')).toBe('Pi · Astra 6.3');
+    const plainMetrics = plainRow.querySelector('[data-slot="session-metrics"]')!;
+    expect(plainMetrics.textContent).toContain('42 秒');
+    expect(plainRow.querySelector('[data-session-todo]')).toBeNull();
+    expect(plainRow.querySelector('[data-slot="session-tool-calls"]')?.textContent).toBe('6');
+    expect(plainRow.querySelector('[data-slot="session-tool-calls"]')?.getAttribute('aria-label')).toBe('6 次工具调用');
+    expect(plainMetrics.textContent).not.toContain('步');
+
+    const liveRow = article.querySelector('ol[aria-label="讨论串消息"] > li[data-event="live"]')!;
+    expect(liveRow.querySelector('[data-slot="live-plan-count"]')?.textContent).toBe('2/6');
+    expect(liveRow.querySelector('[data-slot="live-plan-current"]')?.textContent).toBe('实现悬停待办清单卡片');
+  });
+
+  it('opens touch Popover for session todos on compact layout without opening the transcript', async () => {
+    const withPlan = {
+      ...session,
+      sessionId: 'worker-touch',
+      model: 'acp:agy/gemini-helium',
+      toolCalls: 18,
+      plan: {
+        completed: 1,
+        total: 3,
+        current: '编写触屏交互测试',
+        steps: [
+          { title: '透出待办条目列表', status: 'done' as const },
+          { title: '编写触屏交互测试', status: 'in_progress' as const },
+          { title: '采集验收截图', status: 'pending' as const },
+        ],
+      },
+    };
+    detail = ticket({ sessions: [withPlan] });
+    const api = bridge();
+    vi.spyOn(api.ticket.session, 'list').mockResolvedValue([withPlan]);
+    const { article } = await render(390, api, 'compact');
+
+    // Switch to the sessions tab on compact layout.
+    await click(article.querySelector<HTMLButtonElement>('[role="tab"]#ticket-DEM-1-sessions')!);
+    const row = article.querySelector('[data-session-id="worker-touch"]')!;
+    const trigger = row.querySelector<HTMLButtonElement>('button[data-session-todo]')!;
+    expect(trigger).toBeTruthy();
+    expect(trigger.getAttribute('data-slot')).toBe('popover-trigger');
+    expect(trigger.getAttribute('aria-label')).toBe('待办 1/3');
+    expect(document.querySelector('[data-slot="popover-content"]')).toBeNull();
+
+    // Tap todo metric -> opens Popover without opening Transcript side panel.
+    await click(trigger);
+    await vi.waitFor(() => {
+      const popover = document.querySelector('[data-slot="popover-content"]');
+      expect(popover).toBeTruthy();
+      expect(popover?.textContent).toContain('待办清单');
+      expect(popover?.textContent).toContain('透出待办条目列表');
+      expect(popover?.textContent).toContain('编写触屏交互测试');
+      expect(popover?.textContent).toContain('采集验收截图');
+    });
+    expect(getSidePanelState().stack).toHaveLength(0);
+
+    // Tap todo metric again -> closes Popover, still without opening Transcript.
+    await click(trigger);
+    await vi.waitFor(() => expect(document.querySelector('[data-slot="popover-content"]')).toBeNull());
+    expect(getSidePanelState().stack).toHaveLength(0);
+
+    // Tapping the session row button opens Transcript as expected.
+    await click(row.querySelector<HTMLButtonElement>('button:not([data-session-todo])')!);
+    expect(getSidePanelState()).toMatchObject({ view: 'transcript', sessionId: 'worker-touch' });
+  });
+
+  it('uses click Popover on regular layout when pointer is coarse without opening the transcript', async () => {
+    const media = window.matchMedia.bind(window);
+    vi.stubGlobal('matchMedia', (query: string) => query === '(pointer: coarse)' ? { matches: true } : media(query));
+    const withPlan = {
+      ...session,
+      sessionId: 'worker-coarse',
+      model: 'acp:agy/gemini-helium',
+      toolCalls: 9,
+      plan: {
+        completed: 1,
+        total: 2,
+        current: '核对触屏弹窗',
+        steps: [
+          { title: '图标化待办指标', status: 'done' as const },
+          { title: '核对触屏弹窗', status: 'in_progress' as const },
+        ],
+      },
+    };
+    detail = ticket({ sessions: [withPlan] });
+    const api = bridge();
+    vi.spyOn(api.ticket.session, 'list').mockResolvedValue([withPlan]);
+    const { article } = await render(1200, api, 'regular');
+
+    const row = article.querySelector('[data-session-id="worker-coarse"]')!;
+    const trigger = row.querySelector<HTMLButtonElement>('button[data-session-todo]')!;
+    expect(trigger).toBeTruthy();
+    expect(trigger.getAttribute('data-slot')).toBe('popover-trigger');
+    expect(row.querySelector('[data-slot="hover-card-trigger"]')).toBeNull();
+
+    await click(trigger);
+    await vi.waitFor(() => {
+      const popover = document.querySelector('[data-slot="popover-content"]');
+      expect(popover?.textContent).toContain('待办清单');
+      expect(popover?.textContent).toContain('核对触屏弹窗');
+    });
+    expect(getSidePanelState().stack).toHaveLength(0);
+  });
+
+  it.each(['in_progress', 'done', 'cancelled'] as const)('converges locked Story (%s) lock notices into a dimmed edit button Popover', async status => {
+    detail = ticket({
+      key: 'DEM-8', type: 'story', status, title: 'Locked story', labels: ['ipad', 'ui'],
+      progress: { completed: 2, total: 2 },
+      story_fields: {
+        user_value: '保持页面清爽。',
+        acceptance_criteria: [{ id: 'ac1', given: 'G', when: 'W', then: 'T', status: 'passed' }],
+      },
+    });
+    const { article } = await render(1200, bridge(), 'regular');
+    expect(article.textContent).not.toContain('进行中或已关闭的 Story 已锁定需求内容');
+    expect(article.textContent).not.toContain('需求已锁定');
+    expect(article.textContent).not.toContain('待确认关闭');
+    const progress = article.querySelector('[data-property="progress"]')!;
+    expect(progress.getAttribute('data-slot')).toBe('badge');
+    expect(progress.textContent).toContain('2/2');
+    const statusTrigger = article.querySelector<HTMLButtonElement>('button[aria-label^="状态 DEM-8"]');
+    if (statusTrigger) expect(statusTrigger.classList).not.toContain('px-2');
+    const createChild = article.querySelector<HTMLButtonElement>('header button[aria-label="在 DEM-8 下新建子单"]');
+    if (status !== 'cancelled') {
+      expect(createChild).toBeTruthy();
+      expect(createChild!.className).toContain('[@media(hover:none)]:-my-2');
+      expect(createChild!.className).toContain('[@media(hover:none)]:-mr-2');
+    }
+    const edit = article.querySelector<HTMLButtonElement>('button[aria-label="编辑"]')!;
+    expect(edit).toBeTruthy();
+    expect(edit.dataset.locked).toBe('true');
+    expect(edit.classList).toContain('opacity-50');
+    expect(document.querySelector('[data-slot="popover-content"]')).toBeNull();
+    await click(edit);
+    await vi.waitFor(() => {
+      const popover = document.querySelector('[data-slot="popover-content"][data-open][aria-label="需求已锁定"]');
+      expect(popover).toBeTruthy();
+      expect(popover?.textContent).toContain('进行中或已关闭的 Story 已锁定需求内容');
+      expect(popover?.textContent).toContain('supersedes');
+    });
+    expect(article.querySelector('form[aria-label="编辑 Story"]')).toBeNull();
+  });
+
+  it('opens Story editor normally when Story is in backlog', async () => {
+    detail = ticket({
+      key: 'DEM-9', type: 'story', status: 'backlog', title: 'Editable backlog story', labels: ['ui'],
+      story_fields: {
+        user_value: '允许未启动时编辑。',
+        acceptance_criteria: [{ id: 'ac1', given: 'G', when: 'W', then: 'T', status: 'pending' }],
+      },
+    });
+    const { article } = await render(1200, bridge(), 'regular');
+    const edit = article.querySelector<HTMLButtonElement>('button[aria-label="编辑"]')!;
+    expect(edit).toBeTruthy();
+    expect(edit.dataset.locked).toBeUndefined();
+    await click(edit);
+    expect(article.querySelector('form[aria-label="编辑 Story"]')).toBeTruthy();
+    expect(document.querySelector('[data-slot="popover-content"][aria-label="需求已锁定"]')).toBeNull();
   });
 });

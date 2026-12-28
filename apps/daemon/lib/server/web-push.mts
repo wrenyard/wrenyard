@@ -5,9 +5,11 @@ import { Agent } from 'node:https'
 import { join } from 'node:path'
 import webpush from 'web-push'
 import { isSavedNotificationKinds, isTaskFlowKind, notificationFiltersVersion, taskFlowLabels, notificationTestBody, notificationTestTitle, upgradeNotificationFilters, type NotificationKind, type WebNotification, type WebPushDelivery, type WebPushStatus } from '@wrenyard/protocol/web-push'
+import { TICKET_TYPES, ticketOutcomeLabels } from '@wrenyard/protocol/common'
 import { MIN_ADMISSION_DISK_GB } from '@wrenyard/protocol/workspace'
 import type { WrenyardEvent } from '../events/event-types.mts'
-import { alertPreview } from '../daemon/services/bot-agents/alerts.mts'
+import { alertPreview, sendBark, type BarkLog } from '../daemon/services/bot-agents/alerts.mts'
+import type { BotAlertsConfig } from '../config/types.mts'
 
 const labels = { ...taskFlowLabels, 'ticket.escalated': '需要处理', 'rsi_update.failed': '更新失败' }
 
@@ -38,10 +40,15 @@ export function eventNotification(event: WrenyardEvent, envName = '啾啾工坊'
     return { id, kind, title: `${node} · ${title}`, body, tag: id, url: '/settings' }
   }
   if (kind === 'bot.alert') {
-    const { botId, title, detail, app } = data
+    const { botId, title, detail, app, channelId, messageId, threadRootId } = data
     if (app === false || typeof botId !== 'string' || typeof title !== 'string' || typeof detail !== 'string') return
+    const hasChannel = typeof channelId === 'string' && channelId.length > 0
+    const query = new URLSearchParams({ id: hasChannel ? channelId : botId })
+    if (hasChannel && typeof threadRootId === 'string' && threadRootId.length > 0) query.set('thread', threadRootId)
+    if (typeof messageId === 'string' && messageId.length > 0) query.set('message', messageId)
+    const fallback = hasChannel ? '请打开工坊频道查看详情。' : '请打开工坊私聊查看详情。'
     return { id, kind: 'bot.alert', title: alertPreview(title, 40, '工坊巡检提醒'),
-      body: alertPreview(detail, 120, '请打开工坊私聊查看详情。'), tag: id, url: `/dm?id=${encodeURIComponent(botId)}` }
+      body: alertPreview(detail, 120, fallback), tag: id, url: `${hasChannel ? '/channel' : '/dm'}?${query}` }
   }
   if (kind === 'channel.bot_message') {
     const { channelId, channelName, botName, threadRootId, summary, decision } = data
@@ -53,10 +60,22 @@ export function eventNotification(event: WrenyardEvent, envName = '啾啾工坊'
       body: summary, tag: `channel:${channelId}:${id}`, url: `/channel?${query}` }
   }
   const status = data.status
+  const key = data.key ?? data.ticketKey
+  const ticket = typeof key === 'string' && /^[A-Z][A-Z0-9]{1,9}-[1-9]\d*$/.test(key) ? key : undefined
+  if (!ticket && kind !== 'rsi_update.failed') return
   let category: NotificationKind
   let ticketPage = 'board'
   if (kind === 'ticket.status_changed') {
     if (!isTaskFlowKind(status)) return
+    const ticketType = TICKET_TYPES.find(type => type === data.ticketType)
+    if (status === 'done' && ticketType && ticket) {
+      const closed = data.resolution === 'wontfix' || data.resolution === 'duplicate'
+      const title = ticketOutcomeLabels[ticketType][closed ? 'closed' : 'done']
+      const outcome = ticketType === 'story' ? 'story.done' : ticketType === 'bug' && !data.storyKey ? 'bug.done' : 'done'
+      const page = ticketType === 'story' || ticketType === 'epic' ? 'board' : 'tasks'
+      return { id, kind: outcome, ticketType, title: `${title} · ${ticket}`, body: String(data.title ?? '').slice(0, 180),
+        tag: `ticket:${ticket}`, url: `/${page}?ticket=${ticket}` }
+    }
     if (data.type !== undefined && data.type !== 'story') {
       if (data.type !== 'task' && data.type !== 'subtask' && data.type !== 'bug') return
       ticketPage = 'tasks'
@@ -65,9 +84,6 @@ export function eventNotification(event: WrenyardEvent, envName = '啾啾工坊'
   } else if (kind === 'ticket.escalated') category = 'ticket.escalated'
   else if (kind === 'rsi_update.failed') category = 'rsi_update.failed'
   else return
-  const key = data.key ?? data.ticketKey
-  const ticket = typeof key === 'string' && /^[A-Z][A-Z0-9]{1,9}-[1-9]\d*$/.test(key) ? key : undefined
-  if (!ticket && kind !== 'rsi_update.failed') return
   if (ticket && kind === 'ticket.escalated' && data.reason === 'review_requested') {
     return { id, kind: category, title: `需要你验收：${String(data.title ?? ticket).slice(0, 150)}`,
       body: '请到频道话题回复，告诉项目 Bot 如何处理。', tag: `review:${ticket}`, url: `/needs-review?ticket=${ticket}` }
@@ -76,6 +92,17 @@ export function eventNotification(event: WrenyardEvent, envName = '啾啾工坊'
   return { id, kind: category, title: `${ticket ?? '啾啾工坊'} · ${labels[category]}`,
     body: String(data.title ?? data.reason ?? data.message ?? '').slice(0, 180), tag: ticket ? `ticket:${ticket}` : `rsi_update:${channel ?? 'failed'}`,
     url: ticket ? `/${ticketPage}?ticket=${ticket}` : channel ? `/channel?id=${encodeURIComponent(channel)}` : '/settings' }
+}
+
+export async function sendOutcomeBark(
+  notification: WebNotification,
+  resolution: unknown,
+  bark: BotAlertsConfig['bark'],
+  log?: BarkLog,
+) {
+  if (!bark?.enabled || resolution === 'wontfix' || resolution === 'duplicate') return
+  if (notification.kind !== 'story.done' && notification.kind !== 'bug.done') return
+  await sendBark({ severity: 'warning', title: notification.title, text: notification.body }, bark, log)
 }
 
 type Device = webpush.PushSubscription & { filters: NotificationKind[] }

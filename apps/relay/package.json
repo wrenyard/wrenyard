@@ -10,7 +10,7 @@
   },
   "scripts": {
     "build": "node tools/build.mjs",
-    "test": "vitest run --root ../.. apps/relay/tests"
+    "test": "node ../../tools/test-package.mjs"
   },
   "engines": {
     "node": ">=24.19.0"

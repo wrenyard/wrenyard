@@ -18,7 +18,7 @@ Tick options:
   --project <project>        Limit work to this project
   --model <model>            Worker model (defaults to models.worker / models.default in config.json)
   --reasoning-effort <level> Override the configured thinking effort
-  --worker-timeout-ms <ms>   Deadline of each external Pi session (default ${DEFAULT_PI_SESSION_TIMEOUT_MS})
+  --worker-timeout-ms <ms>   Deadline of each agent run and session (default ${DEFAULT_PI_SESSION_TIMEOUT_MS})
   --dry-run                  Preview dispatch into currently free slots
 Common options:
   --workspace <dir>  --config <path>  --json  --help`

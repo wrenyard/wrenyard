@@ -22,7 +22,7 @@ function ticket(fields: Partial<Ticket> = {}): Ticket {
     key: 'WY-2', type: 'story', title: '新 Story', status: 'backlog', project: null, priority: 'medium',
     parent: null, story_key: null, assignee: null, reporter: 'local', labels: [], blocks: [], blocked_by: [],
     blocked_reason: null, cancelled_reason: null, resolution: null, description: '', spec_paths: [], spec_tests: [],
-    e2e: [], attachments: [], comments: [], history: [], sessions: [], meta: null, delivery_target: null,
+    ac: [], attachments: [], comments: [], history: [], sessions: [], meta: null, delivery_target: null,
     comment_count: 0, spec_summary: { pending: 0, passed: 0, failed: 0, skipped: 0, total: 0 }, children: [],
     created_at: at, updated_at: at,
     story_fields: { user_value: '用户价值', acceptance_criteria: [{ id: 'ac1', given: 'Given', when: 'When', then: 'Then', status: 'pending' }] },

@@ -25,6 +25,7 @@ const fs = require('node:fs')
 const path = require('node:path')
 const { pathToFileURL } = require('node:url')
 const args = process.argv.slice(2)
+if (args[0] === '--list-models') process.exit(0)
 const arg = name => args.includes(name) ? args[args.indexOf(name) + 1] : undefined
 const prompt = args.at(-1)
 if (args.includes('--no-session')) {
@@ -152,8 +153,8 @@ async function post(channelId: string, text: string, threadRootId?: string) {
 const create = (title: string, type = 'task', project?: string) => rpc<TicketView>('ticket.create', { title, type, project, status: 'todo' })
 const runsDir = () => join(state, 'bot-agents', createHash('sha256').update(workspace).digest('hex'), 'runs')
 const runFiles = () => readdirSync(runsDir(), { recursive: true, withFileTypes: true }).filter(entry => entry.isFile()).map(entry => basename(entry.name)).sort()
-const botReplies = async (channelId: string) =>
-  (await rpc<{ messages: ChannelMessage[] }>('channel.message.list', { channelId })).messages.filter(message => message.authorKind === 'bot').map(message => message.text)
+const botReplies = async (channelId: string, threadRootId: string) =>
+  (await rpc<{ replies: ChannelMessage[] }>('channel.thread.list', { channelId, threadRootId })).replies.filter(message => message.authorKind === 'bot').map(message => message.text)
 const tickets = () => rpc<TicketView[]>('ticket.list', { type: ['task'] })
 
 beforeEach(() => {
@@ -190,7 +191,7 @@ describe.skipIf(process.platform === 'win32')('Durable channel bot wakes', () =>
   it.each(['SIGKILL', 'SIGTERM'] as const)('DUR_3a resumes a wake interrupted by %s and dequeues it after delivery', async signal => {
     const first = await daemon('hold')
     const { id } = await channel()
-    await post(id, 'Review the report')
+    const request = await post(id, 'Review the report')
     await expect.poll(() => calls()).toHaveLength(1)
     const [original] = calls()
     const [wake] = queue()
@@ -208,8 +209,7 @@ describe.skipIf(process.platform === 'win32')('Durable channel bot wakes', () =>
     await daemon('reply')
     await expect.poll(() => queue()).toEqual([])
     expect(calls()).toHaveLength(2)
-    const { messages } = await rpc<{ messages: ChannelMessage[] }>('channel.message.list', { channelId: id })
-    expect(messages.filter(message => message.authorKind === 'bot')).toMatchObject([{ text: 'The request was processed.' }])
+    expect(await botReplies(id, request.id)).toEqual(['The request was processed.'])
     expect(await registry.read(workspace, wake.id)).toBeUndefined()
     expect(await registry.read(workspace, `${wake.id}-r1`)).toBeUndefined()
   }, 30_000)
@@ -255,10 +255,13 @@ describe.skipIf(process.platform === 'win32')('Durable channel bot wakes', () =>
     const launched = calls()[0]!
     const { turn } = readJson<{ turn: { id: string } }>(join(state, 'ticket-chats', workspaceHash(workspace), ticket.key, 'bot.json'))
     await expect.poll(() => registry.read(workspace, turn.id)).toMatchObject({ owner: { kind: 'ticket-bot', ref: ticket.key }, session: { id: launched.id } })
-    await rpc('ticket.instruct', { key: ticket.key, kind: 'follow_up', text: 'Also check the revised details' })
+    const second = rpc('ticket.chat.send', { key: ticket.key, message: 'Also check the revised details' }).catch(error => error)
+    await expect.poll(() => rpc<TicketChatListResult>('ticket.chat.list', { key: ticket.key }).then(result => result.messages)).toContainEqual(
+      expect.objectContaining({ authorKind: 'user', text: 'Also check the revised details' }),
+    )
     expect(calls()).toHaveLength(1)
     await stop(first)
-    await request
+    await Promise.all([request, second])
     await daemon('reply')
     await expect.poll(() => rpc<TicketChatListResult>('ticket.chat.list', { key: ticket.key }).then(result => result.messages)).toEqual(expect.arrayContaining([
       expect.objectContaining({ authorKind: 'user', text: 'Verify the original details' }),
@@ -280,24 +283,24 @@ describe.skipIf(process.platform === 'win32')('Durable channel bot wakes', () =>
     await createBotDirectory(join(bots, 'helper'), { name: 'Helper', body: 'Handle routine requests.' }, true, { agent: true })
     await daemon('reply')
     const { id } = await channel()
-    await post(id, 'Review the report')
+    const request = await post(id, 'Review the report')
     const { routine } = await rpc<{ routine: RoutineRecord }>('routine.create', { botId: 'helper', prompt: 'Scheduled check', intervalMinutes: 60 })
     await rpc('routine.run', { id: routine.id })
-    await expect.poll(() => botReplies(id)).toEqual(['The request was processed.'])
+    await expect.poll(() => botReplies(id, request.id)).toEqual(['The request was processed.'])
     await expect.poll(() => runFiles().filter(name => name === 'result.json')).toHaveLength(2)
-    expect(runFiles()).toEqual(['result.json', 'result.json', 'tools.mjs', 'tools.mjs'])
+    expect(runFiles()).toEqual(['events.jsonl', 'events.jsonl', 'result.json', 'result.json'])
   }, 30_000)
 
   // Source: Wrenyard V2 pi native session transcript spec, section 10 case 6 (Bot part).
   it('recovers a channel Bot answer from the native session after a stop before the result file, and relaunches a turn left unfinished (native session)', async () => {
     const first = await daemon('reply')
     const { id } = await channel()
-    await post(id, 'Review the report')
-    await expect.poll(() => botReplies(id)).toEqual(['The request was processed.'])
+    const request = await post(id, 'Review the report')
+    await expect.poll(() => botReplies(id, request.id)).toEqual(['The request was processed.'])
     await stop(first, 'SIGTERM')
     // The next turn holds the user message only: the Bot resumes it with Pi instead of reusing the earlier answer.
     const second = await daemon('hold')
-    await post(id, 'Export the totals')
+    await post(id, 'Export the totals', request.id)
     await expect.poll(() => calls()).toHaveLength(2)
     await stop(second)
     const third = await daemon('reply')
@@ -312,17 +315,16 @@ describe.skipIf(process.platform === 'win32')('Durable channel bot wakes', () =>
     await stop(third, 'SIGTERM')
     // Pi saves its answer, then the daemon stops before Pi reports it or writes the result file.
     const fourth = await daemon('saved')
-    await post(id, 'File the summary')
+    await post(id, 'File the summary', request.id)
     await expect.poll(() => calls()).toHaveLength(4)
     await expect.poll(() => readFileSync(calls()[3]!.file, 'utf8')).toContain('Saved before the stop')
     await stop(fourth)
     await daemon('reply')
     await expect.poll(() => queue()).toEqual([])
     expect(calls()).toHaveLength(4)
-    expect(await botReplies(id)).toEqual(['The request was processed.', 'The request was processed.', 'Saved before the stop'])
+    expect(await botReplies(id, request.id)).toEqual(['The request was processed.', 'The request was processed.', 'Saved before the stop'])
     // Both interrupted attempts and the turn recovered from the native session left no result file.
-    // The two hard-killed attempts also left their pre-spawn compaction extension behind.
-    expect(runFiles()).toEqual(['result.json', 'result.json', 'result.json.compaction.mjs', 'result.json.compaction.mjs', 'tools.mjs', 'tools.mjs', 'tools.mjs'])
+    expect(runFiles()).toEqual(['events.jsonl', 'events.jsonl', 'events.jsonl', 'events.jsonl', 'result.json', 'result.json'])
   }, 30_000)
 
   it('recovers an interrupted routine wake while a manual ticket session stays interrupted', async () => {

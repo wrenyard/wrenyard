@@ -28,9 +28,9 @@ export function preserveLineBreaks(text: string): string {
  * client and never reaches the attachment bridge. A conversation passes its
  * ticket links so the keys it mentions in prose open their ticket.
  */
-export function ChannelMarkdown({ children, className, attachmentImage, ticketLinks }: Pick<import('../../components/markdown').MarkdownProps, 'children' | 'className' | 'attachmentImage' | 'ticketLinks'>) {
+export function ChannelMarkdown({ children, className, attachmentImage, ticketLinks, attachments, attachmentSessionId, onReadAttachment, onRevealAttachment }: Pick<import('../../components/markdown').MarkdownProps, 'children' | 'className' | 'attachmentImage' | 'ticketLinks' | 'attachments' | 'attachmentSessionId' | 'onReadAttachment' | 'onRevealAttachment'>) {
   const { dark } = useAppearance();
-  return <Markdown dark={dark} onOpenExternal={openChannelLink} className={cn('channel-markdown', className)} attachmentImage={attachmentImage} ticketLinks={ticketLinks}>
+  return <Markdown dark={dark} onOpenExternal={openChannelLink} className={cn('channel-markdown', className)} attachmentImage={attachmentImage} ticketLinks={ticketLinks} attachments={attachments} attachmentSessionId={attachmentSessionId} onReadAttachment={onReadAttachment} onRevealAttachment={onRevealAttachment}>
     {preserveLineBreaks(children)}
   </Markdown>;
 }

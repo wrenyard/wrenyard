@@ -1,19 +1,19 @@
 import { createHash } from 'node:crypto'
 import { canPlanTicket } from '@wrenyard/protocol/common'
 import { rootProjectOf } from '@wrenyard/protocol/channel'
-import type { IntentNode, IntentProgress, IntentTree } from '@wrenyard/protocol/workspace'
-import { DEFAULT_BOT_TURN_TIMEOUT_MS } from '../../config/types.mts'
+import type { IntentAcProgress, IntentNode, IntentProgress, IntentTree } from '@wrenyard/protocol/workspace'
+import { DEFAULT_PI_SESSION_TIMEOUT_MS } from '../../config/types.mts'
 import { isProjectVisible } from '../project/visibility.mts'
 import { ancestors } from './intent.mts'
-import { TicketError, type StorySyncState, type SyncIssue, type Ticket, type TicketApproval, type TicketView } from './types.mts'
+import { TicketError, type StorySyncState, type SyncIssue, type Ticket, type TicketView } from './types.mts'
 
 export function intentHash(ticket: Ticket): string {
   // Keep the retired timeout slot empty so existing hashes match tickets that used the default.
   const tests = ticket.spec_tests.map(test => [test.id, test.feature, test.rule, test.rule_description, test.example,
     test.kind, test.command, null, test.spec_path]).sort(([a], [b]) => String(a).localeCompare(String(b), 'en'))
   const acceptance = ticket.acceptance
-  const e2e = (ticket.e2e ?? []).map(item => [item.id, item.title, item.description]).sort(([a], [b]) => String(a).localeCompare(String(b), 'en'))
-  const intent = [ticket.title, ticket.description, [...ticket.spec_paths].sort(), tests, e2e,
+  const ac = (ticket.ac ?? []).map(item => [item.id, item.title, item.description]).sort(([a], [b]) => String(a).localeCompare(String(b), 'en'))
+  const intent = [ticket.title, ticket.description, [...ticket.spec_paths].sort(), tests, ac,
     acceptance && [acceptance.mode, acceptance.command, acceptance.expect_output]]
   return createHash('sha256').update(JSON.stringify(intent)).digest('hex')
 }
@@ -22,17 +22,12 @@ export function reviewIntentHash(ticket: Ticket): string {
   return createHash('sha256').update(JSON.stringify([intentHash(ticket), ticket.project, ticket.type, ticket.labels])).digest('hex')
 }
 
-export function approvalMatches(ticket: TicketView, approval: TicketApproval): boolean {
-  return !approval.invalidated && reviewIntentHash(ticket) === approval.intent_hash &&
-    JSON.stringify(ticket.delivery_target) === JSON.stringify(approval.delivery_target)
-}
-
 export function testsPassed(ticket: Ticket): boolean {
   return ticket.spec_tests.length > 0 && ticket.spec_tests.every(test => test.status === 'passed')
 }
 
 export function syncRoundDeadline(round: NonNullable<Ticket['sync_round']>): number {
-  return round.deadline_at ? Date.parse(round.deadline_at) : Date.parse(round.requested_at) + DEFAULT_BOT_TURN_TIMEOUT_MS
+  return round.deadline_at ? Date.parse(round.deadline_at) : Date.parse(round.requested_at) + DEFAULT_PI_SESSION_TIMEOUT_MS
 }
 
 export function syncIssue(round: NonNullable<Ticket['sync_round']>, now: number): SyncIssue | undefined {
@@ -81,6 +76,31 @@ export function intentProgress(allTickets: ReadonlyMap<string, Ticket>, key?: st
   return progress
 }
 
+/** Roll up Story acceptance criteria to each Story and its planning ancestors, excluding cancelled branches. */
+export function intentAcProgress(allTickets: ReadonlyMap<string, Ticket>, projects: ReadonlySet<string> | null = null): ReadonlyMap<string, IntentAcProgress> {
+  const tickets = projects === null ? allTickets : new Map([...allTickets].filter(([, ticket]) => isProjectVisible(ticket.project, projects)))
+  const summary = new Map<string, IntentAcProgress>()
+  for (const ticket of tickets.values()) {
+    if (ticket.type !== 'story' || isCancelledTicket(ticket)) continue
+    const criteria = ticket.story_fields?.acceptance_criteria
+    if (!criteria?.length) continue
+    const plans = [...ancestors(ticket, tickets)].filter(ancestor => canPlanTicket(ancestor.type))
+    if (plans.some(isCancelledTicket)) continue
+    const passed = criteria.filter(item => item.status === 'passed').length
+    const total = criteria.length
+    for (const plan of [ticket, ...plans]) {
+      const counts = summary.get(plan.key)
+      if (counts) {
+        counts.passed += passed
+        counts.total += total
+      } else {
+        summary.set(plan.key, { passed, total })
+      }
+    }
+  }
+  return summary
+}
+
 function intentAncestor(tickets: ReadonlyMap<string, Ticket>, key: string | null) {
   const seen = new Set<string>()
   let ticket = key && tickets.get(key)
@@ -111,13 +131,18 @@ export function buildIntentTree(tickets: ReadonlyMap<string, Ticket>, project?: 
   const ordered = [...tickets.values()].filter(ticket => isProjectVisible(ticket.project, projects)).sort((a, b) => collation.compare(a.key, b.key))
   const visible = (ticket: Ticket) => (project === undefined || project === ticket.project) && (!rootProject || rootProjectOf(ticket.project) === rootProject)
   const progress = intentProgress(tickets, undefined, projects)
+  const ac = intentAcProgress(tickets, projects)
   const now = Date.now()
   const nodes = new Map<string, IntentNode>()
   for (const ticket of ordered) {
     if (ticket.type === 'bug' || !visible(ticket)) continue
     const node: IntentNode = { key: ticket.key, title: ticket.title, type: ticket.type, status: ticket.status, children: [] }
     if (ticket.cancelled_reason !== undefined) node.cancelled_reason = ticket.cancelled_reason
-    if (canPlanTicket(ticket.type)) node.progress = progress.get(ticket.key)
+    if (canPlanTicket(ticket.type)) {
+      node.progress = progress.get(ticket.key)
+      const criteria = ac.get(ticket.key)
+      if (criteria?.total) node.ac = criteria
+    }
     if (ticket.type === 'story') {
       const state = storySyncState(ticket, now)
       node.syncState = state

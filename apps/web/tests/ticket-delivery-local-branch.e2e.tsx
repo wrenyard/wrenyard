@@ -18,10 +18,10 @@ import { createWorkspaceBridge, type WorkspaceResult } from '../src/workspace-br
 
 const { act } = React;
 const branch = 'feat/foo';
-const localTarget = { branch, push: false, isDefault: false };
+const localTarget = { branch, isDefault: false };
 const generation = 1;
 
-async function setup(onTestFinished: (cleanup: () => Promise<void>) => void, autoPush = false, locked = false) {
+async function setup(onTestFinished: (cleanup: () => Promise<void>) => void, locked = false) {
   const workspace = await mkdtemp(join(await realpath(tmpdir()), 'ticket-delivery-local-branch-'));
   const checkout = join(workspace, 'checkout');
   const projectDir = join(workspace, 'projects', 'sample');
@@ -31,7 +31,7 @@ async function setup(onTestFinished: (cleanup: () => Promise<void>) => void, aut
   git('-C', checkout, '-c', 'user.name=Fixture', '-c', 'user.email=noreply@github.com', 'commit', '--allow-empty', '-qm', 'Initial commit');
   git('-C', checkout, 'branch', branch);
   await writeFile(join(projectDir, 'sample.wyproj'), JSON.stringify({ name: 'sample', description: 'Sample project',
-    hosts: { [hostname()]: checkout }, git: { default_branch: 'trunk', auto_push: autoPush } }));
+    hosts: { [hostname()]: checkout }, git: { default_branch: 'trunk' } }));
   vi.stubEnv('WRENYARD_STATE_HOME', join(workspace, 'state'));
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
   const config = () => normalizeWrenyardServiceConfig({ workspace: { root: workspace } }, { configDir: workspace });
@@ -77,7 +77,7 @@ async function setup(onTestFinished: (cleanup: () => Promise<void>) => void, aut
 }
 
 it.for([false, true])('copies read-only local branches with a bound worktree=%s', async (bound, { onTestFinished }) => {
-  const { api, key, property, invoke } = await setup(onTestFinished, true, bound);
+  const { api, key, property, invoke } = await setup(onTestFinished, bound);
   const ticket = await api.ticket.get({ key });
   expect(ticket).toMatchObject({ deliver_to: branch, delivery_target: localTarget });
   expect(property.textContent).toBe(`交付到：${branch}`);

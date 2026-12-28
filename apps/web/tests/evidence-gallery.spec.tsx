@@ -14,13 +14,14 @@ import {
     fixedBudget,
     normalizeWrenyardServiceConfig,
     registerProjectHandlers,
-    registerTicketHandlers,
+    registerTicketHandlers, recordTestDelivery,
     renderTerminalPng,
     resolveWebEvidence,
 } from '../../../tests/spec/_web-daemon';
 import { createVerifiedEvidenceHandler } from '@wrenyard/paths/evidence';
 import { renderPanelContent } from '../src/renderer/app/side-panel/views';
 import { EvidenceGallery, galleryItem } from '../src/renderer/pages/tickets/EvidenceGallery';
+import { adaptiveDetailMediaLayout, classifyGalleryLayout, galleryGridClassName } from '../src/renderer/pages/tickets/MediaLoading';
 import { createWorkspaceBridge, type WorkspaceResult } from '../src/workspace-bridge';
 
 let dir: string;
@@ -51,7 +52,7 @@ beforeEach(async () => {
   await mkdir(folder, { recursive: true });
   file = join(folder, 'acceptance-1700000000000.png');
   await writeFile(file, png);
-  await api.ticket.deliver({ key, evidence: [file] });
+  await recordTestDelivery(dir, key, [file]);
   ticket = await api.ticket.get({ key });
   activeWorkspace = dir;
   url = `/api/evidence/${key}/${sha}`;
@@ -129,10 +130,14 @@ describe('Evidence workbench', () => {
     const render = (target: { view: 'ticket'; ticketKey: string } | { view: 'evidence'; card: typeof card }) =>
       renderToStaticMarkup(<QueryClientProvider client={cache}>{renderPanelContent({ ...target, generation: 3 }, api, null)}</QueryClientProvider>);
     const workbench = render({ view: 'ticket', ticketKey: ticket.key });
-    // Source: three-column workbench spec §7.2.
+    // Source: three-column workbench spec §7.2 & Rich Message layer ST-1.
     const overview = workbench.match(/<section[^>]*aria-label="验收条目"[^>]*>(.*?)<\/section>/s)?.[1];
+    const thread = workbench.match(/<section[^>]*aria-label="Thread"[^>]*>(.*?)<\/section>/s)?.[1];
     expect(overview).toContain(`src="${url}?w=320"`);
-    expect(workbench.split(`src="${url}?w=320"`)).toHaveLength(2);
+    expect(overview!.split(`src="${url}?w=320"`)).toHaveLength(2);
+    expect(thread).toContain('data-card-kind="evidence"');
+    expect(thread).toContain(`data-card-thumbnail=""`);
+    expect(thread!.split(`src="${url}?w=320"`)).toHaveLength(2);
     const gallery = render({ view: 'evidence', card });
     const priorCard = { ...card, artifacts: [{ uri: `ticket-preview://evidence/1/${ticket.key}/${sha}`, mediaType: 'image' as const }] };
     expect(render({ view: 'evidence', card: priorCard })).toBe(gallery);
@@ -147,27 +152,98 @@ describe('Evidence workbench', () => {
     cache.clear();
   });
 
-  it('separates adjacent items and shows only recorded metadata in each caption', () => {
+  it('renders unified grid cards without hr dividers and shows compact single-line metadata with capturedAt in tooltip', () => {
     const artifact = ticket.meta!.acceptance_evidence[0];
     const item = galleryItem(ticket.key, { ...artifact, uri: 'export.png' });
     const timestamp = '2026-12-02T08:00:00Z';
     const html = renderToStaticMarkup(<EvidenceGallery items={[item,
       { ...item, width: 0, capturedAt: timestamp }, { ...item, src: undefined, height: undefined, capturedAt: ' ' }]} />);
-    expect(html.match(/<\/?figure\b|<hr\b/g)).toEqual(['<figure', '</figure', '<hr', '<figure', '</figure', '<hr', '<figure', '</figure']);
-    const captions = Array.from(html.matchAll(/<figcaption[^>]*>(.*?)<\/figcaption>/gs), match => match[1]);
-    expect(captions[0]).toContain(`${artifact.width} × ${artifact.height}`);
-    expect(captions[0]).not.toContain('采集时间');
-    expect(captions[1]).toContain(`<time dateTime="${timestamp}">${timestamp}</time>`);
-    expect(captions[1]).not.toContain('分辨率');
-    expect(captions[2]).toBe('<strong>export.png</strong>');
+    expect(html).not.toContain('<hr');
+    expect(html.match(/<\/?figure\b/g)).toEqual(['<figure', '</figure', '<figure', '</figure', '<figure', '</figure']);
+    expect(html).toContain('data-evidence-gallery-grid="landscape"');
+    const figcaptions = Array.from(html.matchAll(/<figcaption\b([^>]*)>(.*?)<\/figcaption>/gs));
+    expect(figcaptions).toHaveLength(3);
+    expect(figcaptions[0][2]).toContain('export.png');
+    expect(figcaptions[0][2]).toContain(`${artifact.width} × ${artifact.height}`);
+    expect(figcaptions[0][1]).not.toContain('采集时间');
+    expect(figcaptions[1][1]).toContain(`采集时间 ${timestamp}`);
+    expect(figcaptions[1][2]).not.toContain('×');
+    expect(figcaptions[2][2]).toContain('export.png');
+    expect(figcaptions[2][2]).not.toContain('×');
+    expect(figcaptions[2][1]).not.toContain('采集时间');
     expect(html).toContain('无法加载预览');
     expect(renderToStaticMarkup(<EvidenceGallery items={[]} />)).toBe('<p>暂无证据附件</p>');
   });
 
-  it.each(['mp4', 'webm', 'mov'])('renders inline native controls for a %s recording', extension => {
+  it.each(['mp4', 'webm', 'mov'])('renders a click-to-play poster instead of preloading a %s recording', extension => {
     const item = galleryItem(ticket.key, { ...ticket.meta!.acceptance_evidence[0], kind: 'video', uri: `clip.${extension}` });
     const html = renderToStaticMarkup(<EvidenceGallery items={[item]} />);
-    expect(html).toMatch(/<video[^>]+controls=""[^>]+playsInline=""/i);
-    expect(html).toContain('preload="metadata"');
+    expect(html).not.toContain('<video');
+    expect(html).toContain('data-video-poster=""');
+    expect(html).toContain(`aria-label="播放视频 · clip.${extension}"`);
+    expect(html).toContain(`aria-label="放大视频 · clip.${extension}"`);
+  });
+
+  it('computes adaptive gallery columns, anti-upscaling bounds, and viewport caps while keeping strip and thumbnailGrid unchanged', () => {
+    expect(classifyGalleryLayout([{ width: 1440, height: 900 }])).toBe('single');
+    expect(classifyGalleryLayout([{ width: 390, height: 844 }, { width: 390, height: 844 }])).toBe('portrait');
+    expect(classifyGalleryLayout([{ width: 390, height: 844 }, { width: 390, height: 844 }, { width: 390, height: 844 }])).toBe('portrait');
+    expect(classifyGalleryLayout([{ width: 1440, height: 900 }, { width: 1440, height: 900 }])).toBe('landscape');
+    expect(classifyGalleryLayout([{ width: 1440, height: 900 }, { width: 390, height: 844 }])).toBe('landscape');
+    expect(classifyGalleryLayout([{ width: 1440, height: 900 }, { width: 390, height: 844 }, { width: 390, height: 1400 }])).toBe('landscape');
+
+    expect(galleryGridClassName({ mode: 'single', count: 1, compact: false })).toBe('grid grid-cols-1 justify-items-center');
+    expect(galleryGridClassName({ mode: 'portrait', count: 2, compact: false })).toContain('@[420px]:grid-cols-2');
+    expect(galleryGridClassName({ mode: 'portrait', count: 2, compact: false })).not.toContain('@[720px]:grid-cols-3');
+    expect(galleryGridClassName({ mode: 'portrait', count: 3, compact: false })).toContain('@[720px]:grid-cols-3');
+    expect(galleryGridClassName({ mode: 'landscape', count: 2, compact: false })).toContain('@[560px]:grid-cols-2');
+    expect(galleryGridClassName({ mode: 'portrait', count: 3, compact: true })).toBe('grid grid-cols-2 gap-2.5');
+    expect(galleryGridClassName({ mode: 'landscape', count: 2, compact: true })).toBe('grid grid-cols-1 gap-3');
+
+    const lowResSingle = adaptiveDetailMediaLayout({ width: 360, height: 240, compact: false, mediaType: 'image', mode: 'single' });
+    expect(lowResSingle.mediaStyle).toEqual({ maxWidth: 'min(100%, 360px)' });
+    expect(lowResSingle.mediaClassName).toContain('w-auto');
+    expect(lowResSingle.mediaClassName).toContain('h-auto');
+    expect(lowResSingle.mediaClassName).toContain('max-w-full');
+    expect(lowResSingle.mediaClassName).toContain('object-contain');
+    expect(lowResSingle.mediaClassName).toContain('max-h-[65vh]');
+    expect(lowResSingle.mediaClassName).not.toContain('object-cover');
+    expect(lowResSingle.placeholderStyle).toEqual({ aspectRatio: '360 / 240', maxWidth: 'min(100%, 360px)' });
+
+    const desktopLandMulti = adaptiveDetailMediaLayout({ width: 1600, height: 900, dimensions: [1080, 608], compact: false, mediaType: 'image', mode: 'landscape' });
+    expect(desktopLandMulti.mediaStyle).toEqual({ maxWidth: 'min(100%, 1080px)' });
+    expect(desktopLandMulti.mediaClassName).toContain('max-h-[40vh]');
+    expect(desktopLandMulti.mediaClassName).toContain('object-contain');
+    expect(desktopLandMulti.mediaClassName).not.toContain('object-cover');
+
+    const desktopPortMulti = adaptiveDetailMediaLayout({ width: 390, height: 844, compact: false, mediaType: 'image', mode: 'portrait' });
+    expect(desktopPortMulti.mediaStyle).toEqual({ maxWidth: 'min(100%, 390px)' });
+    expect(desktopPortMulti.mediaClassName).toContain('max-h-[44vh]');
+    expect(desktopPortMulti.mediaClassName).toContain('object-contain');
+    expect(desktopPortMulti.placeholderClassName).toContain('max-h-[44vh]');
+
+    const mobileSingle = adaptiveDetailMediaLayout({ width: 390, height: 844, compact: true, mediaType: 'image', mode: 'single' });
+    expect(mobileSingle.mediaClassName).toContain('max-h-[60dvh]');
+    expect(mobileSingle.mediaClassName).toContain('object-contain');
+    expect(mobileSingle.mediaClassName).not.toContain('object-cover');
+
+    const mobileMulti = adaptiveDetailMediaLayout({ width: 390, height: 1500, compact: true, mediaType: 'image', mode: 'portrait' });
+    expect(mobileMulti.mediaClassName).toContain('max-h-[45dvh]');
+    expect(mobileMulti.mediaClassName).toContain('object-contain');
+    expect(mobileMulti.placeholderClassName).toContain('max-h-[45dvh]');
+
+    const desktopVideo = adaptiveDetailMediaLayout({ width: 1280, height: 720, compact: false, mediaType: 'video', mode: 'landscape' });
+    expect(desktopVideo.mediaClassName).toContain('max-h-[40vh]');
+    expect(desktopVideo.mediaClassName).toContain('object-contain');
+    expect(desktopVideo.mediaStyle).toEqual({ maxWidth: 'min(100%, 1280px)' });
+
+    const artifact = ticket.meta!.acceptance_evidence[0];
+    const item = galleryItem(ticket.key, { ...artifact, uri: 'export.png' });
+    const stripHtml = renderToStaticMarkup(<EvidenceGallery items={[item]} strip />);
+    expect(stripHtml).toContain(`src="${url}?w=320"`);
+    expect(stripHtml).toContain('aspect-video');
+    const gridHtml = renderToStaticMarkup(<EvidenceGallery items={[item]} thumbnailGrid />);
+    expect(gridHtml).toContain(`src="${url}?w=320"`);
+    expect(gridHtml).toContain('grid-cols-4');
   });
 });

@@ -1,4 +1,5 @@
 import { useEffect, useState, type ReactNode } from 'react';
+import { ticketOutcomeLabels } from '@wrenyard/protocol/common';
 import { taskFlowLabels, type WebPushDelivery, type WebPushStatus } from '@wrenyard/protocol/web-push';
 import { Button } from '@/renderer/components/ui/button';
 import { Checkbox } from '@/renderer/components/ui/checkbox';
@@ -15,6 +16,8 @@ const notificationKindLabels = {
   'system.resource_brake': '资源不足，已暂停新任务',
   'system.resource_pressure': '系统性能瓶颈',
   'rsi_update.failed': '更新失败',
+  'story.done': ticketOutcomeLabels.story.done,
+  'bug.done': ticketOutcomeLabels.bug.done,
   done: '单据完成',
   'bot.alert': 'Bot 主动提醒',
   'channel.bot_message': '频道 Bot 消息',

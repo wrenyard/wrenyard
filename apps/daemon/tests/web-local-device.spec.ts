@@ -38,7 +38,7 @@ afterEach(async () => { await box?.dispose(); box = undefined! })
 
 it('falls back to the host name when no device name is configured', async () => {
   const root = mkdtempSync(join(tmpdir(), 'wy-device-'))
-  vi.stubEnv('WRENYARD_WEB_PORT', '0'); vi.stubEnv('WRENYARD_STATE_HOME', root)
+  vi.stubEnv('WRENYARD_WEB_PORT', '0'); vi.stubEnv('WRENYARD_STATE_HOME', root); vi.stubEnv('WRENYARD_CONFIG_HOME', join(root, 'config'))
   const config = normalizeWrenyardServiceConfig({ envName: '   ' }, { configDir: root })
   expect(config).not.toHaveProperty('envName')
   expect(resolveEnvName(config)).toBe(hostname())
@@ -57,7 +57,7 @@ describe('Loopback cross-origin access for the hosted Web App', () => {
   afterEach(async () => { await server?.close(); if (root) await rm(root, { recursive: true, force: true }) })
   async function start(web?: Parameters<typeof startWebServer>[0]['web']) {
     root = await mkdtemp(join(tmpdir(), 'wy-cors-'))
-    vi.stubEnv('WRENYARD_WEB_PORT', '0'); vi.stubEnv('WRENYARD_STATE_HOME', root)
+    vi.stubEnv('WRENYARD_WEB_PORT', '0'); vi.stubEnv('WRENYARD_STATE_HOME', root); vi.stubEnv('WRENYARD_CONFIG_HOME', join(root, 'config'))
     const config = normalizeWrenyardServiceConfig({ web }, { configDir: root })
     server = await startWebServer({ web: config.web, ipcPath: join(root, 'unused.sock'), workspace: () => root, warn: () => {}, envName: 'studio-pc', nodeId })
     return { url: new URL(server.status.url!), host: server.status.url!.slice('http://'.length) }

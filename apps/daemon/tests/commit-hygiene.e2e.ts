@@ -8,7 +8,7 @@ import { redactWorktreeRoots } from '../lib/core/project/commit-hygiene.mts'
 import { inspectHandoff } from '../lib/core/project/worktree-driver.mts'
 import { reviewIntentHash } from '../lib/core/ticket/intent-tree.mts'
 import { TicketBoard } from '../lib/core/ticket/store.mts'
-import { PiRuntimeService } from '../lib/daemon/execution/pi-runtime-service.mts'
+import { AgentExecutor } from "../lib/daemon/execution/index.mts"
 import { fixedBudget } from './resource-fixtures.ts'
 import { TicketRouterService } from '../lib/daemon/services/ticket-router-service.mts'
 import type { WrenyardMethod, MethodParams, MethodResult } from '../lib/protocol/registry.mts'
@@ -46,7 +46,7 @@ const lowercaseKey = `${'wy'}-${92}`
 let root: string
 let workspace: string
 let checkout: string
-let runtime: PiRuntimeService
+let runtime: AgentExecutor
 let service: TicketRouterService
 let rpc: RpcRouter
 
@@ -76,7 +76,7 @@ beforeEach(async () => {
   writeFileSync(executable, `#!${process.execPath}\n${model}`, { mode: 0o755 })
   const config = () => normalizeWrenyardServiceConfig({ workspace: { root: workspace },
     models: { default: { model: 'stub/model', reasoningEffort: 'low' } } }, { configDir: workspace })
-  runtime = new PiRuntimeService({ readConfig: config, env: { ...process.env, HYGIENE_FIXTURE: root }, resolveExecutable: async () => executable })
+  runtime = new AgentExecutor({ readConfig: config, env: { ...process.env, HYGIENE_FIXTURE: root }, resolveExecutable: async () => executable })
   service = new TicketRouterService(workspace, config, await fixedBudget(), runtime)
   rpc = new RpcRouter()
   registerTicketHandlers(rpc, service, runtime, config)
@@ -177,7 +177,7 @@ describe('Commit message hygiene', () => {
     expect(worker[worker.indexOf('--append-system-prompt') + 1]).toContain(expected)
     // One writer per worktree: a working session waits until the Router reaped its Worker.
     await expect(call('ticket.session.start', { key, message: 'Inspect the output.' })).rejects.toMatchObject({ data: { code: 'session_running' } })
-    await runtime.get(todo.worker.run_id!)?.wait()
+    await runtime.get(todo.worker.run_id!)?.result
     await advance(key)
     await expect.poll(async () => (await call('ticket.session.list', { key })).some(ref => ref.status === 'running'), poll).toBe(false)
     await call('ticket.session.start', { key, message: 'Inspect the output.' })
@@ -189,19 +189,18 @@ describe('Commit message hygiene', () => {
   })
 
   it('HYG_1f rejects a fixed legacy candidate before integration and keeps the default branch in place', async () => {
-    const { key, oldHead } = await dispatch()
+    const { key, todo, oldHead } = await dispatch()
+    await runtime.get(todo.worker.run_id!)?.result
     const base = head(checkout)
-    const instruction = TicketBoard.run(workspace, false, board => {
+    TicketBoard.run(workspace, false, board => {
       const ticket = board.view(key)
+      board.updateSession(key, { sessionId: todo.worker.run_id!, status: 'completed' }, 'router')
       board.recordSpecResults(key, ticket.spec_tests.map(test => ({ id: test.id, status: 'passed' })))
       const candidate = board.handoff(key, oldHead)
-      board.recordReview(key, oldHead, reviewIntentHash(candidate), { whatChanged: 'Updated the output', whatVerified: 'Ran the check', decisionNeeded: true, reason: 'Confirm the output' }, [])
-      return board.instruct(key, { kind: 'approve' }, 'local').instruction
+      board.recordReview(key, oldHead, reviewIntentHash(candidate), { whatChanged: 'Updated the output', whatVerified: 'Ran the check', decisionNeeded: false, reason: 'Confirm the output' }, [])
     })
-    await expect(call('ticket.deliver', { key, actor: 'router' })).rejects.toMatchObject({ data: { code: 'commit_hygiene' } })
+    await expect(call('ticket.deliver', { key })).rejects.toMatchObject({ data: { code: 'commit_hygiene' } })
     expect(head(checkout)).toBe(base)
-    // The approval did not deliver, so the ticket returns to automation.
-    TicketBoard.run(workspace, false, board => board.finishInstruction(key, instruction!.id, true))
     expect(await advance(key)).toMatchObject({ status: 'in_progress', meta: { candidate_commit: null, last_failure: { code: 'commit_hygiene' } } })
     expect(head(checkout)).toBe(base)
     await expect.poll(() => argv().some(args => args.at(-1)?.includes('gate.failed')), poll).toBe(true)

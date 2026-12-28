@@ -11,7 +11,7 @@ import { BOT_ID_PATTERN } from '@wrenyard/protocol/agent'
 import { createHash, randomUUID } from 'node:crypto'
 import { chmod, lstat, mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises'
 import { dirname } from 'node:path'
-import { redactDiagnosticText } from '../../../execution/redaction.mts'
+import { redactDiagnosticText } from '../../../execution/index.mts'
 import type { ConnectorEntryConfig, ConnectorMember, LoadedConnectorEntry } from './types.mts'
 
 const CONNECTOR_ID_RE = /^[a-z0-9][a-z0-9_-]{0,63}$/iu
@@ -56,12 +56,47 @@ export function collectSecretStrings(value: unknown, result: string[] = []): str
   return result
 }
 
+/**
+ * Produce a safe write-only hint for a configured credential value:
+ * - trimmed length >= 12 characters: `••••` + last 4 characters
+ * - shorter or non-string values: `已配置`
+ */
+export function maskCredentialHint(value: unknown): string {
+  if (typeof value !== 'string') return '已配置'
+  const chars = Array.from(value.trim())
+  if (chars.length >= 12) return `••••${chars.slice(-4).join('')}`
+  return '已配置'
+}
+
 /** Scrub credentials and known secret tokens from any diagnostic or status text. */
 export function sanitizeConnectorText(text: string, secrets: readonly string[]): string {
   let cleaned = redactDiagnosticText(text)
-  const ordered = [...new Set(secrets)].sort((left, right) => right.length - left.length)
+  const variants = new Set<string>()
+  for (const secret of secrets) {
+    if (typeof secret !== 'string' || secret.length < 3) continue
+    variants.add(secret)
+    try {
+      const encoded = encodeURIComponent(secret)
+      if (encoded !== secret && encoded.length >= 3) variants.add(encoded)
+    } catch {
+      // Unpaired UTF-16 surrogates cause encodeURIComponent to throw URIError.
+      // Keep the raw secret above and also scrub its UTF-8 well-formed / URL-encoded equivalents.
+      const wellFormed = Buffer.from(secret, 'utf8').toString('utf8')
+      if (wellFormed.length >= 3) {
+        variants.add(wellFormed)
+        try {
+          const encodedWellFormed = encodeURIComponent(wellFormed)
+          if (encodedWellFormed !== wellFormed && encodedWellFormed.length >= 3) {
+            variants.add(encodedWellFormed)
+          }
+        } catch {
+          // Ignore any encoding failure; the raw secret is still scrubbed.
+        }
+      }
+    }
+  }
+  const ordered = [...variants].sort((left, right) => right.length - left.length)
   for (const secret of ordered) {
-    if (secret.length < 3) continue
     cleaned = cleaned.split(secret).join('[REDACTED]')
   }
   return cleaned

@@ -36,6 +36,12 @@ interface CachedNode extends MeshNodeRecord { lastSeen: number }
  * one, and a rename leaves only the new name. An entry was last seen "ageMs" ago by the local clock, so the
  * clocks of two devices are never compared. A device not seen for seven days is dropped.
  *
+ * A public address belongs to one device. Under one address the directory keeps the device seen there most
+ * recently, and a record of any other device under it is dropped as soon as a newer one arrives; the leftover of
+ * a temporary process that once read a device's configuration goes out that way on every device. This device
+ * is sure of two addresses: behind its own it stands itself, and behind the address of a gateway it is connected
+ * to stands the device that gateway named, whatever else is said of that address.
+ *
  * The directory is cached in one file, so a restart begins where the previous run stopped. The first change
  * is written at once and later ones at most every ten seconds. A damaged file starts an empty directory.
  */
@@ -45,6 +51,8 @@ export class MeshDirectory {
   private readonly log: MeshLog
   private readonly writeIntervalMs: number
   private own: MeshNodeRecord
+  /** The device behind each public address this device is sure of, by address: this device behind its own, and the device a gateway connection named. */
+  private readonly backing = new Map<string, string>()
   /** The cache differs from its file. */
   private dirty = false
   private writeTimer: NodeJS.Timeout | undefined
@@ -57,12 +65,60 @@ export class MeshDirectory {
     this.writeIntervalMs = options.writeIntervalMs ?? MESH_DIRECTORY_WRITE_INTERVAL_MS
     this.own = { ...options.self, nodeId: options.nodeId, revision: 0 }
     this.load()
+    this.backs(this.own.publicUrl, this.own.nodeId)
     this.publish({})
   }
 
   /** The record this device publishes about itself. */
   self(): MeshNodeRecord {
     return this.own
+  }
+
+  /**
+   * The device behind the public address `url`: this device behind its own address, or the device a gateway
+   * connection named. The records of every other device under that address are dropped, now and from now on.
+   */
+  backs(url: string | undefined, nodeId: string): void {
+    if (url === undefined || this.backing.get(url) === nodeId) return
+    this.backing.set(url, nodeId)
+    if (this.dropOthers(url, nodeId)) this.changed()
+  }
+
+  /** The records of every device under `url` but `nodeId`. Returns whether anything was dropped. */
+  private dropOthers(url: string, nodeId: string): boolean {
+    let dropped = false
+    for (const [other, node] of this.nodes) {
+      if (other !== nodeId && node.record.publicUrl === url) {
+        this.nodes.delete(other)
+        dropped = true
+      }
+    }
+    return dropped
+  }
+
+  /**
+   * Whether the record of `nodeId`, last seen at `lastSeen` under the public address `url`, has a place in the
+   * directory. It has none when a device the directory is sure of stands there and it is another one, or when a
+   * device seen there later is known: the record is older and loses. Otherwise the devices seen there earlier are
+   * dropped, and the caller stores the record.
+   */
+  private settle(url: string, nodeId: string, lastSeen: number): boolean {
+    const behind = this.backing.get(url)
+    if (behind !== undefined) {
+      if (behind !== nodeId) return false
+      this.dropOthers(url, nodeId)
+      return true
+    }
+    let older = false
+    let newer = false
+    for (const [other, node] of this.nodes) {
+      if (other === nodeId || node.record.publicUrl !== url) continue
+      // Seen there at the same time or later: the record is the older one, and the known one stays.
+      if (node.lastSeen >= lastSeen) { newer = true; break }
+      older = true
+    }
+    if (newer) return false
+    return !older || this.dropOthers(url, nodeId)
   }
 
   /**
@@ -74,6 +130,7 @@ export class MeshDirectory {
     const seen = Math.max(this.own.revision, this.nodes.get(this.own.nodeId)?.record.revision ?? 0, above)
     this.own = { ...this.own, ...change, revision: Math.max(now, seen + 1) }
     this.nodes.set(this.own.nodeId, { record: this.own, lastSeen: now })
+    this.backs(this.own.publicUrl, this.own.nodeId)
     this.changed()
     return this.own
   }
@@ -95,8 +152,11 @@ export class MeshDirectory {
       }
       const known = this.nodes.get(parsed.nodeId)
       if (known && known.record.revision >= parsed.revision) continue
+      const lastSeen = Math.max(now - parsed.ageMs, known?.lastSeen ?? 0)
+      // One device behind each public address: an older record of another device under it loses.
+      if (parsed.publicUrl !== undefined && !this.settle(parsed.publicUrl, parsed.nodeId, lastSeen)) continue
       const { ageMs, ...record } = parsed
-      this.nodes.set(parsed.nodeId, { record, lastSeen: Math.max(now - ageMs, known?.lastSeen ?? 0) })
+      this.nodes.set(parsed.nodeId, { record, lastSeen })
       fresh.push(record)
     }
     if (fresh.length) {
@@ -142,7 +202,11 @@ export class MeshDirectory {
     }
     const cached = this.parseCache(text)
     if (!cached) return
-    for (const { lastSeen, ...record } of cached) this.nodes.set(record.nodeId, { record, lastSeen })
+    // Earliest seen first, so that under one public address the device seen there last is the one that stays.
+    for (const { lastSeen, ...record } of cached.sort((a, b) => a.lastSeen - b.lastSeen)) {
+      if (record.publicUrl !== undefined && !this.settle(record.publicUrl, record.nodeId, lastSeen)) continue
+      this.nodes.set(record.nodeId, { record, lastSeen })
+    }
     this.prune()
   }
 

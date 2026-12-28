@@ -3,6 +3,11 @@ export type KnownWrenyardEventKind =
   | 'workflow.run.completed'
   | 'workflow.run.failed'
   | 'workflow.run.checkpointed'
+  | 'git.branch.updated'
+  | 'pipeline.run.updated'
+  | 'pipeline.log.chunk'
+  | 'agent.updated'
+  | 'agent.deleted'
 
 export type WrenyardEventKind = KnownWrenyardEventKind | (string & {})
 

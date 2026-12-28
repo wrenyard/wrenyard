@@ -11,7 +11,7 @@ import { workerEventsCopy, workerFiles } from '../lib/core/router/state-store.mt
 import { reviewIntentHash } from '../lib/core/ticket/intent-tree.mts'
 import { persist } from '../lib/core/ticket/persistence.mts'
 import { TicketBoard } from '../lib/core/ticket/store.mts'
-import { PiRuntimeService } from '../lib/daemon/execution/pi-runtime-service.mts'
+import { AgentExecutor } from "../lib/daemon/execution/index.mts"
 import { TicketSessionService } from '../lib/daemon/services/ticket-session-service.mts'
 import { ChannelStore } from '../lib/daemon/services/channel-store.mts'
 import { ChannelTicketBridge } from '../lib/daemon/services/channel-ticket-bridge.mts'
@@ -23,7 +23,7 @@ import type { WrenyardMethod, MethodParams, MethodResult } from '../lib/protocol
 import { fixedBudget } from './resource-fixtures.ts'
 
 let root: string, workspace: string, state: string, checkout: string, rpc: RpcRouter, service: TicketRouterService
-let runtime: PiRuntimeService, store: ChannelStore, budget: Awaited<ReturnType<typeof fixedBudget>>
+let runtime: AgentExecutor, store: ChannelStore, budget: Awaited<ReturnType<typeof fixedBudget>>
 const errors: unknown[] = []
 const todo = '1a2b3c4d'
 const call = <M extends WrenyardMethod>(method: M, params: MethodParams<M>) => rpc.invoke(method, params) as Promise<MethodResult<M>>
@@ -74,7 +74,7 @@ beforeEach(async () => {
   await writeFile(join(root, 'reviewer-pi'), reviewerPi, { mode: 0o755 })
   await mkdir(join(root, 'review'), { recursive: true })
   const readConfig = () => normalizeWrenyardServiceConfig({ workspace: { root: workspace }, models: { default: { model: 'fixture/model' } } }, { configDir: workspace })
-  runtime = new PiRuntimeService({ readConfig, budget, resolveExecutable: async () => join(root, 'reviewer-pi'),
+  runtime = new AgentExecutor({ readConfig, budget, resolveExecutable: async () => join(root, 'reviewer-pi'),
     env: { ...process.env, REVIEW_FIXTURE: join(root, 'review') } })
   store = new ChannelStore({ stateRoot: state, workspaceRoot: workspace })
   service = new TicketRouterService(workspace, readConfig, budget, runtime, new ChannelTicketBridge(workspace, store, error => errors.push(error)))
@@ -111,7 +111,7 @@ describe('ticket thread feed', () => {
     const sha = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: checkout, encoding: 'utf8' }).trim()
     const { key } = await call('ticket.create', { title: 'Export the caption', project: 'sample',
       spec_tests: [{ feature: 'Export', rule: 'caption', example: 'file exists', kind: 'example', status: 'pending', command: 'true' }],
-      e2e: [{ title: 'Caption is visible' }] })
+      ac: [{ title: 'Caption is visible' }] })
     minute()
     await claim(key)
     minute()
@@ -119,10 +119,10 @@ describe('ticket thread feed', () => {
     minute()
     await journal(key, [{ id: 'human-1', role: 'user', text: '请顺便补上测试。', createdAt: new Date().toISOString() }])
     minute()
-    const directory = join(state, 'evidence', key, todo, 'e2e', 'e1')
+    const directory = join(state, 'evidence', key, todo, 'ac', 'ac1')
     await mkdir(directory, { recursive: true })
     await copyFile(screenshot, join(directory, 'caption.png'))
-    const artifacts = [{ uri: `state://evidence/${key}/${todo}/e2e/e1/caption.png`, ...await verifyAcceptanceArtifact(join(directory, 'caption.png'), join(state, 'evidence', key, todo)) }]
+    const artifacts = [{ uri: `state://evidence/${key}/${todo}/ac/ac1/caption.png`, ...await verifyAcceptanceArtifact(join(directory, 'caption.png'), join(state, 'evidence', key, todo)) }]
     TicketBoard.run(workspace, false, board => {
       const candidate = board.handoff(key, sha, artifacts)
       // A verdict is recorded only after the gates passed.
@@ -133,7 +133,7 @@ describe('ticket thread feed', () => {
     TicketBoard.run(workspace, false, board => board.recordCiRun(key, { seq: 1, phase: 'handoff', commit: sha, started_at: new Date().toISOString(),
       items: [{ source: 'ticket', command: 'true', status: 'passed', exit: 0, duration_ms: 2000, log_uri: 'state://evidence/1.jsonl' }] }))
     minute()
-    TicketBoard.run(workspace, false, board => board.markE2E(key, 'e1', 'passed', 'The caption is visible in the screenshot.'))
+    TicketBoard.run(workspace, false, board => board.markAc(key, 'ac1', 'passed', 'The caption is visible in the screenshot.', 'ticket-bot'))
     minute()
     const channel = (await store.getChannelByRootProject('sample'))!
     await call('channel.card.post', { channelId: channel.id, authorKind: 'bot', authorId: channel.ownerBotId,
@@ -145,33 +145,33 @@ describe('ticket thread feed', () => {
     minute()
     TicketBoard.run(workspace, false, board => {
       board.recordSpecResults(key, [{ id: board.view(key).spec_tests[0].id, status: 'passed' }])
-      board.completeDelivery(key, { actor: 'local' }, { commit: sha, candidate: sha, mergedBranch: 'main', pushed: true, released: false, evidence: [] })
+      board.completeDelivery(key, { actor: 'local' }, { commit: sha, candidate: sha, mergedBranch: 'main', released: false, evidence: [] })
       board.releaseCompletedWorktree(key, todo)
     })
     const feed = await thread(key)
     // A passing CI run is the CI tab's badge and a rebase its latest target: neither reaches the thread.
-    expect(feed.map(shape)).toEqual(['event:round', 'user', 'card:evidence', 'event:commit', 'event:e2e',
+    expect(feed.map(shape)).toEqual(['event:round', 'user', 'card:evidence', 'event:commit', 'event:ac',
       'event:ci', 'event:merged', 'event:status'])
-    const [round, human, report, commit, e2e, integration, merged, done] = feed
+    const [round, human, report, commit, ac, integration, merged, done] = feed
     expect(round.event).toMatchObject({ kind: 'round', round: 1, absorbed: ['状态：待处理 → 进行中'],
-      session: { sessionId: `router-${todo}-1`, title: 'Worker', status: 'running', elapsedMs: expect.any(Number) } })
+      session: { sessionId: `router-${todo}-1`, title: '执行员', status: 'running', elapsedMs: expect.any(Number) } })
     expect(human).toMatchObject({ authorId: 'user', authorKind: 'user', authorName: '你', text: '请顺便补上测试。' })
     expect(report).toMatchObject({ id: 'comment:c1', authorId: 'ticket-bot', authorKind: 'bot', authorName: '单据助手', text: expect.stringContaining('**验收报告**'),
       cards: [{ kind: 'evidence', summary: '验收证据', artifacts: [{ uri: artifacts[0].uri, mediaType: 'image' }] }] })
     expect(report.event).toBeUndefined()
     expect(commit).toMatchObject({ event: { kind: 'commit', sha, subject: 'feat(export): add the caption' } })
     expect(commit.text).toBe(`提交 ${sha.slice(0, 7)} feat(export): add the caption`)
-    expect(e2e).toMatchObject({ event: { kind: 'e2e', title: 'Caption is visible', status: 'passed' } })
-    expect(e2e.text).toBe('E2E「Caption is visible」已通过')
+    expect(ac).toMatchObject({ event: { kind: 'ac', title: 'Caption is visible', status: 'passed' } })
+    expect(ac.text).toBe('AC「Caption is visible」已通过')
     expect(integration).toMatchObject({ event: { kind: 'ci', phase: 'integration', passed: 1, total: 2, duration_ms: 31_500,
       failed: { command: 'pnpm test', source: 'project', index: 0, exit: 1 } } })
     expect(integration.text).toBe('合入前 CI 未通过：`pnpm test` 退出 1')
-    expect(merged).toMatchObject({ event: { kind: 'merged', target: `main@${sha.slice(0, 7)}`, pushed: 'origin/main' } })
-    expect(merged.text).toBe(`已合入 main@${sha.slice(0, 7)}，已推送 origin/main`)
+    expect(merged).toMatchObject({ event: { kind: 'merged', target: `main@${sha.slice(0, 7)}` } })
+    expect(merged.text).toBe(`已合入 main@${sha.slice(0, 7)}`)
     expect(done).toMatchObject({ event: { kind: 'status', from: 'in_progress', to: 'done' } })
     // The worktree reclaimed right after the merge is implied by it: the thread keeps no line of its own.
     expect(feed.some(message => message.event?.kind === 'worktree')).toBe(false)
-    for (const message of [commit, e2e, integration, merged, done]) expect(message.attachments).toBeUndefined()
+    for (const message of [commit, ac, integration, merged, done]) expect(message.attachments).toBeUndefined()
   })
 
   // Source: thread activity and system timeline redesign spec, sections 5 and 9.C.
@@ -184,7 +184,7 @@ describe('ticket thread feed', () => {
     const sessions = new TicketSessionService(workspace, service.engine.projects, runtime,
       () => normalizeWrenyardServiceConfig({ models: { default: { model: 'fixture/model' } } }, { configDir: workspace }))
     const review = { message: 'Verify the caption export.', role: 'reviewer', focus: 'code', sessionId: reviewId, cwd: workspace, factPackPath: factPack } as const
-    const card = { title: '代码评审', sessionId: reviewId, model: 'fixture/model' }
+    const card = { title: '代码评审', sessionId: reviewId, model: 'pi:fixture/model' }
     const leases = []
     for (let lease = budget.tryAcquire('reviewer', { class: 'reviewer' }); lease; lease = budget.tryAcquire('reviewer', { class: 'reviewer' })) leases.push(lease)
     const request = { ...review, origin: { by: 'ticket-bot' as const, turns: ['with-text'] } }
@@ -243,7 +243,7 @@ describe('ticket thread feed', () => {
     const messages = await thread(key)
     const rounds = messages.filter(message => message.event?.kind === 'round')
     expect(rounds).toMatchObject([1, 2].map(round => ({ event: { kind: 'round', round,
-      session: { sessionId: `router-${todo}-${round}`, title: 'Worker' }, absorbed: ['状态：待处理 → 进行中', `工作树已创建 \`${branch}\``],
+      session: { sessionId: `router-${todo}-${round}`, title: '执行员' }, absorbed: ['状态：待处理 → 进行中', `工作树已创建 \`${branch}\``],
     } })))
     expect(messages.filter(message => message.event?.kind === 'worktree').map(message => message.text)).toEqual(['工作树已创建 `other-worktree`'])
     expect(messages.filter(message => message.event?.kind === 'status').map(message => message.text)).toEqual(['状态：进行中 → 待处理'])
@@ -267,8 +267,8 @@ describe('ticket thread feed', () => {
     const sessionId = `router-${todo}-1`
     expect(messages).toMatchObject([
       { id: 'before' },
-      { event: { kind: 'round', session: { sessionId, title: 'Worker', status: 'running' } } },
-      { id: 'after', sessions: [{ sessionId, title: 'Worker 返工', status: 'running' }] },
+      { event: { kind: 'round', session: { sessionId, title: '执行员', status: 'running' } } },
+      { id: 'after', sessions: [{ sessionId, title: '执行员返工', status: 'running' }] },
     ])
     expect(messages[0].sessions).toBeUndefined()
   })
@@ -287,8 +287,8 @@ describe('ticket thread feed', () => {
       const resultFile = workerFiles(key, todo, 1, resume).result_file
       const copy = workerEventsCopy(key, todo, 1, resume)
       await mkdir(join(copy, '..'), { recursive: true })
-      // Pi can repeat the timestamp of the original session in every resumed run's header.
-      await writeFile(copy, `${JSON.stringify({ type: 'session', id: 'pi-export', timestamp: at(0) })}\n`)
+      // Canonical run.started events across resumed runs keep one logical transcript chain.
+      await writeFile(copy, `${JSON.stringify({ v: 1, type: 'run.started', runId: resume ? `${sessionId}-r${resume}` : sessionId, attempt: 0, ts: start + seconds * 1000, sessionHandle: 'pi-export' })}\n`)
       await writeFile(resultFile, JSON.stringify({ run_id: resume ? `${sessionId}-r${resume}` : sessionId, started_at: at(seconds) }))
     }
     await journal(key, [
@@ -299,7 +299,7 @@ describe('ticket thread feed', () => {
     ])
     const boardFile = join(workspace, 'tickets', `${key}.json`)
     const before = await readFile(boardFile, 'utf8')
-    const card = { sessionId, title: 'Worker 返工', status: 'completed' }
+    const card = { sessionId, title: '执行员返工', status: 'completed' }
     expect((await thread(key)).filter(message => message.sessions?.length)).toMatchObject([
       { id: 'after', sessions: [card] },
       { id: 'recorded-reply', sessions: [card] },
@@ -310,6 +310,28 @@ describe('ticket thread feed', () => {
     const transcript = await call('ticket.session.events', { key, sessionId })
     expect(transcript.events).toHaveLength(4)
     expect(await call('ticket.session.events', { key, sessionId: `${sessionId}-r3` })).toEqual(transcript)
+  })
+
+  // Source: resumed Worker sessions show one elapsed time in the discussion and the sessions tab.
+  it('measures a running resumed Worker from the logical session start on every link', async () => {
+    const { key } = await call('ticket.create', { title: 'Long running caption', project: 'sample' })
+    await claim(key)
+    const sessionId = `router-${todo}-1`
+    const started = Date.now() - 90 * 60_000
+    const continuation = { runId: `${sessionId}-r1`, createdAt: new Date(Date.now() - 12 * 60_000).toISOString(), origin: { by: 'ticket-bot' as const, turns: ['recorded'] } }
+    TicketBoard.run(workspace, false, board => board.addSession(key, { sessionId, kind: 'router-worker', model: 'fixture/worker' }, 'router'))
+    const boardFile = join(workspace, 'tickets', `${key}.json`)
+    const board = JSON.parse(await readFile(boardFile, 'utf8'))
+    board.sessions[0].createdAt = new Date(started).toISOString()
+    await writeFile(boardFile, JSON.stringify(board))
+    TicketBoard.run(workspace, false, board => board.updateSession(key, { sessionId, continuation }, 'router'))
+    await journal(key, [{ id: 'recorded-reply', role: 'assistant', text: '我让 Worker 继续修复。', createdAt: continuation.createdAt }])
+    const links = (await thread(key)).flatMap(message => message.event?.kind === 'round' ? [message.event.session] : message.sessions ?? [])
+    expect(links).toHaveLength(2)
+    for (const link of links) {
+      expect(link.createdAt).toBe(new Date(started).toISOString())
+      expect(link.elapsedMs).toBeGreaterThanOrEqual(90 * 60_000)
+    }
   })
 
   // Source: unified durable session view spec, section 2.2.

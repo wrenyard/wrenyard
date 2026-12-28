@@ -63,3 +63,28 @@ export function publishTicketBoardChanged(workspace: string, key?: string): Prom
   return publishWrenyardEvent({ id: randomUUID(), kind: 'ticket.board_changed', source: 'ticket-board', severity: 'info', refs: {},
     data: { workspace, key }, occurredAt: new Date().toISOString() })
 }
+
+export interface GitBranchUpdatedEventData {
+  workspace?: string
+  project: string
+  branch: string
+  beforeSha?: string
+  afterSha?: string
+  ticketKey?: string
+}
+
+/** Direct 0ms notification after a local branch advances (e.g. Router ff-merge). */
+export function publishGitBranchUpdated(
+  data: GitBranchUpdatedEventData,
+  source = 'router',
+): Promise<void> {
+  return publishWrenyardEvent({
+    id: randomUUID(),
+    kind: 'git.branch.updated',
+    source,
+    severity: 'info',
+    refs: { project: data.project },
+    data: { ...data },
+    occurredAt: new Date().toISOString(),
+  })
+}

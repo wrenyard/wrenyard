@@ -8,7 +8,7 @@ import { defineBotAgent } from '../lib/daemon/services/bot-agents/kernel.mts'
 import { formatRoutine, parseRoutine, readRoutines } from '../lib/daemon/services/bot-agents/routine-files.mts'
 import { nextRunAfter, parseSchedule } from '../lib/daemon/services/bot-agents/routine-schedule.mts'
 import { createAgentToolRunner, type AgentToolContext } from '../lib/daemon/services/bot-agents/tools.mts'
-import { createScheduler, type Scheduler } from '../lib/daemon/services/scheduler.mts'
+import { createScheduler, type RoutineWakeMeta, type Scheduler } from '../lib/daemon/services/scheduler.mts'
 import { registerRoutineHandlers } from '../lib/server/handlers/routine.mts'
 import { RpcRouter } from '../lib/server/rpc-router.mts'
 
@@ -80,7 +80,7 @@ it('moves missing minutes to the spring transition and uses the first occurrence
 
 describe('device routines', () => {
   let root: string, directory: string, statePath: string, scheduler: Scheduler
-  const wake = vi.fn<(routine: RoutineRecord) => void>()
+  const wake = vi.fn<(routine: RoutineRecord, meta: RoutineWakeMeta) => void>()
   beforeEach(async () => {
     vi.useFakeTimers({ now: local(5, 10) })
     root = await mkdtemp(join(tmpdir(), 'routine-schedule-'))
@@ -123,6 +123,11 @@ describe('device routines', () => {
     await scheduler.start()
     await vi.advanceTimersByTimeAsync(5000)
     expect(wake.mock.calls.map(([record]) => record.id)).toEqual(['00000001', '00000002'])
+    // Enqueuing alone must not increment runCount before the kernel settles each run.
+    expect(scheduler.list().routines.map(r => r.runCount)).toEqual([2, 2, 2])
+    for (const [record, meta] of wake.mock.calls) {
+      scheduler.completeRun(record.id, meta.runId, { status: 'succeeded', summary: '巡检完成，无异常（NO_REPLY）' })
+    }
     expect(scheduler.list().routines.map(r => r.runCount)).toEqual([2, 3, 3])
   })
 
@@ -150,6 +155,10 @@ describe('device routines', () => {
     expect(scheduler.list().routines[0]).toMatchObject({ lastError: 'busy', nextRunAt: local(5, 12).toISOString(), runCount: 0 })
     vi.setSystemTime(local(5, 12))
     await vi.advanceTimersByTimeAsync(5000)
+    await scheduler.flush()
+    expect(scheduler.list().routines[0]).toMatchObject({ nextRunAt: local(6, 11).toISOString(), runCount: 0 })
+    const [firedRecord, firedMeta] = wake.mock.calls.at(-1)!
+    scheduler.completeRun(firedRecord.id, firedMeta.runId, { status: 'succeeded' })
     expect(scheduler.list().routines[0]).toMatchObject({ nextRunAt: local(6, 11).toISOString(), runCount: 1 })
   })
 
@@ -196,6 +205,7 @@ describe('device routines', () => {
     const create = async (schedule: object) => {
       const result = await call({ op: 'create', text: 'Check reports', ...schedule })
       expect(result.status).toBe('done')
+      if (typeof result.result !== 'string') throw new Error('Expected routine JSON')
       return JSON.parse(result.result).id as string
     }
     await create({ at: '09:00' })

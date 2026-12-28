@@ -31,14 +31,14 @@ export function projectBotId(rootProject: string): string {
 type ReviewTicket = {
   type?: TicketType;
   status: string; labels?: readonly string[]; spec_summary?: { pending: number }; inboxVisible?: false; needsHumanDecision?: boolean;
-  meta?: { awaiting_decision?: unknown; worktree_id?: string | null; escalation?: { threadRootId: string; reason?: string }; pending_instruction?: unknown;
+  meta?: { awaiting_decision?: unknown; worktree_id?: string | null; escalation?: { threadRootId: string; reason?: string };
     review_required?: boolean; review_summary?: { decisionNeeded: boolean; channelMessageId?: string } } | null
 }
 
 /** Review requests are recorded after verification. */
 export function isRequestedTicketReview(ticket: ReviewTicket): boolean {
   const { meta } = ticket
-  if (ticket.type === 'story' || !isAwaitingDecision(ticket) || meta?.review_required || meta?.pending_instruction) return false
+  if (ticket.type === 'story' || !isAwaitingDecision(ticket) || meta?.review_required) return false
   if (ticket.spec_summary?.pending && !meta?.worktree_id) return false
   // A stored verdict can survive without its channel escalation metadata.
   if (meta?.review_summary) return meta.review_summary.decisionNeeded
@@ -47,7 +47,7 @@ export function isRequestedTicketReview(ticket: ReviewTicket): boolean {
 
 /** Whether the ticket is at a stage where it can receive a human decision. */
 export function canRequestHumanDecision(ticket: ReviewTicket): boolean {
-  if (ticket.meta?.pending_instruction || ticket.meta?.review_required) return false
+  if (ticket.meta?.review_required) return false
   if (ticket.type && canPlanTicket(ticket.type)) return ticket.status === 'backlog' || ticket.status === 'in_progress'
   if (isAwaitingDecision(ticket)) return !ticket.spec_summary?.pending || isRequestedTicketReview(ticket)
   return ['backlog', 'todo', 'blocked'].includes(ticket.status)
@@ -99,7 +99,7 @@ export function projectChannelAuthor(channel: ChannelRecord, authorId: string): 
 
 // ─── Rich cards ─────────────────────────────────────────────────────
 
-export const RICH_CARD_KINDS = ['ticket', 'evidence', 'live-run', 'decision', 'diff-tbd'] as const
+export const RICH_CARD_KINDS = ['ticket', 'evidence', 'live-run', 'decision', 'diff'] as const
 export type RichCardKind = (typeof RICH_CARD_KINDS)[number]
 
 export type { TicketType } from './common/ticket-status.ts'
@@ -178,12 +178,15 @@ export interface DecisionCardPayload {
   readonly resolvedOptionId?: string
 }
 
-/** Diff review is deferred (TBD); the card only reports what is pending. */
-export interface DiffTbdCardPayload {
-  readonly kind: 'diff-tbd'
+/** Code diff summary for a ticket's changes. */
+export interface DiffCardPayload {
+  readonly kind: 'diff'
   readonly ticketKey: string
   readonly commitCount: number
   readonly summary: string
+  readonly filesChanged?: number
+  readonly additions?: number
+  readonly deletions?: number
 }
 
 export type RichCardPayload =
@@ -191,7 +194,7 @@ export type RichCardPayload =
   | EvidenceCardPayload
   | LiveRunCardPayload
   | DecisionCardPayload
-  | DiffTbdCardPayload
+  | DiffCardPayload
 
 // ─── Messages and threads ───────────────────────────────────────────
 
@@ -281,7 +284,7 @@ export interface ChannelReadMarkParams { channelId: string }
 export interface ChannelReadMarkResult { channelId: string; cursor: ChannelReadCursor | null }
 
 export function channelMessageSummary(message: ChannelMessage): string {
-  const card = message.cards?.[0]
+  const card = message.cards?.find(item => item.kind === 'decision') ?? message.cards?.[0]
   const escalation = card?.kind === 'ticket' ? card.escalation?.summary.trim() : undefined
   const fallback = card?.kind === 'ticket' ? card.title : card?.kind === 'decision' ? card.prompt : card?.summary
   const attachment = message.attachments?.length && (message.attachments.every(file => TICKET_IMAGE_TYPES.some(type => type === file.mime)) ? '发送了图片' : '发送了附件')

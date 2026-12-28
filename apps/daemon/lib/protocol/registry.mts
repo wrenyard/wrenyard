@@ -1,9 +1,8 @@
 import { ticketSessionMethods, type TicketSessionParams, type TicketSessionResults } from './methods/ticket-session.mts'
 import { ticketMethods, type TicketParams, type TicketResults } from './methods/ticket.mts'
 import type { BotAlertSettings, BotAlertUpdate } from '@wrenyard/protocol/agent'
-import type { AvailableModelOption, ModelEndpointInput, ModelEndpointSummary, ModelSettingsSetParams, ModelSettingsSnapshot } from '@wrenyard/protocol'
+import type { ModelSettingsSetParams, ModelSettingsSnapshot } from '@wrenyard/protocol'
 import {
-  availableModelsSchema, modelEndpointInputSchema, modelEndpointSummarySchema,
   modelSettingsGetSchema, modelSettingsResultSchema, modelSettingsSetSchema,
 } from './methods/model-settings.mts'
 import type { JsonSchema } from './jsonrpc.mts'
@@ -47,24 +46,52 @@ export type {
   SessionUpdateMetadataParams, SessionUpdateMetadataResult,
 } from './methods/session.mts'
 import {
+  pipelineListParamsSchema, pipelineListResultSchema,
+  pipelineRunsParamsSchema, pipelineRunsResultSchema,
+  pipelineLogsParamsSchema, pipelineLogsResultSchema,
+  pipelineTriggerParamsSchema, pipelineTriggerResultSchema,
+  pipelineStopParamsSchema, pipelineStopResultSchema,
+  pipelineToggleParamsSchema, pipelineToggleResultSchema,
+  type PipelineListParams, type PipelineListResult,
+  type PipelineRunsParams, type PipelineRunsResult,
+  type PipelineLogsParams, type PipelineLogsResult,
+  type PipelineTriggerParams, type PipelineTriggerResult,
+  type PipelineStopParams, type PipelineStopResult,
+  type PipelineToggleParams, type PipelineToggleResult,
+} from './methods/pipeline.mts'
+export type {
+  PipelineConfig, PipelineSummary, PipelineRunSummary, PipelineReviewVerdict,
+  PipelineListParams, PipelineListResult,
+  PipelineRunsParams, PipelineRunsResult,
+  PipelineLogsParams, PipelineLogsResult,
+  PipelineTriggerParams, PipelineTriggerResult,
+  PipelineStopParams, PipelineStopResult,
+  PipelineToggleParams, PipelineToggleResult,
+} from './methods/pipeline.mts'
+import {
   routineListParamsSchema, routineListResultSchema,
   routineCreateParamsSchema, routineCreateResultSchema,
   routineUpdateParamsSchema, routineUpdateResultSchema,
   routineRunParamsSchema, routineRunResultSchema,
   routineDeleteParamsSchema, routineDeleteResultSchema,
+  routineHistoryParamsSchema, routineHistoryResultSchema,
   type RoutineListParams, type RoutineListResult,
   type RoutineCreateParams, type RoutineCreateResult,
   type RoutineUpdateParams, type RoutineUpdateResult,
   type RoutineRunParams, type RoutineRunResult,
   type RoutineDeleteParams, type RoutineDeleteResult,
+  type RoutineHistoryParams, type RoutineHistoryResult,
 } from './methods/routine.mts'
 import {
   agentListParamsSchema, agentListResultSchema,
   agentPermissionsListResultSchema, agentPermissionUpdateParamsSchema, agentPermissionUpdateResultSchema,
   agentGetParamsSchema, agentGetResultSchema,
   agentCreateParamsSchema, agentCreateResultSchema,
+  agentUpdateParamsSchema, agentUpdateResultSchema,
+  agentDeleteParamsSchema, agentDeleteResultSchema,
   agentMemoryListParamsSchema, agentMemoryListResultSchema,
   agentEventsParamsSchema, agentEventsResultSchema,
+  agentSearchMessagesParamsSchema, agentSearchMessagesResultSchema,
   agentWakeParamsSchema, agentWakeResultSchema,
   agentGroupEventsParamsSchema, agentGroupEventsResultSchema,
   agentGroupSendParamsSchema, agentGroupSendResultSchema,
@@ -73,11 +100,15 @@ import {
   type AgentPermissionsListResult, type AgentPermissionUpdateParams, type AgentPermissionUpdateResult,
   type AgentGetParams, type AgentGetResult,
   type AgentCreateParams, type AgentCreateResult,
+  type AgentUpdateParams, type AgentUpdateResult,
+  type AgentDeleteParams, type AgentDeleteResult,
   type AgentMemoryListParams, type AgentMemoryListResult,
   type AgentEventsParams, type AgentEventsResult,
+  type AgentSearchMessageMatch, type AgentSearchMessagesParams, type AgentSearchMessagesResult,
   type AgentWakeParams, type AgentWakeResult,
   type AgentGroupEventsParams, type AgentGroupEventsResult,
   type AgentGroupSendParams, type AgentGroupSendResult,
+  type BotAvatarColor, type BotAvatarConfig, type BotAvatarShape,
   type GroupMessage,
 } from './methods/agent.mts'
 export type {
@@ -85,11 +116,15 @@ export type {
   AgentListParams, AgentListResult,
   AgentGetParams, AgentGetResult,
   AgentCreateParams, AgentCreateResult,
+  AgentUpdateParams, AgentUpdateResult,
+  AgentDeleteParams, AgentDeleteResult,
   AgentMemoryListParams, AgentMemoryListResult,
   AgentEventsParams, AgentEventsResult,
+  AgentSearchMessageMatch, AgentSearchMessagesParams, AgentSearchMessagesResult,
   AgentWakeParams, AgentWakeResult,
   AgentGroupEventsParams, AgentGroupEventsResult,
   AgentGroupSendParams, AgentGroupSendResult,
+  BotAvatarColor, BotAvatarConfig, BotAvatarShape,
   GroupMessage,
 } from './methods/agent.mts'
 import {
@@ -98,24 +133,29 @@ import {
   connectorListParamsSchema, connectorListResultSchema,
   connectorSaveParamsSchema, connectorSaveResultSchema,
   connectorSetEnabledParamsSchema, connectorSetEnabledResultSchema,
+  connectorTestParamsSchema, connectorTestResultSchema,
   type ConnectorDeleteParams, type ConnectorDeleteResult,
   type ConnectorListParams, type ConnectorListResult,
   type ConnectorSaveParams, type ConnectorSaveResult,
   type ConnectorSetEnabledParams, type ConnectorSetEnabledResult,
+  type ConnectorTestParams, type ConnectorTestResult,
 } from './methods/connector.mts'
 export type {
   ConnectorDeleteParams, ConnectorDeleteResult,
   ConnectorListParams, ConnectorListResult,
   ConnectorSaveParams, ConnectorSaveResult,
   ConnectorSetEnabledParams, ConnectorSetEnabledResult,
+  ConnectorTestParams, ConnectorTestResult,
 } from './methods/connector.mts'
 export type {
   RoutineState, RoutineRecord,
+  RoutineRunStatus, RoutineRunTrigger, RoutineRunRecord,
   RoutineListParams, RoutineListResult,
   RoutineCreateParams, RoutineCreateResult,
   RoutineUpdateParams, RoutineUpdateResult,
   RoutineRunParams, RoutineRunResult,
   RoutineDeleteParams, RoutineDeleteResult,
+  RoutineHistoryParams, RoutineHistoryResult,
 } from './methods/routine.mts'
 import {
   daemonShutdownParamsSchema,
@@ -526,10 +566,7 @@ export interface WrenyardMethodParams extends TicketParams, TicketSessionParams 
   'health.ping': HealthPingParams
   'gateway.connection': GatewayConnectionParams
   'gateway.settings': GatewaySettingsParams
-  'config.models.endpoint.get': Record<string, never>
-  'config.models.endpoint.test': ModelEndpointInput
-  'config.models.endpoint.set': ModelEndpointInput
-  'config.models.get': Record<string, never>
+  'config.models.get': { refresh?: boolean }
   'config.models.set': ModelSettingsSetParams
   'gateway.settings.save': GatewaySettingsSaveParams
   'gateway.health': GatewayHealthParams
@@ -584,13 +621,17 @@ export interface WrenyardMethodParams extends TicketParams, TicketSessionParams 
   'routine.update': RoutineUpdateParams
   'routine.run': RoutineRunParams
   'routine.delete': RoutineDeleteParams
+  'routine.history': RoutineHistoryParams
   'agent.list': AgentListParams
   'agent.permissions.list': AgentListParams
   'agent.permissions.update': AgentPermissionUpdateParams
   'agent.get': AgentGetParams
   'agent.create': AgentCreateParams
+  'agent.update': AgentUpdateParams
+  'agent.delete': AgentDeleteParams
   'agent.memory.list': AgentMemoryListParams
   'agent.events': AgentEventsParams
+  'agent.searchMessages': AgentSearchMessagesParams
   'agent.wake': AgentWakeParams
   'agent.group.events': AgentGroupEventsParams
   'agent.group.send': AgentGroupSendParams
@@ -613,6 +654,13 @@ export interface WrenyardMethodParams extends TicketParams, TicketSessionParams 
   'connector.save': ConnectorSaveParams
   'connector.setEnabled': ConnectorSetEnabledParams
   'connector.delete': ConnectorDeleteParams
+  'connector.test': ConnectorTestParams
+  'pipeline.list': PipelineListParams
+  'pipeline.runs': PipelineRunsParams
+  'pipeline.logs': PipelineLogsParams
+  'pipeline.trigger': PipelineTriggerParams
+  'pipeline.stop': PipelineStopParams
+  'pipeline.toggle': PipelineToggleParams
 }
 
 export interface WrenyardMethodResults extends TicketResults, TicketSessionResults {
@@ -622,9 +670,6 @@ export interface WrenyardMethodResults extends TicketResults, TicketSessionResul
   'health.ping': HealthPingResult
   'gateway.connection': GatewayConnectionResult
   'gateway.settings': GatewaySettingsResult
-  'config.models.endpoint.get': ModelEndpointSummary
-  'config.models.endpoint.test': AvailableModelOption[]
-  'config.models.endpoint.set': ModelEndpointSummary
   'config.models.get': ModelSettingsSnapshot
   'config.models.set': ModelSettingsSnapshot
   'gateway.settings.save': GatewaySettingsSaveResult
@@ -680,13 +725,17 @@ export interface WrenyardMethodResults extends TicketResults, TicketSessionResul
   'routine.update': RoutineUpdateResult
   'routine.run': RoutineRunResult
   'routine.delete': RoutineDeleteResult
+  'routine.history': RoutineHistoryResult
   'agent.list': AgentListResult
   'agent.permissions.list': AgentPermissionsListResult
   'agent.permissions.update': AgentPermissionUpdateResult
   'agent.get': AgentGetResult
   'agent.create': AgentCreateResult
+  'agent.update': AgentUpdateResult
+  'agent.delete': AgentDeleteResult
   'agent.memory.list': AgentMemoryListResult
   'agent.events': AgentEventsResult
+  'agent.searchMessages': AgentSearchMessagesResult
   'agent.wake': AgentWakeResult
   'agent.group.events': AgentGroupEventsResult
   'agent.group.send': AgentGroupSendResult
@@ -709,6 +758,13 @@ export interface WrenyardMethodResults extends TicketResults, TicketSessionResul
   'connector.save': ConnectorSaveResult
   'connector.setEnabled': ConnectorSetEnabledResult
   'connector.delete': ConnectorDeleteResult
+  'connector.test': ConnectorTestResult
+  'pipeline.list': PipelineListResult
+  'pipeline.runs': PipelineRunsResult
+  'pipeline.logs': PipelineLogsResult
+  'pipeline.trigger': PipelineTriggerResult
+  'pipeline.stop': PipelineStopResult
+  'pipeline.toggle': PipelineToggleResult
 }
 
 export type WrenyardMethod = keyof WrenyardMethodParams & keyof WrenyardMethodResults
@@ -737,9 +793,6 @@ export const methodRegistry: {
     params: gatewayConnectionParamsSchema,
     result: gatewayConnectionResultSchema,
   },
-  'config.models.endpoint.get': { params: modelSettingsGetSchema, result: modelEndpointSummarySchema },
-  'config.models.endpoint.test': { params: modelEndpointInputSchema, result: availableModelsSchema },
-  'config.models.endpoint.set': { params: modelEndpointInputSchema, result: modelEndpointSummarySchema },
   'config.models.get': {
     params: modelSettingsGetSchema,
     result: modelSettingsResultSchema,
@@ -751,12 +804,12 @@ export const methodRegistry: {
   'gateway.settings': {
     params: gatewaySettingsParamsSchema,
     result: gatewaySettingsResultSchema,
-    description: 'Read the persisted gateway access settings and the connection the running daemon currently serves. IPC-only; never returns a saved token value that differs from the effective one.',
+    description: 'Read the configured worker model over IPC. An empty result follows the local Pi default.',
   },
   'gateway.settings.save': {
     params: gatewaySettingsSaveParamsSchema,
     result: gatewaySettingsSaveResultSchema,
-    description: 'Validate and persist a gateway port/token change. Never rebinds, restarts or rotates the running gateway; the saved change takes effect at the next bind. IPC-only.',
+    description: 'Retired. Configure providers and authentication in Pi.',
   },
   'gateway.health': {
     params: gatewayHealthParamsSchema,
@@ -872,7 +925,7 @@ export const methodRegistry: {
   'project.probe': {
     params: projectProbeParamsSchema,
     result: projectProbeResultSchema,
-    description: 'Inspect a local Git root and suggest a project name, default branch and CI command without writing files.',
+    description: 'Inspect a local Git root and suggest a project name, default local branch and delivery checks without writing files.',
   },
   'project.add': {
     params: projectProbeResultSchema,
@@ -970,13 +1023,17 @@ export const methodRegistry: {
   'routine.update': { params: routineUpdateParamsSchema, result: routineUpdateResultSchema },
   'routine.run': { params: routineRunParamsSchema, result: routineRunResultSchema },
   'routine.delete': { params: routineDeleteParamsSchema, result: routineDeleteResultSchema },
+  'routine.history': { params: routineHistoryParamsSchema, result: routineHistoryResultSchema },
   'agent.list': { params: agentListParamsSchema, result: agentListResultSchema },
   'agent.permissions.list': { params: agentListParamsSchema, result: agentPermissionsListResultSchema },
   'agent.permissions.update': { params: agentPermissionUpdateParamsSchema, result: agentPermissionUpdateResultSchema },
   'agent.get': { params: agentGetParamsSchema, result: agentGetResultSchema },
   'agent.create': { params: agentCreateParamsSchema, result: agentCreateResultSchema },
+  'agent.update': { params: agentUpdateParamsSchema, result: agentUpdateResultSchema },
+  'agent.delete': { params: agentDeleteParamsSchema, result: agentDeleteResultSchema },
   'agent.memory.list': { params: agentMemoryListParamsSchema, result: agentMemoryListResultSchema },
   'agent.events': { params: agentEventsParamsSchema, result: agentEventsResultSchema },
+  'agent.searchMessages': { params: agentSearchMessagesParamsSchema, result: agentSearchMessagesResultSchema },
   'agent.wake': { params: agentWakeParamsSchema, result: agentWakeResultSchema },
   'agent.group.events': { params: agentGroupEventsParamsSchema, result: agentGroupEventsResultSchema },
   'agent.group.send': { params: agentGroupSendParamsSchema, result: agentGroupSendResultSchema },
@@ -1023,6 +1080,17 @@ export const methodRegistry: {
     result: connectorDeleteResultSchema,
     description: 'Remove one external connector and stop it. IPC-only and never a Bot tool.',
   },
+  'connector.test': {
+    params: connectorTestParamsSchema,
+    result: connectorTestResultSchema,
+    description: 'Run a read-only connectivity probe for an external connector using provided credentials or stored ones by id. IPC-only and never a Bot tool.',
+  },
+  'pipeline.list': { params: pipelineListParamsSchema, result: pipelineListResultSchema, description: pipelineListParamsSchema.description },
+  'pipeline.runs': { params: pipelineRunsParamsSchema, result: pipelineRunsResultSchema, description: pipelineRunsParamsSchema.description },
+  'pipeline.logs': { params: pipelineLogsParamsSchema, result: pipelineLogsResultSchema, description: pipelineLogsParamsSchema.description },
+  'pipeline.trigger': { params: pipelineTriggerParamsSchema, result: pipelineTriggerResultSchema, description: pipelineTriggerParamsSchema.description },
+  'pipeline.stop': { params: pipelineStopParamsSchema, result: pipelineStopResultSchema, description: pipelineStopParamsSchema.description },
+  'pipeline.toggle': { params: pipelineToggleParamsSchema, result: pipelineToggleResultSchema, description: pipelineToggleParamsSchema.description },
 }
 
 export function isWrenyardMethod(method: string): method is WrenyardMethod {

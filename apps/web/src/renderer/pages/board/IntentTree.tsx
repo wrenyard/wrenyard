@@ -1,8 +1,7 @@
 import { useEffect, useLayoutEffect, useRef, useState, type MouseEvent, type ReactNode } from 'react';
 import type { UseQueryResult } from '@tanstack/react-query';
-import { ChevronDown, ChevronRight, Inbox } from 'lucide-react';
+import { ChevronDown, ChevronRight, Inbox, Loader2, Play } from 'lucide-react';
 import { cn } from 'cn';
-import { ticketStatusDestinations } from '@wrenyard/protocol/common';
 import { rootProjectOf } from '@wrenyard/protocol/channel';
 import type { WorkspaceBridge, WorkspaceResult } from '../../../workspace-bridge';
 import { TicketTypeIcon } from '../../components/TicketTypeIcon';
@@ -10,13 +9,15 @@ import { WorkStatusIcon, WorkStatusText } from '../../components/WorkStatusIcon'
 import { useNowPast } from '../../hooks/use-now';
 import { useShellLayout } from '../../lib/layout';
 import { openSidePanel, useSidePanelState } from '../../lib/side-panel';
-import { PlanningStatus, PlanningStatusBadge } from '../tickets/PlanningStatus';
-import { IntentProgressBar } from '../tickets/IntentProgressBar';
+import { usePlanningMutation } from '../tickets/planning-queries';
 import { CreateTicketShortcut } from './CreateTicketButton';
+import { IntentProgressRing } from './IntentProgressRing';
+import { ProjectGroupIcon, formatProjectGroupTitle } from './ProjectGroupIcon';
 import type { useIntentTreeCollapse } from './intent-tree-collapse';
-import { columnLabels, idleDeadlines, intentWorkItems, isArchived, pauseDetail, pauseLabel, workStatus, type ProjectJump, type TicketLiveness, type WorkTicket } from './model';
+import { columnLabels, diskWaitDetail, idleDeadlines, intentWorkItems, isArchived, pauseDetail, pauseLabel, workStatus, type ProjectJump, type TicketLiveness, type WorkTicket } from './model';
 
-const rowClass = 'relative flex min-w-0 rounded-lg transition-colors hover:bg-surface-container/60 data-[selected=true]:bg-secondary-container/80';
+const rowClass = 'relative isolate flex min-w-0 rounded-lg transition-colors hover:bg-surface-container/60 data-[selected=true]:bg-secondary-container/80';
+const iconSlotClass = 'inline-flex size-5 shrink-0 items-center justify-center';
 const toggleClass = 'inline-flex shrink-0 items-center justify-center rounded-sm text-muted-foreground hover:bg-surface-container hover:text-foreground';
 const projectOrder = new Intl.Collator('en', { numeric: true });
 const messageClass = 'wrap-anywhere px-4 py-3 text-sm';
@@ -66,15 +67,64 @@ function useIntentAnchor(open: boolean, ready: boolean) {
 type Notices = Pick<TicketLiveness, 'offline' | 'pause'>;
 const previewLimit = 8;
 
-function IntentWorkPreview({ nodeKey, bugs, ticketsByKey, livenessByKey, generation }: {
-  nodeKey: string; bugs: WorkspaceResult<'ticket.tree'>['bugs']; ticketsByKey: ReadonlyMap<string, WorkTicket>; livenessByKey: ReadonlyMap<string, Notices>; generation: number;
+function hasBlockedTreeChild(node: Node): boolean {
+  for (const child of node.children) {
+    if (isIntent(child)) {
+      if (child.status !== 'cancelled' && hasBlockedTreeChild(child)) return true;
+    } else if (child.status === 'blocked') {
+      return true;
+    }
+  }
+  return false;
+}
+
+function StartStoryButton({ api, generation, ticketKey }: {
+  api: WorkspaceBridge['ticket']; generation: number; ticketKey: string;
 }) {
-  const items = intentWorkItems(nodeKey, [...ticketsByKey.values()], bugs);
+  const start = usePlanningMutation(generation, () => api.start({ key: ticketKey }));
+  return <button
+    type="button"
+    data-start-button=""
+    aria-label={`开工 ${ticketKey}`}
+    disabled={start.isPending}
+    onClick={event => {
+      event.stopPropagation();
+      if (!start.isPending) start.mutate(undefined);
+    }}
+    className={cn(
+      'h-6 shrink-0 items-center gap-1 rounded-md border border-border/80 bg-surface-canvas px-2 text-xs font-medium text-foreground shadow-2xs transition-colors hover:border-foreground/30 hover:bg-surface-container focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/30 disabled:opacity-60',
+      start.isPending ? 'inline-flex' : 'hidden group-hover/row:inline-flex group-focus-within/row:inline-flex',
+    )}
+  >
+    {start.isPending
+      ? <Loader2 className="size-3 animate-spin" aria-hidden="true" />
+      : <Play className="size-3 fill-current" aria-hidden="true" />}
+    <span>{start.isPending ? '开工中…' : '开工'}</span>
+  </button>;
+}
+
+function IntentWorkPreview({ items, ticketsByKey, livenessByKey, generation }: {
+  items: readonly WorkTicket[]; ticketsByKey: ReadonlyMap<string, WorkTicket>; livenessByKey: ReadonlyMap<string, Notices>; generation: number;
+}) {
   const now = useNowPast(idleDeadlines(items));
   return <div className="space-y-0.5">
     {items.slice(0, previewLimit).map(ticket => {
       const offline = !!livenessByKey.get(ticket.key)?.offline;
       const status = workStatus(ticket, now, offline, ticketsByKey);
+      const detail = !offline && typeof status === 'object' && status.kind === 'waiting_disk' ? diskWaitDetail(status.detail) : undefined;
+      if (detail) {
+        return <button key={ticket.key} type="button"
+          className="flex w-full flex-col gap-0.5 rounded-md px-1 py-1 text-left hover:bg-surface-container focus-visible:bg-surface-container"
+          onClick={() => openSidePanel({ view: 'ticket', ticketKey: ticket.key, generation })}>
+          <span className="flex w-full items-center gap-2">
+            <WorkStatusIcon status={status} />
+            <span className="shrink-0 font-mono text-muted-foreground">{ticket.key}</span>
+            <span className="min-w-0 flex-1 truncate" title={ticket.title}>{ticket.title}</span>
+            <WorkStatusText status={status} className="shrink-0 text-muted-foreground" />
+          </span>
+          <span className="pl-7 text-[11px] tabular-nums text-muted-foreground">{detail}</span>
+        </button>;
+      }
       return <button key={ticket.key} type="button"
         className="flex w-full items-center gap-2 rounded-md px-1 py-1 text-left hover:bg-surface-container focus-visible:bg-surface-container"
         onClick={() => openSidePanel({ view: 'ticket', ticketKey: ticket.key, generation })}>
@@ -99,12 +149,8 @@ export function IntentTree({ api, generation, tree, ticketsByKey, includeArchive
   projectJump?: ProjectJump;
 }) {
   const compact = useShellLayout() === 'compact';
-  const canPreview = !compact && !globalThis.matchMedia?.('(hover: none)').matches;
-  const columnClass = {
-    progress: 'w-24 pr-2 [@media(hover:none)]:w-20 [@media(hover:none)]:pr-1',
-    button: 'size-7 [@media(hover:none)]:size-11',
-    gap: 'gap-1 [@media(hover:none)]:gap-0',
-  };
+  const allTickets = [...ticketsByKey.values()];
+  const bugs = tree.data?.bugs ?? [];
   const panel = useSidePanelState();
   const root = panel.stack[0]?.target;
   const selectedKey = root?.view === 'ticket' && root.generation === generation ? root.ticketKey : undefined;
@@ -194,56 +240,54 @@ export function IntentTree({ api, generation, tree, ticketsByKey, includeArchive
   });
 
   function renderRow(node: Node, depth: number, leading?: ReactNode) {
-    const project = ticketsByKey.get(node.key)?.project ?? null;
     const selected = node.key === selectedKey ? true : undefined;
     const liveness = subtreeLiveness.get(node.key);
+    const workItems = intentWorkItems(node.key, allTickets, bugs);
+    const hasBlocked = workItems.some(ticket => ticket.status === 'blocked')
+      || hasBlockedTreeChild(node)
+      || bugs.some(bug => bug.status === 'blocked' && bug.affects.includes(node.key));
     function openTicket(event: MouseEvent<HTMLButtonElement>) {
       anchor.remember(event.currentTarget);
       openSidePanel({ view: 'ticket', ticketKey: node.key, generation });
     }
     const title = <button type="button" aria-current={selected} title={node.title} onClick={openTicket}
-      className={cn('flex min-w-0 text-left', node.type === 'epic' ? 'font-semibold' : 'font-normal', compact
-        ? 'h-full flex-1 items-center gap-1.5 text-muted-foreground after:absolute after:inset-0'
-        : 'w-full items-start gap-2 [&>svg]:mt-0.5 @2xl/main:w-auto @2xl/main:items-center @2xl/main:[&>svg]:mt-0 @2xl/main:[&>span]:truncate')}>
-      <TicketTypeIcon type={node.type} />
-      <span className={cn('min-w-0 text-sm text-foreground', compact ? 'truncate' : 'break-words')}>{node.title}</span>
+      className={cn('flex min-w-0 gap-2 text-left', node.type === 'epic' ? 'font-semibold' : 'font-normal', compact
+        ? 'h-full flex-1 items-center text-muted-foreground after:absolute after:inset-0'
+        : 'w-full items-start @2xl/main:w-auto @2xl/main:items-center')}>
+      <span data-icon-slot="" className={iconSlotClass}><TicketTypeIcon type={node.type} /></span>
+      <span className={cn('min-w-0 text-sm text-foreground', compact ? 'truncate' : 'break-words @2xl/main:truncate')}>{node.title}</span>
     </button>;
-    const statusControl = <PlanningStatus api={api.ticket} generation={generation} node={node}
-      className={compact ? 'relative z-1 min-h-11 shrink-0' : 'px-2'}>
-      <PlanningStatusBadge status={node.status} interactive={ticketStatusDestinations(node.type, node.status).length > 0} className="max-w-full" />
-    </PlanningStatus>;
+    const ring = <IntentProgressRing
+      node={node}
+      hasBlocked={hasBlocked}
+      preview={workItems.length > 0
+        ? <IntentWorkPreview items={workItems} ticketsByKey={ticketsByKey} livenessByKey={livenessByKey} generation={generation} />
+        : undefined}
+    />;
     return <div ref={node.key === storyTarget ? jumpRow : undefined} data-intent-row="" data-selected={selected}
       data-highlighted={node.key === highlight?.storyKey || undefined} className={cn(
-      rowClass, 'data-[highlighted=true]:bg-primary/10 data-[highlighted=true]:ring-1 data-[highlighted=true]:ring-primary/50',
+      'group/row', rowClass, 'data-[highlighted=true]:bg-primary/10 data-[highlighted=true]:ring-1 data-[highlighted=true]:ring-primary/50',
       compact
-        ? [depth === 0 ? 'pl-4' : 'pl-1', 'h-11 flex-nowrap items-center gap-2.5 pr-3 active:bg-surface-container-low']
-        : 'mx-2 items-start gap-2 px-2 py-1.5 @2xl/main:min-h-9 @2xl/main:items-center @2xl/main:py-1',
+        ? [depth === 0 ? 'pl-4' : 'pl-1', 'h-11 flex-nowrap items-center gap-2.5 pr-0 active:bg-surface-container-low']
+        : 'ml-2 items-start gap-2 pl-2 pr-0.5 py-1.5 @2xl/main:min-h-9 @2xl/main:items-center @2xl/main:py-1',
     )}>
       {leading}
-      {compact ? <>{title}{statusControl}</> : <div className="flex min-w-0 flex-1 flex-wrap items-center gap-x-2 text-xs text-muted-foreground @2xl/main:flex-nowrap">
+      {compact ? title : <div className="flex min-w-0 flex-1 flex-wrap items-center gap-x-2 text-xs text-muted-foreground @2xl/main:flex-nowrap">
         {title}
-        <div className="flex w-full min-w-0 flex-nowrap items-center gap-2 pl-5.5 @2xl/main:contents @2xl/main:pl-0">
+        <div className="flex w-full min-w-0 flex-nowrap items-center gap-2 pl-7 @2xl/main:contents @2xl/main:pl-0">
           <button type="button" aria-label={`打开 ${node.key}`} title="在右侧打开单据详情"
             className="inline-flex h-7 shrink-0 items-center rounded-md font-mono text-[11px] tabular-nums text-primary/75 underline-offset-4 hover:text-primary hover:underline focus-visible:text-primary focus-visible:underline"
             onClick={openTicket}>{node.key}</button>
+          {node.type === 'story' && node.status === 'backlog' && <StartStoryButton api={api.ticket} generation={generation} ticketKey={node.key} />}
           {liveness?.pause && <span className="truncate" title={pauseDetail(liveness.pause)}>{pauseLabel}</span>}
           {node.status === 'cancelled' && node.cancelled_reason && <span className="min-w-0 max-w-64 truncate" title={node.cancelled_reason}>
             {node.cancelled_reason}
           </span>}
-          <div className={cn('ml-auto flex shrink-0 items-center', columnClass.gap)}>
-            {node.progress?.total
-              ? <IntentProgressBar node={node} hint={false} fixedColumn
-                preview={canPreview && <IntentWorkPreview nodeKey={node.key} bugs={tree.data?.bugs ?? []} ticketsByKey={ticketsByKey}
-                  livenessByKey={livenessByKey} generation={generation} />}
-                className={cn(columnClass.progress, 'flex-nowrap justify-end gap-2')} />
-              : <span aria-hidden="true" className={columnClass.progress} />}
-            {statusControl}
-            {node.status === 'cancelled' ?
-              <span aria-hidden="true" className={columnClass.button} /> :
-              <CreateTicketShortcut api={api} generation={generation} parent={node} project={project} />}
-          </div>
         </div>
       </div>}
+      <div data-intent-ring-column="" className="ml-auto flex shrink-0 items-center">
+        {ring}
+      </div>
     </div>;
   }
 
@@ -276,16 +320,16 @@ export function IntentTree({ api, generation, tree, ticketsByKey, includeArchive
     return <li key={key} className="min-w-0">
       <div className={cn('group/no-epic', rowClass,
         compact
-          ? 'h-11 flex-nowrap items-center gap-2.5 pl-4 pr-3'
-          : 'mx-2 items-center gap-2 px-2 py-1.5 @2xl/main:min-h-9')}>
+          ? 'h-11 flex-nowrap items-center gap-2.5 pl-4 pr-0'
+          : 'ml-2 items-center gap-2 pl-2 pr-0.5 py-1.5 @2xl/main:min-h-9')}>
         {compact ? <>
           <button type="button" aria-label={`${expanded ? '折叠' : '展开'} ${label} 未分类`} aria-expanded={expanded}
             onClick={() => collapse.toggleNode(key)}
             className={cn(toggleClass, 'relative z-1 -mx-2.5 size-11')}><Chevron size={16} aria-hidden="true" /></button>
           <button type="button" aria-expanded={expanded}
             onClick={() => collapse.toggleNode(key)}
-            className="flex h-full min-w-0 flex-1 items-center gap-1.5 text-left font-semibold text-foreground">
-            <Inbox size={14} className="shrink-0" aria-hidden="true" />
+            className="flex h-full min-w-0 flex-1 items-center gap-2 text-left font-semibold text-foreground">
+            <span data-icon-slot="" className={iconSlotClass}><Inbox size={14} className="shrink-0" aria-hidden="true" /></span>
             <span className="truncate text-sm text-foreground">未分类</span>
             <span className="shrink-0 font-normal tabular-nums text-muted-foreground/70">{roots.length}</span>
           </button>
@@ -293,7 +337,7 @@ export function IntentTree({ api, generation, tree, ticketsByKey, includeArchive
           onClick={() => collapse.toggleNode(key)}
           className="flex min-w-0 flex-1 items-center gap-2 text-left font-semibold text-foreground min-h-7">
           <span className="grid shrink-0 place-items-center size-7"><Chevron size={16} aria-hidden="true" /></span>
-          <Inbox size={14} className="shrink-0" aria-hidden="true" />
+          <span data-icon-slot="" className={iconSlotClass}><Inbox size={14} className="shrink-0" aria-hidden="true" /></span>
           <span className="truncate text-sm text-foreground">未分类</span>
           <span className="shrink-0 font-normal tabular-nums text-muted-foreground/70">{roots.length}</span>
         </button>}
@@ -308,17 +352,25 @@ export function IntentTree({ api, generation, tree, ticketsByKey, includeArchive
   function renderGroup([project, group]: [string, { roots: Node[]; noEpic: Node[]; count: number }]) {
     const key = `project:${project}`;
     const label = project || '无项目';
+    const displayTitle = formatProjectGroupTitle(project);
     const expanded = !(collapse.overrides[key] ?? false);
     const Chevron = expanded ? ChevronDown : ChevronRight;
     return <li key={key} ref={project === groupTarget ? jumpGroup : undefined} className="min-w-0 not-first:mt-3">
-      <div className="group/project sticky top-0 z-10 flex items-center bg-surface-canvas">
+      <div data-project-header="" className="group/project sticky top-0 z-[1] flex items-center bg-surface-canvas">
         <button type="button" aria-label={`${expanded ? '折叠' : '展开'} ${label} 项目`} aria-expanded={expanded}
           onClick={() => collapse.toggleNode(key, false)}
-          className={cn('flex w-full min-w-0 items-center gap-2 px-4 text-left text-xs font-semibold text-muted-foreground hover:text-foreground', compact ? 'min-h-11' : 'h-8')}>
+          className={cn(
+            'flex w-full min-w-0 items-center pl-4 pr-0.5 text-left text-xs font-semibold text-muted-foreground transition-colors hover:text-foreground',
+            compact ? 'min-h-11 gap-2.5' : 'h-8 gap-2',
+          )}>
           <span className={cn('grid shrink-0 place-items-center', compact ? '-mx-2.5 size-11' : 'size-7')}><Chevron size={16} aria-hidden="true" /></span>
-          <span className="truncate">{label}</span><span className="shrink-0 font-normal tabular-nums text-muted-foreground/70">{group.count}</span>
+          <span className="flex min-w-0 items-center gap-2">
+            <ProjectGroupIcon project={project} />
+            <span data-project-title="" title={displayTitle} className={cn('truncate text-foreground/85 group-hover/project:text-foreground', project && 'tracking-wider')}>{displayTitle}</span>
+          </span>
+          <span className="shrink-0 font-normal tabular-nums text-muted-foreground/70">{group.count}</span>
         </button>
-        {!compact && <span className="mr-4 shrink-0 [@media(hover:hover)]:opacity-0 group-hover/project:opacity-100 group-focus-within/project:opacity-100">
+        {!compact && <span className="mr-0.5 shrink-0 [@media(hover:hover)]:opacity-0 group-hover/project:opacity-100 group-focus-within/project:opacity-100">
           <CreateTicketShortcut api={api} generation={generation} project={project} />
         </span>}
       </div>
@@ -337,7 +389,7 @@ export function IntentTree({ api, generation, tree, ticketsByKey, includeArchive
   return <>{toolbar}
     {tree.error && <p role="alert" className={cn(messageClass, 'text-destructive')}>{tree.error.message}</p>}
     {!visibleIntents.size && onboarding}
-    <ul ref={anchor.tree} aria-label="项目页面" className={compact ? 'pt-2 pb-20' : 'py-2'}>{orderedGroups.map(renderGroup)}</ul>
+    <ul ref={anchor.tree} aria-label="项目页面" className={compact ? 'pt-2 pr-3.5 pb-20' : 'py-2 pr-3.5'}>{orderedGroups.map(renderGroup)}</ul>
     {!orderedGroups.length && !onboarding && <p className={cn(messageClass, 'text-muted-foreground')}>没有匹配的意图</p>}
   </>;
 }

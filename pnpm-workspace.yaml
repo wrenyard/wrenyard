@@ -43,3 +43,7 @@ exclude:
   - "**/build"
   - "**/coverage"
   - "**/.artifacts"
+
+# pnpm's minimum-release-age guard: the ACP SDK is pinned to this exact release for `@wrenyard/client-acp`.
+minimumReleaseAgeExclude:
+  - '@agentclientprotocol/sdk@2.16.1'

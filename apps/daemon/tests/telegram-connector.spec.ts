@@ -10,7 +10,7 @@ import { setImmediate } from 'node:timers/promises'
 import { crc32, deflateSync } from 'node:zlib'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { normalizeWrenyardServiceConfig } from '../lib/config/normalize.mts'
-import { PiRuntimeService, type PiLaunchSpec } from '../lib/daemon/execution/pi-runtime-service.mts'
+import { AgentExecutor, type AgentRunSpec } from '../lib/daemon/execution/index.mts'
 import { createBotDirectory } from '../lib/daemon/services/bot-agents/config.mts'
 import { writeConnectorsConfig } from '../lib/daemon/services/bot-agents/connectors/config.mts'
 import { createConnectorManager, type ConnectorManager } from '../lib/daemon/services/bot-agents/connectors/manager.mts'
@@ -287,9 +287,9 @@ interface Harness {
   inputs: string[]
   workspaceRoot: string
   /** `answer` is the model's reply; `timedOutAfterMs` makes the turn end with a timeout once that much fake time passed. */
-  model: { answer: (input: string, spec: PiLaunchSpec) => Promise<string>; timedOutAfterMs?: number }
+  model: { answer: (input: string, spec: AgentRunSpec) => Promise<string>; timedOutAfterMs?: number }
   /** Call one Bot tool of the running turn as the model would. */
-  callTool: (spec: PiLaunchSpec, id: string, name: string, args: Record<string, unknown>) => Promise<Response>
+  callTool: (spec: AgentRunSpec, id: string, name: string, args: Record<string, unknown>) => Promise<Response>
   logs: string[]
   offsetPath: string
   connectorsStatePath: string
@@ -304,7 +304,7 @@ interface Harness {
 }
 
 /** Open one received image with `evidence_view`, as the model does after loading `history`. */
-async function callBotToolView(callTool: Harness['callTool'], spec: PiLaunchSpec, id: string) {
+async function callBotToolView(callTool: Harness['callTool'], spec: AgentRunSpec, id: string) {
   const response = await callTool(spec, 'view', 'evidence_view', { id })
   return { status: response.status, text: await response.text() }
 }
@@ -328,25 +328,24 @@ async function fixture(onFinished: (fn: () => Promise<void>) => void): Promise<H
   }])
   await configure(TOKEN)
   const readConfig = () => normalizeWrenyardServiceConfig({ workspace: { root: workspaceRoot } }, { configDir })
-  const runtime = new PiRuntimeService({ readConfig })
+  const runtime = new AgentExecutor({ readConfig })
   const inputs: string[] = []
   const model: Harness['model'] = { answer: async (input: string) => `答：${input}` }
-  vi.spyOn(runtime, 'launch').mockImplementation(async (spec, options) => {
+  vi.spyOn(runtime, 'run').mockImplementation(async (spec, options) => {
     // The message reaches the model as a user message; the files of the message follow it on their own line.
     const input = spec.prompt.split('\nCurrent message: ').at(-1)!.replace(/^\[wake:user\] /u, '').split('\nAttachments: ')[0]!
     inputs.push(input)
     const timedOutAfterMs = model.timedOutAfterMs
     const answer = timedOutAfterMs === undefined ? await model.answer(input, spec) : ''
     if (timedOutAfterMs === undefined) {
-      options?.onEvent?.({ type: 'record', runId: spec.runId, attempt: 0,
-        record: { type: 'message_end', message: { role: 'assistant', content: [{ type: 'text', text: answer }] } } })
+      options?.onEvent?.({ type: 'turn.finished', runId: spec.meta.runId, attempt: 0, ts: Date.now(), finalText: answer })
     }
     return {
-      runId: spec.runId, pid: 0, model: 'fixture/bot', subscribe: () => () => {}, kill: async () => {},
-      wait: async () => {
+      runId: spec.meta.runId, pid: 0, model: 'fixture/bot', subscribe: () => () => {}, cancel: async () => {},
+      result: (async () => {
         if (timedOutAfterMs !== undefined) await new Promise<void>(resolve => { setTimeout(resolve, timedOutAfterMs) })
-        return { exitCode: 0, model: 'fixture/bot', reasoningEffort: 'default', outputStarted: true, timedOut: timedOutAfterMs !== undefined, cancelled: false }
-      },
+        return { status: timedOutAfterMs !== undefined ? 'timed_out' as const : 'completed' as const, finalText: answer, exitCode: 0, model: 'fixture/bot', reasoningEffort: 'default', outputStarted: true, timedOut: timedOutAfterMs !== undefined, cancelled: false }
+      })(),
     }
   })
   const channels = new ChannelStore({ workspaceRoot, stateRoot })
@@ -761,13 +760,13 @@ describe('Telegram Bot API long polling', () => {
     let tools: readonly string[] = []
     let calls!: { denied: Response; attached: Response }
     model.answer = async (input, spec) => {
-      tools = spec.bot?.tools ?? []
+      tools = [...(spec.tools?.builtinTools ?? []), ...(spec.tools?.customTools?.map(t => t.name) ?? [])]
       // A refused path fails the call for the model to correct; the workspace files are accepted.
       calls = {
-        denied: await callTool(spec, 'files-0', 'reply_files', { paths: ['.ssh/id_ed25519'] }),
-        attached: await callTool(spec, 'files', 'reply_files', { paths: ['shot.png', 'clip.mp4', 'notes.md'] }),
+        denied: await callTool(spec, 'files-0', 'message', { text: 'Denied file', attachments: ['.ssh/id_ed25519'] }),
+        attached: await callTool(spec, 'files', 'message', { text: `截图和说明见附件。\n${input}`, attachments: ['shot.png', 'clip.mp4', 'notes.md'] }),
       }
-      return `截图和说明见附件。\n${input}`
+      return ''
     }
     // The connection is lost while the document is uploaded.
     peer.drops.push({ method: 'sendDocument', nth: 1 })
@@ -778,10 +777,11 @@ describe('Telegram Bot API long polling', () => {
     const readOutbox = async () => (JSON.parse(await readFile(harness.connectorsStatePath, 'utf8')) as { outbox: { text: string; attachments?: string[]; sentAttachments?: number; status: string }[] }).outbox
     expect(peer.sent.map(part => part.text)).toEqual(['截图和说明见附件。\n把截图发我'])
     expect(peer.uploads.map(upload => [upload.method, upload.name])).toEqual([['sendPhoto', 'shot.png'], ['sendVideo', 'clip.mp4']])
-    expect(tools).toContain('reply_files')
+    expect(tools).toContain('message')
+    expect(tools).not.toContain('reply_files')
     expect(calls.denied.status).toBe(400)
     expect(calls.attached.status).toBe(200)
-    expect(JSON.parse(await calls.attached.text())).toEqual({ attachments: [
+    expect(JSON.parse(await calls.attached.text())).toMatchObject({ attachments: [
       { name: 'shot.png', bytes: PNG.length }, { name: 'clip.mp4', bytes: MP4.length }, { name: 'notes.md', bytes: Buffer.byteLength(markdown) },
     ] })
     // The text, the photo and the video are acknowledged and checkpointed; only the document is still due.
@@ -871,8 +871,8 @@ describe('Telegram Bot API long polling', () => {
     const { peer, model, idle, callTool, workspaceRoot } = harness
     await writeFile(join(workspaceRoot, 'shot.png'), PNG)
     model.answer = async (_input, spec) => {
-      expect((await callTool(spec, 'files', 'reply_files', { paths: ['shot.png'] })).status).toBe(200)
-      return '截图见附件。'
+      expect((await callTool(spec, 'files', 'message', { text: '截图见附件。', attachments: ['shot.png'] })).status).toBe(200)
+      return ''
     }
     peer.drops.push({ method: 'sendPhoto', nth: 1 })
     peer.dm('把截图发我')

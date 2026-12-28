@@ -5,7 +5,7 @@ import { expect, it, vi } from 'vitest'
 import { normalizeWrenyardServiceConfig } from '../lib/config/normalize.mts'
 import type { RuntimeTodoRecord } from '../lib/core/router/types.mts'
 import { TicketBoard } from '../lib/core/ticket/store.mts'
-import { PiRuntimeService } from '../lib/daemon/execution/pi-runtime-service.mts'
+import { AgentExecutor } from "../lib/daemon/execution/index.mts"
 import { TicketChatService } from '../lib/daemon/services/ticket-chat-service.mts'
 import { TicketRouterService } from '../lib/daemon/services/ticket-router-service.mts'
 import { fixedBudget } from './resource-fixtures.ts'
@@ -15,7 +15,7 @@ it('retries the same baseline report until acknowledged and keeps the candidate 
   const root = await mkdtemp(join(tmpdir(), 'baseline-'))
   vi.stubEnv('WRENYARD_STATE_HOME', join(root, 'state'))
   const readConfig = () => normalizeWrenyardServiceConfig({ workspace: { root } }, { configDir: root })
-  const runtime = new PiRuntimeService({ readConfig, resolveExecutable: async () => { throw new Error('Unexpected Pi launch') } })
+  const runtime = new AgentExecutor({ readConfig, resolveExecutable: async () => { throw new Error('Unexpected Pi launch') } })
   const budget = await fixedBudget()
   const service = new TicketRouterService(root, readConfig, budget, runtime)
   try {
@@ -42,7 +42,7 @@ it('retries the same baseline report until acknowledged and keeps the candidate 
     expect(deliver).toHaveBeenCalledTimes(2)
     expect(deliver.mock.calls[1]).toEqual(deliver.mock.calls[0])
     expect(deliver).toHaveBeenCalledWith({ kind: 'ticket', key: ticket.key }, expect.objectContaining({
-      address: { kind: 'channel', root: 'sample' }, report: { category: 'external_blocker' },
+      address: { kind: 'bot', id: 'sample-bot' }, report: { category: 'external_blocker' },
     }))
     expect(current().status).toBe('blocked')
     expect(current().meta?.worker_rounds ?? 0).toBe(0)

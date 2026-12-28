@@ -39,11 +39,20 @@ describe('Workspace skill discovery', () => {
     write('instructions/bad-yaml.md', '---\nprojects: [gol\n---\n# Broken\n')
     write('instructions/bad-projects.md', '---\nprojects: [gol, 42]\n---\n# Broken\n')
     write('instructions/bad-roles.md', '---\nroles: worker\n---\n# Roles are ignored\n')
+    write('instructions/scalar.md', '---\nprojects: gol\n---\n# Unapproved\n')
     write('instructions/unclosed.md', '---\nname: incomplete\n')
     write('instructions/bad-name.md', '---\nname: Invalid name\n---\n')
-    expect(await names('gol')).toEqual([])
-    expect(warn.mock.calls).toEqual(['bad-name', 'bad-projects', 'bad-yaml', 'unclosed'].map(name =>
+    write('instructions/valid.md', '---\nprojects: [gol]\n---\n# Working\n')
+    expect(await names('gol')).toEqual(['valid'])
+    const invalid = ['bad-name', 'bad-projects', 'bad-yaml', 'scalar', 'unclosed']
+    expect(warn.mock.calls).toEqual(invalid.map(name =>
       [`Skipping invalid workspace skill "instructions/${name}.md"`]))
+    warn.mockClear()
+    for (const name of invalid) {
+      write(`instructions/${name}.md`, '---\nprojects: [gol]\n---\n# Repaired\n')
+    }
+    expect(await names('gol')).toEqual([...invalid, 'valid'])
+    expect(warn).not.toHaveBeenCalled()
     const chief = await workspaceSkills(root, undefined, { allProjects: true })
     expect(chief.map(skill => skill.name)).toContain('bad-roles')
     expect(readInstruction(chief, 'bad-roles')).toBe('# Roles are ignored\n')

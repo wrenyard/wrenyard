@@ -4,7 +4,7 @@ import { hostname, tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { stringify } from 'yaml'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { discoverProjects, discoverProjectsAsync, invalidateProjectCache, isProjectDefinitionFile } from '../lib/core/project/loader.mts'
+import { discoverProjects, discoverProjectsAsync, invalidProjectRoots, invalidateProjectCache, isProjectDefinitionFile } from '../lib/core/project/loader.mts'
 import { runGit } from '../lib/core/vcs/git.mts'
 import { ProjectManager } from '../lib/core/project/manager.mts'
 import { watchProjectDefinitions } from '../lib/daemon/services/watch-project-definitions.mts'
@@ -83,8 +83,9 @@ describe('Git project onboarding', () => {
     const confirmed = { ...draft, project: 'example', ci: ['pnpm test'] }
     expect(await call('project.add', confirmed)).toMatchObject({ file: 'projects/example/example.wyproj', registered: true })
     expect(await call('project.catalog', {})).toEqual([{ name: 'example' }])
+    expect(await call('project.deliverySettings', {})).toEqual([{ name: 'example', defaultBranch: 'trunk' }])
     expect(discoverProjects(workspace).get('example')?.config).toMatchObject({
-      hosts: { [hostname()]: checkout }, git: { default_branch: 'trunk' }, automation: { ci: [{ command: 'pnpm test' }] },
+      hosts: { [hostname()]: checkout }, git: { default_branch: 'trunk' }, delivery: { checks: [{ command: 'pnpm test' }] },
     })
     await expect(call('project.add', confirmed)).rejects.toMatchObject({ data: { code: 'project_exists' } })
   })
@@ -160,6 +161,55 @@ describe('Project registration files', () => {
     const projects = discoverProjects(workspace)
     expect([...projects.keys()].sort()).toEqual(['gol', 'gol/arts'])
     expect(projects.get('gol/arts')?.parent).toBe(projects.get('gol'))
+  })
+
+  it.each([
+    ['synchronous', discoverProjects], ['asynchronous', discoverProjectsAsync],
+  ] as const)('isolates invalid definitions and reloads repairs during %s discovery', async (_scan, discover) => {
+    const error = vi.spyOn(console, 'error').mockImplementation(() => {})
+    const invalid = {
+      'projects/p/p.wyproj': '{"name":"p",',
+      'projects/legacy/legacy.fmproj': 'name: [unfinished',
+      'projects/list/list.wyproj': '[]',
+      'projects/missing/missing.wyproj': 'name: missing',
+      'projects/q/sub/sub.wyproj': definition('sub', { display_name: 42 }),
+    }
+    for (const [path, source] of Object.entries(invalid)) write(path, source)
+    write('projects/q/q.wyproj', definition('q'))
+    write('projects/q/child/child.wyproj', definition('child'))
+    const projects = await discover(workspace)
+    expect([...projects.keys()]).toEqual(['q', 'q/child'])
+    expect(projects.get('q/child')?.parent).toBe(projects.get('q'))
+    expect(invalidProjectRoots(workspace)).toEqual(new Set(['p', 'legacy', 'list', 'missing']))
+    expect(error).toHaveBeenCalledTimes(Object.keys(invalid).length)
+    for (const path of Object.keys(invalid)) expect(error).toHaveBeenCalledWith(expect.stringContaining(`Skipping invalid project ${path}: `))
+    expect(error.mock.calls.flat().join('\n')).not.toContain(workspace)
+
+    write('projects/p/p.wyproj', definition('p'))
+    expect((await discover(workspace, true)).get('p')?.config.description).toBe('p fixture')
+    expect(invalidProjectRoots(workspace).has('p')).toBe(false)
+  })
+
+  it.each([
+    ['synchronous', discoverProjects], ['asynchronous', discoverProjectsAsync],
+  ] as const)('keeps a child and a same-named root when the parent breaks during %s discovery', async (_scan, discover) => {
+    const error = vi.spyOn(console, 'error').mockImplementation(() => {})
+    const path = 'projects/p/p.wyproj'
+    write(path, definition('p'))
+    write('projects/p/q/q.wyproj', definition('q'))
+    write('projects/q/q.wyproj', definition('q'))
+    expect([...(await discover(workspace)).keys()].sort()).toEqual(['p', 'p/q', 'q'])
+
+    write(path, '{"name":"p",')
+    const damaged = await discover(workspace, true)
+    expect([...damaged.keys()].sort()).toEqual(['p/q', 'q'])
+    expect(error).toHaveBeenCalledWith(expect.stringContaining(`Skipping invalid project ${path}: `))
+
+    write(path, definition('p'))
+    const repaired = await discover(workspace, true)
+    expect([...repaired.keys()].sort()).toEqual(['p', 'p/q', 'q'])
+    expect(repaired.get('p/q')?.parent).toBe(repaired.get('p'))
+    expect(error).toHaveBeenCalledTimes(1)
   })
 
   it('shares an async scan and preserves a newer synchronous workspace cache', async () => {
@@ -284,30 +334,37 @@ describe('Project registration files', () => {
     })
   })
 
-  // Workspace 2.0 spec, section D (CI): automation.ci in a .wyproj parses as it does in a legacy .fmproj.
-  it('returns the automation.ci commands of a .wyproj from project.describe', async () => {
-    const ci = [{ name: 'gate', command: 'pnpm lint && pnpm check && pnpm test' }, { command: 'pnpm build' }]
-    write('projects/wrenyard/wrenyard.wyproj', definition('wrenyard', { hosts: { [hostname()]: root }, automation: { ci } }))
-    expect(await call('project.describe', { project: 'wrenyard' })).toMatchObject({ name: 'wrenyard', automation: { ci } })
+  it('returns delivery.checks in order from project.describe', async () => {
+    const checks = [{ name: 'gate', command: 'pnpm lint && pnpm check && pnpm test' }, { command: 'pnpm build' }]
+    write('projects/wrenyard/wrenyard.wyproj', definition('wrenyard', { hosts: { [hostname()]: root }, delivery: { checks } }))
+    expect(await call('project.describe', { project: 'wrenyard' })).toMatchObject({ name: 'wrenyard', delivery: { checks } })
   })
 
-  // Both file extensions silently ignore legacy timeout_ms in automation.ci.
-  it.each(['wyproj', 'fmproj'])('ignores a legacy automation.ci timeout_ms in a .%s without skipping the project', async extension => {
-    const error = vi.spyOn(console, 'error').mockImplementation(() => {})
+  it('prefers explicit delivery checks even when empty and warns about legacy configuration', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
+    write('projects/sample/sample.wyproj', definition('sample', { delivery: { checks: [] }, automation: { ci: [{ command: 'unused' }] } }))
+    expect((await discoverProjectsAsync(workspace)).get('sample')?.config.delivery).toEqual({ checks: [] })
+    expect(warn).toHaveBeenCalledWith(expect.stringMatching(/sample\.wyproj.*automation\.ci.*delivery\.checks/))
+  })
+
+  it.each(['wyproj', 'fmproj'])('loads legacy checks in a .%s with a migration warning and drops timeout_ms', async extension => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
     const ci = [{ command: 'pnpm test', timeout_ms: 0 }, { command: 'pnpm lint', name: 'Lint', timeout_ms: 1_800_000 }]
     write(`projects/wrenyard/wrenyard.${extension}`, definition('wrenyard', { hosts: { [hostname()]: root }, automation: { ci } }))
-    expect(error).not.toHaveBeenCalled()
-    expect(discoverProjects(workspace).get('wrenyard')?.config.automation).toEqual({ ci: [{ command: 'pnpm test' }, { command: 'pnpm lint', name: 'Lint' }] })
-    expect(await call('project.describe', { project: 'wrenyard' })).toEqual(expect.objectContaining({ automation: { ci: [{ command: 'pnpm test' }, { command: 'pnpm lint', name: 'Lint' }] } }))
+    const delivery = { checks: [{ command: 'pnpm test' }, { command: 'pnpm lint', name: 'Lint' }] }
+    expect(discoverProjects(workspace).get('wrenyard')?.config.delivery).toEqual(delivery)
+    expect(warn).toHaveBeenCalledWith(expect.stringMatching(/automation\.ci.*delivery\.checks/))
+    const project = await call('project.describe', { project: 'wrenyard' })
+    expect(project.delivery).toEqual(delivery)
+    expect(project).not.toHaveProperty('automation')
   })
 
-  // Workspace 2.0 spec, section D (CI): an invalid command list skips the whole project and names the offending field.
-  it('skips a .wyproj whose automation.ci has an invalid command and reports the field path', async () => {
+  it('skips a .wyproj whose delivery.checks has an invalid command and reports the field path', async () => {
     const error = vi.spyOn(console, 'error').mockImplementation(() => {})
-    write('projects/wrenyard/wrenyard.wyproj', definition('wrenyard', { hosts: { [hostname()]: root }, automation: { ci: [{ command: ' ' }] } }))
+    write('projects/wrenyard/wrenyard.wyproj', definition('wrenyard', { hosts: { [hostname()]: root }, delivery: { checks: [{ command: ' ' }] } }))
     expect(discoverProjects(workspace).has('wrenyard')).toBe(false)
     expect(error).toHaveBeenCalledTimes(1)
-    expect(error).toHaveBeenCalledWith(expect.stringContaining('projects/wrenyard/wrenyard.wyproj: automation.ci[0].command must be'))
+    expect(error).toHaveBeenCalledWith(expect.stringContaining('projects/wrenyard/wrenyard.wyproj: delivery.checks[0].command must be'))
     await expect(call('project.describe', { project: 'wrenyard' })).rejects.toThrow(/not registered/u)
   })
 })

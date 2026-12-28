@@ -41,6 +41,11 @@ export interface MeshRuntimeOptions {
   /** Override the interface list and UDP sockets in LAN tests. */
   interfaces?: () => LanInterface[]
   createDiscoverySocket?: DiscoverySocketFactory
+  /**
+   * This process keeps its state in a private root but reads the regular configuration, so it is a temporary
+   * process of this device and not a device of its own: the mesh stays off and nothing is announced.
+   */
+  transient?: boolean
 }
 
 /**
@@ -111,6 +116,11 @@ export class MeshRuntime {
     this.armRefresh()
   }
 
+  /** Whether a peer device is currently reachable for mesh calls (via LAN or gateway). */
+  online(nodeId: string): boolean {
+    return Boolean(this.lan?.online(nodeId) || this.gateway?.online(nodeId))
+  }
+
   /** What `/api/health` publishes of the mesh: the other devices in the directory, without their LAN addresses. */
   health(route?: MeshReach): MeshHealth {
     const nodes: MeshHealthNode[] = []
@@ -160,8 +170,16 @@ export function startMesh(options: MeshRuntimeOptions): MeshRuntime {
   return new MeshRuntime(options)
 }
 
-/** The mesh of a daemon once `nodes.meshToken` is configured, or undefined while the mesh is off, so that nothing of it runs. */
+/**
+ * The mesh of a daemon once `nodes.meshToken` is configured, or undefined while the mesh is off, so that nothing of it runs.
+ * A temporary process of a device stays off the mesh as well: it would announce an identity of its own under the
+ * device's name and address, and the other devices would list a ghost next to the device.
+ */
 export function meshFor(registry: NodeRegistryConfig | undefined, deps: Omit<MeshRuntimeOptions, 'config'>): MeshRuntime | undefined {
   if (!registry?.mesh) return undefined
+  if (deps.transient) {
+    deps.log('warn', 'mesh: this process keeps a private state root but reads the regular configuration; it stays off the mesh and announces nothing')
+    return undefined
+  }
   return startMesh({ ...deps, config: registry.mesh })
 }

@@ -65,7 +65,7 @@ beforeEach(async () => {
   await mkdir(join(workspace, 'projects', 'sample'), { recursive: true });
   await writeFile(join(workspace, 'projects', 'sample', 'sample.fmproj'), JSON.stringify({
     name: 'sample', description: 'Thread fixture', hosts: { [hostname()]: checkout }, git: { remote: checkout, default_branch: 'main' },
-    automation: { ci: [{ command: 'pnpm test', name: '单元测试' }] },
+    delivery: { checks: [{ command: 'pnpm test', name: '单元测试' }] },
   }));
   const readConfig = () => normalizeWrenyardServiceConfig({ workspace: { root: workspace } }, { configDir: workspace });
   runtime = new PiRuntimeService({ readConfig });
@@ -132,7 +132,7 @@ async function richTicket() {
   vi.useFakeTimers({ toFake: ['Date'] });
   vi.setSystemTime(base);
   const { key } = await api.ticket.create({ title: 'Export the caption', project: 'sample',
-    e2e: [{ title: 'Caption is visible' }, { title: 'Caption is readable' }],
+    ac: [{ title: 'Caption is visible' }, { title: 'Caption is readable' }],
     spec_tests: [{ feature: 'Export', rule: 'caption', example: 'file exists', kind: 'example', status: 'pending', command: 'true' }] });
   vi.setSystemTime(base + 60_000);
   TicketBoard.run(workspace, false, board => board.claim(key, { todo_id: todo, worktree_id: todo, branch: `wrenyard/${todo}` }));
@@ -146,12 +146,12 @@ async function richTicket() {
     { id: 'next-day', role: 'user', text: '新的一天，继续。', createdAt: at(day + 2 * 60_000) },
   ]);
   vi.setSystemTime(base + day + 3 * 60_000);
-  const directory = join(workspace, 'evidence', key, todo, 'e2e', 'e1');
+  const directory = join(workspace, 'evidence', key, todo, 'ac', 'ac1');
   await mkdir(directory, { recursive: true });
   await copyFile(screenshot, join(directory, 'caption.png'));
   const now = new Date(base + day + 3 * 60_000);
   await utimes(join(directory, 'caption.png'), now, now);
-  const artifacts = [{ uri: `state://evidence/${key}/${todo}/e2e/e1/caption.png`, ...await verifyAcceptanceArtifact(join(directory, 'caption.png'), join(workspace, 'evidence', key, todo)) }];
+  const artifacts = [{ uri: `state://evidence/${key}/${todo}/ac/ac1/caption.png`, ...await verifyAcceptanceArtifact(join(directory, 'caption.png'), join(workspace, 'evidence', key, todo)) }];
   const sha = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: checkout, encoding: 'utf8' }).trim();
   TicketBoard.run(workspace, false, board => {
     const candidate = board.handoff(key, sha, artifacts);
@@ -163,9 +163,9 @@ async function richTicket() {
   TicketBoard.run(workspace, false, board => board.recordCiRun(key, { seq: 1, phase: 'handoff', commit: sha, started_at: new Date().toISOString(),
     items: [{ source: 'ticket', command: 'true', status: 'passed', exit: 0, duration_ms: 2000, log_uri: 'state://evidence/1.jsonl' }] }));
   vi.setSystemTime(base + day + 4 * 60_000 + 30_000);
-  TicketBoard.run(workspace, false, board => board.markE2E(key, 'e2', 'failed', 'The caption is too small.'));
+  TicketBoard.run(workspace, false, board => board.markAc(key, 'ac2', 'failed', 'The caption is too small.', 'ticket-bot'));
   vi.setSystemTime(base + day + 5 * 60_000);
-  TicketBoard.run(workspace, false, board => board.markE2E(key, 'e1', 'failed', 'The caption is cropped.'));
+  TicketBoard.run(workspace, false, board => board.markAc(key, 'ac1', 'failed', 'The caption is cropped.', 'ticket-bot'));
   vi.setSystemTime(base + day + 6 * 60_000);
   TicketBoard.run(workspace, false, board => board.recordCiRun(key, { seq: 2, phase: 'integration', commit: sha, target: `main@${sha.slice(0, 7)}`, started_at: new Date().toISOString(),
     items: [{ source: 'ticket', command: 'true', status: 'passed', exit: 0, duration_ms: 2100, log_uri: 'state://evidence/2.jsonl' },
@@ -200,8 +200,8 @@ describe('Ticket thread', () => {
     // Midnight separates consecutive events. Four later events fold to the last two.
     const events = () => Array.from(thread.querySelectorAll<HTMLElement>('[data-event][data-message-id]'));
     const titles = () => events().map(node => node.title);
-    expect(events().map(node => node.dataset.event)).toEqual(['round', 'notice', 'archived', 'e2e', 'ci']);
-    expect(titles()).toEqual([expect.stringContaining('状态：待处理 → 进行中'), '已更新资料', '历史自动修复记录（已折叠）', 'E2E「Caption is visible」未通过', '合入前 CI 未通过：`pnpm test` 退出 1']);
+    expect(events().map(node => node.dataset.event)).toEqual(['round', 'notice', 'archived', 'ac', 'ci']);
+    expect(titles()).toEqual([expect.stringContaining('状态：待处理 → 进行中'), '已更新资料', '历史自动修复记录（已折叠）', 'AC「Caption is visible」未通过', '合入前 CI 未通过：`pnpm test` 退出 1']);
     expect(events().every(node => node.firstElementChild?.classList.contains('size-5') && node.querySelector('time') && !node.querySelector('pre'))).toBe(true);
     expect(events().filter(node => node.querySelector('button')).map(node => node.dataset.event)).toEqual(['round', 'archived', 'ci']);
     expect(thread.textContent).not.toMatch(/system/);
@@ -218,7 +218,7 @@ describe('Ticket thread', () => {
     const more = Array.from(thread.querySelectorAll('button')).find(button => button.textContent === '展开 2 条系统事件')!;
     await click(more);
     expect(titles()).toEqual([expect.stringContaining('状态：待处理 → 进行中'), '已更新资料', '历史自动修复记录（已折叠）', `提交 ${sha.slice(0, 7)} feat: add the caption`,
-      'E2E「Caption is readable」未通过', 'E2E「Caption is visible」未通过', '合入前 CI 未通过：`pnpm test` 退出 1']);
+      'AC「Caption is readable」未通过', 'AC「Caption is visible」未通过', '合入前 CI 未通过：`pnpm test` 退出 1']);
     await click(Array.from(thread.querySelectorAll('button')).find(button => button.textContent === '收起系统事件')!);
     expect(events()).toHaveLength(5);
     // Source: three-column workbench spec §7.2.
@@ -310,7 +310,7 @@ describe('Ticket thread', () => {
     expect(rounds[0].textContent).toContain('系统派发了');
     expect(rounds[1].textContent).toContain('第 2 轮派发了');
     expect(rounds[1].getAttribute('title')).toContain('状态：待处理 → 进行中');
-    expect(rounds[1].querySelector('button[aria-label="编码实施 · 运行中"]')?.textContent).toContain('fixture/worker');
+    expect(rounds[1].querySelector('button[aria-label="编码实施 · 运行中"]')?.textContent).toContain('Pi · Worker');
     expect(timeline.querySelectorAll('[data-event="notice"]')).toHaveLength(4);
     expect(timeline.textContent).not.toContain('展开');
   });
@@ -448,8 +448,8 @@ describe('Unified session view', () => {
     const panel = await openTicket(key);
     expect(panel.querySelector('[role="tab"][id$="-sessions"]')?.textContent).toBe('会话2');
     expect(panel.textContent).not.toMatch(/已中断|守护进程|Pi 会话运行中/);
-    const run = panel.querySelector('[aria-label="Worker 返工 · 运行中"]')!;
-    expect(run.getAttribute('title')).toContain('Worker 返工 · 运行中 · fixture/worker · ');
+    const run = panel.querySelector('[aria-label="执行员返工 · 运行中"]')!;
+    expect(run.getAttribute('title')).toContain('执行员返工 · 运行中 · Pi · Worker · ');
     // Source: thread activity and system timeline redesign spec, sections 5.1 and 9.C.
     const scroll = vi.spyOn(HTMLElement.prototype, 'scrollIntoView');
     await click(run);
@@ -459,8 +459,8 @@ describe('Unified session view', () => {
     expect(panel.querySelectorAll('[aria-label="会话记录"] > li')).toHaveLength(2);
     expect(row.querySelector('[data-session-running]')).toBeTruthy();
     expect(row.textContent).toContain('编码实施');
-    expect(row.textContent).toContain('Worker');
-    expect(run.textContent).toContain('Worker 返工');
+    expect(row.textContent).toContain('执行员');
+    expect(run.textContent).toContain('执行员返工');
     expect(scroll).toHaveBeenCalledWith({ block: 'nearest', behavior: 'instant' });
     expect(getSidePanelState()).toMatchObject({ view: 'transcript', ticketKey: key, sessionId: `router-${todo}-1` });
     const target = { view: 'transcript', generation, ticketKey: key, sessionId: `router-${todo}-1` } as const;

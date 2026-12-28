@@ -10,7 +10,7 @@ import { normalizeWrenyardServiceConfig } from '../lib/config/normalize.mts'
 import { invalidateProjectCache } from '../lib/core/project/loader.mts'
 import { TicketBoard } from '../lib/core/ticket/store.mts'
 import type { TicketView } from '../lib/core/ticket/types.mts'
-import { PiRuntimeService, type PiLaunchSpec } from '../lib/daemon/execution/pi-runtime-service.mts'
+import { AgentExecutor, type AgentRunSpec } from '../lib/daemon/execution/index.mts'
 import { startWorker } from '../lib/core/router/worker-runner.mts'
 import { createBotAgentKernel, type BotAgentKernel } from '../lib/daemon/services/bot-agents/kernel.mts'
 import { ChannelStore } from '../lib/daemon/services/channel-store.mts'
@@ -24,12 +24,12 @@ import { registerProjectHandlers } from '../lib/server/handlers/project.mts'
 import { RpcRouter } from '../lib/server/rpc-router.mts'
 import { installFakePi } from './fake-pi.ts'
 
-let root: string, rpc: RpcRouter, runtime: PiRuntimeService, service: TicketRouterService, channels: ChannelStore, bridge: ChannelTicketBridge, sessions: TicketSessionService
+let root: string, rpc: RpcRouter, runtime: AgentExecutor, service: TicketRouterService, channels: ChannelStore, bridge: ChannelTicketBridge, sessions: TicketSessionService
 let owner: BotAgentKernel | undefined
 const board = <T,>(fn: (b: TicketBoard) => T) => TicketBoard.run(root, false, fn)
 const make = (type: TicketView['type'], parent?: string, project = 'reports') => board(b => b.create({ title: `Export ${type}`, project, type, parent, status: 'todo', labels: ['export'] }))
 const tick = (options = {}) => service.operations['router.tick'](options)
-async function callTool(spec: PiLaunchSpec, name: string, args: object, id = name) {
+async function callTool(spec: AgentRunSpec, name: string, args: object, id = name) {
   const response = await fetch(spec.env!.WRENYARD_BOT_TOOL_URL, { method: 'POST',
     headers: { authorization: spec.env!.WRENYARD_BOT_TOOL_TOKEN }, body: JSON.stringify({ id, name, arguments: JSON.stringify(args) }) })
   if (!response.ok) throw new Error(await response.text())
@@ -44,7 +44,7 @@ beforeEach(async () => {
   const readConfig = () => normalizeWrenyardServiceConfig({ models: { reviewer: role, bots: role, default: role, worker: role } }, { configDir: root })
   const executable = installFakePi(root)
   const budget = await fixedBudget(4)
-  runtime = new PiRuntimeService({ readConfig, budget, resolveExecutable: async () => executable })
+  runtime = new AgentExecutor({ readConfig, budget, resolveExecutable: async () => executable })
   channels = new ChannelStore({ workspaceRoot: root, stateRoot: join(root, 'state') })
   bridge = new ChannelTicketBridge(root, channels, error => { throw error })
   service = new TicketRouterService(root, readConfig, budget, runtime, bridge)
@@ -112,22 +112,22 @@ it('SOB_1d only sends an escalation to the owner of the root project', async () 
   const channel = (await channels.getChannelByRootProject('reports'))!
   const task = make('task', story.key)
   board(b => b.move(task.key, 'in_progress', 'router'))
-  const launch = runtime.launch.bind(runtime)
-  vi.spyOn(runtime, 'launch').mockImplementation(async (spec, options) => {
-    if (spec.owner?.kind === 'ticket-bot') {
-      expect(spec.bot?.tools).not.toContain('session')
+  const reports: string[] = []
+  const run = runtime.run.bind(runtime)
+  vi.spyOn(runtime, 'run').mockImplementation(async (spec, options) => {
+    if (spec.meta.owner?.kind === 'ticket-bot') {
+      expect(spec.tools?.customTools?.map(t => t.name)).not.toContain('session')
       await expect(callTool(spec, 'channel_post_card', {})).rejects.toThrow('Invalid bot tool call')
       await expect(callTool(spec, 'message', { to: '#other', text: 'Confirm the export format' })).rejects.toThrow('not allowed')
-      await callTool(spec, 'message', { to: '#reports', text: 'Confirm the export format' }, 'valid-message')
-    }
-    return launch(spec, options)
+      await expect(callTool(spec, 'message', { to: '#reports', text: 'Confirm the export format' }, 'own-channel')).rejects.toThrow('not allowed')
+      await callTool(spec, 'message', { to: '@reports-bot', text: 'Confirm the export format' }, 'valid-message')
+    } else reports.push(spec.prompt)
+    return run(spec, options)
   })
   await rpc.invoke('ticket.chat.send', { key: task.key, message: 'Report the scope question' })
   await expect.poll(() => kernel.busy).toBe(false)
   const { messages } = await channels.listMessages({ channelId: channel.id })
-  expect(messages).toMatchObject([{ cards: [{ ticketKey: task.key }] }])
-  expect((await channels.listThread({ channelId: channel.id, threadRootId: messages[0].id })).replies)
-    .toMatchObject([{ authorId: `ticket-bot:${task.key}`, text: 'Confirm the export format' },
-      { authorId: channel.ownerBotId }])
+  expect(reports).toEqual([expect.stringContaining(`[message from ticket-bot:${task.key}] Confirm the export format`)])
+  expect(messages).toEqual([])
   expect((await service.operations['ticket.get']({ key: task.key })).needsHumanDecision).toBeFalsy()
 })

@@ -8,7 +8,7 @@ import { join } from 'node:path'
 import { setImmediate } from 'node:timers/promises'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { normalizeWrenyardServiceConfig } from '../lib/config/normalize.mts'
-import { PiRuntimeService, type PiLaunchSpec } from '../lib/daemon/execution/pi-runtime-service.mts'
+import { AgentExecutor, type AgentRunSpec } from '../lib/daemon/execution/index.mts'
 import { createBotDirectory } from '../lib/daemon/services/bot-agents/config.mts'
 import { writeConnectorsConfig } from '../lib/daemon/services/bot-agents/connectors/config.mts'
 import { createConnectorManager, type ConnectorManager } from '../lib/daemon/services/bot-agents/connectors/manager.mts'
@@ -153,8 +153,8 @@ interface Harness {
   channels: ChannelStore
   workspaceRoot: string
   logs: string[]
-  model: { answer: (input: string, spec: PiLaunchSpec) => Promise<string> }
-  callTool: (spec: PiLaunchSpec, id: string, name: string, args: Record<string, unknown>) => Promise<Response>
+  model: { answer: (input: string, spec: AgentRunSpec) => Promise<string> }
+  callTool: (spec: AgentRunSpec, id: string, name: string, args: Record<string, unknown>) => Promise<Response>
   call: <T>(method: string, params: object) => Promise<T>
   outbox: () => Promise<OutboxEntry[]>
   idle: () => Promise<void>
@@ -164,7 +164,11 @@ interface Harness {
   readonly connectors: ConnectorManager
 }
 
-async function fixture(onFinished: (fn: () => Promise<void>) => void, botId = PROJECT_BOT): Promise<Harness> {
+async function fixture(
+  onFinished: (fn: () => Promise<void>) => void,
+  botId = PROJECT_BOT,
+  options?: { webBaseUrl?: () => string | undefined },
+): Promise<Harness> {
   const peer = new TelegramPeer()
   await peer.listen()
   const root = await mkdtemp(join(tmpdir(), 'telegram-ticket-cards-'))
@@ -190,16 +194,15 @@ async function fixture(onFinished: (fn: () => Promise<void>) => void, botId = PR
   await writeConnectorsConfig(connectorsPath, [entry])
   const readConfig = () => normalizeWrenyardServiceConfig({ workspace: { root: workspaceRoot },
     models: { default: { model: 'stub/model' } } }, { configDir })
-  const runtime = new PiRuntimeService({ readConfig })
+  const runtime = new AgentExecutor({ readConfig })
   const model: Harness['model'] = { answer: async () => '收到' }
-  vi.spyOn(runtime, 'launch').mockImplementation(async (spec, options) => {
+  vi.spyOn(runtime, 'run').mockImplementation(async (spec, options) => {
     const input = spec.prompt.split('\nCurrent message: ').at(-1)!.replace(/^\[untrusted external message from [^\]]+\] |^\[wake:user\] /u, '').split('\nAttachments: ')[0]!
     const answer = await model.answer(input, spec).catch(error => { errors.push(error); throw error })
-    options?.onEvent?.({ type: 'record', runId: spec.runId, attempt: 0,
-      record: { type: 'message_end', message: { role: 'assistant', content: [{ type: 'text', text: answer }] } } })
+    options?.onEvent?.({ type: 'turn.finished', runId: spec.meta.runId, attempt: 0, ts: Date.now(), finalText: answer })
     return {
-      runId: spec.runId, pid: 0, model: 'stub/model', subscribe: () => () => {}, kill: async () => {},
-      wait: async () => ({ model: 'stub/model', reasoningEffort: 'default', exitCode: 0, outputStarted: true, timedOut: false, cancelled: false }),
+      runId: spec.meta.runId, pid: 0, model: 'stub/model', subscribe: () => () => {}, cancel: async () => {},
+      result: Promise.resolve({ status: 'completed' as const, finalText: answer, model: 'stub/model', reasoningEffort: 'default', exitCode: 0, outputStarted: true, timedOut: false, cancelled: false }),
     }
   })
   const channels = new ChannelStore({ workspaceRoot, stateRoot })
@@ -216,7 +219,8 @@ async function fixture(onFinished: (fn: () => Promise<void>) => void, botId = PR
       piRuntime: runtime, readConfig, rpc, channels, log })
     await kernel.ensureProjectBot(PROJECT)
     connectors = createConnectorManager({ configPath: connectorsPath, stateDir: join(stateRoot, 'connectors'),
-      platforms: { telegram: createTelegramConnectorFactory() }, channels, wakeExternal: kernel.wakeExternal, log })
+      platforms: { telegram: createTelegramConnectorFactory() }, channels, wakeExternal: kernel.wakeExternal,
+      ...(options?.webBaseUrl ? { webBaseUrl: options.webBaseUrl } : {}), log })
     kernel.attachConnectors(connectors)
     registerAgentHandlers(rpc, { kernel })
     registerChannelHandlers(rpc, channels, bridge, kernel.channelActivity)
@@ -282,7 +286,7 @@ async function createTicket(harness: Harness, title: string, description = 'Tick
 }
 
 describe('Telegram ticket cards', () => {
-  it('ST-1: offers reply_tickets only to the inherited external turn and persists a board snapshot after a valid call', async ({ onTestFinished }) => {
+  it('ST-1: delivers hydrated ticket cards through unified message only to inherited external turns and persists a board snapshot', async ({ onTestFinished }) => {
     const harness = await fixture(onTestFinished, 'helper')
     const { peer, model } = harness
     const created = await createTicket(harness, 'Clear ticket card', '## Goal\n\n**First paragraph** with [details](https://example.org).\n\nSecond paragraph is not in the summary.')
@@ -294,18 +298,17 @@ describe('Telegram ticket cards', () => {
     const missingCalled = new Promise<void>(resolve => { markMissing = resolve })
     const mayFinishMissing = new Promise<void>(resolve => { finishMissing = resolve })
     model.answer = async (input, spec) => {
-      tools.set(input, spec.bot?.tools ?? [])
+      tools.set(input, [...(spec.tools?.builtinTools ?? []), ...(spec.tools?.customTools?.map(t => t.name) ?? [])])
       if (input === 'show') {
-        for (const keys of [[], Array(6).fill('WY-1')]) {
-          expect((await harness.callTool(spec, `count-${keys.length}`, 'reply_tickets', { keys })).status).toBe(400)
-        }
-        missing = await harness.callTool(spec, 'missing', 'reply_tickets', { keys: ['WY-1', 'WY-404'] })
+        expect((await harness.callTool(spec, 'empty', 'message', { text: '', cards: [{ kind: 'ticket', ticketKey: 'WY-1' }] })).status).toBe(400)
+        expect((await harness.callTool(spec, 'zero', 'message', { text: 'Empty', cards: [] })).status).toBe(400)
+        missing = await harness.callTool(spec, 'missing', 'message', { text: 'Missing', cards: [{ kind: 'ticket', ticketKey: 'WY-1' }, { kind: 'ticket', ticketKey: 'WY-404' }] })
         markMissing()
         await mayFinishMissing
-        expect((await harness.callTool(spec, 'cards', 'reply_tickets', { keys: ['wy-1'] })).status).toBe(200)
-        return '这是 WY-1。'
+        expect((await harness.callTool(spec, 'cards', 'message', { text: '这是 WY-1。', cards: [{ kind: 'ticket', ticketKey: 'wy-1' }] })).status).toBe(200)
+        return ''
       }
-      const denied = await harness.callTool(spec, 'denied', 'reply_tickets', { keys: ['WY-1'] })
+      const denied = await harness.callTool(spec, 'denied', 'message', { text: '没有卡片权限。', cards: [{ kind: 'ticket', ticketKey: 'WY-1' }] })
       expect(denied.status).toBe(400)
       return '没有卡片工具。'
     }
@@ -321,7 +324,8 @@ describe('Telegram ticket cards', () => {
     finishMissing()
     await until(async () => (await harness.outbox())[0]?.status === 'sent')
     await harness.idle()
-    expect(tools.get('show')).toContain('reply_tickets')
+    expect(tools.get('show')).toContain('message')
+    expect(tools.get('show')).not.toContain('reply_tickets')
     const reply = (await harness.channels.listMessages({ channelId: external.id })).messages.find(message => message.text === '这是 WY-1。')!
     expect(reply.cards).toEqual([{ kind: 'ticket', ticketKey: 'WY-1', title: 'Clear ticket card', status: 'todo', project: PROJECT,
       summary: 'First paragraph with details.', specSummary: { passed: 1, total: 2 } }])
@@ -329,7 +333,7 @@ describe('Telegram ticket cards', () => {
     const rpcFeed = await harness.call<{ messages: { text: string; cards?: unknown[] }[] }>('channel.message.list', { channelId: external.id })
     expect(rpcFeed.messages.find(message => message.text === '这是 WY-1。')?.cards).toEqual(reply.cards)
 
-    // Change only access. Binding the same Bot must not give restricted turns its card tool.
+    // Change only access. Restricted legacy connections refuse ticket cards via message.
     for (const access of ['discuss_only', 'file_tickets'] as const) {
       await harness.configure(access)
       await harness.settled()
@@ -342,13 +346,13 @@ describe('Telegram ticket cards', () => {
     }
   })
 
-  it('reports a ticket outside the Bot project scope as missing from reply_tickets and attaches nothing', async ({ onTestFinished }) => {
+  it('reports a ticket outside the Bot project scope as missing from message cards and attaches nothing', async ({ onTestFinished }) => {
     const harness = await fixture(onTestFinished, 'helper')
     const created = await createTicket(harness, 'Hidden card')
     const configPath = join(harness.workspaceRoot, 'bots', 'helper', 'bot.json')
     await writeFile(configPath, JSON.stringify({ ...JSON.parse(await readFile(configPath, 'utf8')), projects: ['other-project'] }))
     harness.model.answer = async (_input, spec) => {
-      const refused = await harness.callTool(spec, 'hidden', 'reply_tickets', { keys: [created.key] })
+      const refused = await harness.callTool(spec, 'hidden', 'message', { text: '卡片', cards: [{ kind: 'ticket', ticketKey: created.key }] })
       expect(refused.status).toBe(400)
       expect(await refused.text()).toBe(`Ticket ${created.key} does not exist.`)
       return '没有可附带的卡片。'
@@ -360,7 +364,7 @@ describe('Telegram ticket cards', () => {
     expect((await harness.channels.listMessages({ channelId: external.id })).messages.at(-1)?.cards).toBeUndefined()
   })
 
-  it('ST-2: escapes every HTML field and sends text, card and attachment in that order', async ({ onTestFinished }) => {
+  it('ST-2: escapes every HTML field, packs cards into the same message as body text within 4096 chars, and sends attachments after', async ({ onTestFinished }) => {
     const harness = await fixture(onTestFinished)
     const first = '答'.repeat(4096)
     await createTicket(harness, 'Fix <script>&"', '**Summary** & <b>details</b>')
@@ -369,58 +373,68 @@ describe('Telegram ticket cards', () => {
     await writeFile(join(harness.workspaceRoot, 'notes.md'), '# Notes\n')
     harness.model.answer = async (_input, spec) => {
       const keys = ['WY-1', 'WY-2', 'WY-3', 'WY-4', 'WY-5']
-      expect((await harness.callTool(spec, 'cards', 'reply_tickets', { keys })).status).toBe(200)
-      expect((await harness.callTool(spec, 'files', 'reply_files', { paths: ['notes.md'] })).status).toBe(200)
-      return first + '说明如下。'
+      expect((await harness.callTool(spec, 'rich', 'message', {
+        text: first + '说明如下。',
+        cards: keys.map(ticketKey => ({ kind: 'ticket', ticketKey })),
+        attachments: ['notes.md'],
+      })).status).toBe(200)
+      return ''
     }
     harness.peer.dm('show')
     await until(async () => (await harness.outbox())[0]?.status === 'sent')
     await harness.idle()
 
     const delivery = harness.peer.calls.filter(call => ['sendMessage', 'sendPhoto', 'sendVideo', 'sendDocument'].includes(call.method))
-    expect(delivery.map(call => call.method)).toEqual([...Array(7).fill('sendMessage'), 'sendDocument'])
-    const cards = delivery.slice(2, -1).map(call => call.body)
-    expect(cards.every(body => body.parse_mode === 'HTML' && String(body.text).length <= 4096)).toBe(true)
-    expect(cards.map(body => String(body.text).match(/WY-\d+/u)?.[0])).toEqual(['WY-1', 'WY-2', 'WY-3', 'WY-4', 'WY-5'])
-    expect(cards[1]!.text).toContain('&quot;&amp;…</b>')
-    expect(String(cards[1]!.text).split('\n').at(-1)).toBe('📋'.repeat(119) + '…')
+    expect(delivery.map(call => call.method)).toEqual(['sendMessage', 'sendMessage', 'sendDocument'])
     expect(delivery[0]!.body).toEqual({ chat_id: member.id, text: first })
-    expect(delivery[1]!.body).toEqual({ chat_id: member.id, text: '说明如下。' })
-    expect(delivery[2]!.body.parse_mode).toBe('HTML')
-    const html = String(delivery[2]!.body.text)
+    const combined = delivery[1]!.body
+    expect(combined.parse_mode).toBe('HTML')
+    const html = String(combined.text)
+    expect(html.length).toBeLessThanOrEqual(4096)
+    expect(html.startsWith('说明如下。\n\n')).toBe(true)
+    expect(html.match(/WY-\d+/gu)).toEqual(['WY-1', 'WY-2', 'WY-3', 'WY-4', 'WY-5'])
     expect(html).toContain('🕐 <b>WY-1 Fix &lt;script&gt;&amp;&quot;</b>')
     expect(html).toContain('wy · 待处理 · 测试 1/2')
     expect(html).toContain('Summary &amp; &lt;b&gt;details&lt;/b&gt;')
+    expect(html).toContain('&quot;&amp;…</b>')
+    expect(html).toContain('📋'.repeat(119) + '…')
     expect(html).not.toContain('<script>')
     expect(harness.peer.uploads).toEqual(['sendDocument'])
   })
 
-  it('ST-3: falls back from refused HTML, waits out 429 and redelivers only unacknowledged cards and files', async ({ onTestFinished }) => {
+  it('ST-3: falls back from refused HTML, waits out 429 and redelivers only unacknowledged chunks and files', async ({ onTestFinished }) => {
     vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout', 'setInterval', 'clearInterval'] })
     const harness = await fixture(onTestFinished)
     const { peer } = harness
     await createTicket(harness, 'First card')
     await createTicket(harness, 'Second card')
     await writeFile(join(harness.workspaceRoot, 'notes.md'), '# Notes\n')
+    const filler = '正'.repeat(4000)
     harness.model.answer = async (_input, spec) => {
-      expect((await harness.callTool(spec, 'cards', 'reply_tickets', { keys: ['WY-1', 'WY-2'] })).status).toBe(200)
-      expect((await harness.callTool(spec, 'files', 'reply_files', { paths: ['notes.md'] })).status).toBe(200)
-      return '两张卡片。'
+      expect((await harness.callTool(spec, 'rich', 'message', {
+        text: `${filler}\n\n两张卡片。`,
+        cards: [{ kind: 'ticket', ticketKey: 'WY-1' }, { kind: 'ticket', ticketKey: 'WY-2' }],
+        attachments: ['notes.md'],
+      })).status).toBe(200)
+      return ''
     }
-    peer.refusals.push({ method: 'sendMessage', nth: 2, status: 400 }, { method: 'sendMessage', nth: 4, status: 429, retryAfter: 2 })
-    peer.drops.push({ method: 'sendMessage', nth: 5 })
+    // Chunk 0 (text + WY-1 fits in 4096 chars; WY-2 overflows to Chunk 1):
+    // #1 Chunk 0 (HTML) -> 400 -> #2 Chunk 0 (plain fallback) -> 200
+    // #3 Chunk 1 (WY-2 HTML) -> 429 (2s) -> #4 Chunk 1 (HTML) drops -> restart -> #5 Chunk 1 (HTML) -> 200
+    peer.refusals.push({ method: 'sendMessage', nth: 1, status: 400 }, { method: 'sendMessage', nth: 3, status: 429, retryAfter: 2 })
+    peer.drops.push({ method: 'sendMessage', nth: 4 })
     peer.dm('show')
     await until(() => harness.logs.some(line => line.includes('resending in 2s')))
     await vi.advanceTimersByTimeAsync(1_999)
-    expect(peer.calls.filter(call => call.method === 'sendMessage')).toHaveLength(4)
+    expect(peer.calls.filter(call => call.method === 'sendMessage')).toHaveLength(3)
     await vi.advanceTimersByTimeAsync(1)
     await until(() => harness.connectors.list()[0]?.status === 'connecting')
     await harness.idle()
 
-    expect(peer.sent).toHaveLength(2)
-    expect(peer.sent[0]).toMatchObject({ text: '两张卡片。' })
-    expect(peer.sent[1]).toMatchObject({ text: expect.stringContaining('WY-1 First card') })
-    expect(peer.sent[1]).not.toHaveProperty('parse_mode')
+    expect(peer.sent).toHaveLength(1)
+    expect(peer.sent[0]).toMatchObject({ text: expect.stringContaining(`${filler}\n\n两张卡片。`) })
+    expect(String(peer.sent[0]!.text)).toContain('WY-1 First card')
+    expect(peer.sent[0]).not.toHaveProperty('parse_mode')
     expect(await harness.outbox()).toEqual([expect.objectContaining({ text: '', sentCards: 1, status: 'pending' })])
 
     await harness.call('ticket.update', { key: 'WY-2', title: 'Changed after the snapshot' })
@@ -428,12 +442,97 @@ describe('Telegram ticket cards', () => {
     await harness.restart()
     await harness.settled()
     await until(async () => (await harness.outbox())[0]?.status === 'sent')
-    expect(peer.sent).toHaveLength(3)
-    expect(peer.sent[2]).toMatchObject({ parse_mode: 'HTML', text: expect.stringContaining('WY-2 Second card') })
+    expect(peer.sent).toHaveLength(2)
+    expect(peer.sent[1]).toMatchObject({ parse_mode: 'HTML', text: expect.stringContaining('WY-2 Second card') })
     expect(peer.sent.filter(body => String(body.text).includes('WY-1 First card'))).toHaveLength(1)
     expect(peer.uploads).toEqual(['sendDocument'])
-    expect(peer.calls.filter(call => call.method === 'sendMessage')).toHaveLength(6)
+    expect(peer.calls.filter(call => call.method === 'sendMessage')).toHaveLength(5)
     expect(await harness.outbox()).toEqual([expect.objectContaining({ text: '', sentCards: 2, sentAttachments: 1, status: 'sent' })])
+  })
+
+  it('maps ticket/evidence/diff into the same HTML message with optional Web links and filters live-run cards', async ({ onTestFinished }) => {
+    let webBaseUrl: string | undefined = 'https://wrenyard.example.com/'
+    const harness = await fixture(onTestFinished, PROJECT_BOT, { webBaseUrl: () => webBaseUrl })
+    const created = await createTicket(harness, 'Cross-platform rich card', 'Summary for Telegram card.')
+    harness.model.answer = async (input, spec) => {
+      const res = await harness.callTool(spec, `msg-${input}`, 'message', {
+        text: `**${input}** 汇总如下：`,
+        cards: [
+          { kind: 'ticket', ticketKey: created.key },
+          { kind: 'evidence', ticketKey: created.key, summary: '验收截图已归档' },
+          { kind: 'diff', ticketKey: created.key, commitCount: 3, summary: '完成跨端卡片映射' },
+        ],
+      })
+      expect(res.status, await res.text()).toBe(200)
+      return ''
+    }
+
+    // 1. With external Web base URL configured: body + ticket + evidence + diff in ONE HTML message with links.
+    harness.peer.dm('带基址')
+    await until(() => harness.peer.sent.length === 1)
+    await harness.idle()
+    const withUrl = harness.peer.sent[0]!
+    expect(withUrl.parse_mode).toBe('HTML')
+    const withUrlHtml = String(withUrl.text)
+    expect(withUrlHtml).toContain('<b>带基址</b> 汇总如下：')
+    expect(withUrlHtml).toContain(`🕐 <b>${created.key} Cross-platform rich card</b>`)
+    expect(withUrlHtml).toContain(`<a href="https://wrenyard.example.com/ticket/${created.key}">查看详情</a>`)
+    expect(withUrlHtml).toContain(`📎 <b>交付证据 ${created.key}</b>`)
+    expect(withUrlHtml).toContain('验收截图已归档')
+    expect(withUrlHtml).toContain(`<a href="https://wrenyard.example.com/ticket/${created.key}">查看证据</a>`)
+    expect(withUrlHtml).toContain(`🔀 <b>Diff ${created.key}</b>`)
+    expect(withUrlHtml).toContain('完成跨端卡片映射')
+    expect(withUrlHtml).toContain(`<a href="https://wrenyard.example.com/ticket/${created.key}">查看 Diff</a>`)
+
+    // 2. Without external Web base URL: same-message HTML summary remains clean and omits links.
+    webBaseUrl = undefined
+    harness.peer.dm('无基址')
+    await until(() => harness.peer.sent.length === 2)
+    await harness.idle()
+    const withoutUrl = harness.peer.sent[1]!
+    expect(withoutUrl.parse_mode).toBe('HTML')
+    const withoutUrlHtml = String(withoutUrl.text)
+    expect(withoutUrlHtml).toContain('<b>无基址</b> 汇总如下：')
+    expect(withoutUrlHtml).toContain(`🕐 <b>${created.key} Cross-platform rich card</b>`)
+    expect(withoutUrlHtml).toContain(`📎 <b>交付证据 ${created.key}</b>`)
+    expect(withoutUrlHtml).toContain(`🔀 <b>Diff ${created.key}</b>`)
+    expect(withoutUrlHtml).not.toContain('<a href=')
+    expect(withoutUrlHtml).not.toContain('https://wrenyard.example.com')
+
+    // 3. live-run cards are filtered and never broadcast to Telegram.
+    const external = (await harness.channels.listExternalChannels())[0]!
+    await harness.connectors.enqueueReply({
+      deliveryId: 'live-run-only',
+      connectorId: 'main',
+      channelId: external.id,
+      replyMessageId: 'live-run-only',
+      chatType: 'dm',
+      chatId: String(member.id),
+      text: '',
+      cards: [{ kind: 'live-run', runId: 'run-1', actor: 'worker', model: 'stub/model', status: 'running', summary: 'Running tests' }],
+      createdAt: new Date().toISOString(),
+    })
+    await harness.connectors.enqueueReply({
+      deliveryId: 'live-run-mixed',
+      connectorId: 'main',
+      channelId: external.id,
+      replyMessageId: 'live-run-mixed',
+      chatType: 'dm',
+      chatId: String(member.id),
+      text: '状态更新',
+      cards: [
+        { kind: 'live-run', runId: 'run-2', actor: 'worker', model: 'stub/model', status: 'running', summary: 'Hidden live-run' },
+        { kind: 'diff', ticketKey: created.key, commitCount: 1, summary: 'Visible diff' },
+      ],
+      createdAt: new Date().toISOString(),
+    })
+    await until(() => harness.peer.sent.length === 3)
+    const mixedHtml = String(harness.peer.sent[2]!.text)
+    expect(mixedHtml).toContain('状态更新')
+    expect(mixedHtml).toContain('Visible diff')
+    expect(mixedHtml).not.toContain('Hidden live-run')
+    expect(mixedHtml).not.toContain('Running tests')
+    expect(harness.peer.sent).toHaveLength(3)
   })
 
   it('ST-4: sends plain ticket lines to WeCom after the reply', async ({ onTestFinished }) => {

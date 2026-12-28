@@ -13,7 +13,7 @@ import { attachmentPrompt } from '../lib/core/ticket/attachments.mts'
 import { factTicketFiles, readTicketFile, ticketFiles } from '../lib/core/ticket/files.mts'
 import { TicketBoard } from '../lib/core/ticket/store.mts'
 import { closeDb, initDb } from '../lib/db/connection.mts'
-import { PiRuntimeService } from '../lib/daemon/execution/pi-runtime-service.mts'
+import { AgentExecutor } from "../lib/daemon/execution/index.mts"
 import { TicketRouterService } from '../lib/daemon/services/ticket-router-service.mts'
 import type { WrenyardMethod, MethodParams, MethodResult } from '../lib/protocol/registry.mts'
 import { registerStorageHandlers } from '../lib/server/handlers/storage.mts'
@@ -31,7 +31,7 @@ const pngFile = `${pngSha.slice(0, 8)}-screen.png`
 const day = 86_400_000
 
 describe('Ticket attachments in the state root', () => {
-  let root: string, workspace: string, state: string, rpc: RpcRouter, runtime: PiRuntimeService, service: TicketRouterService
+  let root: string, workspace: string, state: string, rpc: RpcRouter, runtime: AgentExecutor, service: TicketRouterService
   const call = <M extends WrenyardMethod>(method: M, params: MethodParams<M>) => rpc.invoke(method, params) as Promise<MethodResult<M>>
   const ipc = <T,>(method: string, params: unknown) => rpc.invoke(method as WrenyardMethod, params, { transport: 'ipc' }) as Promise<T>
   const upload = (name: string, bytes: Buffer) => call('ticket.attachment.upload', { name, data: bytes.toString('base64') })
@@ -55,7 +55,7 @@ describe('Ticket attachments in the state root', () => {
     vi.stubEnv('WRENYARD_STATE_HOME', state)
     await initDb(join(state, 'wrenyard.db'))
     const readConfig = () => normalizeWrenyardServiceConfig({ workspace: { root: workspace }, models: { default: { model: 'ok/fixture', reasoningEffort: 'low' } } }, { configDir: root })
-    runtime = new PiRuntimeService({ readConfig, resolveExecutable: async () => { throw new Error('Not used') }, env: process.env })
+    runtime = new AgentExecutor({ readConfig, resolveExecutable: async () => { throw new Error('Not used') }, env: process.env })
     service = new TicketRouterService(workspace, readConfig, await fixedBudget(), runtime)
     rpc = new RpcRouter()
     registerTicketHandlers(rpc, service, runtime, readConfig)

@@ -3,6 +3,7 @@ import { hostname } from 'node:os'
 import { basename, isAbsolute, join, resolve } from 'node:path'
 import { stringify } from 'yaml'
 import { isPortablePathSegment } from '@wrenyard/paths'
+import { isNonLocalBranch } from '@wrenyard/protocol/common'
 import type { ProjectProbeResult } from '@wrenyard/protocol/project'
 import { nativeRealpathAsync, sameResolvedPath } from '../../config/worktree-roots.mts'
 import { runGit } from '../vcs/git.mts'
@@ -19,7 +20,7 @@ async function git(cwd: string, ...args: string[]): Promise<string> {
 }
 
 async function localBranch(root: string, requested?: string): Promise<string> {
-  const branches = (await git(root, 'for-each-ref', '--format=%(refname:strip=2)', 'refs/heads')).split(/\r?\n/u).filter(Boolean)
+  const branches = (await git(root, 'for-each-ref', '--format=%(refname:strip=2)', 'refs/heads')).split(/\r?\n/u).filter(name => name && !isNonLocalBranch(name))
   if (!branches.length) throw invalid('no_branches', 'No local Git branches found. Create an initial commit before registering this project.')
   if (requested !== undefined) {
     if (!branches.includes(requested)) throw invalid('invalid_branch', 'Choose an existing local Git branch.')
@@ -101,7 +102,7 @@ export async function addGitProject(workspace: string, input: Partial<ProjectPro
   const name = input.project ?? detected.project
   if (!validName(name)) throw invalid('invalid_project_id', 'Invalid or reserved project name. Use letters, numbers, dots, underscores or hyphens.')
   const ci = input.ci ?? detected.ci
-  if (ci.some(command => !command.trim() || command.includes('\0'))) throw invalid('invalid_ci', 'CI requires a non-empty command.')
+  if (ci.some(command => !command.trim() || command.includes('\0'))) throw invalid('invalid_ci', 'A delivery check requires a non-empty command.')
   const projects = join(workspace, 'projects')
   const dir = join(projects, name)
   const file = join(dir, `${name}.wyproj`)
@@ -116,7 +117,7 @@ export async function addGitProject(workspace: string, input: Partial<ProjectPro
     git: { default_branch: branch },
     hosts: { [hostname()]: root },
     worktree: { pool: options.pool, prewarm },
-    automation: { ci: ci.map(command => ({ command })) },
+    delivery: { checks: ci.map(command => ({ command })) },
   }
   await mkdir(dir, { recursive: true })
   const instructions = join(dir, 'AGENTS.md')

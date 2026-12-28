@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { normalizeWrenyardServiceConfig } from '../lib/config/normalize.mts'
-import { PiRuntimeService, type PiLaunchSpec } from '../lib/daemon/execution/pi-runtime-service.mts'
+import { AgentExecutor, type AgentRunSpec } from '../lib/daemon/execution/index.mts'
 import {
   createBotDirectory,
   formatIdentity,
@@ -175,13 +175,13 @@ describe('Bot session context', () => {
     writeFileSync(join(directory, 'memory', 'preference.md'), '---\nname: preference\ndescription: Use the sample format.\nmetadata:\n  type: user\n---\n\nPrefer the sample format.\n')
 
     const config = () => normalizeWrenyardServiceConfig({ workspace: { root }, models: { default: { model: 'bot-model' } } }, { configDir: root })
-    const runtime = new PiRuntimeService({ readConfig: config })
-    const launches: PiLaunchSpec[] = []
-    vi.spyOn(runtime, 'launch').mockImplementation(async (spec, options) => {
+    const runtime = new AgentExecutor({ readConfig: config })
+    const launches: AgentRunSpec[] = []
+    vi.spyOn(runtime, 'run').mockImplementation(async (spec, options) => {
       launches.push(spec)
-      options?.onEvent?.({ type: 'record', runId: spec.runId, attempt: 0, record: { type: 'message_end', message: { role: 'assistant', content: [{ type: 'text', text: 'Acknowledged' }] } } })
-      return { runId: spec.runId, pid: 0, model: 'bot-model', subscribe: () => () => {}, kill: async () => {},
-        wait: async () => ({ exitCode: 0, model: 'bot-model', reasoningEffort: 'default', outputStarted: true, timedOut: false, cancelled: false }) }
+      options?.onEvent?.({ type: 'turn.finished', runId: spec.meta.runId, attempt: 0, ts: Date.now(), finalText: 'Acknowledged' })
+      return { runId: spec.meta.runId, pid: 0, model: 'bot-model', subscribe: () => () => {}, cancel: async () => {},
+        result: Promise.resolve({ status: 'completed' as const, finalText: 'Acknowledged', exitCode: 0, model: 'bot-model', reasoningEffort: 'default', outputStarted: true, timedOut: false, cancelled: false }) }
     })
     const persistence = createJsonlPersistence({ workspaceRoot: root, stateRoot })
     const docs = new WorkspaceDocService(root, createDocumentAuthority({ workspaceRoot: root, stateRoot, persistence }))
@@ -197,7 +197,7 @@ describe('Bot session context', () => {
       kernel.wake('helper', 'Check the bot context')
       await expect.poll(() => launches.length).toBe(1)
       await expect.poll(() => kernel.busy || kernel.list().some(bot => bot.queued)).toBe(false)
-      const system = launches.at(-1)?.bot?.system ?? ''
+      const system = launches.at(-1)?.systemPrompt ?? ''
       expect(system).toContain('## AGENTS.md\n# Bot rules\nAnswer with the shortest correct reply.')
       expect(system).toContain('## memories\n# Bot memory\n- [preference](memory/preference.md) — Use the sample format.')
 
@@ -205,7 +205,7 @@ describe('Bot session context', () => {
       kernel.wake('plain', 'Check the plain bot context')
       await expect.poll(() => launches.length).toBe(2)
       await expect.poll(() => kernel.busy || kernel.list().some(bot => bot.queued)).toBe(false)
-      const plain = launches.at(-1)?.bot?.system ?? ''
+      const plain = launches.at(-1)?.systemPrompt ?? ''
       expect(plain).toContain('You are the Wrenyard bot "Plain" (plain).')
       expect(plain).not.toContain('## AGENTS.md')
       expect(plain).not.toContain('## memories')

@@ -1,5 +1,5 @@
 import { isTicketDeliveryRequest } from '@wrenyard/protocol/common'
-import type { AgentWakeParams, AgentWakeResult } from '@wrenyard/protocol/agent'
+import type { AgentSearchMessagesParams, AgentSearchMessagesResult, AgentWakeParams, AgentWakeResult } from '@wrenyard/protocol/agent'
 import type { TicketMethod, TicketParams, TicketResults } from '../protocol/methods/ticket.mts'
 import type { TicketSessionMethod, TicketSessionParams, TicketSessionResults } from '../protocol/methods/ticket-session.mts'
 import type { ProviderQuotaParams, ProviderQuotaResult, ProviderConfigureParams, ProviderConfigureResult, ProviderSignInParams, ProviderSignInResult } from '@wrenyard/protocol/provider'
@@ -16,6 +16,18 @@ import type {
   HealthPingResult,
   EventListParams,
   EventListResult,
+  PipelineListParams,
+  PipelineListResult,
+  PipelineLogsParams,
+  PipelineLogsResult,
+  PipelineRunsParams,
+  PipelineRunsResult,
+  PipelineStopParams,
+  PipelineStopResult,
+  PipelineToggleParams,
+  PipelineToggleResult,
+  PipelineTriggerParams,
+  PipelineTriggerResult,
   ProjectCommitParams,
   ProjectCommitResult,
   ProjectDescribeParams,
@@ -172,6 +184,31 @@ export class WrenyardClient {
     /** Queue one private user message for a bot; its reply arrives in the bot's own conversation. */
     wake: (params: AgentWakeParams): Promise<AgentWakeResult> => {
       return this.rpc.request<AgentWakeResult>('agent.wake', params)
+    },
+    /** Search human-visible messages across a bot's private conversation ledger. */
+    searchMessages: (params: AgentSearchMessagesParams): Promise<AgentSearchMessagesResult> => {
+      return this.rpc.request<AgentSearchMessagesResult>('agent.searchMessages', params)
+    },
+  }
+
+  readonly pipeline = {
+    list: (params: PipelineListParams = {}): Promise<PipelineListResult> => {
+      return this.rpc.request<PipelineListResult>('pipeline.list', params)
+    },
+    runs: (params: PipelineRunsParams = {}): Promise<PipelineRunsResult> => {
+      return this.rpc.request<PipelineRunsResult>('pipeline.runs', params)
+    },
+    logs: (params: PipelineLogsParams): Promise<PipelineLogsResult> => {
+      return this.rpc.request<PipelineLogsResult>('pipeline.logs', params)
+    },
+    trigger: (params: PipelineTriggerParams): Promise<PipelineTriggerResult> => {
+      return this.rpc.request<PipelineTriggerResult>('pipeline.trigger', params)
+    },
+    stop: (params: PipelineStopParams): Promise<PipelineStopResult> => {
+      return this.rpc.request<PipelineStopResult>('pipeline.stop', params)
+    },
+    toggle: (params: PipelineToggleParams): Promise<PipelineToggleResult> => {
+      return this.rpc.request<PipelineToggleResult>('pipeline.toggle', params)
     },
   }
 

@@ -8,7 +8,10 @@ import { join } from 'node:path'
 import { setImmediate } from 'node:timers/promises'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { normalizeWrenyardServiceConfig } from '../lib/config/normalize.mts'
-import { PiRuntimeService } from '../lib/daemon/execution/pi-runtime-service.mts'
+import { AgentExecutor, type AgentRunSpec } from '../lib/daemon/execution/index.mts'
+import { getWrenyardEventBus } from '../lib/events/event-bus.mts'
+import type { WrenyardEvent } from '../lib/events/event-types.mts'
+import { eventNotification } from '../lib/server/web-push.mts'
 import { createBotAgentKernel, type BotAgentKernel } from '../lib/daemon/services/bot-agents/kernel.mts'
 import { writeConnectorsConfig } from '../lib/daemon/services/bot-agents/connectors/config.mts'
 import { createConnectorManager, type ConnectorManager } from '../lib/daemon/services/bot-agents/connectors/manager.mts'
@@ -244,7 +247,10 @@ interface Harness {
   logs: string[]
   channels: ChannelStore
   projectChannel: ChannelRecord
+  readonly kernel: BotAgentKernel
   readonly connectors: ConnectorManager
+  setTurnHandler: (fn?: (spec: AgentRunSpec) => string | void | Promise<string | void>) => void
+  idle: () => Promise<void>
   /** The decision pushes persisted with the connection state. */
   pushes: () => Promise<DecisionPushRecord[]>
   /** The whole persisted connection state: the decision pushes and the reply outbox. */
@@ -267,6 +273,7 @@ interface FixtureOptions {
   enabled?: boolean
   /** Replace the Telegram adapter and the loader's project Bot check, to reach what the config forbids. */
   double?: { platform: string; connector: ExternalConnector }
+  webBaseUrl?: () => string | undefined
 }
 
 async function fixture(onFinished: (fn: () => Promise<void>) => void, options: FixtureOptions = {}): Promise<Harness> {
@@ -293,15 +300,16 @@ async function fixture(onFinished: (fn: () => Promise<void>) => void, options: F
   await writeConnectorsConfig(connectorsPath, [entry])
   const readConfig = () => normalizeWrenyardServiceConfig({ workspace: { root: workspaceRoot },
     models: { default: { model: 'stub/model' } } }, { configDir })
-  const runtime = new PiRuntimeService({ readConfig })
-  vi.spyOn(runtime, 'launch').mockImplementation(async (spec, launchOptions) => {
+  const runtime = new AgentExecutor({ readConfig })
+  let customTurnHandler: ((spec: AgentRunSpec) => string | void | Promise<string | void>) | undefined
+  vi.spyOn(runtime, 'run').mockImplementation(async (spec, launchOptions) => {
     // The Bot answers with what it read: enough for a group exchange and a reply that follows a failed push.
     const input = spec.prompt.split('\nCurrent message: ').at(-1)!.replace(/^\[untrusted external message from [^\]]+\] |^\[wake:user\] /u, '').split('\nAttachments: ')[0]!
-    launchOptions?.onEvent?.({ type: 'record', runId: spec.runId, attempt: 0,
-      record: { type: 'message_end', message: { role: 'assistant', content: [{ type: 'text', text: `收到：${input}` }] } } })
+    const text = customTurnHandler ? (await customTurnHandler(spec)) ?? '' : `收到：${input}`
+    launchOptions?.onEvent?.({ type: 'turn.finished', runId: spec.meta.runId, attempt: 0, ts: Date.now(), finalText: text })
     return {
-      runId: spec.runId, pid: 0, model: 'stub/model', subscribe: () => () => {}, kill: async () => {},
-      wait: async () => ({ model: 'stub/model', reasoningEffort: 'default', exitCode: 0, outputStarted: true, timedOut: false, cancelled: false }),
+      runId: spec.meta.runId, pid: 0, model: 'stub/model', subscribe: () => () => {}, cancel: async () => {},
+      result: Promise.resolve({ status: 'completed' as const, finalText: text, model: 'stub/model', reasoningEffort: 'default', exitCode: 0, outputStarted: true, timedOut: false, cancelled: false }),
     }
   })
   const channels = new ChannelStore({ workspaceRoot, stateRoot })
@@ -325,6 +333,7 @@ async function fixture(onFinished: (fn: () => Promise<void>) => void, options: F
     connectors = createConnectorManager({
       configPath: connectorsPath, stateDir: join(stateRoot, 'connectors'), platforms,
       channels,
+      ...(options.webBaseUrl ? { webBaseUrl: options.webBaseUrl } : {}),
       wakeExternal: kernel.wakeExternal,
       actOnCard: params => {
         if (params.action === 'resolve_decision') actCalls.push({ messageId: params.messageId, optionId: params.optionId, answersBefore: peer.answers.length, editsBefore: peer.edits.length })
@@ -340,7 +349,10 @@ async function fixture(onFinished: (fn: () => Promise<void>) => void, options: F
   await startAgents()
   const harness: Harness = {
     peer, logs, channels, projectChannel, actCalls,
+    get kernel() { return kernel },
     get connectors() { return connectors },
+    setTurnHandler: fn => { customTurnHandler = fn },
+    idle: async () => { while (kernel.busy) await setImmediate() },
     pushes: async () => (await harness.state()).decisionPushes,
     /** The whole persisted connection state. */
     state: async () => {
@@ -656,5 +668,211 @@ describe('Telegram decision buttons', () => {
     expect(await harness.cardOf(failing)).not.toHaveProperty('resolvedOptionId')
     expect((await harness.pushes()).find(push => push.messageId === failing.id && push.chatId === String(alice.id))!.status).toBe('delivered')
     expect(logs.some(line => line.includes('could not be recorded'))).toBe(true)
+  })
+
+  // Decision card via unified `message` tool promotes to ticket projection, system notifications, Telegram Inline Keyboard, and settles in place via click or thread reply.
+  it('ST-2 promotes message-inline decision cards (with companion summary cards) to ticket projection, notifications and Telegram buttons, and settles in place via click or thread reply', async ({ onTestFinished }) => {
+    const harness = await fixture(onTestFinished)
+    const { peer, channels, projectChannel } = harness
+    const events: WrenyardEvent[] = []
+    const unsubscribeEvents = getWrenyardEventBus().subscribe({ handle: event => { events.push(event) } })
+    onTestFinished(unsubscribeEvents)
+
+    const { key: clickTicket } = await harness.call<{ key: string }>('ticket.create', { title: 'Confirm release mode', project: PROJECT, type: 'task' })
+    const { key: replyTicket } = await harness.call<{ key: string }>('ticket.create', { title: 'Confirm fallback branch', project: PROJECT, type: 'task' })
+
+    const callMessageTool = (spec: AgentRunSpec, args: Record<string, unknown>) =>
+      fetch(spec.env!.WRENYARD_BOT_TOOL_URL!, {
+        method: 'POST',
+        headers: { authorization: spec.env!.WRENYARD_BOT_TOOL_TOKEN! },
+        body: JSON.stringify({ id: `call-${Math.random().toString(36).slice(2)}`, name: 'message', arguments: JSON.stringify(args) }),
+      }).then(async response => ({ status: response.status, body: await response.text() }))
+
+    const resumedPrompts: string[] = []
+    harness.setTurnHandler(async spec => {
+      const current = spec.prompt.split('\nCurrent message: ').at(-1) ?? ''
+      if (current.includes('请发起发布模式决策')) {
+        const res = await callMessageTool(spec, {
+          text: '已整理变更摘要，请确认发布方式。',
+          cards: [
+            { kind: 'diff', ticketKey: clickTicket, commitCount: 2, summary: 'Release mode diff' },
+            {
+              kind: 'decision',
+              ticketKey: clickTicket,
+              prompt: `确认 ${clickTicket} 的发布方式？`,
+              summary: '可选灰度或全量。',
+              options: [{ id: 'canary', label: '灰度发布' }, { id: 'full', label: '全量发布' }],
+            },
+          ],
+        })
+        expect(res.status, res.body).toBe(200)
+        return 'Trailing text must not be appended.'
+      }
+      if (current.includes('请发起回退分支决策')) {
+        const res = await callMessageTool(spec, {
+          text: '请确认回退策略。',
+          cards: [
+            { kind: 'ticket', ticketKey: replyTicket },
+            {
+              kind: 'decision',
+              ticketKey: replyTicket,
+              prompt: `确认 ${replyTicket} 的回退策略？`,
+              options: [{ id: 'revert', label: '直接回退' }, { id: 'hotfix', label: '热修复' }],
+            },
+          ],
+        })
+        expect(res.status, res.body).toBe(200)
+        return 'Trailing text must not be appended.'
+      }
+      resumedPrompts.push(current)
+      return '收到指示，继续执行。'
+    })
+
+    // 1. Trigger first decision via channel message -> Owner Bot calls `message` with [diff, decision].
+    const root1 = await harness.call<{ message: ChannelMessage }>('channel.message.post', {
+      channelId: projectChannel.id, authorKind: 'user', authorId: 'user', text: '请发起发布模式决策',
+    })
+    await harness.idle()
+    await until(() => peer.sent.length === 2)
+
+    // Verify single-message storage with diff card at index 0 and decision card at index 1, no trailing reply.
+    const thread1 = await channels.listThread({ channelId: projectChannel.id, threadRootId: root1.message.id })
+    expect(thread1.replies).toHaveLength(1)
+    const decisionMsg1 = thread1.replies[0]!
+    expect(decisionMsg1).toMatchObject({
+      text: '已整理变更摘要，请确认发布方式。',
+      cards: [
+        { kind: 'diff', ticketKey: clickTicket, summary: 'Release mode diff' },
+        { kind: 'decision', ticketKey: clickTicket, prompt: `确认 ${clickTicket} 的发布方式？` },
+      ],
+    })
+
+    // Verify ticket waiting-decision projection points to cardIndex 1.
+    const projected1 = await harness.call<{ needsHumanDecision?: boolean; decisionCard?: { messageId: string; cardIndex: number; card: DecisionCardPayload } }>('ticket.get', { key: clickTicket })
+    expect(projected1).toMatchObject({
+      needsHumanDecision: true,
+      decisionCard: {
+        channelId: projectChannel.id,
+        threadRootId: root1.message.id,
+        messageId: decisionMsg1.id,
+        cardIndex: 1,
+        card: { kind: 'decision', ticketKey: clickTicket, prompt: `确认 ${clickTicket} 的发布方式？` },
+      },
+    })
+
+    // Verify system notification event classifies the message as a `review` decision notification.
+    const botMsgEvent = events.find(event => event.kind === 'channel.bot_message' && event.id === decisionMsg1.id)
+    expect(botMsgEvent).toBeDefined()
+    expect(botMsgEvent?.data).toMatchObject({ channelId: projectChannel.id, threadRootId: root1.message.id, decision: true })
+    expect(eventNotification(botMsgEvent!)).toMatchObject({
+      kind: 'review',
+      title: `需要关注 · #${PROJECT}`,
+      body: '已整理变更摘要，请确认发布方式。',
+    })
+
+    // Verify Telegram Inline Keyboard buttons were pushed with body context & companion summary for cardIndex 1 and clicking settles in place & wakes project Bot.
+    const alicePush = peer.sent.find(sent => sent.body.chat_id === alice.id)!
+    expect(String(alicePush.body.text)).toContain('已整理变更摘要，请确认发布方式。')
+    expect(String(alicePush.body.text)).toContain('Release mode diff')
+    expect(String(alicePush.body.text)).toContain(`确认 ${clickTicket} 的发布方式？`)
+    const buttons = buttonsOf(alicePush.body)
+    expect(buttons.map(button => button.text)).toEqual(['灰度发布', '全量发布'])
+    peer.click(alice, buttons[0]!.callback_data, alicePush.messageId)
+    await until(() => peer.edits.length === 1)
+    await harness.idle()
+
+    expect(peer.edits[0]).toMatchObject({
+      chat_id: alice.id,
+      message_id: alicePush.messageId,
+      text: `${alicePush.body.text}\n\n✅ 已选择：灰度发布`,
+      reply_markup: { inline_keyboard: [] },
+    })
+    // Settled IN PLACE on cardIndex 1 while cardIndex 0 diff card remains intact.
+    const settledMsg1 = await channels.getMessage(projectChannel.id, decisionMsg1.id)
+    expect(settledMsg1.cards).toMatchObject([
+      { kind: 'diff', ticketKey: clickTicket },
+      { kind: 'decision', ticketKey: clickTicket, resolvedOptionId: 'canary' },
+    ])
+    const afterClickTicket = await harness.call<{ needsHumanDecision?: boolean; decisionCard?: unknown }>('ticket.get', { key: clickTicket })
+    expect(afterClickTicket.decisionCard).toBeUndefined()
+    expect(afterClickTicket.needsHumanDecision).toBeFalsy()
+    expect(resumedPrompts).toHaveLength(1)
+    expect(resumedPrompts[0]).toContain('已决定：灰度发布')
+
+    // 2. Trigger second decision via channel message -> settle by replying in the same Thread with free text.
+    const root2 = await harness.call<{ message: ChannelMessage }>('channel.message.post', {
+      channelId: projectChannel.id, authorKind: 'user', authorId: 'user', text: '请发起回退分支决策',
+    })
+    await harness.idle()
+    const thread2 = await channels.listThread({ channelId: projectChannel.id, threadRootId: root2.message.id })
+    expect(thread2.replies).toHaveLength(1)
+    const decisionMsg2 = thread2.replies[0]!
+    expect(await harness.call('ticket.get', { key: replyTicket })).toMatchObject({
+      needsHumanDecision: true,
+      decisionCard: { messageId: decisionMsg2.id, cardIndex: 1 },
+    })
+
+    await harness.call('channel.thread.reply', {
+      channelId: projectChannel.id,
+      threadRootId: root2.message.id,
+      authorKind: 'user',
+      authorId: 'user',
+      text: '先保持现状，明天再合并。',
+    })
+    await harness.idle()
+
+    const settledMsg2 = await channels.getMessage(projectChannel.id, decisionMsg2.id)
+    expect(settledMsg2.cards).toMatchObject([
+      { kind: 'ticket', ticketKey: replyTicket },
+      { kind: 'decision', ticketKey: replyTicket, resolvedOptionId: 'stale' },
+    ])
+    const afterReplyTicket = await harness.call<{ needsHumanDecision?: boolean; decisionCard?: unknown }>('ticket.get', { key: replyTicket })
+    expect(afterReplyTicket.decisionCard).toBeUndefined()
+    expect(afterReplyTicket.needsHumanDecision).toBeFalsy()
+    expect(resumedPrompts).toHaveLength(2)
+    expect(resumedPrompts[1]).toContain('先保持现状，明天再合并。')
+  })
+
+  it('does not broadcast live-run cards posted to the project channel to Telegram, and supports HTML + 400 fallback on decision buttons', async ({ onTestFinished }) => {
+    const harness = await fixture(onTestFinished, { webBaseUrl: () => 'https://wrenyard.example.com' })
+    const { peer, channels, projectChannel } = harness
+    const { key } = await harness.call<{ key: string }>('ticket.create', { title: 'Verify live-run isolation', project: PROJECT, type: 'task' })
+
+    // Posting a live-run card in the project channel must never push to Telegram.
+    await channels.postCard({
+      channelId: projectChannel.id,
+      authorId: PROJECT_BOT,
+      authorKind: 'bot',
+      card: { kind: 'live-run', runId: 'run-channel-1', ticketKey: key, actor: 'worker', model: 'stub/model', status: 'running', summary: 'Running in background' },
+    })
+    for (let turn = 0; turn < 20; turn++) await setImmediate()
+    expect(peer.sent).toEqual([])
+    expect(await harness.pushes()).toEqual([])
+
+    // Decision with Markdown body context sends HTML + Web link and degrades to plain text on HTTP 400.
+    peer.refusals.push({ method: 'sendMessage', nth: 1, status: 400, description: 'Bad Request: can not parse entities' })
+    await channels.postMessage({
+      channelId: projectChannel.id,
+      authorId: PROJECT_BOT,
+      authorKind: 'bot',
+      text: '**高风险变更**：请确认是否继续。',
+      cards: [{
+        kind: 'decision',
+        decisionId: 'md-fallback',
+        ticketKey: key,
+        prompt: '是否继续执行？',
+        options: [{ id: 'go', label: '继续' }, { id: 'stop', label: '暂停' }],
+      }],
+    })
+    await until(() => peer.sent.length === 2)
+    const alicePush = peer.sent.find(sent => sent.body.chat_id === alice.id)!
+    const bobPush = peer.sent.find(sent => sent.body.chat_id === bob.id)!
+    // Alice's first attempt (HTML) got 400 and fell back to plain text; Bob's succeeded with HTML.
+    expect(alicePush.body.parse_mode).toBeUndefined()
+    expect(String(alicePush.body.text)).toContain('高风险变更：请确认是否继续。')
+    expect(String(alicePush.body.text)).toContain(`https://wrenyard.example.com/ticket/${key}`)
+    expect(bobPush.body.parse_mode).toBe('HTML')
+    expect(String(bobPush.body.text)).toContain('<b>高风险变更</b>：请确认是否继续。')
+    expect(buttonsOf(alicePush.body).map(button => button.text)).toEqual(['继续', '暂停'])
   })
 })

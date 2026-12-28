@@ -8,7 +8,7 @@ import { PassThrough } from 'node:stream'
 import { afterEach, expect, it, vi } from 'vitest'
 import { resolveCommandShell } from '../lib/adapters/shell/shell.mts'
 import { runCommand } from '../lib/core/router/acceptance.mts'
-import { PiRuntimeService } from '../lib/daemon/execution/pi-runtime-service.mts'
+import { AgentExecutor } from "../lib/daemon/execution/index.mts"
 import { closeWindowsProcessProbe, ownerAlive, processIdentity, PROBE_TIMEOUT_MS, RunRegistry } from '../lib/daemon/execution/run-registry.mts'
 
 vi.mock('node:child_process', async importOriginal => ({
@@ -239,27 +239,32 @@ it.each(['complete', 'timeout', 'cancel'] as const)('settles Pi on %s when Windo
   const root = mkdtempSync(join(tmpdir(), 'pi-drain-'))
   const kill = useWindowsLifecycle()
   const { child, exit } = childWithInheritedPipes()
-  const runtime = new PiRuntimeService({
+  const runtime = new AgentExecutor({
     env: { WRENYARD_STATE_HOME: root },
     readConfig: () => ({ models: { default: { model: 'fixture/default', reasoningEffort: 'none' } } }),
     resolveExecutable: async () => 'C:\\Tools\\pi.exe',
   })
   try {
-    const records: unknown[] = []
-    runtime.subscribe(event => { if (event.type === 'record') records.push(event.record) })
-    const handle = await runtime.launch({ runId: 'pipe-drain', cwd: root, prompt: 'Test output drain',
-      resultFilePath: join(root, 'result.json'), ...(stop === 'timeout' ? { timeoutMs: 100 } : {}) })
+    const events: string[] = []
+    runtime.subscribe(event => { if (event.type === 'text.delta') events.push(event.delta) })
+    const handle = await runtime.run({
+      modelChain: ['fixture/default'],
+      cwd: root,
+      prompt: 'Test output drain',
+      ...(stop === 'timeout' ? { timeoutMs: 100 } : {}),
+      meta: { runId: 'pipe-drain', resultFilePath: join(root, 'result.json') },
+    })
     const output = { type: 'message_end', message: { role: 'assistant', content: 'Done' } }
     exit(0)
     child.stdout.write(JSON.stringify(output))
-    const cancelled = stop === 'cancel' ? handle.kill('user') : undefined
+    const cancelled = stop === 'cancel' ? handle.cancel('user') : undefined
     await vi.advanceTimersByTimeAsync(stop === 'complete' ? 1_000 : 100)
     expect(child.stdout.destroyed && child.stderr.destroyed).toBe(true)
     await cancelled
-    expect(await handle.wait()).toMatchObject({ exitCode: 0, outputStarted: true,
+    expect(await handle.result).toMatchObject({ exitCode: 0, outputStarted: true, finalText: 'Done',
       timedOut: stop === 'timeout', cancelled: stop === 'cancel', ...(stop === 'cancel' ? { cancelReason: 'user' } : {}) })
     // The record reached the subscribers before the pipes closed, whatever ended the run.
-    expect(records).toEqual([output])
+    expect(events).toEqual(['Done'])
     expect(kill.mock.calls.every(([, signal]) => signal === 0)).toBe(true)
   } finally { rmSync(root, { recursive: true, force: true }) }
 })

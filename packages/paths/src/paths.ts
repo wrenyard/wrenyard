@@ -40,6 +40,15 @@ export function resolveWrenyardStateRoot(
   return joinFn(home, '.local', 'state', 'wrenyard')
 }
 
+/**
+ * Whether this process keeps its state in a private root but reads the regular configuration: a temporary
+ * process of this device, such as a test or a second daemon started with `WRENYARD_STATE_HOME` alone. It has an
+ * identity of its own, so it must not join the mesh under the regular configuration and appear as another device.
+ */
+export function isTransientWrenyardRuntime(env: NodeJS.ProcessEnv = process.env): boolean {
+  return !!env.WRENYARD_STATE_HOME?.trim() && !env.WRENYARD_CONFIG_HOME?.trim()
+}
+
 export function workspaceHash(workspaceRoot: string): string {
   let path = resolve(workspaceRoot)
   try {
@@ -65,6 +74,11 @@ export function resolveWrenyardEvidenceDir(env: NodeJS.ProcessEnv = process.env)
 /** Ticket attachments of one workspace: `<state root>/attachments/<wsHash>/<KEY>/`. The workspace hash keeps same-numbered tickets of different workspaces apart. */
 export function resolveWrenyardAttachmentsDir(workspaceRoot: string, env: NodeJS.ProcessEnv = process.env): string {
   return join(resolveWrenyardStateRoot(env), 'attachments', workspaceHash(workspaceRoot))
+}
+
+/** Local automation pipelines state and logs of one workspace: `<state root>/pipelines/<wsHash>/`. */
+export function resolveWrenyardPipelinesDir(workspaceRoot: string, env: NodeJS.ProcessEnv = process.env): string {
+  return join(resolveWrenyardStateRoot(env), 'pipelines', workspaceHash(workspaceRoot))
 }
 
 /** Unified diagnostic log directory: `<state root>/logs`. */

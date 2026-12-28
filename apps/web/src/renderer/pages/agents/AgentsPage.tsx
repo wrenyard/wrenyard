@@ -1,8 +1,8 @@
 import { useQuery } from '@tanstack/react-query';
-import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
-import { TriangleAlert } from 'lucide-react';
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { cn } from 'cn';
 import { AppMarkdown } from '@/renderer/components/app-markdown';
+import { BotAvatar, BotAvatarPicker, DEFAULT_PRIMARY_BOT_AVATAR } from '@/renderer/components/bot-avatar';
 import { MessageFooter } from '@/renderer/components/chat/MessageFooter';
 import { PromptInput } from '@/renderer/components/chat/prompt-input';
 import { ColumnActions, Page, PageActions, PageContent, PageHeader, PageTitle } from '@/renderer/components/page';
@@ -31,28 +31,18 @@ import {
 } from '@/renderer/components/ui/message-scroller';
 import { Skeleton } from '@/renderer/components/ui/skeleton';
 import { navigate } from '@/renderer/lib/navigation';
-import { shell } from '@/renderer/lib/desktop';
-import { openSidePanel } from '@/renderer/lib/side-panel';
-import { useShellLayout } from '@/renderer/lib/layout';
 import { preferencesQuery } from '@/renderer/lib/queries';
-import { ticketMentions, type TicketLinkSource } from '@/renderer/lib/ticket-refs';
-import { useTicketSummaries } from '@/renderer/lib/ticket-queries';
-import { userMessageBody, type BotActivity } from '@wrenyard/protocol/common';
+import type { BotAvatarConfig } from '@wrenyard/protocol/agent';
+import { userMessageBody } from '@wrenyard/protocol/common';
 import { userMessageLabel } from '@/renderer/lib/conversation/describe';
-import type { LedgerEvent } from '@wrenyard/protocol/session';
 import type { AgentBot, AgentBotLocation, AgentStatus, GroupMessage } from '@/shell-contract';
-import { fold } from '@/renderer/lib/conversation/fold';
-import { MessageTimeline, buildMessageTimeline } from '@/renderer/components/conversation/MessageTimeline';
-import { BotActivityRow, failureKey } from '../channels/ChannelReplyStatus';
-import { ComposerPicker, ComposerShell } from '../channels/ComposerShell';
+import { BotConversationPage } from '../bots/BotConversationPage';
 import type { GroupTranscript, GroupTranscriptAnchor } from './queries.js';
 import {
-  useAgentEvents,
   useAgentsQuery,
   useCreateAgentMutation,
   useGroupEvents,
   useGroupSendMutation,
-  useWakeMutation,
 } from './queries.js';
 
 const PAGE_TITLE = '机器人';
@@ -75,18 +65,6 @@ const LOCATION_OPTIONS: ReadonlyArray<{ value: AgentBotLocation; label: string }
   { value: 'device', label: '仅本机' },
 ];
 
-/** Where one definition lives, as the list shows it. */
-function locationText(location: AgentBotLocation): string {
-  return location === 'workspace' ? 'Workspace' : '本机';
-}
-
-/** The icon of one bot: its identity icon, else the first character of its name. */
-function botIcon(bot: AgentBot): string {
-  const icon = bot.icon?.trim();
-  if (icon !== undefined && icon !== '') return icon;
-  return [...bot.name.trim()][0] ?? bot.id.slice(0, 1);
-}
-
 /** The list as the Web App renders it: the primary bot first, then by id. */
 function sortBots(bots: readonly AgentBot[]): AgentBot[] {
   return [...bots].sort((left, right) => {
@@ -108,21 +86,6 @@ function orderForPicker(bots: readonly AgentBot[]): AgentBot[] {
   });
 }
 
-/** The identity icon or the first letter of the bot name in a 20px tile. */
-function BotAvatar(props: { bot: AgentBot; className?: string }) {
-  return (
-    <span
-      aria-hidden
-      className={cn(
-        'flex size-5 shrink-0 items-center justify-center rounded-md bg-secondary-container text-[11px] leading-none text-on-secondary-container',
-        props.className,
-      )}
-    >
-      {botIcon(props.bot)}
-    </span>
-  );
-}
-
 /** The status dot at the right end of a bot row, with its label when it has one. */
 function BotStatusDot(props: { bot: AgentBot }) {
   const bot = props.bot;
@@ -140,7 +103,7 @@ function BotRowContent(props: { bot: AgentBot; onOpenSettings?: (id: string) => 
   const bot = props.bot;
   const label = (
     <>
-      <BotAvatar bot={bot} />
+      <BotAvatar bot={bot} size="sm" />
       <span className="flex min-w-0 flex-1 flex-col">
         <span className="flex min-w-0 items-baseline gap-1.5">
           <span className="truncate">{bot.name}</span>
@@ -249,7 +212,7 @@ function OnboardingWizard(props: { takenIds: readonly string[]; onCreated: (bot:
   const create = useCreateAgentMutation();
   const [id, setId] = useState('');
   const [name, setName] = useState(DEFAULT_BOT_NAME);
-  const [icon, setIcon] = useState('');
+  const [avatar, setAvatar] = useState<BotAvatarConfig>(() => ({ ...DEFAULT_PRIMARY_BOT_AVATAR }));
   const [location, setLocation] = useState<AgentBotLocation>('workspace');
 
   const problem = idProblem(id, props.takenIds);
@@ -263,7 +226,7 @@ function OnboardingWizard(props: { takenIds: readonly string[]; onCreated: (bot:
       {
         id: id.trim(),
         name: name.trim(),
-        ...(icon.trim() === '' ? {} : { icon: icon.trim() }),
+        avatar,
         location,
       },
       { onSuccess: (result) => props.onCreated(result.bot) },
@@ -303,12 +266,12 @@ function OnboardingWizard(props: { takenIds: readonly string[]; onCreated: (bot:
             {nameProblem !== null && <span className="text-xs text-destructive">{nameProblem}</span>}
           </Field>
           <Field>
-            <FieldLabel>图标（可选）</FieldLabel>
-            <Input
-              value={icon}
-              placeholder="🤖"
-              className="w-24"
-              onChange={(event) => setIcon(event.target.value)}
+            <FieldLabel>头像</FieldLabel>
+            <BotAvatarPicker
+              value={avatar}
+              onChange={setAvatar}
+              previewName={name.trim() || undefined}
+              disabled={create.isPending}
             />
           </Field>
           <Field>
@@ -372,7 +335,7 @@ function ModeSwitch(props: { mode: ConversationMode; onChange: (mode: Conversati
 }
 
 /** One group entry, in the same shape as a session transcript message. */
-const GroupMessageView = memo(function GroupMessageView(props: { message: GroupMessage }) {
+const GroupMessageView = memo(function GroupMessageView(props: { message: GroupMessage; bot?: AgentBot }) {
   const message = props.message;
   const fromUser = message.author === 'user';
   const text = fromUser ? userMessageBody(message.text) : message.text;
@@ -382,7 +345,8 @@ const GroupMessageView = memo(function GroupMessageView(props: { message: GroupM
     <Message className="group/msg" align={fromUser ? 'end' : 'start'}>
       <MessageContent>
         {!fromUser && (
-          <MessageHeader>
+          <MessageHeader className="flex items-center gap-1.5">
+            <BotAvatar bot={props.bot ?? { id: botId ?? author, name: author }} size="xs" />
             <span className="truncate text-primary" title={botId}>
               {author}
             </span>
@@ -403,6 +367,7 @@ const GroupMessageView = memo(function GroupMessageView(props: { message: GroupM
 /** The canonical group transcript, rendered from the daemon's sequence cursor. */
 function GroupTranscriptView(props: {
   transcript: GroupTranscript;
+  bots: readonly AgentBot[];
   /** Whether the loaded bot list is empty, so the empty state can offer to create one. */
   noBots: boolean;
   /** Bots woken by a send in this window that are still working. */
@@ -469,6 +434,7 @@ function GroupTranscriptView(props: {
       <MessageScrollerProvider autoScroll>
         <GroupTranscriptScroller
           transcript={props.transcript}
+          bots={props.bots}
           working={props.working}
           scrollToEndRef={props.scrollToEndRef}
         />
@@ -484,11 +450,13 @@ function GroupTranscriptView(props: {
  */
 function GroupTranscriptScroller(props: {
   transcript: GroupTranscript;
+  bots: readonly AgentBot[];
   working: ReadonlyArray<{ id: string; name: string }>;
   scrollToEndRef?: React.RefObject<(() => void) | null>;
 }) {
   const transcript = props.transcript;
   const { messages } = transcript;
+  const botsById = useMemo(() => new Map(props.bots.map((bot) => [bot.id, bot])), [props.bots]);
   const { scrollToEnd, scrollToMessage } = useMessageScroller();
   const scrollable = useMessageScrollerScrollable();
   const viewportRef = useRef<HTMLDivElement | null>(null);
@@ -727,7 +695,10 @@ function GroupTranscriptScroller(props: {
         <MessageScrollerContent className="mx-auto w-full max-w-3xl gap-5 px-4 py-4">
           {windowMessages.map((message) => (
             <MessageScrollerItem key={message.seq} messageId={String(message.seq)}>
-              <GroupMessageView message={message} />
+              <GroupMessageView
+                message={message}
+                bot={message.botId ? botsById.get(message.botId) : undefined}
+              />
             </MessageScrollerItem>
           ))}
           {props.working.map((bot) => (
@@ -1100,6 +1071,7 @@ function GroupView(props: {
     <div className="flex min-h-0 flex-1 flex-col">
       <GroupTranscriptView
         transcript={transcript}
+        bots={props.bots}
         noBots={!props.agents.isPending && !props.agents.isError && props.bots.length === 0}
         working={workingBots}
         scrollToEndRef={scrollToEndRef}
@@ -1152,7 +1124,7 @@ function RosterButton(props: {
             {avatars.length > 0 && (
               <span className="flex -space-x-1.5">
                 {avatars.map((bot) => (
-                  <BotAvatar key={bot.id} bot={bot} className="ring-1 ring-background" />
+                  <BotAvatar key={bot.id} bot={bot} size="sm" className="ring-1 ring-background" />
                 ))}
               </span>
             )}
@@ -1212,211 +1184,6 @@ function RosterButton(props: {
   );
 }
 
-/** Private mode: one bot's own context ledger, folded as before, with the shared typing/failure row. */
-function PrivateConversation(props: {
-  id: string;
-  name: string;
-  events: readonly LedgerEvent[];
-  activeRuns: readonly BotActivity[];
-  botNames: ReadonlyMap<string, string>;
-  onDismiss: (run: BotActivity) => void;
-  /** The workspace generation; with it, ticket keys in the messages link to their ticket. */
-  generation?: number;
-}) {
-  const model = useMemo(() => fold(props.events, [], { sessionId: `bot:${props.id}` }), [props.events, props.id]);
-  const timeline = useMemo(() => buildMessageTimeline(model.turns, [])
-    .filter(entry => (entry.kind !== 'user' || entry.turn.user.text !== '')
-      && !(entry.kind === 'reply' && entry.reply.tone === 'destructive')), [model.turns]);
-  // Every ticket key the conversation mentions is read in one batch; the ones the board holds become links.
-  const keys = useMemo(() => [...new Set(timeline.flatMap(entry => ticketMentions(
-    entry.kind === 'user' ? entry.turn.user.text : entry.kind === 'reply' ? entry.reply.text : entry.pending.text)))].sort(), [timeline]);
-  const generation = props.generation ?? 0;
-  const references = useTicketSummaries(generation ? shell?.ticket : undefined, generation, { keys }, keys.length > 0 && generation > 0);
-  const ticketLinks = useMemo<TicketLinkSource | undefined>(() => keys.length > 0 && generation > 0 ? {
-    tickets: new Map(references.data?.map(ticket => [ticket.key, ticket])),
-    open: ticketKey => openSidePanel({ view: 'ticket', ticketKey, generation }),
-  } : undefined, [keys, generation, references.data]);
-  if (timeline.length === 0 && props.activeRuns.length === 0) {
-    return (
-      <div className="flex min-h-0 flex-1 items-center justify-center">
-        <Empty>
-          <EmptyHeader>
-            <EmptyTitle>暂无私聊</EmptyTitle>
-            <EmptyDescription>发送一条消息唤醒这个机器人。</EmptyDescription>
-          </EmptyHeader>
-        </Empty>
-      </div>
-    );
-  }
-  return (
-    <MessageScrollerProvider key={props.id} autoScroll>
-      <MessageScroller className="min-h-0 flex-1">
-        <MessageScrollerViewport data-page-scroller="" className="scroll-fade-y">
-          <MessageScrollerContent className="w-full px-4 py-4">
-            <MessageTimeline
-              timeline={timeline}
-              turns={model.turns}
-              botNames={props.botNames}
-              showTurnStatus={false}
-              {...(ticketLinks === undefined ? {} : { ticketLinks })}
-              onRetry={() => {}}
-              onRemove={() => {}}
-              onReply={() => {}}
-            />
-            {props.activeRuns.length > 0 && (
-              <ol className="-mx-4 list-none">
-                {props.activeRuns.map(run => (
-                  <BotActivityRow key={run.botId} run={run} name={props.name} onDismiss={props.onDismiss} />
-                ))}
-              </ol>
-            )}
-          </MessageScrollerContent>
-        </MessageScrollerViewport>
-        <MessageScrollerButton />
-      </MessageScroller>
-    </MessageScrollerProvider>
-  );
-}
-
-/** Private composer: wakes only the selected bot. */
-function PrivateComposer(props: {
-  botId: string;
-  enabled: boolean;
-  draft: string;
-  onDraftChange: (value: string) => void;
-  onSent?: () => void;
-}) {
-  const wake = useWakeMutation();
-  const preferences = useQuery(preferencesQuery);
-  const [reading, setReading] = useState(false);
-  const [fileError, setFileError] = useState('');
-  // agent.wake accepts only text. Show the imported contents in the editable draft before sending.
-  async function addText(file: File) {
-    if (!/\.(txt|md|markdown)$/i.test(file.name)) return setFileError('请选择文本或 Markdown 文件。');
-    setReading(true);
-    try {
-      const text = [props.draft, file.name, await file.text()].filter(Boolean).join('\n');
-      if (text.length > 20000) return setFileError('私信和文件内容合计不能超过 20000 个字符。');
-      setFileError('');
-      props.onDraftChange(text);
-    } catch {
-      setFileError('无法读取文件。');
-    } finally {
-      setReading(false);
-    }
-  }
-  const send = (): void => {
-    const text = props.draft.trim();
-    if (text === '' || !props.enabled || wake.isPending) return;
-    wake.mutate(
-      { id: props.botId, text },
-      {
-        onSuccess: () => {
-          props.onDraftChange('');
-          props.onSent?.();
-        },
-      },
-    );
-  };
-  return (
-    <div className="mx-auto w-full max-w-3xl">
-      <ComposerShell label="发送私信" placeholder={props.enabled ? '给这个机器人发私信…' : '机器人已停用，私聊历史仅可查看'}
-        text={props.draft} onSubmit={send} sendKey={preferences.data?.session.sendKey ?? 'enter'} disabled={!props.enabled} sending={wake.isPending || reading}
-        field={{ maxLength: 20000, readOnly: reading || wake.isPending, onChange: event => { setFileError(''); props.onDraftChange(event.target.value); } }}
-        picker={<ComposerPicker label="添加文本文件内容" accept=".txt,.md,.markdown" multiple={false} disabled={!props.enabled || reading || wake.isPending}
-          onChange={files => { if (files[0]) void addText(files[0]); }} />}
-        error={fileError || (wake.isError ? `发送失败：${String(wake.error)}（草稿已保留）` : '')} />
-    </div>
-  );
-}
-
-/** Private mode: the selected bot's header, history and composer. */
-export function PrivateView(props: {
-  bot: AgentBot;
-  botNames: ReadonlyMap<string, string>;
-  draft: string;
-  onDraftChange: (value: string) => void;
-  column?: boolean;
-  actions?: ReactNode;
-  /** The workspace generation; with it, ticket keys in the conversation link to their ticket. */
-  generation?: number;
-}) {
-  const compact = useShellLayout() === 'compact';
-  const { events, activeRuns, refresh } = useAgentEvents(props.bot.id, props.bot.sessionId);
-  const [dismissed, setDismissed] = useState<string[]>([]);
-  const failures = activeRuns.filter(run => run.status === 'failed').map(failureKey);
-  const shown = activeRuns.filter(run => run.status !== 'failed' || !dismissed.includes(failureKey(run)));
-  const dismiss = (run: BotActivity) => setDismissed(previous => failures.filter(key => key === failureKey(run) || previous.includes(key)));
-  const mobileTitle = props.column && compact;
-  const botButton = <button
-    type="button"
-    aria-label={`打开 ${props.bot.name} 的设置`}
-    className={cn('flex min-w-0 items-center gap-2 rounded-lg transition-colors hover:bg-surface-container/75', mobileTitle && 'min-h-11')}
-    onClick={() => { void navigate('settings', { category: 'bot', bot: props.bot.id }); }}
-  >
-    {!mobileTitle && <span aria-hidden>{botIcon(props.bot)}</span>}
-    <span className="truncate font-medium">{props.bot.name}</span>
-  </button>;
-  const metadata = <>
-  {botButton}
-  <Badge variant="secondary" className="rounded-md font-normal text-muted-foreground">
-    {props.bot.id}
-  </Badge>
-  {props.bot.primary && (
-    <Badge variant="secondary" className="rounded-md bg-primary/15 text-primary">
-      主
-    </Badge>
-  )}
-  <Badge variant="secondary" className="rounded-md font-normal text-muted-foreground">
-    {locationText(props.bot.location)}
-  </Badge>
-  </>;
-  const warnings = (!props.bot.enabled || props.bot.warning !== undefined) && <>
-  {!props.bot.enabled && (
-    <span className="text-xs text-muted-foreground">已停用，仅可查看历史。</span>
-  )}
-  {props.bot.warning !== undefined && (
-    <span className="flex min-w-0 items-center gap-1 text-xs text-muted-foreground">
-      <TriangleAlert className="size-3.5 shrink-0 text-warning" />
-      <span title={props.bot.warning} className="truncate">{props.bot.warning}</span>
-    </span>
-  )}
-  </>;
-  return (
-    <div className="flex min-h-0 flex-1 flex-col">
-      {props.column && <PageHeader className="text-sm">
-        {compact ? <PageTitle>{botButton}</PageTitle> : <>{metadata}{warnings}{props.actions && <div className="ml-auto shrink-0">{props.actions}</div>}</>}
-      </PageHeader>}
-      {(!props.column || (compact && warnings)) &&
-        <div className="flex shrink-0 flex-wrap items-center gap-2 border-b px-4 py-2 text-sm">{!props.column && metadata}{warnings}</div>}
-      <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
-        <PrivateConversation
-          key={props.bot.id}
-          id={props.bot.id}
-          name={props.bot.name}
-          events={events}
-          activeRuns={shown}
-          botNames={props.botNames}
-          onDismiss={dismiss}
-          {...(props.generation === undefined ? {} : { generation: props.generation })}
-        />
-      </div>
-      <div className="shrink-0 border-t bg-surface-canvas px-4 py-3">
-        <PrivateComposer
-          botId={props.bot.id}
-          enabled={props.bot.enabled}
-          draft={props.draft}
-          onDraftChange={props.onDraftChange}
-          onSent={() => {
-            setDismissed(failures);
-            refresh();
-          }}
-        />
-      </div>
-    </div>
-  );
-}
-
 /**
  * The 机器人 page: a full-height group conversation by default, with a
  * per-bot private conversation alongside it. Both modes read the daemon's own
@@ -1425,7 +1192,7 @@ export function PrivateView(props: {
  * history. Routines moved to the dedicated 自动化 page; config remains in
  * Settings → 机器人.
  */
-export function AgentsPage() {
+export function AgentsPage({ generation = 0 }: { generation?: number } = {}) {
   const agents = useAgentsQuery();
   const [mode, setMode] = useState<ConversationMode>('group');
   const [privateId, setPrivateId] = useState<string | null>(null);
@@ -1532,7 +1299,7 @@ export function AgentsPage() {
                   className="cursor-pointer text-left"
                 >
                   <ItemMedia>
-                    <BotAvatar bot={bot} />
+                    <BotAvatar bot={bot} size="sm" />
                   </ItemMedia>
                   <ItemContent>
                     <ItemTitle className="min-w-0 truncate">{bot.name}</ItemTitle>
@@ -1547,9 +1314,12 @@ export function AgentsPage() {
               ))}
             </aside>
             <div className="flex min-h-0 min-w-0 flex-1 flex-col">
-              <PrivateView
+              <BotConversationPage
+                key={selected.id}
                 bot={selected}
+                bots={bots}
                 botNames={botNames}
+                generation={generation}
                 draft={privateDrafts[selected.id] ?? ''}
                 onDraftChange={(value) => setPrivateDrafts((previous) => ({ ...previous, [selected.id]: value }))}
               />

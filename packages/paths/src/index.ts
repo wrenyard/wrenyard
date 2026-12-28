@@ -5,12 +5,14 @@
  */
 export {
   isPortablePathSegment,
+  isTransientWrenyardRuntime,
   resolveWrenyardConfigRoot,
   resolveWrenyardStateRoot,
   resolveWrenyardTodosDir,
   resolveWrenyardRouterDir,
   resolveWrenyardEvidenceDir,
   resolveWrenyardAttachmentsDir,
+  resolveWrenyardPipelinesDir,
   workspaceHash,
   resolveWrenyardLogsDir,
 } from './paths.ts'

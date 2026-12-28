@@ -23,7 +23,7 @@ let root: string
 beforeEach(() => {
   root = mkdtempSync(join(tmpdir(), 'mesh-tracker-'))
   vi.stubEnv('WRENYARD_WEB_PORT', '0')
-  vi.stubEnv('WRENYARD_STATE_HOME', root)
+  vi.stubEnv('WRENYARD_STATE_HOME', root); vi.stubEnv('WRENYARD_CONFIG_HOME', join(root, 'config'))
   vi.useFakeTimers({ toFake: ['Date', 'performance', 'setInterval', 'clearInterval', 'setTimeout', 'clearTimeout'] })
 })
 
