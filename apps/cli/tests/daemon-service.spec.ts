@@ -44,10 +44,12 @@ function commands() {
   return exec.mock.calls.map(([program, args]) => [program, ...args])
 }
 
-function taskCommand(script: string): string {
-  const encoded = script.match(/-EncodedCommand ([\w+/=]+)/u)?.[1]
-  if (!encoded) throw new Error('Missing scheduled task command')
-  return Buffer.from(encoded, 'base64').toString('utf16le')
+function windowsLauncher(root: string): string {
+  return readFileSync(join(root, 'state', 'daemon-service-launcher.js'), 'utf8')
+}
+
+function decodeWindowsLauncherLiterals(source: string): string {
+  return source.replace(/"(?:\\.|[^"\\\r\n])*"/g, literal => JSON.parse(literal) as string)
 }
 
 describe('native user services', () => {
@@ -108,16 +110,37 @@ describe('native user services', () => {
     expect(exec).not.toHaveBeenCalled()
   })
 
-  it('starts an unlimited per-user Windows logon task and drains before unregistering', async () => {
+  it('starts an unlimited per-user Windows logon task via windowless wscript host and drains before unregistering', async () => {
     const service = daemonService('win32', home)
     const ipcPath = 'service-pipe'
-    service.install({ ...launch, command: "C:\\Tools' Dir\\node.exe", env: { PATH: 'C:\\Node;C:\\Pi;C:\\Git' } }, ipcPath)
+    const launcherFile = join(home, 'state', 'daemon-service-launcher.js')
+    service.install({
+      ...launch,
+      command: "C:\\Tools' Dir\\node.exe",
+      args: ['/suite files/daemon.mjs', 'run', '--config', '/data/100% $test.json'],
+      env: { PATH: 'C:\\Node;C:\\Pi;C:\\Git', WRENYARD_PI_BIN: 'C:\\Tools\\测试\\pi.exe' },
+    }, ipcPath)
     const script = commands()[0].at(-1)
+    expect(script).toContain("Join-Path $env:SystemRoot 'System32\\wscript.exe'")
+    expect(script).toContain(`//B //NoLogo //E:JScript "${launcherFile}"`)
+    expect(script).not.toContain('powershell.exe')
+    expect(script).not.toContain('-WindowStyle Hidden')
     expect(script).toContain('New-ScheduledTaskTrigger -AtLogOn -User $user.Name')
     expect(script).toContain("ExecutionTimeLimit = 'PT0S'")
-    expect(taskCommand(script)).toContain("C:\\Tools'' Dir\\node.exe")
-    expect(taskCommand(script)).toContain('C:\\Node;C:\\Pi;C:\\Git')
     expect(script).toMatch(/Register-ScheduledTask[\s\S]+Start-ScheduledTask/)
+    const launcher = windowsLauncher(home)
+    expect(launcher).toContain('// Managed by wrenyard daemon install')
+    expect(launcher).toContain("new ActiveXObject('WScript.Shell')")
+    expect(launcher).toContain('env("PATH") = "C:\\\\Node;C:\\\\Pi;C:\\\\Git";')
+    expect(launcher).toContain('env("WRENYARD_PI_BIN") = "C:\\\\Tools\\\\\\u6d4b\\u8bd5\\\\pi.exe";')
+    expect(launcher).toContain('shell.CurrentDirectory = "/suite files";')
+    expect(launcher).toContain('shell.Run("\\"C:\\\\Tools\' Dir\\\\node.exe\\" \\"/suite files/daemon.mjs\\" run --config \\"/data/100% $test.json\\"", 0, true)')
+    expect(launcher).toContain('WScript.Quit(exitCode);')
+    expect(launcher).not.toMatch(/[^\x09\x0a\x0d\x20-\x7e]/u)
+    const decodedLauncher = decodeWindowsLauncherLiterals(launcher)
+    expect(decodedLauncher).toContain("C:\\Tools' Dir\\node.exe")
+    expect(decodedLauncher).toContain('C:\\Node;C:\\Pi;C:\\Git')
+    expect(decodedLauncher).toContain('C:\\Tools\\测试\\pi.exe')
     const target = JSON.stringify({ ipcPath, lockPath: join(home, 'state/daemon.lock') })
     expect(script).toContain(target)
     exec.mockReturnValueOnce(target)
@@ -126,6 +149,20 @@ describe('native user services', () => {
     expect(shutdown).toHaveBeenCalledWith(ipcPath, 'daemon.shutdown', expect.objectContaining({ force: false }), 5000)
     expect(shutdown.mock.invocationCallOrder[0]).toBeLessThan(exec.mock.invocationCallOrder[2])
     expect(commands()[2].at(-1)).toMatch(/Stop-ScheduledTask[\s\S]+Unregister-ScheduledTask/)
+    expect(existsSync(launcherFile)).toBe(false)
+  })
+
+  it('cleans up the Windows launcher on failed task registration and preserves unmanaged files', () => {
+    const service = daemonService('win32', home)
+    const launcherFile = join(home, 'state', 'daemon-service-launcher.js')
+    exec.mockImplementationOnce(() => { throw new Error('register failed') })
+    expect(() => service.install(launch, 'pipe')).toThrow('register failed')
+    expect(existsSync(launcherFile)).toBe(false)
+
+    mkdirSync(dirname(launcherFile), { recursive: true })
+    writeFileSync(launcherFile, 'custom launcher')
+    expect(() => service.install(launch, 'pipe')).toThrow(/unmanaged launcher/)
+    expect(readFileSync(launcherFile, 'utf8')).toBe('custom launcher')
   })
 })
 
@@ -153,8 +190,11 @@ describe('wrenyard daemon service commands', () => {
     expect(JSON.parse(vi.mocked(console.log).mock.calls[0][0])).toMatchObject({
       ok: true, daemon: { running: true }, ipc: { ok: true }, config: { path: config },
     })
-    const definition = process.platform === 'win32' ? taskCommand(commands()[0].at(-1)) : readFileSync(process.platform === 'darwin'
-      ? join(home, 'Library/LaunchAgents/com.wrenyard.daemon.plist') : join(home, '.config/systemd/user/wrenyard.service'), 'utf8')
+    const definition = process.platform === 'win32'
+      ? decodeWindowsLauncherLiterals(windowsLauncher(home))
+      : readFileSync(process.platform === 'darwin'
+        ? join(home, 'Library/LaunchAgents/com.wrenyard.daemon.plist')
+        : join(home, '.config/systemd/user/wrenyard.service'), 'utf8')
     for (const path of [dirname(process.execPath), 'pi bin', 'git bin', 'config.json']) expect(definition).toContain(path)
     if (process.platform === 'win32') exec.mockReturnValueOnce('stopped')
     expect(await runWrenyardCli(['daemon', 'uninstall', '--json'])).toBe(0)

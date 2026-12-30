@@ -1,7 +1,7 @@
 import { spawn, type ChildProcess, type SpawnOptions } from 'node:child_process'
 import { constants } from 'node:fs'
-import { access, mkdir, open } from 'node:fs/promises'
-import { dirname, posix, win32 } from 'node:path'
+import { access, mkdir, open, readdir } from 'node:fs/promises'
+import { basename, dirname, posix, win32 } from 'node:path'
 import { isSea } from 'node:sea'
 import { signalProcessTree } from '@wrenyard/execution'
 import type { PipelineLogStream } from '@wrenyard/protocol/pipeline'
@@ -19,6 +19,9 @@ const DETACHED_SPEC_ENV = 'WRENYARD_PIPELINE_DETACHED_SPEC'
 const ATTACHED_STOP_GRACE_MS = 5_000
 const DETACHED_POLL_MS = 200
 const DETACHED_TAIL_READ_BYTES = 64 * 1024
+export const DETACHED_RESULT_GRACE_MS = 2_000
+const DETACHED_DEAD_MIN_POLLS = 2
+const DETACHED_TEMP_RESULT_EXTRA_POLLS = 10
 
 export type PipelineSpawnFn = (
   command: string,
@@ -91,6 +94,8 @@ export interface DetachedMonitorOptions {
   resultPath: string
   initialOffset?: number
   pollMs?: number
+  /** Bounded grace duration (ms) to keep polling for `<runId>.result.json` after observing a dead PID (defaults to 2000ms). */
+  resultGraceMs?: number
   now?: () => Date
   isProcessAlive?: (pid: number) => boolean
   onLogChunk?: (payload: PipelineLogChunkCallbackPayload) => void
@@ -357,6 +362,7 @@ async function main() {
   const child = spawn(spec.shellFile, spec.shellArgs, {
     cwd: process.cwd(),
     env: childEnv,
+    detached: false,
     stdio: ['ignore', 'pipe', 'pipe'],
     windowsHide: true,
   });
@@ -460,6 +466,18 @@ export async function launchDetachedCommand(
   }
 }
 
+/** Check whether an atomic temp file for `<runId>.result.json` is currently in flight. */
+export async function hasPendingDetachedResultTempFile(resultPath: string): Promise<boolean> {
+  const dir = dirname(resultPath)
+  const prefix = `.${basename(resultPath)}.`
+  try {
+    const entries = await readdir(dir)
+    return entries.some(entry => entry.startsWith(prefix) && entry.endsWith('.tmp'))
+  } catch {
+    return false
+  }
+}
+
 /**
  * Observe a running detached pipeline using an unref'd async timer: tails newly
  * appended bytes from `<runId>.log` and watches for `<runId>.result.json` (or dead PID).
@@ -467,6 +485,7 @@ export async function launchDetachedCommand(
  */
 export function createDetachedMonitor(options: DetachedMonitorOptions): DetachedMonitorHandle {
   const pollMs = options.pollMs ?? DETACHED_POLL_MS
+  const resultGraceMs = Math.max(0, options.resultGraceMs ?? DETACHED_RESULT_GRACE_MS)
   const now = options.now ?? (() => new Date())
   const aliveCheck = options.isProcessAlive ?? isProcessAlive
 
@@ -474,6 +493,9 @@ export function createDetachedMonitor(options: DetachedMonitorOptions): Detached
   let detached = false
   let settled = false
   let checking = false
+  let deadObservedAtMs: number | undefined
+  let deadPollCount = 0
+  let tempResultExtraPolls = 0
   let timer: ReturnType<typeof setInterval> | undefined
   let resolveWait!: (result: DetachedRunResult | undefined) => void
 
@@ -530,14 +552,53 @@ export function createDetachedMonitor(options: DetachedMonitorOptions): Detached
         return
       }
 
-      if (options.pid !== undefined && !aliveCheck(options.pid)) {
-        // Re-check result file once in case the process exited immediately after rename.
+      if (options.pid !== undefined) {
+        if (aliveCheck(options.pid)) {
+          deadObservedAtMs = undefined
+          deadPollCount = 0
+          tempResultExtraPolls = 0
+          return
+        }
+
+        // Re-check result file after dead-PID observation to avoid race with result file rename.
+        const postDeadResult = await readDetachedRunResult(options.resultPath)
+        await tailLogOnce().catch(() => {})
+        if (postDeadResult) {
+          settle(postDeadResult)
+          return
+        }
+
+        const currentMs = Date.now()
+        if (deadObservedAtMs === undefined || currentMs < deadObservedAtMs) {
+          deadObservedAtMs = currentMs
+        }
+        deadPollCount += 1
+
+        // Bounded wait after observing a dead PID: keep polling the official result file on every
+        // tick until both the minimum retry count and grace duration have elapsed.
+        if (deadPollCount < DETACHED_DEAD_MIN_POLLS || currentMs - deadObservedAtMs < resultGraceMs) {
+          return
+        }
+
+        // If an atomic temp file is still in flight when the grace window expires,
+        // allow a bounded extension for rename to complete.
+        if (
+          tempResultExtraPolls < DETACHED_TEMP_RESULT_EXTRA_POLLS
+          && await hasPendingDetachedResultTempFile(options.resultPath)
+        ) {
+          tempResultExtraPolls += 1
+          return
+        }
+
+        // Final re-check of the official result file before declaring a crash so an atomic rename
+        // completing right before or during the temp-file check is never lost.
         const finalResult = await readDetachedRunResult(options.resultPath)
         await tailLogOnce().catch(() => {})
         if (finalResult) {
           settle(finalResult)
           return
         }
+
         settle({
           runId: options.runId,
           pid: options.pid,

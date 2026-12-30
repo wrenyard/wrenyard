@@ -14,7 +14,6 @@ import { toast } from '@/renderer/lib/notify';
 import { DEVICE_OFFLINE_NOTICE } from '@/renderer/lib/offline-owner';
 import { getSessionBridge } from '@/renderer/lib/session';
 import { cachedMediaBlob, useVerifiedMedia } from '@/renderer/lib/use-evidence-source';
-import { LocalMediaLink } from './local-media-link';
 import { ShareMediaButton } from './share-media-button';
 import { lightboxState, setLightboxState, subscribeLightbox, type LightboxItem, type LightboxState } from './lightbox-store';
 
@@ -24,7 +23,6 @@ const REVEAL_LABEL = navigator.userAgent.includes('Mac') ? '在访达中显示' 
 function useOriginal(item: LightboxItem): {
   src: string;
   crossOrigin?: 'anonymous' | 'use-credentials';
-  localUrl?: string;
   loading: boolean;
   failed: boolean;
   offline: boolean;
@@ -46,7 +44,6 @@ function useOriginal(item: LightboxItem): {
     return {
       src,
       crossOrigin: verified.crossOrigin,
-      localUrl: verified.localUrl ?? item.localUrl,
       loading: verified.loading,
       failed: verified.failed,
       offline: verified.offline,
@@ -58,7 +55,7 @@ function useOriginal(item: LightboxItem): {
 
 function LightboxView({ current }: { current: LightboxState }) {
   const item = current.items[current.index]!;
-  const { src, crossOrigin, localUrl, loading, failed, offline } = useOriginal(item);
+  const { src, crossOrigin, loading, failed, offline } = useOriginal(item);
   const [videoError, setVideoError] = useState<string>();
   const [loaded, setLoaded] = useState<string>();
   const count = current.items.length;
@@ -125,7 +122,6 @@ function LightboxView({ current }: { current: LightboxState }) {
             </Button>
           </>
         )}
-        {!media && localUrl && loaded === src && <LocalMediaLink href={localUrl} />}
         {!loading && !failed && loaded === src && (
           <ShareMediaButton
             key={`${current.index}-${shareSource}`}

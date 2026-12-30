@@ -35,7 +35,10 @@ const reviewFocus = { anyOf: [
 const ref = { type: 'object', required: ['sessionId', 'kind', 'model', 'status', 'createdAt', 'updatedAt'], properties: {
   sessionId: text, kind: { enum: TICKET_SESSION_KINDS }, model: text, status: { enum: TICKET_SESSION_STATUSES }, createdAt: text, updatedAt: text, piSessionId: text,
   focus: reviewFocus, origin, legacyStart: { const: true },
-  continuations: { type: 'array', items: { type: 'object', required: ['runId', 'createdAt'], properties: { runId: text, createdAt: text, origin: botOrigin } } },
+  initialStatus: { enum: TICKET_SESSION_STATUSES }, initialUpdatedAt: text, initialModel: text,
+  continuations: { type: 'array', items: { type: 'object', required: ['runId', 'createdAt'], properties: {
+    runId: text, createdAt: text, updatedAt: text, status: { enum: TICKET_SESSION_STATUSES }, model: text, origin: botOrigin,
+  } } },
 } }
 const planStep = { type: 'object', required: ['title', 'status'], additionalProperties: false, properties: {
   title: { type: 'string' }, status: { type: 'string', enum: PLAN_STEP_STATUSES },
@@ -45,7 +48,8 @@ const planSummary = { type: 'object', required: ['completed', 'total'], addition
   steps: { type: 'array', items: planStep },
 } }
 const summary = { ...ref, properties: { ...ref.properties,
-  round: { type: 'integer', minimum: 1 }, toolCalls: { type: 'integer', minimum: 0 }, elapsedMs: { type: 'number', minimum: 0 }, plan: planSummary } }
+  round: { type: 'integer', minimum: 1 }, toolCalls: { type: 'integer', minimum: 0 }, elapsedMs: { type: 'number', minimum: 0 },
+  priorElapsedMs: { type: 'number', minimum: 0 }, activeStartedAt: text, plan: planSummary } }
 function method(fields: Record<string, JsonSchema>, required: string[], result: JsonSchema) {
   return { params: { type: 'object', properties: { key: text, workspace: text, ...fields }, required: ['key', ...required], additionalProperties: false }, result }
 }
@@ -64,9 +68,9 @@ const threadMessage = { type: 'object', required: ['id', 'authorId', 'authorKind
   cards: { type: 'array', items: richCardPayloadSchema }, event: threadEvent,
   attachments: { type: 'array', items: text }, sessions: { type: 'array', items: sessionLink }, createdAt: text,
 } }
-/** The ticket Bot at work: typing or failed only. */
+/** The ticket Bot at work: typing (with optional live action detail) or failed. */
 const botActivity = { type: 'object', additionalProperties: false, required: ['botId', 'status', 'startedAt', 'updatedAt'], properties: {
-  botId: { const: 'ticket-bot' }, status: { enum: BOT_ACTIVITY_STATUSES }, error: { type: 'string' },
+  botId: { const: 'ticket-bot' }, status: { enum: BOT_ACTIVITY_STATUSES }, detail: { type: 'string' }, error: { type: 'string' },
   startedAt: text, updatedAt: text,
 } }
 export const ticketSessionMethods = {

@@ -572,10 +572,10 @@ describe('Intent tree', () => {
       trigger.dispatchEvent(new MouseEvent('mouseenter'));
     });
     await React.act(async () => { await vi.advanceTimersByTimeAsync(200); });
-    expect(tree().querySelector('.lucide-circle-dashed, [data-working-agents]')).toBeNull();
-    expect(card().querySelector('.lucide-circle-dashed')).toBeTruthy();
+    expect(tree().querySelector('.lucide-circle-dashed, .work-status-svg, [data-working-agents]')).toBeNull();
+    expect(card().querySelector('svg[data-status-icon="merging"]')).toBeTruthy();
     expect([...card().querySelectorAll('button')].map(button => button.textContent)).toEqual([
-      `${header.key}${header.title}正在交付`, `${verify.key}${verify.title}排队中`,
+      `${header.key}${header.title}交付中`, `${verify.key}${verify.title}排队中`,
     ]);
     await React.act(() => { trigger.dispatchEvent(new MouseEvent('mouseleave', { relatedTarget: document.body })); });
     await React.act(async () => { await vi.advanceTimersByTimeAsync(500); });
@@ -599,8 +599,8 @@ describe('Intent tree', () => {
     TicketBoard.run(dir, false, board => { for (const { key } of [coding, paused, stalled]) board.move(key, 'in_progress', 'local'); });
     const now = Date.now();
     const at = (seconds: number) => new Date(now + seconds * 1000).toISOString();
-    const states: Record<string, TicketRunState> = { [coding.key]: { phase: 'coding' }, [stalled.key]: { idle_since: at(-90) },
-      [paused.key]: { phase: 'paused_recoverable', idle_since: at(170) } };
+    const states: Record<string, TicketRunState> = { [coding.key]: { phase: 'cooking' }, [stalled.key]: { idle_since: at(-90) },
+      [paused.key]: { phase: 'waiting', idle_since: at(170) } };
     const tickets = (await api.ticket.summaries({})).map(ticket => ({ ...ticket, run_state: states[ticket.key] }));
     cache.setDefaultOptions({ queries: { staleTime: Infinity } });
     cache.setQueryData(['workspace', generation, 'tickets'], tickets);
@@ -614,8 +614,8 @@ describe('Intent tree', () => {
       const icon = item.querySelector('[role="img"]')!;
       return { text: item.textContent, label: icon.getAttribute('aria-label'), icon: icon.querySelector('svg')!.getAttribute('class') };
     };
-    const expected = [[coding, '正在编码', 'lucide-circle-dashed'], [paused, '限流等待 · 3 分钟后重试', 'lucide-pause'],
-      [stalled, '等待处理', 'lucide-circle-pause'], [waiting, `等待 ${coding.key}`, 'lucide-clock']] as const;
+    const expected = [[coding, '编码中', 'work-icon-cooking'], [paused, '等待继续 · 3 分钟后重试', 'work-icon-waiting'],
+      [stalled, '停滞待查', 'lucide-circle-pause'], [waiting, `等待 ${coding.key}`, 'lucide-clock']] as const;
     const card = document.querySelector('[data-slot="hover-card-content"][data-open]')!;
     const preview = expected.map(([ticket]) => read(card, ticket.key));
     preview.forEach(item => expect(item.text).not.toContain('进行中'));
@@ -859,7 +859,7 @@ describe('Intent tree', () => {
     expect(panel().querySelector('button[aria-label^="同步 "]')).toBeNull();
   });
 
-  it('ST-2 shows clock icon, 等待磁盘空间 copy, and space comparison in Story and Epic progress ring previews', async () => {
+  it('ST-2 shows warning icon, 磁盘不足 copy, and space comparison in Story and Epic progress ring previews', async () => {
     const gib = 1024 ** 3;
     const epic = await api.ticket.create({ title: 'Storage pipeline', type: 'epic', project: 'demo' });
     const story = await api.ticket.create({ title: 'Export snapshots', type: 'story', parent: epic.key, project: 'demo' });
@@ -881,16 +881,16 @@ describe('Intent tree', () => {
     const diskItem = [...card().querySelectorAll('button')].find(item => item.textContent?.includes(diskTask.key))!;
     expect(diskItem).toBeTruthy();
     const icon = diskItem.querySelector('[role="img"]')!;
-    expect(icon.getAttribute('aria-label')).toBe('等待磁盘空间');
+    expect(icon.getAttribute('aria-label')).toBe('磁盘不足');
     expect(icon.querySelector('svg')?.getAttribute('class')?.split(' ')).toEqual(
-      expect.arrayContaining(['lucide-clock', 'text-muted-foreground']),
+      expect.arrayContaining(['lucide-triangle-alert', 'text-warning']),
     );
-    expect(diskItem.textContent).toContain('等待磁盘空间');
-    expect(diskItem.textContent).toContain('可用 3.2 GB / 需预留 6.0 GB');
+    expect(diskItem.textContent).toContain('磁盘不足');
+    expect(diskItem.textContent).toContain('剩余 3.2 GB / 需 6.0 GB');
 
     const queuedItem = [...card().querySelectorAll('button')].find(item => item.textContent?.includes(queuedTask.key))!;
     expect(queuedItem.textContent).toContain('排队中');
-    expect(queuedItem.textContent).not.toContain('等待磁盘空间');
+    expect(queuedItem.textContent).not.toContain('磁盘不足');
 
     // Hovering the icon inside the preview also shows the space comparison tooltip.
     await React.act(async () => {
@@ -899,14 +899,14 @@ describe('Intent tree', () => {
       }
       await vi.advanceTimersByTimeAsync(1000);
     });
-    expect(document.querySelector('[data-slot="tooltip-content"]')?.textContent).toBe('等待磁盘空间 · 可用 3.2 GB / 需预留 6.0 GB');
+    expect(document.querySelector('[data-slot="tooltip-content"]')?.textContent).toBe('磁盘不足 · 剩余 3.2 GB / 需 6.0 GB');
 
     // Epic progress ring preview also surfaces the disk-waiting child task.
     await React.act(() => ring(epic.title).focus());
     await React.act(async () => { await vi.advanceTimersByTimeAsync(200); });
     expect(card().textContent).toContain(diskTask.key);
-    expect(card().textContent).toContain('等待磁盘空间');
-    expect(card().textContent).toContain('可用 3.2 GB / 需预留 6.0 GB');
+    expect(card().textContent).toContain('磁盘不足');
+    expect(card().textContent).toContain('剩余 3.2 GB / 需 6.0 GB');
     vi.useRealTimers();
   });
 });

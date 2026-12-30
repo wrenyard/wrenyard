@@ -3,7 +3,7 @@ import type { SpawnOptions } from 'node:child_process'
 import { once } from 'node:events'
 import { cp, lstat, mkdir, readFile, readdir, readlink, rename, rm, rmdir, stat, symlink } from 'node:fs/promises'
 import { nativeRealpathAsync, sameResolvedPath } from '../../config/worktree-roots.mts'
-import type { RuntimeTodoRecord } from '../router/types.mts'
+import type { LastRebaseConflict, RuntimeTodoRecord } from '../router/types.mts'
 import { hostname } from 'node:os'
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { ProjectManager, type PoolOccupant } from './manager.mts'
@@ -11,7 +11,8 @@ import { discoverProjects, discoverProjectsAsync, resolveHostPath, type FmprojCo
 import { checkoutPoolSlot, prewarmCaches, probeCow } from './worktree-cow.mts'
 import { TicketError } from '../ticket/types.mts'
 import { runGit } from '../vcs/git.mts'
-import { readOptionalText } from '../workspace/file-io.mts'
+import { withCheckoutWorkersLimit } from '../vcs/git-args.mts'
+import { FileMutationQueue, readOptionalText } from '../workspace/file-io.mts'
 import { checkGitLocks, gitOperationInProgressAsync, requireIdleGit } from '../vcs/worktree-state.mts'
 import { persistAsync } from '../ticket/persistence.mts'
 import { GitCommandError } from './git-failure.mts'
@@ -119,6 +120,9 @@ export async function bootstrapWorktree(checkout: string, path: string, bootstra
   }
 }
 
+/** Independent per-project gate serializing worktree preparation without blocking the project delivery lock. */
+const projectPrepareQueue = new FileMutationQueue()
+
 async function resetPoolCheckout(path: string): Promise<void> {
   const gitDir = await git(path, 'rev-parse', '--absolute-git-dir')
   await checkGitLocks(gitDir, true)
@@ -127,7 +131,6 @@ async function resetPoolCheckout(path: string): Promise<void> {
   else if (await has('MERGE_HEAD')) await git(path, 'merge', '--abort')
   else if (await has('CHERRY_PICK_HEAD') || await has('sequencer')) await git(path, 'cherry-pick', '--abort')
   await rm(join(gitDir, 'wrenyard'), { recursive: true, force: true })
-  await git(path, 'reset', '--hard')
 }
 
 async function synchronizePoolCheckout(manager: ProjectManager, path: string, branch: string, base: string) {
@@ -147,6 +150,12 @@ async function synchronizePoolCheckout(manager: ProjectManager, path: string, br
 export async function prepareWorktree(manager: ProjectManager, project: string, id: string, branch: string, reuse: boolean, recover = false,
   occupant?: PoolOccupant, targetBranch?: string) {
   manager.assertWorktreeSupported(project)
+  return projectPrepareQueue.run(`${manager.workspaceRoot}\0${project}`, () =>
+    prepareWorktreeSerial(manager, project, id, branch, reuse, recover, occupant, targetBranch))
+}
+
+async function prepareWorktreeSerial(manager: ProjectManager, project: string, id: string, branch: string, reuse: boolean, recover = false,
+  occupant?: PoolOccupant, targetBranch?: string) {
   const { checkout, defaultBranch, bootstrap, prewarm } = await resolveProjectAsync(manager.workspaceRoot, project)
   const startRef = async () => targetBranch ? (await requireLocalBranchAsync(checkout, targetBranch)).head : `refs/heads/${defaultBranch}`
   // A retained checkout can stay in a different managed root after a configuration change.
@@ -377,6 +386,11 @@ export function worktreeHead(worktree: string): Promise<string> {
   return git(worktree, 'rev-parse', 'HEAD')
 }
 
+export async function commitDistance(worktree: string, from: string, to: string): Promise<number> {
+  const { stdout, code } = await run(worktree, 'rev-list', '--count', `${from}..${to}`)
+  return code === 0 ? Number(stdout.trim()) || 0 : 0
+}
+
 async function rebaseInProgress(worktree: string): Promise<boolean> {
   const dir = await git(worktree, 'rev-parse', '--absolute-git-dir')
   return Boolean(await diskEntry(join(dir, 'rebase-merge')) || await diskEntry(join(dir, 'rebase-apply')))
@@ -403,6 +417,125 @@ export class RebaseConflict extends TicketError {
   constructor(message: string, readonly conflicts: string[]) {
     super('rebase_conflict', message)
   }
+}
+
+export type CheckoutNotReadyReason = 'dirty_overlap' | 'wrong_branch' | 'git_operation_in_progress'
+
+export class CheckoutNotReadyError extends TicketError {
+  readonly reason: CheckoutNotReadyReason
+  readonly branch: string
+  readonly currentBranch?: string
+  readonly paths: readonly string[]
+
+  constructor(input: {
+    reason: CheckoutNotReadyReason
+    branch: string
+    currentBranch?: string
+    paths?: readonly string[]
+    message: string
+  }) {
+    super('checkout_not_ready', input.message)
+    this.reason = input.reason
+    this.branch = input.branch
+    this.currentBranch = input.currentBranch
+    this.paths = input.paths ?? []
+  }
+}
+
+export interface CheckoutReadyProbeResult {
+  readonly ready: boolean
+  readonly reason?: CheckoutNotReadyReason
+  readonly currentBranch?: string
+  readonly paths?: readonly string[]
+}
+
+function normalizeGitPath(path: string): string {
+  return path.replace(/\\/g, '/').replace(/\/+$/, '')
+}
+
+/** Computes sorted overlapping paths between incoming changes and uncommitted checkout paths, including file/directory prefix collisions. */
+export function pathsOverlap(incomingPaths: readonly string[], dirtyPaths: readonly string[]): string[] {
+  if (!incomingPaths.length || !dirtyPaths.length) return []
+  const incoming = incomingPaths.map(normalizeGitPath).filter(Boolean)
+  const dirtySet = [...new Set(dirtyPaths.map(normalizeGitPath).filter(Boolean))]
+  const conflicts = new Set<string>()
+  for (const inc of incoming) {
+    for (const dirtyPath of dirtySet) {
+      if (inc === dirtyPath || inc.startsWith(`${dirtyPath}/`) || dirtyPath.startsWith(`${inc}/`)) {
+        conflicts.add(inc === dirtyPath ? inc : dirtyPath)
+      }
+    }
+  }
+  return [...conflicts].sort()
+}
+
+async function listDirtyPaths(checkoutPath: string): Promise<string[]> {
+  const { stdout, code, stderr } = await run(checkoutPath, '--no-optional-locks', 'status', '--porcelain=v1', '-z', '-uall', '--no-renames', '--ignore-submodules=none')
+  if (code !== 0) throw new GitCommandError('status', stderr)
+  const paths = new Set<string>()
+  for (const record of splitZ(stdout)) {
+    const match = /^.. (.+)$/s.exec(record)
+    if (match) {
+      const normalized = normalizeGitPath(match[1])
+      if (normalized) paths.add(normalized)
+    }
+  }
+  return [...paths].sort()
+}
+
+async function listIncomingPaths(cwd: string, before: string, sha: string): Promise<string[]> {
+  const { stdout, code, stderr } = await run(cwd, 'diff', '--name-only', '-z', '--no-renames', `${before}..${sha}`)
+  if (code !== 0) throw new GitCommandError('diff', stderr)
+  return [...new Set(splitZ(stdout).map(normalizeGitPath).filter(Boolean))].sort()
+}
+
+function formatCheckoutNotReady(reason: CheckoutNotReadyReason, targetBranch: string, paths: readonly string[] = [], currentBranch?: string): string {
+  if (reason === 'git_operation_in_progress') {
+    return `主目录冲突 · ${targetBranch} 存在未完成的 Git 操作（merge/rebase）`
+  }
+  if (reason === 'wrong_branch') {
+    return `主目录冲突 · 主目录当前位于 ${currentBranch || '分离头指针'}，而非目标分支 ${targetBranch}`
+  }
+  return paths.length
+    ? `主目录冲突 · ${targetBranch} 改动重叠（${listed(paths)}）`
+    : `主目录冲突 · ${targetBranch} 存在冲突的未提交改动`
+}
+
+/** Silent read-only check of whether a checked-out target branch is ready for lossless fast-forward merge. Never runs preflight, rebase, or mutates Git state. */
+export async function probeCheckoutReady(
+  ws: string,
+  project: string,
+  targetBranch: string,
+  paths: readonly string[],
+  range?: { before: string; head: string },
+): Promise<CheckoutReadyProbeResult> {
+  const { checkout, defaultBranch } = await resolveProjectAsync(ws, project)
+  const local = await localBranchAsync(checkout, targetBranch)
+  if (!local) return { ready: false }
+  const onDefault = targetBranch === defaultBranch
+  const occupied = local.worktree
+  const path = onDefault ? checkout : occupied && await diskEntry(occupied) ? occupied : null
+  if (!path) return { ready: true }
+  if (await gitOperationInProgressAsync(path)) {
+    return { ready: false, reason: 'git_operation_in_progress' }
+  }
+  const currentBranch = await git(path, 'branch', '--show-current')
+  if (currentBranch !== targetBranch) {
+    return { ready: false, reason: 'wrong_branch', currentBranch }
+  }
+  let checkPaths = [...paths]
+  if (range) {
+    try {
+      const incoming = await listIncomingPaths(checkout, range.before, range.head)
+      checkPaths = [...new Set([...incoming, ...checkPaths])]
+    } catch { /* Fall back to recorded conflict paths if commits cannot be diffed. */ }
+  }
+  const dirtyPaths = await listDirtyPaths(path)
+  const overlap = pathsOverlap(checkPaths, dirtyPaths)
+  if (overlap.length) {
+    return { ready: false, reason: 'dirty_overlap', paths: overlap }
+  }
+  return { ready: true }
 }
 
 export type WorktreeRebaseStatus = 'current' | 'rebased' | 'conflict'
@@ -557,12 +690,64 @@ async function binaryConflicts(worktree: string): Promise<string[]> {
   return binary.sort()
 }
 
-/** Files a merge of the worktree branch into the target would conflict on, read without touching either. */
-async function mergeConflicts(worktree: string, target: string, head: string): Promise<string[]> {
+/**
+ * Read-only in-memory merge preflight (`git merge-tree --write-tree`, Git 2.38+).
+ * Returns sorted conflict paths when a conflict is confirmed, or `undefined` when clean
+ * or when the installed Git does not support `--write-tree` (falls back to physical rebase).
+ */
+async function preflightMergeConflicts(worktree: string, target: string, head: string): Promise<string[] | undefined> {
   const { stdout, code } = await run(worktree, 'merge-tree', '--write-tree', '--name-only', '--no-messages', '-z', target, head)
+  if (code === 0) return undefined
   const [tree, ...paths] = stdout.split('\0')
   // Status 1 also covers Git launch errors; a conflicted merge emits its tree id followed by the paths.
-  return code === 1 && /^[\da-f]{40}(?:[\da-f]{24})?$/.test(tree) ? [...new Set(paths.filter(Boolean))] : []
+  return code === 1 && /^[\da-f]{40}(?:[\da-f]{24})?$/.test(tree) ? [...new Set(paths.filter(Boolean))].sort() : undefined
+}
+
+/** Files a merge of the worktree branch into the target would conflict on, read without touching either. */
+async function mergeConflicts(worktree: string, target: string, head: string): Promise<string[]> {
+  return (await preflightMergeConflicts(worktree, target, head)) ?? []
+}
+
+/**
+ * Lightweight read-only metadata probe to check whether a persisted rebase conflict for
+ * `(head, target)` still applies without touching the working tree or index.
+ */
+export async function probeRebaseConflictCache(
+  worktree: string,
+  targetBranch: string,
+  cached: LastRebaseConflict,
+  expectedBranch?: string,
+): Promise<WorktreeRebaseOutcome | undefined> {
+  if (cached.branch !== targetBranch) return undefined
+  const gitDir = await git(worktree, 'rev-parse', '--absolute-git-dir')
+  await checkGitLocks(gitDir, true)
+  if (await diskEntry(join(gitDir, 'MERGE_HEAD')) ||
+      await diskEntry(join(gitDir, 'rebase-merge')) ||
+      await diskEntry(join(gitDir, 'rebase-apply')) ||
+      await diskEntry(join(gitDir, 'wrenyard', SNAPSHOT))) {
+    return undefined
+  }
+  const branch = await git(worktree, 'branch', '--show-current')
+  if (!branch.startsWith('wrenyard/') || (expectedBranch && branch !== expectedBranch)) return undefined
+  const [head, targetInfo] = await Promise.all([
+    worktreeHead(worktree),
+    requireLocalBranchAsync(worktree, targetBranch),
+  ])
+  if (head !== cached.head || targetInfo.head !== cached.target) return undefined
+  const copies = join(gitDir, 'wrenyard', COPIES)
+  return {
+    status: 'conflict',
+    branch: cached.branch,
+    target: cached.target,
+    base: cached.head,
+    head: cached.head,
+    behind: cached.behind,
+    ahead: cached.ahead ?? 0,
+    preserved: 0,
+    conflicts: [...cached.conflicts],
+    ...(cached.detail && { detail: cached.detail }),
+    ...(await diskEntry(copies) && { copies }),
+  }
 }
 
 /** Untracked paths that would overwrite a file or subtree supplied by the rebased commits. */
@@ -832,34 +1017,57 @@ export async function autoRebaseWorktree(worktree: string, targetBranch: string,
   if (!behind) return { ...outcome, status: 'current', behind }
   const pending = await unmergedPaths(worktree)
   if (pending.length) return { ...outcome, status: 'conflict', behind, conflicts: pending }
-  let snapshot: Snapshot
-  try {
-    snapshot = { phase: 'snapshotted', head: base, entries: await takeSnapshot(worktree, dir, changes), savedIndex: true }
-  } catch (error) {
-    await discard()
-    if (error instanceof GitCommandError && error.transient || !(error instanceof TicketError)) throw error
-    return { ...outcome, status: 'conflict', behind, detail: 'Could not safely snapshot the uncommitted changes.' }
+  const preflightConflicts = await preflightMergeConflicts(worktree, target, base)
+  if (preflightConflicts !== undefined) {
+    return { ...outcome, status: 'conflict', behind, conflicts: preflightConflicts }
+  }
+  const hasChanges = changes.length > 0
+  let snapshot: Snapshot | undefined
+  if (hasChanges) {
+    try {
+      snapshot = { phase: 'snapshotted', head: base, entries: await takeSnapshot(worktree, dir, changes), savedIndex: true }
+    } catch (error) {
+      await discard()
+      if (error instanceof GitCommandError && error.transient || !(error instanceof TicketError)) throw error
+      return { ...outcome, status: 'conflict', behind, detail: 'Could not safely snapshot the uncommitted changes.' }
+    }
   }
   try {
     await validate?.()
     if (await managedBranch(worktree) !== branch || await worktreeHead(worktree) !== base) {
       throw new TicketError('candidate_changed', 'The worktree changed while taking its rebase snapshot.')
     }
-    await persistAsync(dir, { 'state.json': snapshot })
+    if (snapshot) await persistAsync(dir, { 'state.json': snapshot })
   } catch (error) {
-    await discard()
+    if (snapshot) await discard()
     throw error
   }
-  const { entries } = snapshot
+  const entries = snapshot?.entries ?? []
   const untracked = entries.filter(entry => entry.kind === 'untracked').map(entry => entry.path)
+  const rollback = async (): Promise<void> => {
+    if (snapshot) {
+      await restoreSnapshot(worktree, dir, snapshot)
+      await discard()
+      return
+    }
+    if (await rebaseInProgress(worktree)) {
+      const abort = await run(worktree, 'rebase', '--abort')
+      if (abort.code !== 0) await git(worktree, 'reset', '-q', '--hard', base)
+    }
+    if (await git(worktree, 'branch', '--show-current') !== branch) {
+      await git(worktree, 'checkout', '-q', '-f', branch)
+    }
+    if (await worktreeHead(worktree) !== base) {
+      await git(worktree, 'reset', '-q', '--hard', base)
+    }
+  }
   const conflict = async (conflicts: string[], detail?: string): Promise<WorktreeRebaseOutcome> => {
     // Until this succeeds the snapshot is the only copy of the changes, so it must outlive a failure.
-    await restoreSnapshot(worktree, dir, snapshot)
-    await discard()
+    await rollback()
     return { ...outcome, status: 'conflict', behind, conflicts: [...new Set(conflicts)].sort(), ...(detail && { detail }) }
   }
   try {
-    if (changes.length) await git(worktree, 'reset', '-q', '--hard', 'HEAD')
+    if (hasChanges) await git(worktree, 'reset', '-q', '--hard', 'HEAD')
     const args = ['rebase', target, '--empty=drop']
     try {
       if (holdProcess) await runLockedGit(worktree, args, holdProcess)
@@ -870,6 +1078,7 @@ export async function autoRebaseWorktree(worktree: string, targetBranch: string,
       return conflict([...await mergeConflicts(worktree, target, base), ...stopped, ...await untrackedCollisions(worktree, untracked, target)])
     }
     const head = await worktreeHead(worktree)
+    if (!snapshot) return { ...outcome, status: 'rebased', behind, head, conflicts: [] }
     const collisions = await untrackedCollisions(worktree, untracked, head)
     if (collisions.length) return conflict(collisions)
     await persistAsync(dir, { 'state.json': { ...snapshot, phase: 'rebased' } })
@@ -899,25 +1108,25 @@ export async function autoRebaseWorktree(worktree: string, targetBranch: string,
     return { ...outcome, status: 'rebased', behind, head, conflicts: marked.sort(), ...(marked.length && { binary, copies }) }
   } catch (error) {
     if (error instanceof GitCommandError && error.transient || !(error instanceof TicketError) || error.code === 'delivery_deferred') {
-      await restoreSnapshot(worktree, dir, snapshot)
-      await discard()
+      await rollback()
       throw error
     }
     return conflict(await mergeConflicts(worktree, target, base), error.message)
   }
 }
 
-async function runLockedGit(cwd: string, args: string[], holdProcess: (pid: number) => void | Promise<void>,
+export async function runLockedGit(cwd: string, args: string[], holdProcess: (pid: number) => void | Promise<void>,
   signal?: AbortSignal) {
   signal?.throwIfAborted()
+  const gitArgs = [...withCheckoutWorkersLimit(args)]
   // Git waits for the lock to record its process tree before touching the repository.
   const shell = posixGateShell()
-  const options: SpawnOptions = { cwd, detached: true, windowsHide: true, env: { ...process.env, LC_ALL: 'C' },
+  const options: SpawnOptions = { cwd, detached: process.platform !== 'win32', windowsHide: true, env: { ...process.env, LC_ALL: 'C' },
     stdio: ['pipe', 'ignore', 'pipe'] }
   const { child, gated, release } = shell ? (() => {
-    const child = spawnShellProcess(shell, ['-c', 'IFS= read -r start && [ "$start" = start ] && exec git "$@"', 'integration', ...args], options)
+    const child = spawnShellProcess(shell, ['-c', 'IFS= read -r start && [ "$start" = start ] && exec git "$@"', 'integration', ...gitArgs], options)
     return { child, gated: true, release: () => releaseProcessGate(child, 'git') }
-  })() : await spawnWindowsGated('git', args, options, { work: 'git', beforeFallback: () => signal?.throwIfAborted() })
+  })() : await spawnWindowsGated('git', gitArgs, options, { work: 'git', beforeFallback: () => signal?.throwIfAborted() })
   boundWindowsOutputDrain(child)
   const closed = once(child, 'close').catch(() => [null])
   let stderr = ''
@@ -956,16 +1165,41 @@ export async function openIntegration(ws: string, project: string, worktree: str
       throw new TicketError('worktree_mismatch', 'The delivery repository changed.')
     }
   }
-  const integrationCheckout = async () => {
+  const integrationCheckout = async (incomingPaths: readonly string[]) => {
     const occupied = (await requireLocalBranchAsync(checkout, targetBranch, signal)).worktree
     const path = onDefault ? checkout : occupied && await diskEntry(occupied) ? occupied : null
     if (path) {
       // The shared checkout may belong to a person. Never abort their merge or rebase.
       await checkGitLocks(await git(path, 'rev-parse', '--absolute-git-dir'))
-      const [operating, branch, status] = await Promise.all([gitOperationInProgressAsync(path), git(path, 'branch', '--show-current'), dirty(path)])
-      if (operating) throw new TicketError('checkout_not_ready', `A Git operation is still in progress on the checkout for '${targetBranch}'.`)
-      if (branch !== targetBranch) throw new TicketError('checkout_not_ready', `The shared checkout is not on '${targetBranch}'.`)
-      if (status) throw new TicketError('checkout_not_ready', `The shared checkout on '${targetBranch}' has uncommitted changes.`)
+      const [operating, currentBranch, dirtyPaths] = await Promise.all([
+        gitOperationInProgressAsync(path),
+        git(path, 'branch', '--show-current'),
+        listDirtyPaths(path),
+      ])
+      if (operating) {
+        throw new CheckoutNotReadyError({
+          reason: 'git_operation_in_progress',
+          branch: targetBranch,
+          message: formatCheckoutNotReady('git_operation_in_progress', targetBranch),
+        })
+      }
+      if (currentBranch !== targetBranch) {
+        throw new CheckoutNotReadyError({
+          reason: 'wrong_branch',
+          branch: targetBranch,
+          currentBranch,
+          message: formatCheckoutNotReady('wrong_branch', targetBranch, [], currentBranch),
+        })
+      }
+      const overlap = pathsOverlap(incomingPaths, dirtyPaths)
+      if (overlap.length) {
+        throw new CheckoutNotReadyError({
+          reason: 'dirty_overlap',
+          branch: targetBranch,
+          paths: overlap,
+          message: formatCheckoutNotReady('dirty_overlap', targetBranch, overlap),
+        })
+      }
     }
     return path
   }
@@ -988,7 +1222,6 @@ export async function openIntegration(ws: string, project: string, worktree: str
     },
     async rebase(candidate: string, before: string, branch: string, validate: () => Promise<void>) {
       await checkRepository()
-      await integrationCheckout()
       if (await targetHead() !== before) throw new TicketError('delivery_deferred', `Branch '${targetBranch}' changed before rebase.`)
       await assertCandidate(worktree, candidate, branch)
       await validate()
@@ -1038,15 +1271,27 @@ export async function openIntegration(ws: string, project: string, worktree: str
     },
     async apply(sha: string, before: string, branch: string) {
       await checkRepository()
-      if (!await contains(sha, before)) throw new TicketError('checkout_not_ready', `Branch '${targetBranch}' cannot fast-forward to the tested commit.`)
+      if (await targetHead() !== before) throw new TicketError('delivery_deferred', `Branch '${targetBranch}' changed during verification.`)
+      if (!await contains(sha, before)) throw new TicketError('delivery_deferred', `Branch '${targetBranch}' cannot fast-forward to the tested commit.`)
       await assertCandidate(worktree, sha, branch)
-      const path = await integrationCheckout()
+      const incomingPaths = await listIncomingPaths(worktree, before, sha)
+      const path = await integrationCheckout(incomingPaths)
       if (await targetHead() !== before) throw new TicketError('delivery_deferred', `Branch '${targetBranch}' changed during verification.`)
       try {
-        if (path) await runIntegrationGit(path, onDefault ? ['merge', '--ff-only', sha] : ['merge', '--ff-only', '--no-overwrite-ignore', sha])
+        if (path) await runIntegrationGit(path, ['merge', '--ff-only', '--no-overwrite-ignore', sha])
         else await runIntegrationGit(checkout, ['update-ref', target, sha, before])
       } catch (error) {
         if (await targetHead() !== before) throw new TicketError('delivery_deferred', `Branch '${targetBranch}' changed during integration.`)
+        if (path && error instanceof GitCommandError && /Local changes would be overwritten|Uncommitted changes prevent this operation/i.test(error.message)) {
+          const dirtyPaths = await listDirtyPaths(path).catch(() => [])
+          const overlap = pathsOverlap(incomingPaths, dirtyPaths)
+          throw new CheckoutNotReadyError({
+            reason: 'dirty_overlap',
+            branch: targetBranch,
+            paths: overlap,
+            message: formatCheckoutNotReady('dirty_overlap', targetBranch, overlap),
+          })
+        }
         throw error
       }
       if (await targetHead() !== sha) throw new TicketError('delivery_deferred', `Branch '${targetBranch}' changed during integration.`)
@@ -1099,7 +1344,7 @@ export async function cleanupWorktree(manager: ProjectManager, project: string, 
   else if (!await safeToRemove(path)) throw new TicketError('dirty_worktree', 'Uncommitted work remains in the pool checkout.')
   if (slot.occupied_by) {
     await resetPoolCheckout(path)
-    await git(path, 'checkout', '--detach')
+    await git(path, 'checkout', '--force', '--detach')
   }
   const retained = await retainWorktreeBranch(checkout, branch, mergedBranch, head)
   if (await manager.poolSlotShouldRetire(slot)) await manager.destroyPoolSlot(slot)

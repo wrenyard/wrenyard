@@ -1,8 +1,8 @@
 import type { EvidenceCardPayload } from '@wrenyard/protocol/channel'
 import { proposalSummary } from '@wrenyard/protocol/channel'
-import { TICKET_AC_STATUSES, shownTransition, ticketEventText, ticketSessionTitle, type TicketSessionLink, type TicketThreadEvent } from '@wrenyard/protocol/common'
+import { isEndedTicketSessionStatus, TICKET_AC_STATUSES, shownTransition, ticketEventText, ticketSessionTitle, type TicketSessionLink, type TicketThreadEvent } from '@wrenyard/protocol/common'
 import type { TicketChatMessage, TicketThreadMessage } from '../../protocol/methods/ticket-session.mts'
-import { ticketSessionRounds, type AcceptanceArtifactMeta, type TicketComment, type TicketHistoryEntry, type TicketSessionRef, type TicketView } from './types.mts'
+import { ticketSessionRounds, type AcceptanceArtifactMeta, type TicketComment, type TicketHistoryEntry, type TicketSessionContinuation, type TicketSessionRef, type TicketSessionStatus, type TicketView } from './types.mts'
 
 export interface ThreadSources {
   /** Journal records of the ticket channel. */
@@ -93,9 +93,8 @@ function commentEntry(key: string, comment: TicketComment): TicketThreadMessage 
 
 function historyEvent(ticket: TicketView, entry: TicketHistoryEntry): TicketThreadEvent | undefined {
   if (entry.action === 'transition') {
-    // Router transitions carry a failure code as their reason; only a written reason belongs on the line.
     const change = shownTransition(entry)
-    return change ? { kind: 'status', ...change, ...(entry.reason && !/^[a-z0-9_]+$/i.test(entry.reason) && { reason: entry.reason }) } : undefined
+    return change ? { kind: 'status', ...change } : undefined
   }
   if (entry.action !== 'updated') return undefined
   if (entry.field === 'proposals') {
@@ -121,14 +120,74 @@ function historyEvent(ticket: TicketView, entry: TicketHistoryEntry): TicketThre
   return undefined
 }
 
-/** `createdAt` on the link is the logical session's start, so a running card ticks from the same moment as the sessions tab. */
-function sessionLink(session: TicketSessionRef, now: number, rework = false, runStartedAt = session.createdAt): TicketSessionLink {
-  const { sessionId, status, model, createdAt } = session
-  // A running session has run since the logical session began, whatever run is current; an ended run is measured on its own.
-  const started = Date.parse(status === 'queued' ? session.updatedAt : status === 'running' ? createdAt : runStartedAt)
-  const end = status === 'running' || status === 'queued' ? now : Date.parse(session.updatedAt)
+function buildSessionLink(
+  session: TicketSessionRef,
+  now: number,
+  options: {
+    rework: boolean
+    status: TicketSessionStatus
+    model: string
+    createdAt: string
+    updatedAt?: string
+  },
+): TicketSessionLink {
+  const { status, model, createdAt, updatedAt, rework } = options
+  const started = Date.parse(status === 'queued' ? (updatedAt ?? createdAt) : createdAt)
+  const end = status === 'running' || status === 'queued' ? now : (updatedAt ? Date.parse(updatedAt) : NaN)
   const elapsedMs = Number.isFinite(started) && Number.isFinite(end) ? Math.max(0, end - started) : undefined
-  return { sessionId, title: ticketSessionTitle(session, rework), status, model, createdAt, ...(elapsedMs !== undefined && { elapsedMs }) }
+  return {
+    sessionId: session.sessionId,
+    title: ticketSessionTitle(session, rework),
+    status,
+    model,
+    createdAt,
+    ...(elapsedMs !== undefined && { elapsedMs }),
+  }
+}
+
+/** Builds the link for the initial run. Once any continuation exists, the initial run stays frozen in its terminal state. */
+function initialSessionLink(session: TicketSessionRef, now: number, rework = false): TicketSessionLink {
+  if (!session.continuations?.length) {
+    return buildSessionLink(session, now, {
+      rework,
+      status: session.status,
+      model: session.model,
+      createdAt: session.createdAt,
+      updatedAt: session.updatedAt,
+    })
+  }
+  const status: TicketSessionStatus = session.initialStatus && isEndedTicketSessionStatus(session.initialStatus)
+    ? session.initialStatus
+    : 'completed'
+  return buildSessionLink(session, now, {
+    rework,
+    status,
+    model: session.initialModel ?? session.model,
+    createdAt: session.createdAt,
+    updatedAt: session.initialUpdatedAt,
+  })
+}
+
+/** Builds an independent link for one continuation run. Earlier continuations stay frozen; the latest tracks live state from its own `createdAt`. */
+function continuationSessionLink(
+  session: TicketSessionRef,
+  run: TicketSessionContinuation,
+  isLatest: boolean,
+  now: number,
+): TicketSessionLink {
+  const status: TicketSessionStatus = isLatest
+    ? (run.status
+      ? (!isEndedTicketSessionStatus(run.status) && isEndedTicketSessionStatus(session.status) ? session.status : run.status)
+      : session.status)
+    : (run.status && isEndedTicketSessionStatus(run.status) ? run.status : 'completed')
+  const updatedAt = isLatest ? (run.updatedAt ?? session.updatedAt) : run.updatedAt
+  return buildSessionLink(session, now, {
+    rework: true,
+    status,
+    model: run.model ?? session.model,
+    createdAt: run.createdAt,
+    updatedAt,
+  })
 }
 
 type RoundEvent = Extract<TicketThreadEvent, { kind: 'round' }>
@@ -157,14 +216,16 @@ function attachSessions(sessions: readonly TicketSessionRef[], replies: TicketTh
         reply.createdAt = createdAt
       }
       reply.sessions ??= []
-      if (!reply.sessions.some(card => card.sessionId === link.sessionId && card.title === link.title)) reply.sessions.push(link)
+      if (!reply.sessions.some(card => card.sessionId === link.sessionId && card.title === link.title && card.createdAt === link.createdAt)) {
+        reply.sessions.push(link)
+      }
     }
   }
 
   for (const { session, startsRound, round } of ticketSessionRounds(sessions)) {
     const { sessionId, createdAt, origin, kind } = session
     const legacyRework = kind === 'router-worker' && !startsRound && origin?.by !== 'user'
-    const link = sessionLink(session, now, legacyRework)
+    const link = initialSessionLink(session, now, legacyRework)
     if (startsRound) {
       const event: RoundEvent = { kind: 'round', round, session: link, absorbed: [] }
       rounds.push({ at: Date.parse(createdAt), event })
@@ -175,8 +236,10 @@ function attachSessions(sessions: readonly TicketSessionRef[], replies: TicketTh
     if (origin?.by === 'ticket-bot' || !origin && !startsRound && kind !== 'manual') {
       attach(link, sessionId, createdAt, origin?.by === 'ticket-bot' ? origin.turns : undefined, session.legacyStart)
     }
-    for (const run of session.continuations ?? []) {
-      attach(sessionLink(session, now, true, run.createdAt), run.runId, run.createdAt, run.origin?.turns)
+    const continuations = session.continuations ?? []
+    for (let index = 0; index < continuations.length; index++) {
+      const run = continuations[index]!
+      attach(continuationSessionLink(session, run, index === continuations.length - 1, now), run.runId, run.createdAt, run.origin?.turns)
     }
   }
   for (const reply of generated) push(reply)

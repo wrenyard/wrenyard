@@ -231,6 +231,7 @@ const botActivitySchema = {
   properties: {
     botId: botIdSchema,
     status: { enum: BOT_ACTIVITY_STATUSES },
+    detail: { type: 'string' },
     error: { type: 'string' },
     startedAt: { type: 'string' },
     updatedAt: { type: 'string' },

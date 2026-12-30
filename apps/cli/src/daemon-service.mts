@@ -5,12 +5,13 @@ import { delimiter, dirname, isAbsolute, join, resolve } from 'node:path'
 import { resolveBundledPiExecutable } from '@wrenyard/daemon/daemon/execution'
 import { packagedDaemonLaunch, type PackagedDaemonLaunch } from '@wrenyard/daemon/daemon/launch'
 import { bundledSuiteRoot, runningFromBundle } from '@wrenyard/daemon/layout/suite-root'
-import { resolveWrenyardLogsDir } from '@wrenyard/paths'
+import { resolveWrenyardLogsDir, resolveWrenyardStateRoot } from '@wrenyard/paths'
 import { resolveDaemonLockPath, stopDaemonAt } from './daemon-supervisor.mts'
 
 const label = 'com.wrenyard.daemon'
 const unit = 'wrenyard.service'
 const marker = 'Managed by wrenyard daemon install'
+const windowsLauncherFile = 'daemon-service-launcher.js'
 
 type Launch = PackagedDaemonLaunch & { env: Record<string, string> }
 
@@ -94,18 +95,45 @@ function psLiteral(value: string): string {
   return `'${value.replace(/['‘’‚‛]/gu, "'$&")}'`
 }
 
+function jsAsciiLiteral(value: string): string {
+  return JSON.stringify(value).replace(/[\u007f-\uffff]/g, ch => `\\u${ch.charCodeAt(0).toString(16).padStart(4, '0')}`)
+}
+
+function quoteWindowsArg(value: string): string {
+  if (value.length > 0 && !/[\s"]/u.test(value)) return value
+  return `"${value.replace(/(\\*)"/g, '$1$1\\"').replace(/(\\+)$/, '$1$1')}"`
+}
+
+function windowsLauncherPath(): string {
+  return join(resolveWrenyardStateRoot(), windowsLauncherFile)
+}
+
+function windowsLauncherScript(launch: Launch): string {
+  const envLines = Object.entries(launch.env).map(([key, value]) => `env(${jsAsciiLiteral(key)}) = ${jsAsciiLiteral(value)};`)
+  const commandLine = [launch.command, ...launch.args].map(quoteWindowsArg).join(' ')
+  return [
+    `// ${marker}`,
+    "var shell = new ActiveXObject('WScript.Shell');",
+    "var env = shell.Environment('Process');",
+    ...envLines,
+    `shell.CurrentDirectory = ${jsAsciiLiteral(launch.cwd)};`,
+    `var exitCode = shell.Run(${jsAsciiLiteral(commandLine)}, 0, true);`,
+    'WScript.Quit(exitCode);',
+    '',
+  ].join('\n')
+}
+
 const taskContext = `$ErrorActionPreference = 'Stop'
 $user = [Security.Principal.WindowsIdentity]::GetCurrent()
 $name = 'Wrenyard Daemon ' + $user.User.Value`
 
-function registerTask(launch: Launch, ipcPath: string): string {
-  const env = Object.entries(launch.env).map(([key, value]) => `$env:${key} = ${psLiteral(value)}`)
-  const command = [...env, `& ${[launch.command, ...launch.args].map(psLiteral).join(' ')}`, 'exit $LASTEXITCODE'].join('; ')
-  // Keep Task Scheduler and the Windows command line from interpreting the saved PATH.
-  const args = `-NoProfile -NonInteractive -WindowStyle Hidden -EncodedCommand ${Buffer.from(command, 'utf16le').toString('base64')}`
+function registerTask(launch: Launch, ipcPath: string, launcherPath: string): string {
+  // Run through the GUI-subsystem Windows Script Host so Task Scheduler never flashes a console window.
+  const args = `//B //NoLogo //E:JScript "${launcherPath}"`
   const target = JSON.stringify({ ipcPath, lockPath: resolveDaemonLockPath() })
   return `${taskContext}
-$action = New-ScheduledTaskAction -Execute (Join-Path $PSHOME 'powershell.exe') -Argument ${psLiteral(args)} -WorkingDirectory ${psLiteral(launch.cwd)}
+$wscript = if ($env:SystemRoot) { Join-Path $env:SystemRoot 'System32\\wscript.exe' } else { 'wscript.exe' }
+$action = New-ScheduledTaskAction -Execute $wscript -Argument ${psLiteral(args)} -WorkingDirectory ${psLiteral(launch.cwd)}
 $trigger = New-ScheduledTaskTrigger -AtLogOn -User $user.Name
 $principal = New-ScheduledTaskPrincipal -UserId $user.Name -LogonType Interactive
 $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1)
@@ -113,6 +141,31 @@ $settings.ExecutionTimeLimit = 'PT0S'
 Register-ScheduledTask -TaskName $name -Principal $principal -Trigger $trigger -Action $action -Settings $settings -Description ${psLiteral(`${marker}: ${target}`)} | Out-Null
 try { Start-ScheduledTask -TaskName $name }
 catch { Unregister-ScheduledTask -TaskName $name -Confirm:$false; throw }`
+}
+
+function removeWindowsLauncher(file: string): void {
+  if (!existsSync(file)) return
+  if (!readFileSync(file, 'utf8').includes(marker)) return
+  unlinkSync(file)
+}
+
+function installTask(launch: Launch, ipcPath: string): void {
+  const launcherPath = windowsLauncherPath()
+  if (/[\r\n"]/u.test(launcherPath)) throw new Error('Service paths must not contain line breaks or quotes.')
+  const existed = existsSync(launcherPath)
+  const previous = existed ? readFileSync(launcherPath, 'utf8') : undefined
+  if (existed && !previous!.includes(marker)) {
+    throw new Error(`Refusing to overwrite unmanaged launcher ${launcherPath}`)
+  }
+  mkdirSync(dirname(launcherPath), { recursive: true })
+  writeFileSync(launcherPath, windowsLauncherScript(launch), { mode: 0o600 })
+  try {
+    powershell(registerTask(launch, ipcPath, launcherPath))
+  } catch (error) {
+    if (previous !== undefined) writeFileSync(launcherPath, previous, { mode: 0o600 })
+    else if (existsSync(launcherPath)) unlinkSync(launcherPath)
+    throw error
+  }
 }
 
 function run(command: string, ...args: string[]): string {
@@ -130,20 +183,28 @@ $task = Get-ScheduledTask -TaskPath '\\' | Where-Object TaskName -eq $name
 if (!$task) { exit 0 }
 if (!$task.Description.StartsWith('${marker}: ')) { throw 'Unmanaged task' }
 if ($task.State -eq 'Running') { $task.Description.Substring(${marker.length + 2}) } else { 'stopped' }`)
-  if (!target) return
+  const defaultLauncher = windowsLauncherPath()
+  if (!target) {
+    removeWindowsLauncher(defaultLauncher)
+    return
+  }
+  let launcherPath = defaultLauncher
   if (target !== 'stopped') {
     const { ipcPath, lockPath } = JSON.parse(target)
     if (typeof ipcPath !== 'string' || typeof lockPath !== 'string') throw new Error('Invalid Wrenyard task description')
+    launcherPath = join(dirname(lockPath), windowsLauncherFile)
     await stopDaemonAt(ipcPath, lockPath)
   }
   powershell(`${taskContext}
 Stop-ScheduledTask -TaskName $name
 Unregister-ScheduledTask -TaskName $name -Confirm:$false`)
+  removeWindowsLauncher(launcherPath)
+  if (launcherPath !== defaultLauncher) removeWindowsLauncher(defaultLauncher)
 }
 
 export function daemonService(platform = process.platform, home = homedir(), uid = process.getuid?.()) {
   if (platform === 'win32') return {
-    install: (launch: Launch, ipcPath: string) => { powershell(registerTask(launch, ipcPath)) },
+    install: (launch: Launch, ipcPath: string) => { installTask(launch, ipcPath) },
     uninstall: removeTask,
   }
   const mac = platform === 'darwin'

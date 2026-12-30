@@ -1,13 +1,16 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
+import { cn } from 'cn';
 import { Download } from 'lucide-react';
 import { useState } from 'react';
 import { createPortal } from 'react-dom';
 import { ticketPreviewUrl } from '../../../ticket-evidence';
 import type { WorkspaceBridge } from '../../../workspace-bridge';
-import { LocalMediaLink } from '../../components/local-media-link';
+import { Button } from '../../components/ui/button';
+import { Spinner } from '../../components/ui/spinner';
+import { useShellLayout } from '../../lib/layout';
+import { toast } from '../../lib/notify';
 import { requestFailure } from '../../lib/offline-owner';
 import { ticketDetailQuery } from '../../lib/ticket-queries';
-import { localMediaUrl } from '../../lib/use-evidence-source';
 import { ChannelMarkdown } from '../channels/ChannelMarkdown';
 import { downloadTicketFile, InlineTicketMedia } from './TicketAttachmentMedia';
 
@@ -49,6 +52,28 @@ function HtmlPreview({ text, name, path, truncated }: { text: string; name: stri
   </div>;
 }
 
+function TextDownloadAction({ path, name }: { path: string; name: string }) {
+  const compact = useShellLayout() === 'compact';
+  const download = useMutation({
+    mutationFn: () => downloadTicketFile(path, name),
+    onError: error => toast(requestFailure(error, '下载失败：'), { level: 'error' }),
+  });
+  return (
+    <Button
+      variant="ghost"
+      size="icon-sm"
+      className={cn('text-muted-foreground hover:text-foreground', compact && 'size-11 [&_svg]:size-5')}
+      aria-label="下载"
+      title="下载"
+      aria-busy={download.isPending}
+      disabled={download.isPending}
+      onClick={() => download.mutate()}
+    >
+      {download.isPending ? <Spinner /> : <Download aria-hidden="true" />}
+    </Button>
+  );
+}
+
 export function TicketFilePreview({ api, generation, ticketKey, fileId, name, sha256, mime, fileActions }: {
   api: WorkspaceBridge; generation: number; ticketKey: string; fileId: string; name: string; sha256?: string; mime?: string; fileActions?: HTMLElement | null;
 }) {
@@ -67,15 +92,15 @@ export function TicketFilePreview({ api, generation, ticketKey, fileId, name, sh
   const data = direct ? undefined : file.data;
   const source = direct ?? data?.url;
   const html = data?.mime === 'text/html';
-  const textUrl = !html && data?.kind === 'upload' && data.text !== undefined
-    ? localMediaUrl(ticketPreviewUrl(ticketKey, { sha256: data.id })) : undefined;
+  const textPath = !html && data?.kind === 'upload' && data.text !== undefined
+    ? ticketPreviewUrl(ticketKey, { sha256: data.id }) : undefined;
   return <article data-lightbox-root="" className={`mx-auto min-h-full w-full break-words px-4 py-5 text-sm @[36rem]:px-6 ${html ? '' : 'max-w-3xl'}`}>
     <header className="mb-5 border-b border-border/60 pb-3"><h3 className="text-xl leading-7 font-semibold tracking-tight">{name}</h3>
       <p className="mt-1 font-mono text-xs text-muted-foreground">{ticketKey}</p></header>
     {!direct && file.isPending && <p role="status" className="text-muted-foreground">正在读取附件…</p>}
     {!direct && file.isError && <p role="alert" className="text-destructive">{requestFailure(file.error, '无法读取附件：')}</p>}
     {html ? <HtmlPreview key={fileId} name={name} path={`/api/evidence/${ticketKey}/${fileId}`} text={data.text ?? ''} truncated={data.truncated} /> : <>
-      {fileActions && textUrl && createPortal(<LocalMediaLink href={textUrl} />, fileActions)}
+      {fileActions && textPath && createPortal(<TextDownloadAction path={textPath} name={name} />, fileActions)}
       {source && <InlineTicketMedia source={source} label={name} video={(data?.mime ?? type)?.startsWith('video/')} fileActions={fileActions} />}
       {data?.text !== undefined && <ChannelMarkdown className="text-sm leading-6 text-foreground/90">{data.text}</ChannelMarkdown>}
       {data?.truncated && <p className="mt-4 text-xs text-muted-foreground">仅显示前 256 KB。</p>}

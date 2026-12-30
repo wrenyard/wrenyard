@@ -1,5 +1,5 @@
 import { useInfiniteQuery, useQueries } from '@tanstack/react-query';
-import { canPlanTicket, ticketAcStatusText, ticketElapsedLabel } from '@wrenyard/protocol/common';
+import { canPlanTicket, ticketAcStatusText, ticketElapsedLabel, ticketSessionActiveStartedAt, ticketSessionPriorElapsedMs } from '@wrenyard/protocol/common';
 import { ChevronRight, File, FileCode, FileText, FileType, Film, Play, Wrench } from 'lucide-react';
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent } from 'react';
 import { cn } from 'cn';
@@ -12,14 +12,14 @@ import { parseCiAnsi } from '../../lib/ci-ansi';
 import { pushSidePanel } from '../../lib/side-panel';
 import { MediaLoading, usePreviewMedia } from './MediaLoading';
 import { DEVICE_OFFLINE_NOTICE, offlineOwner, type OfflineOwner } from '../../lib/offline-owner';
-import { resolveModelDisplayParts, useModelDisplayCatalog } from '../../lib/model-display';
+import { compactModelLabel, resolveModelDisplayParts, useModelDisplayCatalog } from '../../lib/model-display';
 import { actorRoleLabel, sessionRoleLabel } from '../../lib/role-labels';
 import { ClientIcon } from '../../components/ClientIcon';
 import { useDevices } from '../../lib/queries';
 import { criterionMedia, ticketPreviewUrl, type TicketArtifact } from '../../../ticket-evidence';
 import { prefetchEvidenceImage } from '../../lib/use-evidence-source';
 import { mergeRefs, useInViewport } from '../../lib/use-in-viewport';
-import { StatusDot, type StatusTone } from '../../components/status-label';
+import { StatusDot, StatusDotSlot, type StatusTone } from '../../components/status-label';
 import { manualPromptQuery, sessionTitle } from './session-title';
 import { SessionTodoMetric } from './SessionTodoMetric';
 import type { CiReveal } from './TicketThread';
@@ -113,7 +113,7 @@ function CiRow({ item, index, api, generation, ticketKey, offline, view, reveal 
     setOpen(event.currentTarget.open);
   }}>
     <summary title={item.command} className="flex min-h-9 w-full min-w-0 cursor-pointer list-none items-center gap-2.5 rounded-md px-1 marker:hidden hover:bg-surface-container-low">
-      <span className="inline-flex w-4 shrink-0 justify-center"><StatusDot tone={item.state === 'running' && offline ? 'muted' : state.tone} aria-label={state.label} /></span>
+      <StatusDotSlot tone={item.state === 'running' && offline ? 'muted' : state.tone} aria-label={state.label} />
       <code className="min-w-0 flex-1 truncate font-mono text-[12.5px]">{item.command}</code>
       <span className="shrink-0 rounded-sm bg-surface-container px-1 text-[10px] text-muted-foreground">{item.source === 'ticket' ? '单据' : '项目'}</span>
       {item.state === 'failed' && item.exit !== undefined && <span className="shrink-0 text-[11px] text-destructive">退出 {item.exit}</span>}
@@ -230,7 +230,7 @@ function AcCard({ item, ticket, files, generation }: { item: NonNullable<Ticket[
     if ((event.target as Element).closest('button')) return;
     openDetail();
   }} onKeyDown={activate} className="grid grid-cols-[1rem_minmax(0,1fr)_auto] gap-x-2 gap-y-1.5 rounded-md p-1 text-left hover:bg-surface-container-low focus-visible:outline focus-visible:outline-2 focus-visible:outline-primary">
-    <StatusDot className="col-start-1 mt-1" tone={tone} />
+    <StatusDotSlot className="col-start-1 h-5" tone={tone} />
     <header className="col-start-2 col-end-4 grid min-w-0 grid-cols-[minmax(0,1fr)_auto] items-baseline gap-2">
       <div className="min-w-0"><h4 className="text-sm leading-5 font-semibold">{item.title}</h4>
         {item.description && <div className="line-clamp-2 text-xs leading-5 text-muted-foreground"><p className="contents wrap-anywhere">{item.description}</p></div>}
@@ -344,6 +344,15 @@ export function TicketInspector({ ticket, api, generation, reveal, sessions, ses
   </>;
 }
 
+export function sessionTabElapsedMs(session: Sessions[number], now: number): number | undefined {
+  if (session.status !== 'running') return session.elapsedMs;
+  const startedAt = session.activeStartedAt ?? ticketSessionActiveStartedAt(session) ?? session.createdAt;
+  const started = Date.parse(startedAt);
+  if (!Number.isFinite(started)) return session.priorElapsedMs;
+  const prior = session.priorElapsedMs ?? (session.continuations?.length ? (ticketSessionPriorElapsedMs(session) ?? 0) : 0);
+  return prior + Math.max(0, now - started);
+}
+
 export function TicketSessionsPanel({ standalone, api, ticketKey, generation, sessions, pending, error, highlighted, offline }: {
   standalone: boolean; api: WorkspaceBridge; ticketKey: string; generation: number; sessions: Sessions;
   pending: boolean; error?: string; highlighted?: string; offline: boolean;
@@ -357,7 +366,7 @@ export function TicketSessionsPanel({ standalone, api, ticketKey, generation, se
   const content = <>
     {error !== undefined && <p role="alert" className="text-xs text-destructive">{error}</p>}
     {rows.length > 0 && <InspectorRows label="会话记录">{rows.map(session => {
-      const elapsed = session.status === 'running' ? now - Date.parse(session.createdAt) : session.elapsedMs;
+      const elapsed = sessionTabElapsedMs(session, now);
       const elapsedText = elapsed !== undefined && Number.isFinite(elapsed) ? ticketElapsedLabel(elapsed) : undefined;
       const role = sessionRoleLabel(session.kind);
       const title = sessionTitle(session, undefined, byId.get(session.sessionId));
@@ -368,11 +377,11 @@ export function TicketSessionsPanel({ standalone, api, ticketKey, generation, se
       return <li key={session.sessionId} data-session-id={session.sessionId} data-highlighted={session.sessionId === highlighted || undefined} className="relative flex min-h-11 min-w-0 items-center gap-2 rounded-md px-1 py-1.5 hover:bg-surface-container-low/60 data-[highlighted=true]:bg-primary/10">
         <button type="button" disabled={offline} title={offline ? DEVICE_OFFLINE_NOTICE : [title, modelLabel].filter(Boolean).join(' · ')} className="flex min-w-0 flex-1 items-center gap-2.5 text-left after:absolute after:inset-0 disabled:opacity-60"
           onClick={openSession}>
-          {session.status === 'running' && !offline ? <svg data-session-running="" role="img" aria-label="运行中" viewBox="0 0 14 14" fill="none" stroke="currentColor"
+          {session.status === 'running' && !offline ? <span className="inline-flex h-4 w-4 shrink-0 items-center justify-center"><svg data-session-running="" role="img" aria-label="运行中" viewBox="0 0 14 14" fill="none" stroke="currentColor"
             className="size-3.5 shrink-0 animate-[spin_1.1s_linear_infinite] motion-reduce:animate-none [[data-motion=reduce]_&]:animate-none">
             <circle cx="7" cy="7" r="6" opacity="0.18" /><path d="M7 1a6 6 0 0 1 6 6" />
-          </svg>
-            : <StatusDot tone="muted" aria-label="空闲" />}
+          </svg></span>
+            : <StatusDotSlot tone="muted" aria-label="空闲" />}
           <span data-slot="session-identity" className="min-w-0 flex-1">
             <span className="block truncate text-[13px] leading-5 font-medium">{title}</span>
             <span className="flex min-w-0 items-center gap-1 text-[11px] leading-4 text-muted-foreground">
@@ -381,8 +390,8 @@ export function TicketSessionsPanel({ standalone, api, ticketKey, generation, se
                 <>
                   <span aria-hidden="true" className="shrink-0">·</span>
                   <span data-slot="session-model" className="inline-flex min-w-0 items-center gap-1" title={modelParts.label}>
-                    <ClientIcon client={modelParts.clientId} label={modelParts.client} size={14} className="shrink-0" />
-                    <span className="truncate">{modelParts.model}</span>
+                    <ClientIcon client={modelParts.clientId} label={modelParts.clientIcon !== 'unknown' ? modelParts.client : undefined} size={14} className="shrink-0" />
+                    <span className="truncate">{compactModelLabel(modelParts)}</span>
                   </span>
                 </>
               )}

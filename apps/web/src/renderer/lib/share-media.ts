@@ -9,18 +9,41 @@ const EXTENSIONS: Record<string, string[]> = {
   'video/mp4': ['mp4', 'm4v'], 'video/webm': ['webm'], 'video/quicktime': ['mov'],
 };
 
-/** Whether the current browser can invoke the native Share Sheet with media files. */
-export function canShareMedia(mediaType?: 'image' | 'video'): boolean {
-  if (typeof navigator === 'undefined' || typeof File !== 'function') return false;
+const MOBILE_UA = /\b(?:Android|iPhone|iPad|iPod|IEMobile|Opera Mini|Mobile)\b/i;
+const DESKTOP_UA = /\b(?:Windows NT|Win64|WOW64|Macintosh|Mac OS X|X11|CrOS)\b/i;
+
+/** Whether the current browser is a mobile touch environment where the native Share Sheet saves media. */
+export function isMobileTouchDevice(): boolean {
+  if (typeof navigator === 'undefined') return false;
+  const ua = navigator.userAgent ?? '';
+  const uaMobile = (navigator as Navigator & { userAgentData?: { mobile?: boolean } }).userAgentData?.mobile;
+  if (uaMobile === true) return true;
+  if (MOBILE_UA.test(ua)) return true;
+  // iPadOS Safari reports a desktop Macintosh UA while exposing multi-touch capability.
+  if (/Macintosh/i.test(ua) && (navigator.maxTouchPoints ?? 0) > 1) return true;
+  if (DESKTOP_UA.test(ua) || (/\bLinux\b/i.test(ua) && !/\bAndroid\b/i.test(ua))) return false;
+  const coarse = globalThis.matchMedia?.('(pointer: coarse)')?.matches === true;
+  const noHover = globalThis.matchMedia?.('(hover: none)')?.matches === true;
+  return coarse && noHover;
+}
+
+function canNativeShareFile(file: File): boolean {
+  if (!isMobileTouchDevice()) return false;
   if (typeof navigator.canShare !== 'function' || typeof navigator.share !== 'function') return false;
   try {
-    const probe = mediaType === 'video'
-      ? new File([], 'probe.mp4', { type: 'video/mp4' })
-      : new File([], 'probe.png', { type: 'image/png' });
-    return navigator.canShare({ files: [probe] });
+    return navigator.canShare({ files: [file] });
   } catch {
     return false;
   }
+}
+
+/** Whether the current mobile touch browser can invoke the native Share Sheet with media files. */
+export function canShareMedia(mediaType?: 'image' | 'video'): boolean {
+  if (!isMobileTouchDevice() || typeof File !== 'function') return false;
+  const probe = mediaType === 'video'
+    ? new File([], 'probe.mp4', { type: 'video/mp4' })
+    : new File([], 'probe.png', { type: 'image/png' });
+  return canNativeShareFile(probe);
 }
 
 function decodeDataUrl(src: string): Blob | undefined {
@@ -58,9 +81,9 @@ export async function readMediaFile(src: string, name: string, signal: AbortSign
   return new File([blob], !expected || expected.includes(extension) ? base : `${base}.${expected[0]}`, { type });
 }
 
-/** Open the system share sheet, or download where the browser cannot share this file. */
+/** Open the system share sheet on mobile touch devices, or trigger a direct file download on desktop / unsupported browsers. */
 export async function shareFile(file: File, title: string): Promise<void> {
-  if (navigator.canShare?.({ files: [file] })) {
+  if (canNativeShareFile(file)) {
     await navigator.share({ files: [file], title });
     return;
   }

@@ -14,7 +14,7 @@ const ORIGIN_MAIN = 'refs/remotes/origin/main';
 const MANIFESTS = ['package.json', 'apps/web/package.json'];
 const NOREPLY = /^(?:[\w.+-]+@users\.noreply\.github\.com|noreply@github\.com)$/i;
 
-// Only fixed, non-sensitive diagnostics can be forwarded to Bark.
+// Only non-sensitive diagnostics (fixed messages and repo-relative paths) can be forwarded to Bark.
 class ReleaseError extends Error {}
 
 function git(cwd, args, options = {}) {
@@ -70,22 +70,72 @@ function stageRelease(cwd, base, source, explicitVersion, runGit = git) {
   return { tree: stageVersion(version), version };
 }
 
+function unquoteGitPath(escaped) {
+  const bytes = [];
+  const simple = { a: 7, b: 8, t: 9, n: 10, v: 11, f: 12, r: 13, '"': 34, '\\': 92 };
+  for (let i = 0; i < escaped.length; ) {
+    if (escaped[i] === '\\' && i + 1 < escaped.length) {
+      const octal = /^[0-7]{3}/.exec(escaped.slice(i + 1));
+      if (octal) {
+        bytes.push(parseInt(octal[0], 8));
+        i += 4;
+        continue;
+      }
+      const next = escaped[i + 1];
+      if (Object.hasOwn(simple, next)) {
+        bytes.push(simple[next]);
+        i += 2;
+        continue;
+      }
+    }
+    const ch = String.fromCodePoint(escaped.codePointAt(i));
+    bytes.push(...Buffer.from(ch, 'utf8'));
+    i += ch.length;
+  }
+  return Buffer.from(bytes).toString('utf8');
+}
+
+function diffFilePath(part) {
+  const header = part.split(/\r?\n/, 1)[0];
+  if (!header) return null;
+  if (header.startsWith('a/')) {
+    const len = (header.length - 5) / 2;
+    if (
+      Number.isInteger(len) && len > 0
+      && header.slice(2 + len, 5 + len) === ' b/'
+      && header.slice(2, 2 + len) === header.slice(5 + len)
+    ) {
+      return header.slice(5 + len);
+    }
+  }
+  const quotedB = /^(?:"a\/(?:\\.|[^"\\])*"|a\/.+) "b\/((?:\\.|[^"\\])*)"$/.exec(header);
+  if (quotedB) return unquoteGitPath(quotedB[1]);
+  const unquotedB = /^(?:"a\/(?:\\.|[^"\\])*"|a\/.+) b\/(.+)$/.exec(header);
+  if (unquotedB) return unquotedB[1];
+  return null;
+}
+
+function formatReleaseError(reason, file) {
+  return file ? `${reason}: ${file}` : reason;
+}
+
 export function inspectDiff(paths, patch) {
   for (const file of paths) {
     if (/(^|\/)(?:\.env(?:\..*)?|\.netrc|\.npmrc|id_(?:rsa|ed25519)|.*\.(?:pem|key|p12|pfx))$/i.test(file)) {
-      throw new ReleaseError('Sensitive file in release');
+      throw new ReleaseError(formatReleaseError('Sensitive file in release', file));
     }
   }
   for (const part of patch.split(/^diff --git /m)) {
+    const file = diffFilePath(part);
     const additions = part.split('\n').filter(line => line.startsWith('+')).join('\n');
-    if (scanText(additions).length) throw new ReleaseError('Secret in release');
+    if (scanText(additions).length) throw new ReleaseError(formatReleaseError('Secret in release', file));
     if (/(?:\/(?:Users|home)\/|[a-z]:[\\/]+Users[\\/]+)[\w.-]+/i.test(additions)) {
-      throw new ReleaseError('Personal path in release');
+      throw new ReleaseError(formatReleaseError('Personal path in release', file));
     }
-    const fixture = /^a\/.*(?:\/tests\/|\.(?:spec|e2e)\.tsx?\b)/.test(part);
+    const fixture = Boolean(file && /(?:^|\/)tests\/|\.(?:spec|e2e)\.tsx?$/.test(file));
     for (const [email] of additions.matchAll(/[\w.+-]+@[\w.-]+\.[a-z]{2,}\b/gi)) {
       if (fixture && /@(?:example\.(?:com|net|org)|[\w.-]+\.(?:example|invalid))$/i.test(email)) continue;
-      if (!NOREPLY.test(email)) throw new ReleaseError('Non-noreply email in release');
+      if (!NOREPLY.test(email)) throw new ReleaseError(formatReleaseError('Non-noreply email in release', file));
     }
   }
 }

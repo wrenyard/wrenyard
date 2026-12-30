@@ -778,6 +778,153 @@ dialog:modal {
   animation: status-breathe 1.8s ease-in-out infinite;
 }
 
+@keyframes work-cooking-steam {
+  0%, 100% {
+    opacity: 0.25;
+    transform: translateY(1.2px);
+  }
+  50% {
+    opacity: 0.92;
+    transform: translateY(-1.8px);
+  }
+}
+
+@keyframes work-cooking-toss {
+  0%, 100% {
+    transform: rotate(0deg) translateY(0);
+  }
+  42% {
+    transform: rotate(-4deg) translateY(-0.6px);
+  }
+  70% {
+    transform: rotate(1.5deg) translateY(0.2px);
+  }
+}
+
+@keyframes work-reviewing-sweep {
+  0%, 100% {
+    transform: translate(-1.2px, -0.7px);
+  }
+  45% {
+    transform: translate(1.2px, 0.3px);
+  }
+  75% {
+    transform: translate(-0.4px, 1px);
+  }
+}
+
+@keyframes work-reviewing-glint {
+  0%, 100% { opacity: 0.25; }
+  50% { opacity: 0.85; }
+}
+
+@keyframes work-merging-flow {
+  from { stroke-dashoffset: 20; }
+  to { stroke-dashoffset: 0; }
+}
+
+@keyframes work-merging-pulse {
+  0%, 100% { opacity: 0.62; }
+  50% { opacity: 1; }
+}
+
+@keyframes work-waiting-orbit {
+  from { transform: rotate(0deg); }
+  to { transform: rotate(360deg); }
+}
+
+@keyframes pipeline-queued-orbit {
+  from { transform: rotate(0deg); }
+  to { transform: rotate(360deg); }
+}
+
+@keyframes pipeline-reviewing-scan {
+  0%, 100% {
+    opacity: 0.35;
+    transform: translateY(-2.2px);
+  }
+  50% {
+    opacity: 0.95;
+    transform: translateY(2.2px);
+  }
+}
+
+@keyframes pipeline-running-orbit {
+  from { transform: rotate(0deg); }
+  to { transform: rotate(360deg); }
+}
+
+@keyframes pipeline-running-pulse {
+  0%, 100% { opacity: 0.65; }
+  50% { opacity: 1; }
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  html:not([data-motion="reduce"]) .work-cooking-steam-1 {
+    animation: work-cooking-steam 1.8s ease-in-out infinite;
+  }
+  html:not([data-motion="reduce"]) .work-cooking-steam-2 {
+    animation: work-cooking-steam 1.8s ease-in-out -0.9s infinite;
+  }
+  html:not([data-motion="reduce"]) .work-cooking-pan {
+    transform-origin: 10.5px 16px;
+    animation: work-cooking-toss 2.2s ease-in-out infinite;
+  }
+  html:not([data-motion="reduce"]) .work-reviewing-lens {
+    animation: work-reviewing-sweep 2.8s ease-in-out infinite;
+  }
+  html:not([data-motion="reduce"]) .work-reviewing-scan {
+    animation: work-reviewing-glint 1.8s ease-in-out infinite;
+  }
+  html:not([data-motion="reduce"]) .work-merging-flow {
+    animation: work-merging-flow 1.6s linear infinite;
+  }
+  html:not([data-motion="reduce"]) .work-merging-node {
+    animation: work-merging-pulse 1.6s ease-in-out infinite;
+  }
+  html:not([data-motion="reduce"]) .work-waiting-arc {
+    transform-origin: 12px 12px;
+    animation: work-waiting-orbit 3.2s linear infinite;
+  }
+  html:not([data-motion="reduce"]) .pipeline-queued-arc {
+    transform-origin: 12px 12px;
+    animation: pipeline-queued-orbit 3.4s linear infinite;
+  }
+  html:not([data-motion="reduce"]) .pipeline-reviewing-scan {
+    animation: pipeline-reviewing-scan 2.2s ease-in-out infinite;
+  }
+  html:not([data-motion="reduce"]) .pipeline-running-arc {
+    transform-origin: 12px 12px;
+    animation: pipeline-running-orbit 1.6s linear infinite;
+  }
+  html:not([data-motion="reduce"]) .pipeline-running-core {
+    animation: pipeline-running-pulse 1.8s ease-in-out infinite;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .work-status-svg,
+  .work-status-svg *,
+  .pipeline-status-svg,
+  .pipeline-status-svg * {
+    animation: none !important;
+  }
+  .work-merging-flow {
+    stroke-dasharray: none;
+  }
+}
+
+html[data-motion="reduce"] .work-status-svg,
+html[data-motion="reduce"] .work-status-svg *,
+html[data-motion="reduce"] .pipeline-status-svg,
+html[data-motion="reduce"] .pipeline-status-svg * {
+  animation: none !important;
+}
+
+html[data-motion="reduce"] .work-merging-flow {
+  stroke-dasharray: none;
+}
+
 html[data-motion="reduce"] *,
 html[data-motion="reduce"] *::before,
 html[data-motion="reduce"] *::after,

@@ -4,6 +4,9 @@ import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { afterEach, describe, expect, it, vi } from 'vitest'
+import { ticketSessionActiveStartedAt, ticketSessionPriorElapsedMs } from '@wrenyard/protocol/common'
+import { TicketBoard } from '../lib/core/ticket/store.mts'
+import { ticketThreadFeed } from '../lib/core/ticket/thread-feed.mts'
 import { ticketSessionRounds, type TicketSessionRef } from '../lib/core/ticket/types.mts'
 import { workerEventsCopy, workerFiles } from '../lib/core/router/state-store.mts'
 import { AGENT_EVENT_SCHEMA_VERSION, type AgentEvent } from '../lib/daemon/execution/contract.mts'
@@ -53,6 +56,171 @@ describe('ST-2: session summaries via canonical-log.mts only', () => {
     const undated: TicketSessionRef = { ...session, createdAt: '', updatedAt: '' }
     expect(endedSessionElapsedMs(undated, 12_345)).toBe(12_345)
     expect(endedSessionElapsedMs({ ...undated, status: 'running' }, 12_345)).toBeUndefined()
+  })
+
+  it('excludes cross-round idle wait for ended and running multi-round sessions', () => {
+    const multiRoundRunning: TicketSessionRef = {
+      sessionId: 'router-0123abcd-1',
+      kind: 'router-worker',
+      status: 'running',
+      model: 'fixture/worker',
+      createdAt: '2026-12-28T03:28:00.000Z',
+      updatedAt: '2026-12-28T08:48:00.000Z',
+      initialStatus: 'completed',
+      initialUpdatedAt: '2026-12-28T04:05:07.000Z',
+      continuations: [
+        {
+          runId: 'router-0123abcd-1-r1',
+          createdAt: '2026-12-28T08:48:00.000Z',
+          updatedAt: '2026-12-28T08:48:00.000Z',
+          status: 'running',
+          origin: { by: 'ticket-bot', turns: ['turn-1'] },
+        },
+      ],
+    }
+    expect(endedSessionElapsedMs(multiRoundRunning)).toBeUndefined()
+    expect(ticketSessionActiveStartedAt(multiRoundRunning)).toBe('2026-12-28T08:48:00.000Z')
+    expect(ticketSessionPriorElapsedMs(multiRoundRunning)).toBe((37 * 60 + 7) * 1000)
+
+    const multiRoundEnded: TicketSessionRef = {
+      ...multiRoundRunning,
+      status: 'completed',
+      updatedAt: '2026-12-28T08:58:00.000Z',
+      continuations: [
+        {
+          runId: 'router-0123abcd-1-r1',
+          createdAt: '2026-12-28T08:48:00.000Z',
+          updatedAt: '2026-12-28T08:58:00.000Z',
+          status: 'completed',
+          origin: { by: 'ticket-bot', turns: ['turn-1'] },
+        },
+      ],
+    }
+    expect(endedSessionElapsedMs(multiRoundEnded)).toBe((47 * 60 + 7) * 1000)
+
+    const legacyEnded: TicketSessionRef = {
+      sessionId: 'router-0123abcd-1',
+      kind: 'router-worker',
+      status: 'completed',
+      model: 'fixture/worker',
+      createdAt: '2026-12-28T03:28:00.000Z',
+      updatedAt: '2026-12-28T08:58:00.000Z',
+      continuations: [{ runId: 'router-0123abcd-1-r1', createdAt: '2026-12-28T08:48:00.000Z' }],
+    }
+    expect(endedSessionElapsedMs(legacyEnded)).toBe(10 * 60_000)
+  })
+
+  it('freezes initial and prior continuation rounds in TicketBoard and preserves legacy records without new fields', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] })
+    const workspace = await mkdtemp(join(tmpdir(), 'session-freeze-'))
+    try {
+      const t0 = Date.parse('2026-12-28T03:28:00.000Z')
+      const t1 = t0 + (37 * 60 + 7) * 1000
+      const t2 = t0 + (5 * 60 + 20) * 60_000
+      const t3 = t2 + 10 * 60_000
+      const t4 = t3 + 2 * 3600_000
+      const sessionId = 'router-1a2b3c4d-1'
+
+      vi.setSystemTime(t0)
+      const created = TicketBoard.run(workspace, false, board => {
+        const ticket = board.create({ title: 'Per-round freeze check' })
+        board.move(ticket.key, 'in_progress', 'router')
+        return board.addSession(ticket.key, { sessionId, kind: 'router-worker', model: 'model-v1', origin: { by: 'router' } }, 'router')
+      })
+
+      vi.setSystemTime(t1)
+      TicketBoard.run(workspace, false, board => board.updateSession(created.key, { sessionId, status: 'completed', model: 'model-v1' }, 'router'))
+
+      vi.setSystemTime(t2)
+      const afterRework1 = TicketBoard.run(workspace, false, board => board.updateSession(created.key, {
+        sessionId,
+        status: 'running',
+        model: 'model-v2',
+        continuation: { runId: `${sessionId}-r1`, createdAt: new Date(t2).toISOString(), origin: { by: 'ticket-bot', turns: ['t1'] } },
+      }, 'router'))
+      expect(afterRework1.sessions).toEqual([{
+        sessionId,
+        kind: 'router-worker',
+        model: 'model-v2',
+        status: 'running',
+        origin: { by: 'router' },
+        createdAt: new Date(t0).toISOString(),
+        updatedAt: new Date(t2).toISOString(),
+        initialStatus: 'completed',
+        initialUpdatedAt: new Date(t1).toISOString(),
+        initialModel: 'model-v1',
+        continuations: [{
+          runId: `${sessionId}-r1`,
+          createdAt: new Date(t2).toISOString(),
+          updatedAt: new Date(t2).toISOString(),
+          status: 'running',
+          model: 'model-v2',
+          origin: { by: 'ticket-bot', turns: ['t1'] },
+        }],
+      }])
+
+      const feed1 = ticketThreadFeed(afterRework1, { journal: [] }, t2 + 60_000)
+      const links1 = feed1.flatMap(message => message.event?.kind === 'round' ? [message.event.session] : message.sessions ?? [])
+      expect(links1).toEqual([
+        { sessionId, title: '执行员', status: 'completed', model: 'model-v1', createdAt: new Date(t0).toISOString(), elapsedMs: t1 - t0 },
+        { sessionId, title: '执行员返工', status: 'running', model: 'model-v2', createdAt: new Date(t2).toISOString(), elapsedMs: 60_000 },
+      ])
+
+      vi.setSystemTime(t3)
+      TicketBoard.run(workspace, false, board => board.updateSession(created.key, { sessionId, status: 'completed', model: 'model-v2' }, 'router'))
+
+      vi.setSystemTime(t4)
+      const afterRework2 = TicketBoard.run(workspace, false, board => board.updateSession(created.key, {
+        sessionId,
+        status: 'running',
+        model: 'model-v2',
+        continuation: { runId: `${sessionId}-r2`, createdAt: new Date(t4).toISOString(), origin: { by: 'ticket-bot', turns: ['t2'] } },
+      }, 'router'))
+      expect(afterRework2.sessions?.[0]?.continuations).toEqual([
+        {
+          runId: `${sessionId}-r1`,
+          createdAt: new Date(t2).toISOString(),
+          updatedAt: new Date(t3).toISOString(),
+          status: 'completed',
+          model: 'model-v2',
+          origin: { by: 'ticket-bot', turns: ['t1'] },
+        },
+        {
+          runId: `${sessionId}-r2`,
+          createdAt: new Date(t4).toISOString(),
+          updatedAt: new Date(t4).toISOString(),
+          status: 'running',
+          model: 'model-v2',
+          origin: { by: 'ticket-bot', turns: ['t2'] },
+        },
+      ])
+
+      // Verify legacy JSON on disk without initialStatus/initialUpdatedAt or per-continuation status/updatedAt still parses cleanly.
+      const ticketPath = join(workspace, 'tickets', `${created.key}.json`)
+      const raw = JSON.parse(await readFile(ticketPath, 'utf8'))
+      raw.sessions = [{
+        sessionId,
+        kind: 'router-worker',
+        model: 'model-v1',
+        status: 'running',
+        origin: { by: 'router' },
+        createdAt: new Date(t0).toISOString(),
+        updatedAt: new Date(t2).toISOString(),
+        continuations: [{ runId: `${sessionId}-r1`, createdAt: new Date(t2).toISOString(), origin: { by: 'ticket-bot', turns: ['t1'] } }],
+      }]
+      await writeFile(ticketPath, JSON.stringify(raw))
+      await TicketBoard.invalidateSnapshot(workspace)
+      const legacyView = await TicketBoard.read(workspace, board => board.view(created.key))
+      const legacyLinks = ticketThreadFeed(legacyView, { journal: [] }, t2 + 60_000)
+        .flatMap(message => message.event?.kind === 'round' ? [message.event.session] : message.sessions ?? [])
+      expect(legacyLinks).toEqual([
+        { sessionId, title: '执行员', status: 'completed', model: 'model-v1', createdAt: new Date(t0).toISOString() },
+        { sessionId, title: '执行员返工', status: 'running', model: 'model-v1', createdAt: new Date(t2).toISOString(), elapsedMs: 60_000 },
+      ])
+    } finally {
+      vi.useRealTimers()
+      await rm(workspace, { recursive: true, force: true })
+    }
   })
 
   it.each([

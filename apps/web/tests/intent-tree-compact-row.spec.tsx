@@ -260,6 +260,25 @@ describe('Responsive intent tree rows', () => {
     }
   });
 
+  it.each(['compact', 'regular'] as const)('matches no-Epic count typography and tone with project group counts in %s layout', async layout => {
+    await api.ticket.create({ title: '独立故事 1', type: 'story', project: 'demo' });
+    await api.ticket.create({ title: '独立故事 2', type: 'story', project: 'demo' });
+    await mount(layout);
+
+    const groupButton = button(document, '折叠 demo 项目')!;
+    const projectCount = groupButton.lastElementChild as HTMLElement;
+    const noEpicRow = button(document, '折叠 demo 未分类')!.closest('li')!.firstElementChild as HTMLElement;
+    const noEpicButton = layout === 'compact'
+      ? noEpicRow.querySelectorAll<HTMLButtonElement>('button')[1]!
+      : button(document, '折叠 demo 未分类')!;
+    const noEpicCount = noEpicButton.lastElementChild as HTMLElement;
+
+    expect([...groupButton.classList]).toContain('text-xs');
+    expect([...projectCount.classList]).toEqual(expect.arrayContaining(['shrink-0', 'font-normal', 'tabular-nums', 'text-muted-foreground/70']));
+    expect(noEpicCount.textContent).toBe('2');
+    expect([...noEpicCount.classList]).toEqual(expect.arrayContaining(['shrink-0', 'text-xs', 'font-normal', 'tabular-nums', 'text-muted-foreground/70']));
+  });
+
   it.each(['compact', 'regular'] as const)('keeps sticky project headers clear of the right-edge overlay scrollbar lane in %s layout', async layout => {
     await mount(layout);
     const rootList = document.querySelector<HTMLUListElement>('ul[aria-label="项目页面"]')!;

@@ -206,7 +206,15 @@ self.addEventListener('fetch', event => {
       try { await response.body?.cancel() } catch { /* ignore */ }
       return new Response(null, { status: 415 })
     }
-    return response
+    const responseHeaders = new Headers()
+    for (const name of ['content-type', 'content-length', 'content-range', 'accept-ranges', 'cache-control', 'content-disposition']) {
+      const value = response.headers.get(name)
+      if (value) responseHeaders.set(name, value)
+    }
+    responseHeaders.set('X-Content-Type-Options', 'nosniff')
+    responseHeaders.set('Content-Security-Policy', "sandbox; default-src 'none'")
+    const body = request.method === 'HEAD' || response.status === 204 || response.status === 304 ? null : response.body
+    return new Response(body, { status: response.status, statusText: response.statusText, headers: responseHeaders })
   })())
 })
 

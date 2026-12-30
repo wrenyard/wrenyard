@@ -46,22 +46,48 @@ export function isPipelineDeviceOffline(env: string, devices: Devices): boolean 
   return devices.settled;
 }
 
-export type PipelineVisualState = 'running' | 'failed' | 'succeeded' | 'disabled' | 'offline' | 'idle';
+export type PipelineVisualState = PipelineRunStatus | 'disabled' | 'offline' | 'idle';
 
 export function pipelineVisualState(pipeline: PipelineSummary, offline: boolean): PipelineVisualState {
   if (offline) return 'offline';
-  if (isPipelineRunning(pipeline)) return 'running';
+  if (isPipelineRunning(pipeline)) {
+    const lastStatus = pipeline.lastRun?.status;
+    if (
+      lastStatus &&
+      isRunActive(lastStatus) &&
+      (!pipeline.activeRunId || pipeline.lastRun?.runId === pipeline.activeRunId)
+    ) {
+      return lastStatus;
+    }
+    return 'running';
+  }
   if (!pipeline.enabled) return 'disabled';
-  if (pipeline.lastRun && FAILED_RUN_STATUSES.has(pipeline.lastRun.status)) return 'failed';
-  if (pipeline.lastRun?.status === 'succeeded') return 'succeeded';
-  return 'idle';
+  switch (pipeline.lastRun?.status) {
+    case 'failed':
+      return 'failed';
+    case 'blocked':
+      return 'blocked';
+    case 'succeeded':
+      return 'succeeded';
+    case 'skipped':
+      return 'skipped';
+    case 'cancelled':
+      return 'cancelled';
+    default:
+      return 'idle';
+  }
 }
 
 export function pipelineStateTone(state: PipelineVisualState): StatusTone {
   switch (state) {
+    case 'queued': return 'warning';
+    case 'reviewing':
     case 'running': return 'running';
-    case 'failed': return 'danger';
     case 'succeeded': return 'active';
+    case 'failed':
+    case 'blocked': return 'danger';
+    case 'skipped':
+    case 'cancelled':
     case 'disabled':
     case 'offline': return 'muted';
     case 'idle': return 'idle';
@@ -70,9 +96,14 @@ export function pipelineStateTone(state: PipelineVisualState): StatusTone {
 
 export function pipelineStateLabel(state: PipelineVisualState): string {
   switch (state) {
+    case 'queued': return '排队中';
+    case 'reviewing': return '审查中';
     case 'running': return '运行中';
-    case 'failed': return '最近失败';
     case 'succeeded': return '正常';
+    case 'failed': return '最近失败';
+    case 'blocked': return '审查阻断';
+    case 'skipped': return '已跳过';
+    case 'cancelled': return '已停止';
     case 'disabled': return '已停用';
     case 'offline': return '设备离线';
     case 'idle': return '待命';

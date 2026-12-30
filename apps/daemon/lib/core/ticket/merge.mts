@@ -535,6 +535,7 @@ function mergeMeta(hasBase: boolean, base: unknown, ours: unknown, theirs: unkno
         updated_at: (_hb, _bv, ov, tv, p) => maxTimestamp(ov, tv, p),
       })
     },
+    pipeline_failure: (hasB, b, o, t, pref) => mergePlainObject(hasB, b, o, t, pref),
     attempts: (hasB, b, o, t, pref) => {
       if (typeof o === 'number' && typeof t === 'number') {
         if (hasB && o === b) return t
@@ -712,6 +713,9 @@ export function mergeTicketJson(
     status: statusCoupled('status'),
     resolution: statusCoupled('resolution'),
     blocked_reason: statusCoupled('blocked_reason'),
+    blocked_kind: statusCoupled('blocked_kind'),
+    blocked_severity: statusCoupled('blocked_severity'),
+    auto_resume: statusCoupled('auto_resume'),
     cancelled_reason: statusCoupled('cancelled_reason'),
     comments: () => mergedComments.items,
     history: () => mergedHistory.items,

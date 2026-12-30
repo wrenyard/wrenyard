@@ -74,6 +74,20 @@ function safeDecode(segment: string): string | undefined {
   try { return decodeURIComponent(segment) } catch { return undefined }
 }
 
+/** Whether a request URL targets a read-only media endpoint (direct or mesh-forwarded). */
+function isReadonlyMediaPath(rawUrl: string | undefined): boolean {
+  if (!rawUrl?.startsWith('/') || rawUrl.startsWith('//')) return false
+  let pathname: string
+  try { pathname = new URL(rawUrl, 'http://localhost').pathname } catch { return false }
+  if (pathname.startsWith('/n/')) {
+    const match = NODE_PATH.exec(pathname)
+    const nodeId = match === null ? undefined : safeDecode(match[1]!)
+    if (match === null || !isNodeId(nodeId)) return false
+    pathname = `/${match[2]}`
+  }
+  return pathname.startsWith('/api/evidence/') || pathname.startsWith('/api/channel-media/')
+}
+
 async function serveStatic(dir: string, pathname: string, req: IncomingMessage, res: ServerResponse) {
   if (!(await stat(join(dir, 'index.html')).catch(() => null))?.isFile()) {
     if (pathname !== '/') { res.writeHead(404).end(); return }
@@ -146,11 +160,15 @@ export async function resolveWebEvidence(url: string, currentWorkspace: () => st
   const { attachment, artifact } = media
   if (attachment) {
     const path = ticketAttachmentPath(workspace, key, attachment.path)
-    return path ? { path, mime: attachment.mime, digest, isCurrent } : null
+    if (!path) return null
+    const name = attachment.name || basename(path)
+    return attachment.mime === 'text/html'
+      ? { path, mime: attachment.mime, digest, downloadName: name, isCurrent }
+      : { path, mime: attachment.mime, digest, inlineName: name, isCurrent }
   }
   const path = await evidencePath(resolveWrenyardStateRoot(), key, artifact.uri)
   const mime = path && evidenceMime(path, artifact.kind)
-  return path && mime ? { path, mime, digest, isCurrent } : null
+  return path && mime ? { path, mime, digest, inlineName: basename(path), isCurrent } : null
 }
 
 export async function startWebServer(options: { web?: WebConfig; nodes?: NodeRegistryConfig; nodeId: string; mesh?: WebMesh; envName?: string; ipcPath: string; workspace: () => string;
@@ -208,13 +226,19 @@ export async function startWebServer(options: { web?: WebConfig; nodes?: NodeReg
     if (!target || !channels) return null
     const workspace = options.workspace()
     const media = await channels.resolveAttachment(target.channelId, target.messageId, target.sha256)
-    return media && { ...media, isCurrent: () => options.workspace() === workspace && options.channels?.() === channels }
+    return media && {
+      ...media,
+      ...(!('downloadName' in media && media.downloadName) && !('inlineName' in media && media.inlineName)
+        ? { inlineName: basename(media.path) }
+        : {}),
+      isCurrent: () => options.workspace() === workspace && options.channels?.() === channels,
+    }
   })
   /** The CORS grant of one request that passed the access check: the headers of an API answer for an allowed web origin. */
   const corsHeaders = (corsOrigin: string | undefined): Record<string, string> => corsOrigin === undefined ? {}
     : { 'Access-Control-Allow-Origin': corsOrigin, 'Access-Control-Allow-Credentials': 'true', 'Vary': 'Origin' }
 
-  const exposedHeaders = { 'Access-Control-Expose-Headers': 'content-length, content-range, content-type' }
+  const exposedHeaders = { 'Access-Control-Expose-Headers': 'content-length, content-range, content-type, content-disposition' }
   function preflight(res: ServerResponse, headers: Record<string, string> = {}) {
     res.writeHead(204, { ...headers, 'Access-Control-Allow-Methods': 'GET, HEAD, POST, DELETE, OPTIONS',
       'Access-Control-Allow-Headers': 'content-type, authorization, range', 'Access-Control-Max-Age': '600',
@@ -248,8 +272,9 @@ export async function startWebServer(options: { web?: WebConfig; nodes?: NodeReg
   async function route(req: IncomingMessage, res: ServerResponse, lan = false) {
     const origin = lan ? 'https://lan.invalid' : `http://${req.headers.host}`
     const path = (req.url ?? '/').split('?')[0]!
+    const readonlyMedia = isReadonlyMediaPath(req.url)
     if (!lan && path.startsWith('/n/') && options.mesh) {
-      const access = await authorize(req.headers, status.port, false, req.method)
+      const access = await authorize(req.headers, status.port, false, req.method, readonlyMedia)
       if (access.status !== 200) { res.writeHead(access.status).end(); return }
       routeNode(req, res, new URL(req.url!, origin), access)
       return
@@ -273,7 +298,7 @@ export async function startWebServer(options: { web?: WebConfig; nodes?: NodeReg
     const api = path.startsWith('/api/')
     // The login return is the one API path a browser navigates to from another site (the Access login); it is the one API path that counts as a document navigation.
     const documentNavigation = req.method === 'GET' && (!api || path === '/api/auth-return')
-    const access = lan ? { status: 200 } : await authorize(req.headers, status.port, documentNavigation, req.method)
+    const access = lan ? { status: 200 } : await authorize(req.headers, status.port, documentNavigation, req.method, readonlyMedia)
     if (access.status !== 200) { res.writeHead(access.status).end(); return }
     if (api && access.corsOrigin) {
       res.setHeader('Access-Control-Allow-Origin', access.corsOrigin)

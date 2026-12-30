@@ -23,6 +23,7 @@ export interface DeliveryIntent {
   rebased?: string
   step: 'rebasing' | 'rebased' | 'verified' | 'applied'
   probe_retry_at?: number
+  probe_retry_attempts?: number
   review_hash: string
   worktree_id: string
   branch: string
@@ -48,6 +49,16 @@ export interface TransientGateRetry {
   reason: TransientFailureReason
   /** ISO timestamp after which the scheduled retry may run. */
   retry_at: string
+}
+
+export interface LastRebaseConflict {
+  head: string
+  target: string
+  branch: string
+  behind: number
+  ahead?: number
+  conflicts: string[]
+  detail?: string
 }
 
 export interface RuntimeTodoRecord {
@@ -78,6 +89,8 @@ export interface RuntimeTodoRecord {
   router_retry?: { candidate_commit: string; review_hash: string; attempts: number; retry_at: string }
   /** Completion signature of resolved `blocked_by` blockers already processed for integration re-verification. */
   unblocked_reverify?: string
+  /** Persisted conflict summary for `(head, target)` to avoid repeating doomed auto-rebases. */
+  last_rebase_conflict?: LastRebaseConflict
   failed_fact_pack?: number
   verified_evidence?: AcceptanceArtifactMeta[]
   /** Sequence of the fact pack produced with the verified acceptance results. */

@@ -1,6 +1,6 @@
 import { PlannerSessions } from './planner-session.mts'
 import { reviewIntentHash } from '../../core/ticket/intent-tree.mts'
-import { canPlanTicket, type SessionPlanSummary } from '@wrenyard/protocol/common'
+import { canPlanTicket, isEndedTicketSessionStatus, ticketSessionActiveStartedAt, ticketSessionPriorElapsedMs, type SessionPlanSummary } from '@wrenyard/protocol/common'
 import type { TicketSessionSummary } from '@wrenyard/protocol/workspace'
 import { createHash, randomUUID } from 'node:crypto'
 import { existsSync, readFileSync } from 'node:fs'
@@ -24,7 +24,7 @@ import { assertTicketStarted, heldWorktree, normalizeKey, TicketBoard } from '..
 import { ticketThreadBrief } from '../../core/ticket/thread-brief.mts'
 import { persistAsync, persistFile, readJsonIfPresent } from '../../core/ticket/persistence.mts'
 import { resolveWorkspaceSpecPath } from '../../core/workspace/doc-paths.mts'
-import { assertSessionTarget, logicalSessionId, routerSessionAttempt, ticketSessionRounds, TicketError, type ExternalSessionRole, type TicketSessionOrigin, type TicketSessionRef, type TicketSessionStatus, type TicketView } from '../../core/ticket/types.mts'
+import { assertSessionTarget, logicalSessionId, routerSessionAttempt, ticketSessionRounds, TicketError, type ExternalSessionRole, type TicketSessionContinuation, type TicketSessionOrigin, type TicketSessionRef, type TicketSessionStatus, type TicketView } from '../../core/ticket/types.mts'
 import type { TicketSessionEventOptions, TicketSessionEventPage } from '../../protocol/methods/ticket-session.mts'
 import { TranscriptProjection, type TranscriptEntry } from './ticket-transcript-projection.mts'
 import {
@@ -423,6 +423,23 @@ function asTime(value: unknown): string | undefined {
   return typeof value === 'string' && Number.isFinite(Date.parse(value)) ? value : undefined
 }
 
+async function readWorkerRunOutcome(resultFile: string): Promise<{ status?: TicketSessionStatus; finishedAt?: string } | undefined> {
+  const result = await readJsonIfPresent(resultFile) as {
+    finished_at?: unknown
+    exit_code?: unknown
+    error?: unknown
+    timed_out?: unknown
+    cancelled?: unknown
+  } | undefined
+  if (!result) return undefined
+  const finishedAt = asTime(result.finished_at)
+  const hasOutcome = Boolean(finishedAt || result.cancelled || result.timed_out || result.error || typeof result.exit_code === 'number')
+  const status: TicketSessionStatus | undefined = !hasOutcome ? undefined
+    : result.cancelled ? 'interrupted'
+      : (typeof result.exit_code === 'number' && result.exit_code !== 0) || result.error || result.timed_out ? 'failed' : 'completed'
+  return { ...(status && { status }), ...(finishedAt && { finishedAt }) }
+}
+
 // Router evidence predates working sessions. Only the current dispatch can own
 // the legacy unnumbered log. New attempts keep their original stream forever.
 async function legacyWorkerLogs(ticket: TicketView, sessionId: string, todoId: string, attempt: number): Promise<string[]> {
@@ -483,14 +500,14 @@ export class TicketSessionService {
    * The runs of a Router Worker session, oldest first: its first run and each continuation that left a result or is
    * still registered. A resumed run joins the chain as soon as it starts, whatever it has written so far.
    */
-  private async workerRuns(ticket: TicketView, ref: TicketSessionRef): Promise<WorkerRun[]> {
+  private async workerRuns(key: string, ref: TicketSessionRef): Promise<WorkerRun[]> {
     const sessionId = logicalSessionId(ref.sessionId)
     const match = (ref.kind === 'router-worker' || ref.kind === 'story-bot') ? ROUTER_SESSION.exec(sessionId) : null
     if (!match) return []
     const [, todoId, number] = match
     const run = (resume?: number): WorkerRun => ({
       runId: resume ? `${sessionId}-r${resume}` : sessionId,
-      eventsLog: workerEventsCopy(ticket.key, todoId, Number(number), resume), resultFile: workerFiles(ticket.key, todoId, Number(number), resume).result_file,
+      eventsLog: workerEventsCopy(key, todoId, Number(number), resume), resultFile: workerFiles(key, todoId, Number(number), resume).result_file,
     })
     const runs = [run()]
     for (let resume = 1; ; resume++) {
@@ -527,7 +544,7 @@ export class TicketSessionService {
         live: this.runtime.has(files.runId) ? files.runId : undefined,
       }
     }
-    const runs = await this.workerRuns(ticket, ref)
+    const runs = await this.workerRuns(ticket.key, ref)
     const paths = [...await this.workerLogs(ticket, runs), files.events]
     const resultFiles: string[] = []
     let legacyDir: string | undefined
@@ -696,13 +713,111 @@ export class TicketSessionService {
     return Promise.all(refs.map(async ref => {
       const { dir, events } = this.files(key, ref.sessionId)
       const livePlan = this.liveSessionPlan(key, ref)
-      const stats = await this.toolCalls.summarize(key, ref, dir, events).catch(() => undefined)
+      const [stats, hydrated] = await Promise.all([
+        this.toolCalls.summarize(key, ref, dir, events).catch(() => undefined),
+        this.hydrateRouterSession(key, ref, false).catch(() => ref),
+      ])
       const plan = livePlan ?? stats?.plan
-      if (stats === undefined) return plan ? { ...ref, plan } : ref
+      const activeStartedAt = ticketSessionActiveStartedAt(hydrated)
+      const priorElapsedMs = activeStartedAt ? ticketSessionPriorElapsedMs(hydrated) : undefined
+      if (stats === undefined) {
+        return {
+          ...ref,
+          ...(priorElapsedMs !== undefined && { priorElapsedMs }),
+          ...(activeStartedAt && { activeStartedAt }),
+          ...(plan && { plan }),
+        }
+      }
       const round = rounds.get(ref)
-      const elapsedMs = endedSessionElapsedMs(ref, stats.elapsedMs)
-      return { ...ref, ...(round && { round }), toolCalls: stats.toolCalls, ...(elapsedMs !== undefined && { elapsedMs }), ...(plan && { plan }) }
+      const elapsedMs = endedSessionElapsedMs(hydrated, stats.elapsedMs)
+      return {
+        ...ref,
+        ...(round && { round }),
+        toolCalls: stats.toolCalls,
+        ...(elapsedMs !== undefined && { elapsedMs }),
+        ...(priorElapsedMs !== undefined && { priorElapsedMs }),
+        ...(activeStartedAt && { activeStartedAt }),
+        ...(plan && { plan }),
+      }
     }))
+  }
+
+  /**
+   * Enrich a Router Worker session in memory with per-run outcomes from disk when
+   * reading legacy records that predate per-round frozen fields or continuation lists.
+   */
+  private async hydrateRouterSession(key: string, ref: TicketSessionRef, discoverHistorical: boolean): Promise<TicketSessionRef> {
+    if (ref.kind !== 'router-worker') return ref
+    const existing = ref.continuations ?? []
+    const needsDiscovery = discoverHistorical && !ref.origin
+    const needsTiming = existing.length > 0 && (
+      !ref.initialUpdatedAt || !ref.initialStatus ||
+      existing.some((run, index) => index < existing.length - 1 && (!run.updatedAt || !run.status)) ||
+      (isEndedTicketSessionStatus(ref.status) && !existing.at(-1)?.updatedAt)
+    )
+    const needsResumeCheck = !discoverHistorical && existing.length === 0 && (ref.status === 'running' || !ref.origin)
+    if (!needsDiscovery && !needsTiming && !needsResumeCheck) return ref
+
+    const runs = await this.workerRuns(key, ref)
+    if (runs.length <= 1 && existing.length === 0) return ref
+
+    const runById = new Map(runs.map(run => [run.runId, run]))
+    const registered = new Set([ref.sessionId, ...existing.map(run => run.runId)])
+    const discovered: TicketSessionContinuation[] = []
+    if (needsDiscovery || (needsResumeCheck && runs.length > 1)) {
+      for (let index = 1; index < runs.length; index++) {
+        const { runId, resultFile } = runs[index]!
+        if (registered.has(runId)) continue
+        const createdAt = await this.workerRunStartedAt(runs, index)
+        if (!createdAt) continue
+        const outcome = await readWorkerRunOutcome(resultFile)
+        discovered.push({
+          runId,
+          createdAt,
+          ...(outcome?.finishedAt && { updatedAt: outcome.finishedAt }),
+          ...(outcome?.status && { status: outcome.status }),
+        })
+      }
+    }
+
+    const combined = [...existing, ...discovered]
+    if (combined.length === 0) return ref
+
+    combined.sort((a, b) => {
+      const diff = Date.parse(a.createdAt) - Date.parse(b.createdAt)
+      return Number.isFinite(diff) ? diff : 0
+    })
+
+    let initialStatus = ref.initialStatus
+    let initialUpdatedAt = ref.initialUpdatedAt
+    if ((!initialStatus || !initialUpdatedAt) && runs[0]) {
+      const initialOutcome = await readWorkerRunOutcome(runs[0].resultFile)
+      if (initialOutcome) {
+        initialStatus ??= initialOutcome.status
+        initialUpdatedAt ??= initialOutcome.finishedAt
+      }
+    }
+
+    const hydratedContinuations = await Promise.all(combined.map(async (run, index) => {
+      const needsOutcome = !run.updatedAt || !run.status
+      const workerRun = needsOutcome ? runById.get(run.runId) : undefined
+      if (!workerRun) return run
+      const outcome = await readWorkerRunOutcome(workerRun.resultFile)
+      if (!outcome) return run
+      const isLatest = index === combined.length - 1
+      return {
+        ...run,
+        ...(run.updatedAt ? {} : outcome.finishedAt && { updatedAt: outcome.finishedAt }),
+        ...(run.status ? {} : (!isLatest || isEndedTicketSessionStatus(ref.status)) && outcome.status && { status: outcome.status }),
+      }
+    }))
+
+    return {
+      ...ref,
+      ...(initialStatus && { initialStatus }),
+      ...(initialUpdatedAt && { initialUpdatedAt }),
+      continuations: hydratedContinuations,
+    }
   }
 
   /** Older attempts kept one ref for the whole transcript and recorded continuation IDs only in its run files. */
@@ -710,17 +825,7 @@ export class TicketSessionService {
     const refs: TicketSessionRef[] = []
     // Discussion reads use the same committed snapshot and leave session settlement to the writer.
     for (const ref of ticket.sessions ?? []) {
-      if (ref.kind !== 'router-worker' || ref.origin) { refs.push(ref); continue }
-      const registered = new Set([ref.sessionId, ...ref.continuations?.map(run => run.runId) ?? []])
-      const runs = await this.workerRuns(ticket, ref)
-      const historical = []
-      for (let index = 1; index < runs.length; index++) {
-        const { runId } = runs[index]
-        if (registered.has(runId)) continue
-        const createdAt = await this.workerRunStartedAt(runs, index)
-        if (createdAt) historical.push({ runId, createdAt })
-      }
-      refs.push(historical.length ? { ...ref, continuations: [...ref.continuations ?? [], ...historical] } : ref)
+      refs.push(await this.hydrateRouterSession(ticket.key, ref, true))
     }
     return refs
   }
@@ -1683,7 +1788,7 @@ export class TicketSessionService {
     if (ref.kind === 'planner') return this.planners.interrupt(ticket.key, ref)
     // A Router Worker runs under its first run ID or under a continuation of it; another session runs under its own.
     const own = await this.launching.get(files.runId) ?? this.runtime.get(files.runId)
-    const handle = own ?? (await this.workerRuns(ticket, ref)).map(run => this.runtime.get(run.runId)).find((handle): handle is AgentRunHandle => !!handle)
+    const handle = own ?? (await this.workerRuns(ticket.key, ref)).map(run => this.runtime.get(run.runId)).find((handle): handle is AgentRunHandle => !!handle)
     if (!handle) throw new TicketError('session_not_running', 'This session has no active run.')
     if (ref.kind === 'worker') await persistFile(files.recovery, { cancelled: true })
     await this.runtime.cancel(handle.runId, 'user')

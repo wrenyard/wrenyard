@@ -60,6 +60,6 @@ it('restores mixed file and video attachments without image dimensions and suppo
   })
   const response = await serve(new Request(`http://localhost${channelAttachmentUrl(channelId, message.id, video.sha256)}`, { headers: { Range: 'bytes=2-9' } }))
   expect(response.status).toBe(206)
-  expect(response.headers.has('content-disposition')).toBe(false)
+  expect(response.headers.get('content-disposition')).toBe('inline; filename="clip.webm"; filename*=UTF-8\'\'clip.webm')
   expect(Buffer.from(await response.arrayBuffer())).toEqual(clip.subarray(2, 10))
 })

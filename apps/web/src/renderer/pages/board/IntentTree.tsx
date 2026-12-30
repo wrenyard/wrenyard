@@ -14,7 +14,7 @@ import { CreateTicketShortcut } from './CreateTicketButton';
 import { IntentProgressRing } from './IntentProgressRing';
 import { ProjectGroupIcon, formatProjectGroupTitle } from './ProjectGroupIcon';
 import type { useIntentTreeCollapse } from './intent-tree-collapse';
-import { columnLabels, diskWaitDetail, idleDeadlines, intentWorkItems, isArchived, pauseDetail, pauseLabel, workStatus, type ProjectJump, type TicketLiveness, type WorkTicket } from './model';
+import { columnLabels, diskWaitDetail, idleDeadlines, intentWorkItems, isArchived, pauseDetail, pauseReasonLabel, workSeverity, workStatus, type ProjectJump, type TicketLiveness, type WorkTicket } from './model';
 
 const rowClass = 'relative isolate flex min-w-0 rounded-lg transition-colors hover:bg-surface-container/60 data-[selected=true]:bg-secondary-container/80';
 const iconSlotClass = 'inline-flex size-5 shrink-0 items-center justify-center';
@@ -111,7 +111,9 @@ function IntentWorkPreview({ items, ticketsByKey, livenessByKey, generation }: {
     {items.slice(0, previewLimit).map(ticket => {
       const offline = !!livenessByKey.get(ticket.key)?.offline;
       const status = workStatus(ticket, now, offline, ticketsByKey);
-      const detail = !offline && typeof status === 'object' && status.kind === 'waiting_disk' ? diskWaitDetail(status.detail) : undefined;
+      const severity = workSeverity(status);
+      const tone = severity === 'error' ? 'text-destructive' : severity === 'warning' ? 'text-warning' : 'text-muted-foreground';
+      const detail = !offline && typeof status === 'object' && status.kind === 'disk_space' ? diskWaitDetail(status.detail) : undefined;
       if (detail) {
         return <button key={ticket.key} type="button"
           className="flex w-full flex-col gap-0.5 rounded-md px-1 py-1 text-left hover:bg-surface-container focus-visible:bg-surface-container"
@@ -120,7 +122,7 @@ function IntentWorkPreview({ items, ticketsByKey, livenessByKey, generation }: {
             <WorkStatusIcon status={status} />
             <span className="shrink-0 font-mono text-muted-foreground">{ticket.key}</span>
             <span className="min-w-0 flex-1 truncate" title={ticket.title}>{ticket.title}</span>
-            <WorkStatusText status={status} className="shrink-0 text-muted-foreground" />
+            <WorkStatusText status={status} className={cn('shrink-0', tone)} />
           </span>
           <span className="pl-7 text-[11px] tabular-nums text-muted-foreground">{detail}</span>
         </button>;
@@ -132,7 +134,7 @@ function IntentWorkPreview({ items, ticketsByKey, livenessByKey, generation }: {
         <span className="shrink-0 font-mono text-muted-foreground">{ticket.key}</span>
         <span className="min-w-0 flex-1 truncate" title={ticket.title}>{ticket.title}</span>
         {offline ? <span className="shrink-0 text-muted-foreground">{columnLabels[ticket.status]}</span>
-          : <WorkStatusText status={status} className="shrink-0 text-muted-foreground" />}
+          : <WorkStatusText status={status} className={cn('shrink-0', tone)} />}
       </button>;
     })}
     {items.length > previewLimit && <p className="text-muted-foreground">另有 {items.length - previewLimit} 项</p>}
@@ -279,7 +281,7 @@ export function IntentTree({ api, generation, tree, ticketsByKey, includeArchive
             className="inline-flex h-7 shrink-0 items-center rounded-md font-mono text-[11px] tabular-nums text-primary/75 underline-offset-4 hover:text-primary hover:underline focus-visible:text-primary focus-visible:underline"
             onClick={openTicket}>{node.key}</button>
           {node.type === 'story' && node.status === 'backlog' && <StartStoryButton api={api.ticket} generation={generation} ticketKey={node.key} />}
-          {liveness?.pause && <span className="truncate" title={pauseDetail(liveness.pause)}>{pauseLabel}</span>}
+          {liveness?.pause && <span className="truncate" title={pauseDetail(liveness.pause)}>{pauseReasonLabel(liveness.pause)}</span>}
           {node.status === 'cancelled' && node.cancelled_reason && <span className="min-w-0 max-w-64 truncate" title={node.cancelled_reason}>
             {node.cancelled_reason}
           </span>}
@@ -331,7 +333,7 @@ export function IntentTree({ api, generation, tree, ticketsByKey, includeArchive
             className="flex h-full min-w-0 flex-1 items-center gap-2 text-left font-semibold text-foreground">
             <span data-icon-slot="" className={iconSlotClass}><Inbox size={14} className="shrink-0" aria-hidden="true" /></span>
             <span className="truncate text-sm text-foreground">未分类</span>
-            <span className="shrink-0 font-normal tabular-nums text-muted-foreground/70">{roots.length}</span>
+            <span className="shrink-0 text-xs font-normal tabular-nums text-muted-foreground/70">{roots.length}</span>
           </button>
         </> : <button type="button" aria-label={`${expanded ? '折叠' : '展开'} ${label} 未分类`} aria-expanded={expanded}
           onClick={() => collapse.toggleNode(key)}
@@ -339,7 +341,7 @@ export function IntentTree({ api, generation, tree, ticketsByKey, includeArchive
           <span className="grid shrink-0 place-items-center size-7"><Chevron size={16} aria-hidden="true" /></span>
           <span data-icon-slot="" className={iconSlotClass}><Inbox size={14} className="shrink-0" aria-hidden="true" /></span>
           <span className="truncate text-sm text-foreground">未分类</span>
-          <span className="shrink-0 font-normal tabular-nums text-muted-foreground/70">{roots.length}</span>
+          <span className="shrink-0 text-xs font-normal tabular-nums text-muted-foreground/70">{roots.length}</span>
         </button>}
         {!compact && <span className="shrink-0 [@media(hover:hover)]:opacity-0 group-hover/no-epic:opacity-100 group-focus-within/no-epic:opacity-100">
           <CreateTicketShortcut api={api} generation={generation} project={project} />

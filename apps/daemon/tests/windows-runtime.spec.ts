@@ -7,6 +7,8 @@ import { isSea } from 'node:sea'
 import { PassThrough } from 'node:stream'
 import { afterEach, expect, it, vi } from 'vitest'
 import { resolveCommandShell } from '../lib/adapters/shell/shell.mts'
+import { spawnShellProcess, spawnWindowsGated } from '../lib/adapters/shell/process.mts'
+import { runLockedGit } from '../lib/core/project/worktree-driver.mts'
 import { runCommand } from '../lib/core/router/acceptance.mts'
 import { AgentExecutor } from "../lib/daemon/execution/index.mts"
 import { closeWindowsProcessProbe, ownerAlive, processIdentity, PROBE_TIMEOUT_MS, RunRegistry } from '../lib/daemon/execution/run-registry.mts'
@@ -72,7 +74,7 @@ it('passes the complete command to cmd.exe and reports its nonzero exit status w
   exit(7)
   await expect(result).resolves.toMatchObject({ exit: '7', passed: false, matched: true, output: '"quoted value"\r\n' })
   expect(spawn).toHaveBeenCalledExactlyOnceWith(process.execPath, ['-e', expect.any(String)],
-    expect.objectContaining({ cwd: 'C:\\Work Tree', stdio: ['pipe', 'pipe', 'pipe', 'ipc'] }))
+    expect.objectContaining({ cwd: 'C:\\Work Tree', detached: false, windowsHide: true, stdio: ['pipe', 'pipe', 'pipe', 'ipc'] }))
   expect(JSON.parse(payload)).toEqual([cmd, ['/d', '/s', '/v:off', '/c', `"${command}"`],
     { argv0: `"${cmd}"`, windowsVerbatimArguments: true }, {}])
 })
@@ -190,9 +192,9 @@ it('tries bundled Node from a SEA host and starts the direct command once if Nod
     expect(launcher.stdin.destroyed).toBe(true)
     expect(launcher.stdin.writableFinished).toBe(false)
     expect(spawn).toHaveBeenCalledTimes(3)
-    expect(spawn).toHaveBeenNthCalledWith(1, 'powershell.exe', expect.any(Array), expect.objectContaining({ windowsHide: true }))
+    expect(spawn).toHaveBeenNthCalledWith(1, 'powershell.exe', expect.any(Array), expect.objectContaining({ detached: false, windowsHide: true }))
     expect(spawn).toHaveBeenLastCalledWith(cmd, ['/d', '/s', '/v:off', '/c', '"echo hello"'],
-      expect.objectContaining({ windowsVerbatimArguments: true, stdio: ['ignore', 'pipe', 'pipe'] }))
+      expect.objectContaining({ detached: false, windowsHide: true, windowsVerbatimArguments: true, stdio: ['ignore', 'pipe', 'pipe'] }))
   } finally { rmSync(root, { recursive: true, force: true }) }
 })
 
@@ -298,4 +300,63 @@ it('treats a live Windows PID as a possible owner when its start time cannot be 
   vi.spyOn(process, 'kill').mockReturnValue(true)
   mockIdentity('', new Error('Access denied'))
   expect(await ownerAlive({ daemon: { pid: 2345, started_at: '638000000000000000' } })).toBe(true)
+})
+
+it('preserves CREATE_NO_WINDOW by forcing detached: false and windowsHide: true on Windows shell, gate, probe and Pi spawns', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'win-no-window-'))
+  useWindowsLifecycle()
+  try {
+    // Direct shell spawn on win32 strips detached: true so libuv retains CREATE_NO_WINDOW.
+    const directChild = childWithInheritedPipes()
+    spawnShellProcess('git', ['status'], { cwd: root, detached: true, windowsHide: true })
+    expect(spawn).toHaveBeenLastCalledWith('git', ['status'],
+      expect.objectContaining({ cwd: root, detached: false, windowsHide: true }))
+    directChild.child.stdout.end()
+    directChild.child.stderr.end()
+
+    // Gated Windows spawn strips detached: true for the gate launcher and keeps inner payload non-detached.
+    childWithInheritedPipes()
+    const gated = await spawnWindowsGated('git', ['fetch'], { cwd: root, detached: true, windowsHide: true })
+    const [, gateArgs, gateOptions] = vi.mocked(spawn).mock.calls.at(-1)!
+    expect(gateOptions).toMatchObject({ cwd: root, detached: false, windowsHide: true })
+    expect(String(gateArgs?.[1])).toContain('detached: false')
+    expect(String(gateArgs?.[1])).toContain('windowsHide: true')
+    gated.child.stdin?.end()
+
+    // Locked integration Git on Windows spawns its gate with detached: false and windowsHide: true.
+    vi.mocked(spawn).mockClear()
+    const gitChild = childWithInheritedPipes()
+    const heldPids: number[] = []
+    const gitDone = runLockedGit(root, ['rebase', '--continue'], pid => { heldPids.push(pid) })
+    await gitChild.released
+    expect(heldPids).toEqual([gitChild.child.pid])
+    expect(spawn).toHaveBeenCalledExactlyOnceWith(process.execPath, ['-e', expect.any(String)],
+      expect.objectContaining({ cwd: root, detached: false, windowsHide: true }))
+    gitChild.child.stdout.destroy()
+    gitChild.child.stderr.end()
+    gitChild.exit(0)
+    await gitDone
+
+    // Pi runtime on Windows launches with detached: false and windowsHide: true.
+    vi.mocked(spawn).mockClear()
+    const piChild = childWithInheritedPipes()
+    const runtime = new AgentExecutor({
+      env: { WRENYARD_STATE_HOME: root },
+      readConfig: () => ({ models: { default: { model: 'fixture/default', reasoningEffort: 'none' } } }),
+      resolveExecutable: async () => 'C:\\Tools\\pi.exe',
+    })
+    const handle = await runtime.run({
+      modelChain: ['fixture/default'],
+      cwd: root,
+      prompt: 'Check spawn flags',
+      meta: { runId: 'pi-flags', resultFilePath: join(root, 'result.json') },
+    })
+    const probeCall = vi.mocked(spawn).mock.calls.find(([file]) => file === 'powershell.exe')
+    const piGateCall = vi.mocked(spawn).mock.calls.find(([file]) => file === process.execPath)
+    expect(probeCall?.[2]).toMatchObject({ detached: false, windowsHide: true })
+    expect(piGateCall?.[2]).toMatchObject({ detached: false, windowsHide: true })
+    piChild.exit(0)
+    await vi.advanceTimersByTimeAsync(1_000)
+    await handle.result
+  } finally { rmSync(root, { recursive: true, force: true }) }
 })

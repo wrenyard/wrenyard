@@ -68,7 +68,10 @@ describe('ticket chat commit events', () => {
     spawnStart.subscribe(observe)
     try {
       expect(await thread(key)).toContainEqual(expect.objectContaining({ event: { kind: 'commit', sha, subject: 'Add the caption' } }))
-      expect(launches).toContainEqual(expect.objectContaining({ args: ['git', 'log', '-1', '--format=%s', sha], windowsHide: true }))
+      expect(launches).toContainEqual(expect.objectContaining({
+        args: ['git', '-c', 'checkout.workers=1', 'log', '-1', '--format=%s', sha],
+        windowsHide: true,
+      }))
     } finally { spawnStart.unsubscribe(observe) }
   })
 

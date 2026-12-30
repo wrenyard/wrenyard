@@ -1,4 +1,4 @@
-import { execFile } from 'node:child_process'
+import { execFile, spawn, type ChildProcess, type SpawnOptions } from 'node:child_process'
 import { lstat, opendir, readdir, readFile, statfs } from 'node:fs/promises'
 import { availableParallelism, cpus, freemem, loadavg, totalmem, type CpuInfo } from 'node:os'
 import { join } from 'node:path'
@@ -33,6 +33,7 @@ export interface ResourceSample {
 
 export interface ResourceSampler {
   sample(): Promise<ResourceSample>
+  close?(): Promise<void> | void
 }
 
 export function initialMachine(memoryTotalMB = totalmem() / MB, cores = cpus().length || availableParallelism()): MachineResources {
@@ -128,6 +129,192 @@ async function directoryBytes(root: string): Promise<number> {
   return bytes
 }
 
+export const WINDOWS_RESOURCE_PROBE_TIMEOUT_MS = 3_000
+
+const WINDOWS_RESOURCE_QUERY_BODY =
+  "$swap = ''; " +
+  'try { $o = Get-CimInstance Win32_OperatingSystem -ErrorAction Stop; $swap = "$($o.SizeStoredInPagingFiles) $($o.FreeSpaceInPagingFiles)" } catch {}; ' +
+  "$procs = ''; " +
+  'try { $procs = (Get-CimInstance Win32_Process -ErrorAction Stop | ForEach-Object { "$($_.ProcessId) $($_.ProcessId) $($_.ParentProcessId) $([math]::Floor($_.WorkingSetSize / 1024)) 0" }) -join \';\' } catch {}; ' +
+  '[Console]::Out.WriteLine("$swap`t$procs"); ' +
+  '[Console]::Out.Flush()'
+
+const WINDOWS_RESOURCE_PROBE_SCRIPT =
+  `$ErrorActionPreference = 'Stop'; while ($null -ne ($line = [Console]::ReadLine())) { ${WINDOWS_RESOURCE_QUERY_BODY} }`
+
+const WINDOWS_RESOURCE_SINGLE_SHOT_SCRIPT =
+  `$ErrorActionPreference = 'Stop'; ${WINDOWS_RESOURCE_QUERY_BODY}`
+
+export interface WindowsResourceSnapshot {
+  swapUsedMB?: number
+  processes?: ProcessResources[]
+}
+
+export function parseWindowsResourceLine(line: string): WindowsResourceSnapshot {
+  const tab = line.indexOf('\t')
+  const swapText = (tab === -1 ? line : line.slice(0, tab)).trim()
+  const procText = tab === -1 ? '' : line.slice(tab + 1).trim()
+  const snapshot: WindowsResourceSnapshot = {}
+  if (swapText) {
+    const [total, free] = swapText.split(/\s+/).map(Number)
+    if (Number.isFinite(total) && Number.isFinite(free) && total >= 0 && free >= 0 && total >= free) {
+      snapshot.swapUsedMB = finite(total - free) / 1024
+    }
+  }
+  if (procText) {
+    const lines = procText.split(';').map(entry => entry.trim()).filter(entry => entry && !/^0\s/.test(entry))
+    if (lines.length) {
+      try { snapshot.processes = parseProcessTable(lines.join('\n')) } catch { /* Ignore malformed process rows. */ }
+    }
+  }
+  return snapshot
+}
+
+type ProbeSpawn = (command: string, args: readonly string[], options: SpawnOptions) => ChildProcess
+
+interface WindowsResourceRequest {
+  resolve: (value: WindowsResourceSnapshot) => void
+  reject: (error: unknown) => void
+  timer?: ReturnType<typeof setTimeout>
+}
+
+export class WindowsResourceProbe {
+  private child?: ChildProcess
+  private generation = 0
+  private output = ''
+  private active?: WindowsResourceRequest
+  private readonly queue: WindowsResourceRequest[] = []
+  private closed = false
+  private closing?: Promise<void>
+
+  constructor(
+    private readonly spawnProcess: ProbeSpawn = (command, args, options) => spawn(command, args, options),
+    private readonly timeoutMs = WINDOWS_RESOURCE_PROBE_TIMEOUT_MS,
+  ) {}
+
+  sample(): Promise<WindowsResourceSnapshot> {
+    if (this.closed) return Promise.reject(new Error('Windows resource probe closed'))
+    return new Promise((resolve, reject) => {
+      this.queue.push({ resolve, reject })
+      this.pump()
+    })
+  }
+
+  async close(): Promise<void> {
+    this.closed = true
+    const error = new Error('Windows resource probe closed')
+    if (this.active) {
+      const active = this.active
+      this.active = undefined
+      this.reject(active, error)
+    }
+    for (const request of this.queue.splice(0)) this.reject(request, error)
+    const child = this.child
+    if (!child) return
+    this.child = undefined
+    this.generation++
+    this.output = ''
+    this.closing ??= new Promise<void>(resolve => {
+      const done = () => { clearTimeout(timer); resolve() }
+      const timer = setTimeout(() => {
+        try { child.kill('SIGKILL') } catch { /* The probe may have exited already. */ }
+        done()
+      }, 1_000)
+      timer.unref?.()
+      child.once('close', done)
+    })
+    child.stdin?.end()
+    await this.closing
+  }
+
+  private clear(request: WindowsResourceRequest): void {
+    if (request.timer) clearTimeout(request.timer)
+  }
+
+  private resolve(request: WindowsResourceRequest, value: WindowsResourceSnapshot): void {
+    this.clear(request)
+    request.resolve(value)
+  }
+
+  private reject(request: WindowsResourceRequest, error: unknown): void {
+    this.clear(request)
+    request.reject(error)
+  }
+
+  private pump(): void {
+    if (this.closed || this.active || !this.queue.length) return
+    let child = this.child
+    if (!child) {
+      try { child = this.start() } catch (error) {
+        this.reject(this.queue.shift()!, error)
+        return
+      }
+    }
+    const request = this.queue.shift()!
+    this.active = request
+    request.timer = setTimeout(() => this.timeout(request), this.timeoutMs)
+    try {
+      if (!child.stdin || child.stdin.destroyed) throw new Error('Windows resource probe stdin is unavailable')
+      child.stdin.write('sample\n')
+    } catch (error) {
+      this.fail(this.generation, error)
+    }
+  }
+
+  private start(): ChildProcess {
+    const child = this.spawnProcess('powershell.exe', ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command', WINDOWS_RESOURCE_PROBE_SCRIPT],
+      { detached: false, windowsHide: true, stdio: ['pipe', 'pipe', 'ignore'] })
+    const generation = ++this.generation
+    this.child = child
+    child.stdout?.setEncoding('utf8')
+    child.stdout?.on('data', chunk => {
+      if (generation !== this.generation) return
+      this.output += String(chunk)
+      let end
+      while ((end = this.output.indexOf('\n')) !== -1) {
+        const line = this.output.slice(0, end).replace(/\r$/, '')
+        this.output = this.output.slice(end + 1)
+        const request = this.active
+        if (!request) continue
+        this.active = undefined
+        this.resolve(request, parseWindowsResourceLine(line))
+        this.pump()
+      }
+    })
+    child.stdin?.on('error', error => this.fail(generation, error))
+    child.once('error', error => this.fail(generation, error))
+    child.once('close', () => this.fail(generation, new Error('Windows resource probe exited')))
+    return child
+  }
+
+  private timeout(request: WindowsResourceRequest): void {
+    if (this.active !== request) return
+    this.active = undefined
+    this.reject(request, new Error('Windows resource probe timed out'))
+    const child = this.child
+    this.child = undefined
+    this.generation++
+    this.output = ''
+    child?.stdin?.destroy()
+    try { child?.kill('SIGKILL') } catch { /* The probe may have exited already. */ }
+    if (!this.closed) this.pump()
+  }
+
+  private fail(generation: number, error: unknown): void {
+    if (generation !== this.generation) return
+    const child = this.child
+    this.child = undefined
+    this.generation++
+    this.output = ''
+    const request = this.active
+    this.active = undefined
+    if (request) this.reject(request, error)
+    child?.stdin?.destroy()
+    try { child?.kill('SIGKILL') } catch { /* The probe may have exited already. */ }
+    if (!this.closed) this.pump()
+  }
+}
+
 export interface ResourceSensors {
   now(): number
   platform: NodeJS.Platform
@@ -137,13 +324,19 @@ export interface ResourceSensors {
   statfs(path: string): Promise<{ bavail: number; bsize: number }>
   command(file: string, args: string[], timeout?: number, work?: 'disk'): Promise<string>
   readFile(path: string): Promise<string>
+  spawn?: ProbeSpawn
 }
 
 const systemMemory = () => ({ total: totalmem(), free: freemem() })
 const systemSensors: ResourceSensors = {
-  now: Date.now, platform: process.platform, cpu: cpus, memory: systemMemory,
-  load: () => loadavg()[0], statfs,
-  command: systemCommand, readFile: path => readFile(path, 'utf8'),
+  now: Date.now,
+  get platform() { return process.platform },
+  cpu: cpus,
+  memory: systemMemory,
+  load: () => loadavg()[0],
+  statfs,
+  command: systemCommand,
+  readFile: path => readFile(path, 'utf8'),
 }
 
 export class SystemResourceSampler implements ResourceSampler {
@@ -158,18 +351,26 @@ export class SystemResourceSampler implements ResourceSampler {
   private diskPending = false
   private stateDiskMB: number | null = null
   private stateDiskStale = true
+  private windowsProbe?: WindowsResourceProbe
 
   constructor(private readonly stateRoot: string, private readonly sensors: ResourceSensors = systemSensors) {
     this.machine = initialMachine()
     try { this.previousCpu = cpuTimes(sensors.cpu()) } catch { /* A later sample can establish the baseline. */ }
   }
 
+  async close(): Promise<void> {
+    const probe = this.windowsProbe
+    this.windowsProbe = undefined
+    await probe?.close()
+  }
+
   async sample(): Promise<ResourceSample> {
     const at = this.sensors.now()
     this.measureStateDisk(at)
     const windows = this.sensors.platform === 'win32'
+    const winSnapshot = windows ? this.windowsSnapshot() : undefined
     const [memory, swap, cpu, disk, processes] = await Promise.allSettled([
-      ...this.memoryAndSwap(), this.cpuBusy(), this.diskFree(), this.processTable(at),
+      ...this.memoryAndSwap(winSnapshot), this.cpuBusy(), this.diskFree(), this.processTable(at, winSnapshot),
     ])
     const machine = { ...this.machine }
     if (memory.status === 'fulfilled') {
@@ -201,7 +402,16 @@ export class SystemResourceSampler implements ResourceSampler {
     return { machine, processes: this.processes, stateDiskMB: this.stateDiskMB, stateDiskStale: this.stateDiskStale }
   }
 
-  private memoryAndSwap(): [Promise<number>, Promise<number>] {
+  private windowsSnapshot(): Promise<WindowsResourceSnapshot> {
+    if (this.sensors === systemSensors || this.sensors.spawn) {
+      this.windowsProbe ??= new WindowsResourceProbe(this.sensors.spawn)
+      return this.windowsProbe.sample()
+    }
+    return this.sensors.command('powershell.exe', ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command', WINDOWS_RESOURCE_SINGLE_SHOT_SCRIPT])
+      .then(output => parseWindowsResourceLine(output.split(/\r?\n/, 1)[0] ?? ''))
+  }
+
+  private memoryAndSwap(winSnapshot?: Promise<WindowsResourceSnapshot>): [Promise<number>, Promise<number>] {
     if (this.sensors.platform === 'darwin') {
       return [this.sensors.command('/usr/sbin/sysctl', ['-n', 'kern.memorystatus_level']).then(parseMacMemoryFree),
         this.sensors.command('/usr/sbin/sysctl', ['-n', 'vm.swapusage']).then(parseMacSwap)]
@@ -211,12 +421,10 @@ export class SystemResourceSampler implements ResourceSampler {
         const { total, free } = (this.sensors.memory ?? systemMemory)()
         return 100 * (1 - finite(free, 0, finite(total, 1)) / total)
       }
-      const swap = this.sensors.command('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command',
-        '$o = Get-CimInstance Win32_OperatingSystem -ErrorAction Stop; "$($o.SizeStoredInPagingFiles) $($o.FreeSpaceInPagingFiles)"'])
-        .then(text => {
-          const [total, free] = text.trim().split(/\s+/).map(Number)
-          return finite(total - free) / 1024
-        })
+      const swap = (winSnapshot ?? this.windowsSnapshot()).then(snapshot => {
+        if (snapshot.swapUsedMB === undefined) throw new Error('Missing Windows paging file usage')
+        return snapshot.swapUsedMB
+      })
       return [memory(), swap]
     }
     const values = this.sensors.readFile('/proc/meminfo').then(parseLinuxMemory)
@@ -266,15 +474,15 @@ export class SystemResourceSampler implements ResourceSampler {
     if (!this.swapHistory.length || this.swapHistory.at(-1)!.at < at) this.swapHistory.push({ at, used })
   }
 
-  private async processTable(at: number): Promise<ProcessResources[]> {
+  private async processTable(at: number, winSnapshot?: Promise<WindowsResourceSnapshot>): Promise<ProcessResources[]> {
     if (this.sensors.platform === 'darwin') {
       return parseProcessTable(await this.sensors.command('/bin/ps', ['-axo', 'pid=,pgid=,ppid=,rss=,pcpu=']))
     }
     if (this.sensors.platform !== 'linux') {
       // Windows has no Unix process groups. Use the PID and parent tree.
-      const output = await this.sensors.command('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command',
-        'Get-CimInstance Win32_Process | ForEach-Object { "$($_.ProcessId) $($_.ProcessId) $($_.ParentProcessId) $([math]::Floor($_.WorkingSetSize / 1024)) 0" }'])
-      return parseProcessTable(output.split(/\r?\n/).filter(line => !/^0\s/.test(line)).join('\n'))
+      const snapshot = await (winSnapshot ?? this.windowsSnapshot())
+      if (!snapshot.processes) throw new Error('Missing Windows process table')
+      return snapshot.processes
     }
     this.linuxHz ??= finite(Number((await this.sensors.command('getconf', ['CLK_TCK'])).trim()), 1)
     const pids = (await readdir('/proc')).filter(name => /^\d+$/.test(name)).map(Number)

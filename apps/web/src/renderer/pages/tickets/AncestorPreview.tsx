@@ -9,7 +9,7 @@ import type { WorkspaceBridge, WorkspaceResult } from '../../../workspace-bridge
 import { StatusLabel } from '../../components/status-label';
 import { HoverCard, HoverCardContent, HoverCardTrigger } from '../../components/ui/hover-card';
 import { ticketDetailQuery } from '../../lib/ticket-queries';
-import { columnLabels, pauseLabel } from '../board/model';
+import { columnLabels, pauseReasonLabel } from '../board/model';
 import { statusTone } from '../board/status';
 
 function plainText(node: Nodes): string {
@@ -30,7 +30,7 @@ function PreviewDetails({ ticket }: { ticket: WorkspaceResult<'ticket.get'> }) {
     <div className="flex items-center gap-2 text-xs text-muted-foreground">
       <span className="rounded bg-surface-container px-1.5 py-0.5 font-medium">{ticket.type[0].toUpperCase() + ticket.type.slice(1)}</span>
       <span className="mr-auto truncate font-mono">{ticket.key}</span>
-      {ticket.upstream_paused ? <StatusLabel tone="muted" label={pauseLabel} />
+      {ticket.upstream_paused ? <StatusLabel tone="muted" label={pauseReasonLabel(ticket.upstream_paused)} />
         : <StatusLabel tone={statusTone(ticket.status)} label={columnLabels[ticket.status]} />}
       {progress && progress.total > 0 && <span className="font-mono tabular-nums">{progress.completed}/{progress.total}</span>}
     </div>

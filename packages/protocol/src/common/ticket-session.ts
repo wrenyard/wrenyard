@@ -19,12 +19,59 @@ export const ticketSessionStatuses = {
   queued: '排队中', running: '运行中', completed: '已完成', failed: '失败', interrupted: '未完成',
 } as const satisfies Record<TicketSessionStatus, string>
 
+export function isEndedTicketSessionStatus(status: TicketSessionStatus | undefined): boolean {
+  return status === 'completed' || status === 'failed' || status === 'interrupted'
+}
+
+export function ticketSessionRunElapsedMs(startedAt: string | undefined, endedAt: string | undefined): number | undefined {
+  if (!startedAt || !endedAt) return undefined
+  const start = Date.parse(startedAt)
+  const end = Date.parse(endedAt)
+  return Number.isFinite(start) && Number.isFinite(end) ? Math.max(0, end - start) : undefined
+}
+
+/**
+ * Total active runtime recorded for runs prior to the currently active continuation.
+ * Returns `undefined` when no prior run carries a recorded end timestamp.
+ */
+export function ticketSessionPriorElapsedMs(
+  session: Pick<TicketSessionRef, 'createdAt' | 'initialUpdatedAt' | 'continuations'>,
+): number | undefined {
+  const continuations = session.continuations
+  if (!continuations?.length) return undefined
+  let total = 0
+  let measured = false
+  const initial = ticketSessionRunElapsedMs(session.createdAt, session.initialUpdatedAt)
+  if (initial !== undefined) {
+    total += initial
+    measured = true
+  }
+  for (let i = 0; i < continuations.length - 1; i++) {
+    const run = continuations[i]!
+    const runMs = ticketSessionRunElapsedMs(run.createdAt, run.updatedAt)
+    if (runMs !== undefined) {
+      total += runMs
+      measured = true
+    }
+  }
+  return measured ? total : undefined
+}
+
+/** Start timestamp of the active continuation while running, or undefined on a single-run session. */
+export function ticketSessionActiveStartedAt(
+  session: Pick<TicketSessionRef, 'status' | 'continuations'>,
+): string | undefined {
+  if (session.status !== 'running') return undefined
+  const active = session.continuations?.at(-1)
+  return active?.createdAt && Number.isFinite(Date.parse(active.createdAt)) ? active.createdAt : undefined
+}
+
 export interface TicketSessionLink {
   sessionId: string
   title: string
   status: TicketSessionStatus
   model: string
-  /** When the session was created; a running session has run since then across resumes. */
+  /** When this run started; a running card ticks from this timestamp. */
   createdAt: string
   elapsedMs?: number
 }

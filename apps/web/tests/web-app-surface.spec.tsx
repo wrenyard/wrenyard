@@ -84,7 +84,7 @@ beforeEach(async ({ onTestFinished }) => {
   const channelBridge = new ChannelTicketBridge(dir, channels, error => { throw error; });
   handoffs = [];
   // Sync must not wake the owner.
-  channelBridge.wakeOwner = async (_channel, message) => { handoffs.push(message.id); return true; };
+  channelBridge.wakeOwner = async (_channel, _text, comment) => { handoffs.push(comment.key); return true; };
   const service = new TicketRouterService(dir, config, await fixedBudget(), runtime, channelBridge);
   onTestFinished(async () => {
     await act(() => root.unmount());
@@ -310,9 +310,10 @@ defineSpecSuite({ name: 'Web App single surface', requireItemIds: true, features
     expect(notice.closest('[data-property="blocked"]')).toBeTruthy();
     const properties = inspector.querySelector('[aria-label="单据摘要"]')!;
     const badges = properties.querySelectorAll('[data-slot="badge"]');
-    expect(badges).toHaveLength(4);
+    expect(badges).toHaveLength(5);
     for (const badge of badges) expect(badge.classList).toContain('border');
     expect(properties.querySelector('[data-property="status"]')?.classList).toContain('bg-destructive/10');
+    expect(properties.querySelector('[data-property="project"]')?.textContent).toBe('SAMPLE');
     expect(properties.querySelector('time')?.closest('[data-slot="badge"]')).toBeNull();
     expect(properties.textContent).not.toContain('wrenyard/sample-tree');
     expect(properties.querySelector('[data-property="delivery"]')?.getAttribute('title')).toContain('工作分支 report → main');

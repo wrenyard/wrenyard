@@ -48,6 +48,14 @@ describe('ClientIcon', () => {
     expect(renderedPaths.size).toBe(6);
   });
 
+  it('renders the sharp geometric Pi Coding Agent mark without rounded strokes', () => {
+    const html = renderToStaticMarkup(<ClientIcon client="pi" label="Pi" size={14} />);
+    expect(html).toContain('data-client-icon="pi"');
+    expect(html).toContain('fill-rule="evenodd"');
+    expect(html).toContain('d="M4.5 2h15v10h-5v5h-5v5h-5V2Zm5 5v5h5V7h-5Z"');
+    expect(html).not.toContain('stroke-linecap="round"');
+  });
+
   it('exposes role="img" and aria-label when semantic label is provided', () => {
     const html = renderToStaticMarkup(<ClientIcon client="agy" label="Antigravity" />);
     expect(html).toContain('role="img"');

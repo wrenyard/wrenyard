@@ -216,6 +216,10 @@ export class TicketRouterService {
       })
     }
     this.engine.verifyStoryAc = verifyStoryAc
+    const notifyPipelineFixCompleted = async (ticket: TicketView) => {
+      if (channelBridge) return channelBridge.notifyPipelineFixCompleted(ticket)
+    }
+    this.engine.notifyPipelineFixCompleted = notifyPipelineFixCompleted
     const publish = async (action: (store: TicketBoard) => TicketView) => {
       const result = await board(action)
       if (result.sourceChannelId) await channelBridge?.flush()
@@ -261,7 +265,9 @@ export class TicketRouterService {
       const [ci, slot] = await Promise.all([ticketCiView(workspace, view, progress), todo && state.readSlot(todo.id)])
       const topic = owned && view.status === 'in_progress' ? await channelBridge?.ticketTopic(view, syncThreads) : undefined
       // Everything below is read at one moment, so a turn that ends meanwhile cannot fall between two reads.
-      const runtime = { todo, slot, ci, stage: state.currentStage(view.key), typingSince: this.chat?.typingSince(view.key), now: Date.now() }
+      const queued = owned && this.engine.isQueued(view.key)
+      const draining = owned && this.engine.draining
+      const runtime = { todo, slot, ci, stage: state.currentStage(view.key), typingSince: this.chat?.typingSince(view.key), queued, draining, now: Date.now() }
       let live_stage = ticketLiveStage(view, runtime)
       if (includePlan && live_stage?.inspect?.kind === 'session' && this.ticketSessions) {
         const plan = await this.ticketSessions.sessionPlan(view, live_stage.inspect.sessionId).catch(() => undefined)
@@ -348,12 +354,13 @@ export class TicketRouterService {
         })
       }),
       'ticket.ac.mark': scopedResult(async (p, _signal, caller) => {
-        const ticket = await board(async b => {
+        const { ticket, closed } = await board(async b => {
           const marked = b.markAc(p.key, p.id, p.status, p.note, p.actor)
-          if (marked.type !== 'story') return marked
-          await b.autoCloseStories(marked.key, channelBridge?.hasPendingDecision)
-          return b.view(marked.key)
+          if (marked.type !== 'story') return { ticket: marked, closed: [] as TicketView[] }
+          const closedKeys = await b.autoCloseStories(marked.key, channelBridge?.hasPendingDecision)
+          return { ticket: b.view(marked.key), closed: closedKeys.map(key => b.view(key)) }
         }, caller)
+        if (closed.length) await verifyStoryAc(closed.at(-1)!)
         if (ticket.sourceChannelId || ticket.status === 'done') await channelBridge?.flush()
         return ticket
       }),
@@ -511,7 +518,10 @@ export class TicketRouterService {
           }
           return b.move(key, status ?? 'done', actor, reason, resolution, true)
         }, caller)
-        if (ticket.status === 'done') await verifyStoryAc(ticket)
+        if (ticket.status === 'done') {
+          await verifyStoryAc(ticket)
+          await notifyPipelineFixCompleted(ticket)
+        }
         if (ticket.sourceChannelId || recursive) await channelBridge?.flush()
         return canPlanTicket(ticket.type) ? ticket : latest(b => b.view(ticket.key))
       }),

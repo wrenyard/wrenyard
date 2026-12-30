@@ -140,4 +140,22 @@ describe('structured Epic and Story fields', () => {
     expect(read(board => board.view(epic.key).epic_fields)).toEqual(epicFields)
     expect(read(board => board.view(story.key).story_fields)).toEqual(story.story_fields)
   })
+
+  it('validates and updates story_ac_ids on execution tickets under a structured Story', () => {
+    const story = write(board => board.create({ type: 'story', title: '结构化故事', story_fields: { user_value: '用户可以导出报表', acceptance_criteria: storyCriteria } }))
+    const task = write(board => board.create({ type: 'task', title: '实现导出', parent: story.key }))
+    expect(task.story_ac_ids).toBeUndefined()
+
+    const linked = write(board => board.update(task.key, { story_ac_ids: ['ac2', 'ac1', 'ac2'] }, 'local'))
+    expect(linked.story_ac_ids).toEqual(['ac1', 'ac2'])
+    expect(read(board => board.view(task.key).story_ac_ids)).toEqual(['ac1', 'ac2'])
+
+    const cleared = write(board => board.update(task.key, { story_ac_ids: [] }, 'local'))
+    expect(cleared.story_ac_ids).toBeUndefined()
+
+    expect(error(() => write(board => board.update(task.key, { story_ac_ids: ['ac99'] }, 'local'))).code).toBe('invalid_argument')
+    const standalone = write(board => board.create({ type: 'task', title: '独立任务' }))
+    expect(error(() => write(board => board.update(standalone.key, { story_ac_ids: ['ac1'] }, 'local'))).code).toBe('invalid_argument')
+    expect(error(() => write(board => board.update(story.key, { story_ac_ids: ['ac1'] }, 'local'))).code).toBe('invalid_argument')
+  })
 })

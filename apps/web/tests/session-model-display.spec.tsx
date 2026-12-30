@@ -16,6 +16,7 @@ import { TicketSessionsPanel } from '../src/renderer/pages/tickets/TicketDetailT
 import { TicketSessionCard } from '../src/renderer/pages/tickets/TicketSessionCard';
 import { TicketSessionInspector } from '../src/renderer/pages/tickets/TicketSessionInspector';
 import { TicketThread } from '../src/renderer/pages/tickets/TicketThread';
+import { TicketThreadComposer } from '../src/renderer/pages/tickets/TicketThreadComposer';
 import { createWorkspaceBridge, type WorkspaceResult } from '../src/workspace-bridge';
 
 const at = '2026-12-25T10:00:00.000Z';
@@ -63,11 +64,12 @@ describe('Unified session model display', () => {
         </QueryClientProvider>,
       );
     });
-    await act(async () => vi.waitFor(() => expect(host.querySelector('header p')?.textContent).toContain('Antigravity · Neon')));
+    await act(async () => vi.waitFor(() => expect(host.querySelector('header p')?.textContent).toContain('Neon')));
     const acpHeader = host.querySelector('header p')!;
-    expect(acpHeader.textContent).toBe('编码实施 · Antigravity · Neon');
+    expect(acpHeader.textContent).toBe('编码实施 · Neon');
     expect(acpHeader.getAttribute('title')).toBe('编码实施 · Antigravity · Neon');
-    expect(acpHeader.querySelector('[data-client-icon="agy"]')).not.toBeNull();
+    expect(acpHeader.querySelector('[data-client-icon="agy"]')?.getAttribute('aria-label')).toBe('Antigravity');
+    expect(acpHeader.textContent).not.toContain('Antigravity');
     expect(acpHeader.textContent).not.toContain('acp:');
 
     await act(async () => {
@@ -77,11 +79,12 @@ describe('Unified session model display', () => {
         </QueryClientProvider>,
       );
     });
-    await act(async () => vi.waitFor(() => expect(host.querySelector('header p')?.textContent).toContain('Pi · Astra 6.3')));
+    await act(async () => vi.waitFor(() => expect(host.querySelector('header p')?.textContent).toContain('Astra 6.3')));
     const piHeader = host.querySelector('header p')!;
-    expect(piHeader.textContent).toBe('代码评审 · Pi · Astra 6.3');
+    expect(piHeader.textContent).toBe('代码评审 · Astra 6.3');
     expect(piHeader.getAttribute('title')).toBe('代码评审 · Pi · Astra 6.3');
-    expect(piHeader.querySelector('[data-client-icon="pi"]')).not.toBeNull();
+    expect(piHeader.querySelector('[data-client-icon="pi"]')?.getAttribute('aria-label')).toBe('Pi');
+    expect(piHeader.textContent).not.toContain('Pi');
     expect(piHeader.textContent.toLowerCase()).not.toContain('magpie');
 
     await act(async () => {
@@ -91,8 +94,9 @@ describe('Unified session model display', () => {
         </QueryClientProvider>,
       );
     });
-    await act(async () => vi.waitFor(() => expect(host.querySelector('header p')?.textContent).toContain('Pi · Opus 5.6')));
-    expect(host.querySelector('header p')?.textContent).toBe('代码评审 · Pi · Opus 5.6');
+    await act(async () => vi.waitFor(() => expect(host.querySelector('header p')?.textContent).toContain('Opus 5.6')));
+    expect(host.querySelector('header p')?.textContent).toBe('代码评审 · Opus 5.6');
+    expect(host.querySelector('header p')?.getAttribute('title')).toBe('代码评审 · Pi · Opus 5.6');
   });
 
   it('renders simplified codenames in discussion session capsules, sessions list, live stage, live-run cards, and message footers', async () => {
@@ -140,6 +144,12 @@ describe('Unified session model display', () => {
               onRevealSession={() => {}}
               onCardAction={async () => {}}
             />
+            <TicketThreadComposer
+              liveStage={ticket.live_stage}
+              ciItems={ticket.ci.items}
+              onRevealSession={() => {}}
+              send={async () => {}}
+            />
             <div data-dm-timeline="">
               <MessageScrollerProvider>
                 <MessageTimeline
@@ -157,17 +167,23 @@ describe('Unified session model display', () => {
       );
     });
 
-    // Discussion session capsules
+    // Discussion session capsules: sharp micro-rounded chips showing client icon + model codename only
     const acpCapsule = host.querySelector('button[aria-label="编码实施 · 运行中"]')!;
-    expect(acpCapsule.textContent).toContain('Antigravity · Neon');
+    expect(acpCapsule.textContent).toContain('Neon');
+    expect(acpCapsule.textContent).not.toContain('Antigravity');
     expect(acpCapsule.getAttribute('title')).toContain('Antigravity · Neon');
-    expect(acpCapsule.querySelector('[data-client-icon="agy"]')).not.toBeNull();
+    expect(acpCapsule.querySelector('[data-client-icon="agy"]')?.getAttribute('aria-label')).toBe('Antigravity');
+    expect(acpCapsule.className).toContain('rounded-sm');
+    expect(acpCapsule.className).not.toContain('rounded-full');
+    expect(acpCapsule.firstElementChild?.className).toContain('rounded-sm');
+    expect(acpCapsule.firstElementChild?.className).not.toContain('rounded-full');
     expect(acpCapsule.textContent).not.toContain('acp:');
 
     const piCapsule = host.querySelector('button[aria-label="代码评审 · 已完成"]')!;
-    expect(piCapsule.textContent).toContain('Pi · Astra 6.3');
+    expect(piCapsule.textContent).toContain('Astra 6.3');
+    expect(piCapsule.textContent).not.toContain('Pi');
     expect(piCapsule.getAttribute('title')).toContain('Pi · Astra 6.3');
-    expect(piCapsule.querySelector('[data-client-icon="pi"]')).not.toBeNull();
+    expect(piCapsule.querySelector('[data-client-icon="pi"]')?.getAttribute('aria-label')).toBe('Pi');
     expect(piCapsule.textContent.toLowerCase()).not.toContain('magpie');
 
     // Sessions list tab: client icon replaces verbose client text prefix while title preserves full client name
@@ -192,9 +208,13 @@ describe('Unified session model display', () => {
     expect(piIdentity.querySelector('[data-slot="session-model"]')?.getAttribute('title')).toBe('Pi · Astra 6.3');
     expect(piRow.getAttribute('title')).toBe('代码评审 · Pi · Astra 6.3');
 
-    // Live stage row in thread
-    const liveRow = host.querySelector('li[data-event="live"]')!;
-    expect(liveRow.textContent).toContain('执行员正在执行 · Antigravity · Neon');
+    // Live stage row lives above the composer, never inside the thread message list
+    expect(host.querySelector('[aria-label="Thread"] [data-event="live"]')).toBeNull();
+    const liveRow = host.querySelector('[data-event="live"]')!;
+    expect(liveRow.textContent).toContain('执行员正在执行 · Neon');
+    expect(liveRow.textContent).not.toContain('Antigravity');
+    expect(liveRow.querySelector('[data-client-icon="agy"]')?.getAttribute('aria-label')).toBe('Antigravity');
+    expect(liveRow.querySelector('[title]')?.getAttribute('title')).toContain('Antigravity · Neon');
     expect(liveRow.textContent).not.toContain('acp:');
 
     // MessageTimeline reply footer uses simplified codename without exposing raw provider/magpie paths
@@ -208,7 +228,9 @@ describe('Unified session model display', () => {
       <CardSummary card={{ kind: 'live-run', runId: 'r1', actor: 'Worker', model: 'acp:agy/gemini-4-neon', status: 'running', summary: 'Coding' }} />,
     );
     expect(liveCardHtml).toContain('执行员');
-    expect(liveCardHtml).toContain('Antigravity · Neon');
+    expect(liveCardHtml).toContain('Neon');
+    expect(liveCardHtml).toContain('title="Antigravity · Neon"');
+    expect(liveCardHtml).toContain('aria-label="Antigravity"');
     expect(liveCardHtml).not.toContain('acp:');
   });
 
@@ -270,10 +292,11 @@ describe('Unified session model display', () => {
           </QueryClientProvider>,
         );
       });
-      await act(async () => vi.waitFor(() => expect(host.querySelector('header p')?.textContent).toContain('Antigravity · Helium')));
+      await act(async () => vi.waitFor(() => expect(host.querySelector('header p')?.textContent).toContain('Helium')));
       const header = host.querySelector('header p')!;
-      expect(header.textContent).toBe('编码实施 · Antigravity · Helium');
+      expect(header.textContent).toBe('编码实施 · Helium');
       expect(header.getAttribute('title')).toBe('编码实施 · Antigravity · Helium');
+      expect(header.querySelector('[data-client-icon="agy"]')?.getAttribute('aria-label')).toBe('Antigravity');
       expect(header.textContent).not.toContain('Pi · Antigravity');
     }
   });

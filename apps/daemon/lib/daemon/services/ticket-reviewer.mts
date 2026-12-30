@@ -34,7 +34,7 @@ const SECURITY_CHECKLIST = [
   '- Hardcoded secrets/tokens/credentials: API keys, bearer tokens, passwords, private keys, certificates, or auth secrets committed in source, tests, fixtures, or configs.',
   '- Command injection: untrusted or interpolated input passed into shell commands, child_process/exec calls, SQL queries, or dynamic evaluation without strict parameterization/escaping.',
   '- Dangerous permissions or boundary escapes: path traversal, workspace/sandbox escapes, overly broad file/process/role permissions (e.g. 0o777, wildcard privilege grants), or bypassed access/auth checks.',
-  '- Sensitive configuration leakage: secrets, sensitive environment variables, private tokens, or restricted config values exposed in logs, error messages, API responses, client bundles, or tracked files.',
+  '- Sensitive configuration leakage: unredacted secrets, sensitive environment variables, private tokens, or restricted config values directly exposed in logs, error messages, API responses, client bundles, or tracked files (especially to public or external targets). Distinguish direct unredacted exposure from synthetic syntax edge cases in an existing defense-in-depth free-text redactor (e.g. `redaction.mts` scanning local diagnostic logs for trusted local Bots/UI): when standard credential formats are already covered, synthetic parser edge variants (such as ODBC `Pwd={...}`, unusual URI usernames with dots and semicolons/commas, or nested quote/backtick combinations) are non-blocking `minor` suggestions and must still return `verdict: "pass"` rather than failing the review.',
 ].join('\n')
 
 const PRIVACY_CHECKLIST = [

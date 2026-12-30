@@ -87,23 +87,6 @@ class CiLog {
   }
 }
 
-/** A control run has no receipt of its own. Keep the candidate's failed log intact. */
-export function observeBaselineCi(workspace: string, key: string, item: CiItem, index: number, target: string) {
-  const activeKey = commandKey(workspace, key)
-  const log = new CiLog()
-  const started_at = new Date().toISOString()
-  activeCommands.set(activeKey, { log, progress: { item, index, phase: 'integration', started_at, target,
-    log_uri: `live://ci/${key}/baseline/${started_at}` } })
-  void publishTicketBoardChanged(workspace, key)
-  return {
-    output: log.append.bind(log),
-    [Symbol.dispose]() {
-      activeCommands.delete(activeKey)
-      void publishTicketBoardChanged(workspace, key)
-    },
-  }
-}
-
 export function deliveryChecks(workspace: string, project: string | null) {
   return project ? discoverProjects(workspace).get(project)?.config.delivery?.checks ?? [] : []
 }

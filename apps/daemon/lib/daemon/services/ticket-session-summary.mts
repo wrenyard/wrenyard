@@ -1,5 +1,5 @@
 import { join } from 'node:path'
-import type { SessionPlanSummary } from '@wrenyard/protocol/common'
+import { ticketSessionRunElapsedMs, type SessionPlanSummary } from '@wrenyard/protocol/common'
 import { workerEventsCopy, workerFiles } from '../../core/router/state-store.mts'
 import { readJsonIfPresent } from '../../core/ticket/persistence.mts'
 import { logicalSessionId, routerSessionAttempt, type TicketSessionRef } from '../../core/ticket/types.mts'
@@ -19,6 +19,26 @@ export interface SessionSummaryStats {
 
 export function endedSessionElapsedMs(session: TicketSessionRef, canonicalElapsedMs?: number): number | undefined {
   if (session.status === 'running' || session.status === 'queued') return undefined
+  const continuations = session.continuations
+  if (continuations?.length) {
+    let total = 0
+    let measured = false
+    const initial = ticketSessionRunElapsedMs(session.createdAt, session.initialUpdatedAt)
+    if (initial !== undefined) {
+      total += initial
+      measured = true
+    }
+    for (let i = 0; i < continuations.length; i++) {
+      const run = continuations[i]!
+      const end = i === continuations.length - 1 ? (run.updatedAt ?? session.updatedAt) : run.updatedAt
+      const runMs = ticketSessionRunElapsedMs(run.createdAt, end)
+      if (runMs !== undefined) {
+        total += runMs
+        measured = true
+      }
+    }
+    if (measured) return total
+  }
   const elapsedMs = Date.parse(session.updatedAt) - Date.parse(session.createdAt)
   if (Number.isFinite(elapsedMs)) return Math.max(0, elapsedMs)
   return canonicalElapsedMs !== undefined && Number.isFinite(canonicalElapsedMs)

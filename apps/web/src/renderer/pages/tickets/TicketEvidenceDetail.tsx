@@ -7,7 +7,7 @@ import type { WorkspaceBridge, WorkspaceResult } from '../../../workspace-bridge
 import { useShellLayout } from '../../lib/layout';
 import { useTicketOffline } from '../../lib/queries';
 import { ticketDetailQuery } from '../../lib/ticket-queries';
-import { StatusDot } from '../../components/status-label';
+import { StatusDotSlot } from '../../components/status-label';
 import { actorRoleLabel } from '../../lib/role-labels';
 
 type Ticket = WorkspaceResult<'ticket.get'>;
@@ -43,7 +43,7 @@ export function TicketEvidenceDetail({ api, generation, ticketKey, criterionId }
   const galleryItems = files.map(file => ticketFileGalleryItem(detail.data!.key, file));
   return <article data-acceptance-evidence-detail="" aria-label="验收条目详情" className={cn('mx-auto w-full max-w-5xl space-y-5', padding)}>
     <header className="flex items-start gap-3 border-b border-border/70 pb-4">
-      <StatusDot className="mt-2 shrink-0" tone={status.tone} aria-label={status.label} />
+      <StatusDotSlot className="h-7" tone={status.tone} aria-label={status.label} />
       <div className="min-w-0 flex-1">
         <div className="flex items-start gap-3">
           <h1 className="min-w-0 flex-1 text-xl leading-7 font-semibold tracking-tight">{criterion.title}</h1>

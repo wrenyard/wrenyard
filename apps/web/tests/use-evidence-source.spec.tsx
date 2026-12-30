@@ -652,7 +652,14 @@ it('restricts sw.js media proxy to verified media URLs, rejects navigations, rev
   const origin = 'https://app.example.org';
   const handlers = new Map<string, (event: Record<string, unknown>) => void>();
   const upstreamFetch = vi.fn<typeof fetch>().mockResolvedValue(
-    new Response('chunk', { status: 206, headers: { 'Content-Type': 'video/mp4', 'Content-Range': 'bytes 0-4/50000000' } }),
+    new Response('chunk', {
+      status: 206,
+      headers: {
+        'Content-Type': 'video/mp4',
+        'Content-Range': 'bytes 0-4/50000000',
+        'Content-Disposition': 'inline; filename="demo.mp4"; filename*=UTF-8\'\'demo.mp4',
+      },
+    }),
   );
   const liveClients = new Map<string, { id: string }>([['client-1', { id: 'client-1' }]]);
   let fakeNow = 1_700_000_000_000;
@@ -737,12 +744,17 @@ it('restricts sw.js media proxy to verified media URLs, rejects navigations, rev
   expect((await fetchFromSw(new Request(`${origin}/__wy_media_stream/${validEvidenceId}`), 'client-other')).status).toBe(403);
   expect(upstreamFetch).not.toHaveBeenCalled();
 
-  // Upstream HTML response is rejected with 415 so no HTML can be served on the app origin.
+  // Upstream HTML and SVG responses are rejected with 415 so no active markup can be served on the app origin.
   upstreamFetch.mockResolvedValueOnce(new Response('<html>login</html>', { status: 200, headers: { 'Content-Type': 'text/html; charset=utf-8' } }));
   expect((await fetchFromSw(new Request(`${origin}/__wy_media_stream/${validEvidenceId}`))).status).toBe(415);
+  upstreamFetch.mockResolvedValueOnce(new Response('<svg onload="alert(1)"/>', { status: 200, headers: { 'Content-Type': 'image/svg+xml' } }));
+  expect((await fetchFromSw(new Request(`${origin}/__wy_media_stream/${validEvidenceId}`))).status).toBe(415);
 
-  // Legitimate video range request succeeds for the owning client.
-  expect((await fetchFromSw(new Request(`${origin}/__wy_media_stream/${validMeshId}`, { headers: { Range: 'bytes=0-1023' } }))).status).toBe(206);
+  // Legitimate video range request succeeds for the owning client and preserves Content-Disposition.
+  const proxyRes = await fetchFromSw(new Request(`${origin}/__wy_media_stream/${validMeshId}`, { headers: { Range: 'bytes=0-1023' } }));
+  expect(proxyRes.status).toBe(206);
+  expect(proxyRes.headers.get('content-disposition')).toBe('inline; filename="demo.mp4"; filename*=UTF-8\'\'demo.mp4');
+  expect(proxyRes.headers.get('x-content-type-options')).toBe('nosniff');
 
   // 3. TTL expiration and client lifecycle cleanup invalidate stale mappings.
   fakeNow += 11 * 60 * 1000;

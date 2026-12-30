@@ -161,19 +161,19 @@ it('ST-2 reports no idle time while the project Bot, a queued wake or a backgrou
   const topic = { channelId: channel.id, threadRootId }
   await expect.poll(() => started).toEqual(['turn'])
   vi.setSystemTime(start + 300_000)
-  expect(await runState(key)).toEqual({ phase: 'bot_working', topic })
+  expect(await runState(key)).toEqual({ phase: 'reviewing', topic })
 
   // The next wake of the topic waits behind the running turn.
   await channels.replyInThread({ channelId: channel.id, threadRootId, authorKind: 'user', authorId: 'user', text: 'Please check the totals' })
   turn.resolve('已看过。')
   await expect.poll(() => started).toEqual(['turn', 'follow-up', 'task'])
-  expect(await runState(key)).toEqual({ phase: 'bot_working', topic })
+  expect(await runState(key)).toEqual({ phase: 'reviewing', topic })
 
   // The turn that started the background task is over, but its result is still to come.
   vi.setSystemTime(start + 600_000)
   followUp.resolve('我去查一下。')
   await expect.poll(() => kernel.busy).toBe(false)
-  expect(await runState(key)).toEqual({ phase: 'bot_working', topic })
+  expect(await runState(key)).toEqual({ phase: 'reviewing', topic })
 
   vi.setSystemTime(start + 900_000)
   const before = changes
@@ -234,7 +234,7 @@ it.each<[string, () => string]>([
     tickets.engine.state.writeSlot({ todo_id: todoId, ticket_key: key, project, attempt: 1, started_at: new Date().toISOString(), continuation: true })
     return key
   }],
-  ['等待调度预检', claimedTicket],
+  ['准备执行', claimedTicket],
   ['等待单据助手处理', () => {
     const key = claimedTicket()
     board(store => store.recordGateFailure(key, { code: 'failed_spec_tests', detail: 'CSV test failed' }))
@@ -260,7 +260,8 @@ it('ST-3 does not count idle time while the ticket waits for machine capacity', 
   expect(acquire).toHaveBeenCalledWith('pi-worker', expect.objectContaining({ ticketKey: key }))
   expect(changes).toBeGreaterThan(before)
   vi.setSystemTime(start + 600_000)
-  expect(await runState(key)).toEqual({ phase: 'paused_recoverable' })
+  expect(await runState(key)).toEqual({ phase: 'waiting' })
+  expect((await rpc.invoke('ticket.get', { key }) as TicketView).live_stage?.label).toBe('等待设备计算资源')
 })
 
 it('ST-3 holds a cutover pause and starts an upstream cooldown only when it ends', async () => {
@@ -270,11 +271,12 @@ it('ST-3 holds a cutover pause and starts an upstream cooldown only when it ends
   const pause = { phase: 'worker', paused_at, forced: false, elapsed_ms: 0 } as const
   writeTodo(key, { status: 'in_progress', paused: { ...pause, reason: 'cutover_paused' } })
   vi.setSystemTime(start + 600_000)
-  expect(await runState(key)).toEqual({ phase: 'paused_recoverable' })
+  expect(await runState(key)).toEqual({ phase: 'waiting' })
+  expect((await rpc.invoke('ticket.get', { key }) as TicketView).live_stage?.label).toBe('等待设备计算资源')
 
   const resume_after = new Date(start + 900_000).toISOString()
   writeTodo(key, { status: 'in_progress', paused: { ...pause, reason: 'upstream_paused', pause_kind: 'upstream_quota', pause_detail: 'HTTP 429', resume_after, count: 1 } })
-  expect(await runState(key)).toEqual({ phase: 'paused_recoverable', idle_since: resume_after })
+  expect(await runState(key)).toEqual({ phase: 'waiting', idle_since: resume_after })
   vi.setSystemTime(start + 1_200_000)
   writeTodo(key, { status: 'in_progress', paused: { ...pause, reason: 'upstream_paused', pause_kind: 'upstream_quota', pause_detail: 'HTTP 429', resume_after, count: 1 } })
   expect(await runState(key)).toEqual({ idle_since: resume_after })

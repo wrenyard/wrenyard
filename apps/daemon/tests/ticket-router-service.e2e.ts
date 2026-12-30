@@ -216,7 +216,7 @@ it.skipIf(process.platform === 'win32')('DRC_1f admits through the Router budget
   let delivery: Lease | undefined
   const resolveExecutable = async () => {
     if (!sequence) {
-      // A concurrent delivery keeps the host busy when pressure changes just before spawn.
+      // A concurrent delivery keeps the host non-idle when event-loop delay spikes just before spawn.
       delivery = firstBudget.tryAcquire('bash', { class: 'router', flow: 'exit' })
       delay(210)
       delay(210)
@@ -248,20 +248,27 @@ it.skipIf(process.platform === 'win32')('DRC_1f admits through the Router budget
     await firstBudget.sample()
     const starts = vi.fn()
     pi.subscribe(event => { if (event.type === 'run.started') starts() })
-    expect((await first.operations['router.tick']({})).picked_up).toEqual([])
-    expect(first.engine.state.listTodos()).toMatchObject([{ status: 'queued', attempt: 1, worker: { pid: null } }])
-    expect(starts).not.toHaveBeenCalled()
-    delay(99)
-    delay(99)
-    expect((await first.operations['router.tick']({})).picked_up).toEqual([])
-    expect(starts).not.toHaveBeenCalled()
-    delivery!.release()
-    delay(99)
+    // An already-reserved worker ignores event-loop delay during its pre-spawn recheck even while another lease is active.
     expect((await first.operations['router.tick']({})).picked_up).toEqual([ticket.key])
     expect(starts).toHaveBeenCalledTimes(1)
+    expect(delivery?.active).toBe(true)
+    expect(await first.operations['router.status']({})).toMatchObject({
+      controller: { open: false },
+      resources: {
+        eventLoop: { reason: 'event_loop_delay' },
+        pools: { 'pi-worker': { active: 1 }, bash: { active: 1 } },
+      },
+    })
     const [slot] = first.engine.state.listSlots()
     const pid = first.engine.state.readTodo(slot.todo_id).worker.pid!
-    expect((await first.operations['router.status']({})).resources?.pools['pi-worker'].active).toBe(1)
+    delivery!.release()
+    delay(99)
+    delay(99)
+    delay(99)
+    expect(await first.operations['router.status']({})).toMatchObject({
+      controller: { open: true },
+      resources: { pools: { 'pi-worker': { active: 1 }, bash: { active: 0 } } },
+    })
     const next = await first.operations['ticket.create']({ status: 'todo', project: 'app', title: 'Wait for admission' })
     expect((await first.operations['router.tick']({})).picked_up).toEqual([])
     await first.stop()

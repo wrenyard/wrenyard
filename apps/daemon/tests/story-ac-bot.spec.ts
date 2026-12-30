@@ -129,7 +129,15 @@ it.each(['pending', 'failed', 'empty', 'cancelled', 'duplicate', 'wontfix', 'pla
     } else await complete(task)
   }
   expect((await view(key)).status).toBe('in_progress')
-  expect(wake).not.toHaveBeenCalled()
+  if (guard === 'pending' || guard === 'failed') {
+    expect(wake).toHaveBeenCalledTimes(1)
+    expect(wake).toHaveBeenCalledWith(
+      expect.objectContaining({ rootProject: project }),
+      expect.objectContaining({ storyKey: key, taskKey: task, criteria: ['ac1'] }),
+    )
+  } else {
+    expect(wake).not.toHaveBeenCalled()
+  }
 })
 
 it('skips waking until every non-cancelled execution ticket linked to the same AC is done', async () => {
@@ -145,6 +153,7 @@ it('skips waking until every non-cancelled execution ticket linked to the same A
   const first = child(key, { title: 'Write CSV header', story_ac_ids: ['ac1'] })
   const second = child(key, { title: 'Write CSV rows', story_ac_ids: ['ac1'] })
   const cancelled = child(key, { title: 'Cancelled CSV attempt', story_ac_ids: ['ac1'] })
+  child(key, { title: 'Write CSV timestamp', story_ac_ids: ['ac2'] })
   board(b => b.move(cancelled, 'cancelled', 'local', 'Superseded'))
 
   await complete(first)
@@ -186,4 +195,158 @@ it('wakes only for ACs whose linked non-cancelled sibling tasks are all done', a
     expect.objectContaining({ rootProject: project }),
     expect.objectContaining({ storyKey: key, taskKey: remaining, criteria: ['ac1'] }),
   )
+})
+
+it('wakes and closes a Story once all non-cancelled unlinked tasks finish', async () => {
+  const key = story({
+    story_fields: {
+      user_value: 'Verify exports',
+      acceptance_criteria: [
+        { given: 'Reports', when: 'Exported', then: 'CSV is available' },
+        { given: 'Reports', when: 'Timed', then: 'Timestamp is shown' },
+      ],
+    },
+  })
+  const first = child(key, { title: 'Write CSV header' })
+  const second = child(key, { title: 'Write CSV timestamp' })
+  const cancelled = child(key, { title: 'Dropped CSV format' })
+  board(b => b.move(cancelled, 'cancelled', 'local', 'Dropped'))
+
+  await complete(first)
+  expect(wake).not.toHaveBeenCalled()
+  await expect(mark(key, 'passed')).rejects.toMatchObject({ code: 'story_ac_unmet' })
+
+  await complete(second)
+  expect(wake).toHaveBeenCalledTimes(1)
+  expect(wake).toHaveBeenLastCalledWith(
+    expect.objectContaining({ rootProject: project }),
+    expect.objectContaining({ storyKey: key, taskKey: second, criteria: ['ac1', 'ac2'] }),
+  )
+
+  const afterFirst = await service.operations['ticket.ac.mark']({ key, id: 'ac1', status: 'passed', actor: 'bot:reports-bot', note: 'CSV checked' })
+  expect(afterFirst.status).toBe('in_progress')
+  const closed = await service.operations['ticket.ac.mark']({ key, id: 'ac2', status: 'passed', actor: 'bot:reports-bot', note: 'Timestamp checked' })
+  expect(closed).toMatchObject({ status: 'done', resolution: 'done' })
+  expect(closed.history.at(-1)).toMatchObject({ actor: 'system', reason: '全部子单已完成且 AC 核验通过，自动关闭' })
+})
+
+it('keeps explicit AC binding precision while falling back for unbound ACs after all children finish', async () => {
+  const key = story({
+    story_fields: {
+      user_value: 'Verify exports',
+      acceptance_criteria: [
+        { given: 'Reports', when: 'Exported', then: 'CSV is available' },
+        { given: 'Reports', when: 'Timed', then: 'Timestamp is shown' },
+      ],
+    },
+  })
+  const bound = child(key, { title: 'Write CSV', story_ac_ids: ['ac1'] })
+  const unlinked = child(key, { title: 'Add timestamp' })
+
+  await complete(bound)
+  expect(wake).toHaveBeenCalledTimes(1)
+  expect(wake).toHaveBeenLastCalledWith(
+    expect.objectContaining({ rootProject: project }),
+    expect.objectContaining({ storyKey: key, taskKey: bound, criteria: ['ac1'] }),
+  )
+  await expect(service.operations['ticket.ac.mark']({ key, id: 'ac2', status: 'passed', actor: 'bot:reports-bot', note: 'Too early' }))
+    .rejects.toMatchObject({ code: 'story_ac_unmet' })
+  const markedAc1 = await service.operations['ticket.ac.mark']({ key, id: 'ac1', status: 'passed', actor: 'bot:reports-bot', note: 'CSV verified' })
+  expect(markedAc1.status).toBe('in_progress')
+
+  await complete(unlinked)
+  expect(wake).toHaveBeenCalledTimes(2)
+  expect(wake).toHaveBeenLastCalledWith(
+    expect.objectContaining({ rootProject: project }),
+    expect.objectContaining({ storyKey: key, taskKey: unlinked, criteria: ['ac2'] }),
+  )
+  const closed = await service.operations['ticket.ac.mark']({ key, id: 'ac2', status: 'passed', actor: 'bot:reports-bot', note: 'Timestamp verified' })
+  expect(closed).toMatchObject({ status: 'done', resolution: 'done' })
+})
+
+it('rejects passing unbound Story AC when no valid completed child exists', async () => {
+  const emptyStory = story()
+  await expect(mark(emptyStory, 'passed')).rejects.toMatchObject({ code: 'story_ac_unmet' })
+
+  const cancelledOnly = story()
+  const dropped = child(cancelledOnly)
+  board(b => b.move(dropped, 'cancelled', 'local', 'Dropped'))
+  await expect(mark(cancelledOnly, 'passed')).rejects.toMatchObject({ code: 'story_ac_unmet' })
+})
+
+it('bubbles child Story completion to wake parent Story AC verification and auto-closes parent Story', async () => {
+  const parent = story({
+    title: 'Parent reporting story',
+    story_fields: {
+      user_value: 'Verify full reporting flow',
+      acceptance_criteria: [
+        { given: 'Sub-stories', when: 'All done', then: 'Parent criteria can be verified' },
+        { given: 'Sub-stories', when: 'Verified', then: 'Parent closes automatically' },
+      ],
+    },
+  })
+  const firstChild = story({ parent, title: 'Child story one' })
+  const secondChild = story({ parent, title: 'Child story two' })
+  const cancelledChild = story({ parent, title: 'Cancelled child story' })
+  board(b => b.move(cancelledChild, 'cancelled', 'local', 'Out of scope'))
+
+  const firstTask = child(firstChild, { title: 'Task for child one' })
+  const secondTask = child(secondChild, { title: 'Task for child two' })
+
+  await complete(firstTask)
+  expect(wake).toHaveBeenCalledTimes(1)
+  expect(wake).toHaveBeenLastCalledWith(
+    expect.objectContaining({ rootProject: project }),
+    expect.objectContaining({ storyKey: firstChild, taskKey: firstTask, criteria: ['ac1'] }),
+  )
+  expect((await mark(firstChild, 'passed')).status).toBe('done')
+  expect((await view(parent)).status).toBe('in_progress')
+  expect(wake).toHaveBeenCalledTimes(1)
+  await expect(mark(parent, 'passed')).rejects.toMatchObject({ code: 'story_ac_unmet' })
+
+  await complete(secondTask)
+  expect(wake).toHaveBeenCalledTimes(2)
+  expect(wake).toHaveBeenLastCalledWith(
+    expect.objectContaining({ rootProject: project }),
+    expect.objectContaining({ storyKey: secondChild, taskKey: secondTask, criteria: ['ac1'] }),
+  )
+  expect((await mark(secondChild, 'passed')).status).toBe('done')
+
+  expect(wake).toHaveBeenCalledTimes(3)
+  expect(wake).toHaveBeenLastCalledWith(
+    expect.objectContaining({ rootProject: project }),
+    expect.objectContaining({ storyKey: parent, taskKey: secondChild, criteria: ['ac1', 'ac2'] }),
+  )
+
+  const afterAc1 = await service.operations['ticket.ac.mark']({ key: parent, id: 'ac1', status: 'passed', actor: 'bot:reports-bot', note: 'First parent AC verified' })
+  expect(afterAc1.status).toBe('in_progress')
+  const closedParent = await service.operations['ticket.ac.mark']({ key: parent, id: 'ac2', status: 'passed', actor: 'bot:reports-bot', note: 'Second parent AC verified' })
+  expect(closedParent).toMatchObject({ status: 'done', resolution: 'done' })
+  expect(closedParent.history.at(-1)).toMatchObject({ actor: 'system', reason: '全部子单已完成且 AC 核验通过，自动关闭' })
+})
+
+it('bubbles auto-closed legacy child Story and manually closed child Story to parent Story verification', async () => {
+  const parent = story({ title: 'Parent with legacy child' })
+  const legacyChild = story({ parent, title: 'Legacy child story', story_fields: undefined })
+  const task = child(legacyChild, { title: 'Finish legacy child' })
+
+  await complete(task)
+  expect((await view(legacyChild)).status).toBe('done')
+  expect((await view(parent)).status).toBe('in_progress')
+  expect(wake).toHaveBeenCalledTimes(1)
+  expect(wake).toHaveBeenLastCalledWith(
+    expect.objectContaining({ rootProject: project }),
+    expect.objectContaining({ storyKey: parent, taskKey: legacyChild, criteria: ['ac1'] }),
+  )
+  expect((await mark(parent, 'passed')).status).toBe('done')
+
+  const manualParent = story({ title: 'Parent with manually closed child' })
+  const manualChild = story({ parent: manualParent, title: 'Manual child story' })
+  await service.operations['ticket.close']({ key: manualChild, status: 'done', reason: 'Completed directly' })
+  expect(wake).toHaveBeenCalledTimes(2)
+  expect(wake).toHaveBeenLastCalledWith(
+    expect.objectContaining({ rootProject: project }),
+    expect.objectContaining({ storyKey: manualParent, taskKey: manualChild, criteria: ['ac1'] }),
+  )
+  expect((await mark(manualParent, 'passed')).status).toBe('done')
 })

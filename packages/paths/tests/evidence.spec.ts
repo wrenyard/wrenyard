@@ -45,3 +45,29 @@ it('retains 1024 verified fingerprints and evicts the least recently accessed fi
   expect(await head(2)).toBe(200);
   expect(readContents).toHaveBeenCalledTimes(1026);
 });
+
+it('sets inline and attachment Content-Disposition filenames and forces attachment for HTML', async () => {
+  const serve = createVerifiedEvidenceHandler(async url => {
+    const { searchParams } = new URL(url);
+    const mode = searchParams.get('mode');
+    if (mode === 'inline') {
+      return { path: '1', mime: 'video/mp4', digest, inlineName: '演示 demo.mp4', isCurrent: () => true };
+    }
+    if (mode === 'html-inline') {
+      return { path: '2', mime: 'text/html', digest, inlineName: 'page.html', isCurrent: () => true };
+    }
+    return { path: '3', mime: 'text/markdown', digest, downloadName: 'notes.md', isCurrent: () => true };
+  });
+
+  const inlineRes = await serve(new Request('http://localhost/media?mode=inline', { method: 'HEAD' }));
+  expect(inlineRes.status).toBe(200);
+  expect(inlineRes.headers.get('content-disposition')).toBe('inline; filename="__ demo.mp4"; filename*=UTF-8\'\'%E6%BC%94%E7%A4%BA%20demo.mp4');
+
+  const htmlRes = await serve(new Request('http://localhost/media?mode=html-inline', { method: 'HEAD' }));
+  expect(htmlRes.status).toBe(200);
+  expect(htmlRes.headers.get('content-disposition')).toBe('attachment; filename="page.html"; filename*=UTF-8\'\'page.html');
+
+  const downloadRes = await serve(new Request('http://localhost/media?mode=download', { method: 'HEAD' }));
+  expect(downloadRes.status).toBe(200);
+  expect(downloadRes.headers.get('content-disposition')).toBe('attachment; filename="notes.md"; filename*=UTF-8\'\'notes.md');
+});

@@ -20,6 +20,8 @@ import { createBotDirectory } from '../lib/daemon/services/bot-agents/config.mts
 import { createBotAgentKernel, type BotAgentKernel } from '../lib/daemon/services/bot-agents/kernel.mts'
 import { createConnectorManager, type ConnectorManager } from '../lib/daemon/services/bot-agents/connectors/manager.mts'
 import { createTelegramConnectorFactory, telegramTypingSignalForAgentEvent } from '../lib/daemon/services/bot-agents/connectors/telegram.mts'
+import { getWrenyardEventBus } from '../lib/events/event-bus.mts'
+import { ticketBotToolActivityDetail } from '../lib/daemon/services/ticket-chat-service.mts'
 import { TicketRouterService } from '../lib/daemon/services/ticket-router-service.mts'
 import { TicketSessionService } from '../lib/daemon/services/ticket-session-service.mts'
 import { endedSessionElapsedMs, SessionToolCalls } from '../lib/daemon/services/ticket-session-summary.mts'
@@ -322,7 +324,15 @@ describe('ST-1 & ST-2: unified canonical AgentEvent observability across Pi and 
 
       broadcast(ev({ type: 'tool.started', runId, attempt: 0, ts: 1200, toolCallId: 'c1', toolName: 'ticket_inspect' }))
       expect(chat.isTyping(ticket.key)).toBe(true)
+      expect((await rpc.invoke('ticket.chat.list', { key: ticket.key }))).toMatchObject({
+        activeRuns: [expect.objectContaining({ botId: 'ticket-bot', status: 'typing', detail: '正在查看单据…' })],
+      })
       expect(chat.liveRunCard(runId)).toMatchObject({ status: 'running', summary: expect.stringContaining('ticket_inspect') })
+
+      broadcast(ev({ type: 'text.delta', runId, attempt: 0, ts: 1300, delta: 'Looks good.' }))
+      expect((await chat.list(ticket.key)).activeRuns).toEqual([
+        expect.objectContaining({ botId: 'ticket-bot', status: 'typing', detail: '正在输入…' }),
+      ])
 
       broadcast(ev({ type: 'run.ended', runId, attempt: 0, ts: 1500, status: 'completed', finalText: 'Looks good.' }))
       expect(chat.isTyping(ticket.key)).toBe(false)
@@ -338,6 +348,101 @@ describe('ST-1 & ST-2: unified canonical AgentEvent observability across Pi and 
       expect.objectContaining({ botId: 'ticket-bot', status: 'failed', error: 'upstream error' }),
     ])
     expect(chat.liveRunCard('bot-turn-fail')).toMatchObject({ status: 'failed', elapsedMs: 300 })
+  })
+
+  it('maps ticket-bot tool summaries and semantic actions safely and throttles rapid broadcasts', async () => {
+    expect(ticketBotToolActivityDetail('bash', { summary: '运行单元测试', command: 'pnpm test' })).toBe('运行单元测试…')
+    expect(ticketBotToolActivityDetail('bash', { toolSummary: '检查类型与构建...' })).toBe('检查类型与构建…')
+    const syntheticHomePath = ['', 'Users', 'example', '.ssh', 'id_rsa'].join('/')
+    expect(ticketBotToolActivityDetail('bash', { summary: `查看 ${syntheticHomePath}` })).toBe('正在执行命令…')
+    expect(ticketBotToolActivityDetail('read', { summary: '读取 ~/Documents/secrets.env' })).toBe('正在阅读文档…')
+    expect(ticketBotToolActivityDetail('bash', { summary: 'curl -H "Authorization: Bearer secret" https://api.example.com' })).toBe('正在执行命令…')
+    expect(ticketBotToolActivityDetail('read', { summary: '查看 apps/daemon/lib/service.mts' })).toBe('正在阅读文档…')
+    expect(ticketBotToolActivityDetail('bash', { summary: '{"command":"ls -la"}' })).toBe('正在执行命令…')
+    expect(ticketBotToolActivityDetail('ticket_inspect')).toBe('正在查看单据…')
+    expect(ticketBotToolActivityDetail('spec_read', { path: 'docs/specs/demo.md' })).toBe('正在阅读文档…')
+    expect(ticketBotToolActivityDetail('read', { path: '/etc/hosts' })).toBe('正在阅读文档…')
+    expect(ticketBotToolActivityDetail('grep', { pattern: 'secret' })).toBe('正在检索代码…')
+    expect(ticketBotToolActivityDetail('find', { pattern: '*.ts' })).toBe('正在检索代码…')
+    expect(ticketBotToolActivityDetail('glob', { pattern: '**/*.tsx' })).toBe('正在检索代码…')
+    expect(ticketBotToolActivityDetail('bash', { command: 'pnpm check' })).toBe('正在执行命令…')
+    expect(ticketBotToolActivityDetail('ticket_attachments_view', { id: 'a1' })).toBe('正在核验验收证据…')
+    expect(ticketBotToolActivityDetail('evidence_view', { uri: 'state://evidence/x.png' })).toBe('正在核验验收证据…')
+    expect(ticketBotToolActivityDetail('acceptance_verify')).toBe('正在核验验收证据…')
+    expect(ticketBotToolActivityDetail('unknown_internal_rpc')).toBe('正在处理单据…')
+
+    vi.useFakeTimers()
+    vi.setSystemTime(10_000)
+    const readConfig = () => normalizeWrenyardServiceConfig({ workspace: { root: workspace } }, { configDir: root })
+    const runtime = new AgentExecutor({ readConfig })
+    cleanups.push(() => runtime.shutdown())
+    const tickets = new TicketRouterService(workspace, readConfig, await fixedBudget(), runtime)
+    cleanups.push(() => tickets.stop())
+    const rpc = new RpcRouter()
+    registerTicketHandlers(rpc, tickets, runtime, readConfig)
+    const ticket = await rpc.invoke('ticket.create', { title: 'Throttle live bot activity' }) as TicketView
+    const chat = tickets.chat!
+
+    const boardEvents: string[] = []
+    cleanups.push(getWrenyardEventBus().subscribe({
+      handle(event) {
+        if (event.kind === 'ticket.board_changed' && event.data?.key === ticket.key) {
+          boardEvents.push(chat.isTyping(ticket.key) ? (event.data.key as string) : 'idle')
+        }
+      },
+    }))
+    const broadcast = (event: AgentEvent) => {
+      (runtime as unknown as { broadcastAgentEvent(e: AgentEvent): void }).broadcastAgentEvent(event)
+    }
+
+    const flush = () => Promise.resolve().then(() => Promise.resolve())
+    const runId = 'bot-turn-throttle'
+    broadcast(ev({ type: 'run.started', runId, attempt: 0, ts: 10_000, driver: 'pi', model: 'pi:test/model', owner: { kind: 'ticket-bot', ref: ticket.key } }))
+    await flush()
+    expect(boardEvents).toHaveLength(1)
+
+    // Leading detail change broadcasts immediately.
+    broadcast(ev({ type: 'tool.started', runId, attempt: 0, ts: 10_010, toolCallId: 't1', toolName: 'ticket_inspect' }))
+    await flush()
+    expect(boardEvents).toHaveLength(2)
+    expect((await chat.list(ticket.key)).activeRuns[0]?.detail).toBe('正在查看单据…')
+
+    // Rapid follow-up changes within the throttle window update state immediately but coalesce into one trailing broadcast.
+    vi.advanceTimersByTime(20)
+    broadcast(ev({ type: 'tool.started', runId, attempt: 0, ts: 10_030, toolCallId: 't2', toolName: 'spec_read' }))
+    vi.advanceTimersByTime(20)
+    broadcast(ev({ type: 'tool.started', runId, attempt: 0, ts: 10_050, toolCallId: 't3', toolName: 'bash' }))
+    vi.advanceTimersByTime(20)
+    broadcast(ev({ type: 'tool.updated', runId, attempt: 0, ts: 10_070, toolCallId: 't3', args: { summary: '运行单测门禁' } }))
+    // Partial output without a summary preserves the existing summary instead of downgrading.
+    broadcast(ev({ type: 'tool.updated', runId, attempt: 0, ts: 10_080, toolCallId: 't3', partialOutput: 'running...' }))
+    await flush()
+    expect((await chat.list(ticket.key)).activeRuns[0]?.detail).toBe('运行单测门禁…')
+    expect(boardEvents).toHaveLength(2)
+
+    await vi.advanceTimersByTimeAsync(250)
+    await flush()
+    expect(boardEvents).toHaveLength(3)
+
+    // Whitespace-only text deltas do not switch away from the active tool phrase.
+    broadcast(ev({ type: 'text.delta', runId, attempt: 0, ts: 10_400, delta: '  \n' }))
+    await flush()
+    expect((await chat.list(ticket.key)).activeRuns[0]?.detail).toBe('运行单测门禁…')
+    expect(boardEvents).toHaveLength(3)
+
+    // First non-empty text delta switches to typing and broadcasts once; subsequent deltas do not re-broadcast.
+    await vi.advanceTimersByTimeAsync(300)
+    broadcast(ev({ type: 'text.delta', runId, attempt: 0, ts: 10_700, delta: '已完成核查' }))
+    await flush()
+    expect((await chat.list(ticket.key)).activeRuns[0]?.detail).toBe('正在输入…')
+    expect(boardEvents).toHaveLength(4)
+    broadcast(ev({ type: 'text.delta', runId, attempt: 0, ts: 10_750, delta: '，准备交付。' }))
+    await flush()
+    expect(boardEvents).toHaveLength(4)
+
+    broadcast(ev({ type: 'run.ended', runId, attempt: 0, ts: 10_900, status: 'completed', finalText: '已完成核查，准备交付。' }))
+    await flush()
+    expect((await chat.list(ticket.key)).activeRuns).toEqual([])
   })
 
   it('ST-1: maps canonical AgentEvent lifecycle to Telegram typing start/keepalive/stop identically for Pi and ACP', async () => {

@@ -401,7 +401,7 @@ const activeRunsSchema = {
     required: ['botId', 'status', 'startedAt', 'updatedAt'],
     properties: {
       botId: idString, status: { enum: BOT_ACTIVITY_STATUSES },
-      threadRootId: idString, replyToMessageId: idString, error: { type: 'string' },
+      threadRootId: idString, replyToMessageId: idString, detail: { type: 'string' }, error: { type: 'string' },
       startedAt: { type: 'string' }, updatedAt: { type: 'string' },
     },
   },

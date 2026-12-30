@@ -1,9 +1,10 @@
-import { CircleAlert } from 'lucide-react';
+import { CheckCheck, CircleAlert } from 'lucide-react';
 import { ticketOutcomeLabels } from '@wrenyard/protocol/common';
 import { TicketTypeIcon } from '../../components/TicketTypeIcon';
 import type { ActivityItem } from '@wrenyard/protocol/daemon';
 import { cn } from 'cn';
 import { Button } from '../../components/ui/button';
+import { Tooltip, TooltipContent, TooltipTrigger } from '../../components/ui/tooltip';
 import { formatRelativeUpdated } from '../../lib/format';
 
 // The headline is the event status; the ticket key and title move to the secondary line.
@@ -60,19 +61,35 @@ export function ActivityFeedView({ items, unreadIds, markRead, markAllRead, onOp
     rows.push(item);
     groups.set(group, rows);
   }
-  return <div className="min-h-full px-2.5 pb-3">
-    {/* Full-bleed sticky bar on the panel surface; its button text lines up with the row timestamps. */}
-    <div className="sticky top-0 z-10 -mx-2.5 mb-1 flex h-11 items-center justify-end border-b border-border/50 bg-surface-canvas px-2.5">
-      <Button size="sm" variant="ghost" disabled={!items.some(item => item.kind !== 'review' && unreadIds.has(item.id))}
-        onClick={markAllRead}>全部已读</Button>
-    </div>
+  const canMarkAllRead = items.some(item => item.kind !== 'review' && unreadIds.has(item.id));
+  return <div className="min-h-full px-2.5 pb-3 pt-2">
     {failed && <div role="status" className="flex items-center gap-2 px-2.5 py-2 text-sm text-muted-foreground">
       动态加载失败 <Button size="sm" variant="ghost" onClick={retry}>重试</Button>
     </div>}
-    {!items.length && !failed && <p className="px-2.5 pt-4 text-sm text-muted-foreground">{pending ? '正在加载动态…' : '最近 7 天没有动态'}</p>}
-    {[...groups].map(([label, rows]) => <section key={label} className="border-b border-border/60 py-2 last:border-b-0">
-      <h2 className="px-2.5 pb-1 pt-1 text-xs font-semibold text-muted-foreground">{label}</h2>
-      <ul>{rows.map(item => <ActivityRow key={item.id} item={item} unread={unreadIds.has(item.id)} now={now} onOpen={() => {
+    {!items.length && !failed && <p className="px-2.5 py-4 text-sm text-muted-foreground">{pending ? '正在加载动态…' : '最近 7 天没有动态'}</p>}
+    {[...groups].map(([label, rows], index) => <section key={label} className="border-b border-border/60 py-2.5 first:pt-0 last:border-b-0">
+      <div className={cn('flex items-center justify-between gap-2 px-2.5 pb-1.5', index === 0 ? 'min-h-8' : 'pt-0.5')}>
+        <h2 className="text-xs font-semibold text-muted-foreground">{label}</h2>
+        {index === 0 && (
+          <Tooltip>
+            <TooltipTrigger render={
+              <Button
+                size="icon-sm"
+                variant="ghost"
+                aria-label="全部已读"
+                title="全部已读"
+                disabled={!canMarkAllRead}
+                className="text-muted-foreground pointer-coarse:min-h-11 pointer-coarse:min-w-11"
+                onClick={markAllRead}
+              />
+            }>
+              <CheckCheck aria-hidden="true" />
+            </TooltipTrigger>
+            <TooltipContent side="bottom">全部已读</TooltipContent>
+          </Tooltip>
+        )}
+      </div>
+      <ul className="space-y-0.5">{rows.map(item => <ActivityRow key={item.id} item={item} unread={unreadIds.has(item.id)} now={now} onOpen={() => {
         markRead(item.id);
         onOpen(item);
       }} />)}</ul>

@@ -33,6 +33,20 @@ export const PIPELINE_REVIEW_STATUSES = ['passed', 'blocked', 'failed', 'skipped
 export const PIPELINE_REVIEW_SEVERITIES = ['low', 'medium', 'high', 'critical'] as const
 export const PIPELINE_LOG_STREAMS = ['stdout', 'stderr', 'system'] as const
 export const PIPELINE_SSE_EVENT_KINDS = ['pipeline.run.updated', 'pipeline.log.chunk'] as const
+/** Conventional non-zero exit code indicating that a pipeline run intentionally skipped execution. */
+export const PIPELINE_SKIP_EXIT_CODE = 78
+
+/** Parse a `<project>:<pipelineId>` pipeline key into its project and pipeline ID segments. */
+export function parsePipelineKey(raw: string): { project: string; pipelineId: string } | null {
+  const trimmed = raw.trim()
+  const colonIdx = trimmed.indexOf(':')
+  if (colonIdx <= 0 || colonIdx !== trimmed.lastIndexOf(':') || colonIdx === trimmed.length - 1) return null
+  const project = trimmed.slice(0, colonIdx)
+  const pipelineId = trimmed.slice(colonIdx + 1)
+  if (!project || !pipelineId || /\s/u.test(project) || /\s/u.test(pipelineId)) return null
+  if (project.split('/').some(segment => segment === '' || segment === '.' || segment === '..')) return null
+  return { project, pipelineId }
+}
 
 export type PipelineTriggerType = typeof PIPELINE_TRIGGER_TYPES[number]
 export type PipelineRewritePolicy = typeof PIPELINE_REWRITE_POLICIES[number]
@@ -105,7 +119,7 @@ export interface PipelineConfig {
   detached: boolean
   /** Notification policy (`failure`, `always`, or `none`; default `failure`). */
   notify: PipelineNotifyPolicy
-  /** Whether a failed run escalates to the root project's Owner Bot (default `false`). */
+  /** Whether a failed or review-blocked run escalates to the root project's Owner Bot (default `false`). */
   escalate_on_failure?: boolean
 }
 

@@ -1,6 +1,7 @@
 import { Activity, useCallback, useEffect, useEffectEvent, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
 import { PanelLeftClose, PanelLeftOpen } from 'lucide-react';
+import { canPlanTicket } from '@wrenyard/protocol/common';
 import { DEFAULT_SHELL_PAGE, SHELL_PAGES, type AgentBot, type ShellPage } from '../../shell-contract';
 import { Button } from '../components/ui/button';
 import { useAppearance } from '../lib/appearance';
@@ -272,7 +273,16 @@ export function AppShell() {
   const activity = useTicketActivity(generation, true, activityOverlay.open);
   const activityItems = activity.data?.items ?? [];
   const activityRead = useActivityReadState(activityItems);
-  const activityFeed = <ActivityFeedView items={activityItems} {...activityRead} pending={activity.isPending} failed={activity.isError}
+  const unreadTicketKeys = new Set(
+    activityItems.flatMap(item =>
+      item.kind === 'done' && !canPlanTicket(item.ticketType) && activityRead.unreadIds.has(item.id)
+        ? [item.ticketKey]
+        : [],
+    ),
+  );
+  const activityFeed = <ActivityFeedView items={activityItems} unreadIds={activityRead.unreadIds}
+    markRead={activityRead.markRead} markAllRead={activityRead.markAllRead}
+    pending={activity.isPending} failed={activity.isError}
     retry={() => { void activity.refetch(); }} onOpen={item => activityOverlay.close(() => {
       if (item.kind === 'bot.alert') {
         mobileNavigation.setClosedId(undefined);
@@ -456,7 +466,8 @@ export function AppShell() {
         {loading && <p>正在读取工作队列…</p>}
       </div>;
       return <WorkQueue key={generation} work={work} tickets={tickets.data ?? []} channels={channels.data?.channels} devices={devices}
-        generation={generation} selected={activePage === id ? panel.stack[0]?.id : undefined} emptyState={emptyState || (compact && onboarding)} onCollapse={() => setQueueOpen(false)} />;
+        generation={generation} selected={activePage === id ? panel.stack[0]?.id : undefined} emptyState={emptyState || (compact && onboarding)}
+        unreadTicketKeys={unreadTicketKeys} onReadTicket={activityRead.markTicketRead} onCollapse={() => setQueueOpen(false)} />;
     }
     if (id === 'automation') {
       const { pipelines, devices } = workspace;

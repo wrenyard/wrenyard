@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto'
 import { createWriteStream, type WriteStream } from 'node:fs'
 import { mkdir, open, readdir, readFile, rename, stat, unlink, writeFile } from 'node:fs/promises'
 import { basename, dirname, join } from 'node:path'
+import { StringDecoder } from 'node:string_decoder'
 import { isPortablePathSegment } from '@wrenyard/paths'
 import type {
   PipelineLogsParams,
@@ -12,6 +13,7 @@ import type {
   PipelineRunStatus,
   PipelineRunSummary,
 } from '@wrenyard/protocol/pipeline'
+import { redactDiagnosticLineAsync } from '../../execution/index.mts'
 
 export const PIPELINE_MAX_LOG_BYTES = 20 * 1024 * 1024
 export const PIPELINE_LOG_TRUNCATION_MARKER = '\n[wrenyard] Log output exceeded 20 MB limit; subsequent output truncated.\n'
@@ -190,10 +192,7 @@ export class PipelineLogWriter {
     const remaining = Math.max(0, this.maxBytes - this.writtenBytes)
     const slice = remaining > 0 ? buf.subarray(0, remaining) : Buffer.alloc(0)
     const markerBuf = Buffer.from(this.truncationMarker, 'utf8')
-    if (slice.length > 0) {
-      this.stream.write(slice)
-    }
-    this.stream.write(markerBuf)
+    this.stream.write(slice.length > 0 ? Buffer.concat([slice, markerBuf]) : markerBuf)
     const totalAdded = slice.length + markerBuf.length
     this.writtenBytes += totalAdded
     this._truncated = true
@@ -231,25 +230,165 @@ export class PipelineLogWriter {
   }
 }
 
-async function readRangeAsync(
+const LOG_READ_CHUNK_BYTES = 64 * 1024
+
+function trimLeadingUtf8ContinuationBytes(buf: Buffer): Buffer {
+  let start = 0
+  while (start < buf.length && (buf[start]! & 0xc0) === 0x80) {
+    start++
+  }
+  return start > 0 ? buf.subarray(start) : buf
+}
+
+function utf8CharByteLength(lead: number): number {
+  if (lead < 0x80) return 1
+  if ((lead & 0xe0) === 0xc0) return 2
+  if ((lead & 0xf0) === 0xe0) return 3
+  if ((lead & 0xf8) === 0xf0) return 4
+  return 1
+}
+
+function trimTrailingIncompleteUtf8Bytes(buf: Buffer): Buffer {
+  if (buf.length === 0) return buf
+  let leadIndex = buf.length - 1
+  const minIndex = Math.max(0, buf.length - 4)
+  while (leadIndex > minIndex && (buf[leadIndex]! & 0xc0) === 0x80) {
+    leadIndex--
+  }
+  const lead = buf[leadIndex]!
+  if (lead < 0x80) return buf
+  if ((lead & 0xc0) === 0x80) {
+    return buf.subarray(0, leadIndex)
+  }
+  const expectedLen = utf8CharByteLength(lead)
+  const actualLen = buf.length - leadIndex
+  if (actualLen < expectedLen) {
+    return buf.subarray(0, leadIndex)
+  }
+  return buf
+}
+
+/**
+ * Inspect the file tail to see whether the log writer appended its truncation
+ * marker. When present, bytes preceding the marker that lack a trailing
+ * newline were forcibly cut mid-line by the log size cap and must not be
+ * treated as a returnable complete line.
+ */
+async function detectTrailingTruncationMarker(
   handle: Awaited<ReturnType<typeof open>>,
-  position: number,
-  length: number,
-): Promise<Buffer> {
-  if (length <= 0) return Buffer.alloc(0)
-  const buf = Buffer.allocUnsafe(length)
+  fileSize: number,
+  markerBuf: Buffer,
+): Promise<{ maxPayloadBytes: number; truncationMarkerBuf: Buffer } | undefined> {
+  if (markerBuf.length === 0 || fileSize < markerBuf.length) return undefined
+  const tail = Buffer.allocUnsafe(markerBuf.length)
   let filled = 0
-  while (filled < length) {
-    const { bytesRead } = await handle.read(buf, filled, length - filled, position + filled)
-    if (bytesRead === 0) break
+  const startPos = fileSize - markerBuf.length
+  while (filled < markerBuf.length) {
+    const { bytesRead } = await handle.read(
+      tail,
+      filled,
+      markerBuf.length - filled,
+      startPos + filled,
+    )
+    if (bytesRead === 0) return undefined
     filled += bytesRead
   }
-  return filled === length ? buf : buf.subarray(0, filled)
+  if (!tail.equals(markerBuf)) return undefined
+  return { maxPayloadBytes: startPos, truncationMarkerBuf: markerBuf }
+}
+
+/**
+ * Stream a log file in fixed-size chunks, reassemble complete newline-delimited
+ * lines, and apply cooperative line-level redaction before passing each line's
+ * UTF-8 bytes to `onLine`. Returning `false` from `onLine` stops reading early.
+ *
+ * When `includeIncompleteFinalLine` is false (active run still writing) or when
+ * `truncationMarkerBuf` marks a size-cap cut, a trailing unterminated line at
+ * the payload boundary is withheld so partial credential prefixes below
+ * recognition length cannot leak.
+ */
+async function streamRedactedLogLines(
+  handle: Awaited<ReturnType<typeof open>>,
+  options: {
+    includeIncompleteFinalLine: boolean
+    maxPayloadBytes: number
+    truncationMarkerBuf?: Buffer
+  },
+  onLine: (redactedBuf: Buffer) => boolean | void,
+): Promise<void> {
+  const chunkBuf = Buffer.allocUnsafe(LOG_READ_CHUNK_BYTES)
+  const decoder = new StringDecoder('utf8')
+  let fileOffset = 0
+  let pendingParts: string[] = []
+
+  const emitLine = async (rawLine: string, hasNewline: boolean): Promise<boolean> => {
+    const redacted = await redactDiagnosticLineAsync(rawLine)
+    const buf = hasNewline
+      ? Buffer.from(`${redacted}\n`, 'utf8')
+      : Buffer.from(redacted, 'utf8')
+    return onLine(buf) === false
+  }
+
+  while (true) {
+    const remaining = options.maxPayloadBytes - fileOffset
+    if (remaining <= 0) break
+    const toRead = Math.min(chunkBuf.length, remaining)
+    const { bytesRead } = await handle.read(chunkBuf, 0, toRead, fileOffset)
+    if (bytesRead === 0) break
+    fileOffset += bytesRead
+    const text = decoder.write(chunkBuf.subarray(0, bytesRead))
+    let newlineIndex = text.indexOf('\n')
+    if (newlineIndex === -1) {
+      if (text.length > 0) pendingParts.push(text)
+      continue
+    }
+
+    const firstSegment = text.slice(0, newlineIndex)
+    const completeLine = pendingParts.length === 0
+      ? firstSegment
+      : `${pendingParts.join('')}${firstSegment}`
+    pendingParts = []
+    if (await emitLine(completeLine, true)) return
+
+    let lineStart = newlineIndex + 1
+    newlineIndex = text.indexOf('\n', lineStart)
+    while (newlineIndex !== -1) {
+      if (await emitLine(text.slice(lineStart, newlineIndex), true)) return
+      lineStart = newlineIndex + 1
+      newlineIndex = text.indexOf('\n', lineStart)
+    }
+    if (lineStart < text.length) {
+      pendingParts.push(text.slice(lineStart))
+    }
+  }
+
+  if (options.truncationMarkerBuf) {
+    // Discard any unterminated partial line cut off at the byte-cap boundary
+    // before emitting the truncation marker itself.
+    decoder.end()
+    pendingParts = []
+    onLine(options.truncationMarkerBuf)
+    return
+  }
+
+  if (!options.includeIncompleteFinalLine) return
+
+  const trailing = decoder.end()
+  if (trailing.length > 0) pendingParts.push(trailing)
+  if (pendingParts.length === 0) return
+  const finalLine = pendingParts.length === 1 ? pendingParts[0]! : pendingParts.join('')
+  if (finalLine.length > 0) {
+    await emitLine(finalLine, false)
+  }
 }
 
 /**
  * Read a byte-paginated slice (or trailing lines) of a persisted pipeline log file
  * asynchronously without loading the entire file into memory.
+ *
+ * Complete lines are redacted before applying any `offset`, `limit`, or
+ * `tailLines` slice so caller-controlled pagination boundaries cannot split or
+ * skip credential prefixes.
  */
 export async function readPipelineLogPage(
   logPath: string,
@@ -259,15 +398,20 @@ export async function readPipelineLogPage(
     limit?: number
     tailLines?: number
     maxLogBytes?: number
+    truncationMarker?: string
     isTerminal: boolean
     review?: PipelineReviewVerdict
   },
 ): Promise<PipelineLogsResult> {
   const maxLogBytes = options.maxLogBytes ?? PIPELINE_MAX_LOG_BYTES
-  const limit = Math.min(
-    Math.max(1, Math.floor(options.limit ?? DEFAULT_LOG_PAGE_LIMIT)),
-    MAX_LOG_PAGE_LIMIT,
+  const truncationMarkerBuf = Buffer.from(
+    options.truncationMarker ?? PIPELINE_LOG_TRUNCATION_MARKER,
+    'utf8',
   )
+  const rawLimit = options.limit !== undefined && Number.isFinite(options.limit)
+    ? options.limit
+    : DEFAULT_LOG_PAGE_LIMIT
+  const limit = Math.min(Math.max(1, Math.floor(rawLimit)), MAX_LOG_PAGE_LIMIT)
 
   let handle: Awaited<ReturnType<typeof open>>
   try {
@@ -291,35 +435,148 @@ export async function readPipelineLogPage(
     const info = await handle.stat()
     const fileSize = info.size
     const truncated = fileSize > maxLogBytes
+    const markerBoundary = await detectTrailingTruncationMarker(handle, fileSize, truncationMarkerBuf)
+    // Lock streaming reads to the snapshotted fileSize (or the pre-marker payload
+    // boundary when the truncation marker is already present) so bytes written
+    // after marker detection—including a partial credential followed by the
+    // newline-prefixed truncation marker—cannot be read and treated as a complete line.
+    const streamOptions = {
+      includeIncompleteFinalLine: options.isTerminal && !markerBoundary,
+      maxPayloadBytes: markerBoundary ? markerBoundary.maxPayloadBytes : fileSize,
+      ...(markerBoundary
+        ? {
+            truncationMarkerBuf: markerBoundary.truncationMarkerBuf,
+          }
+        : {}),
+    }
 
     if (options.tailLines !== undefined && options.offset === undefined) {
-      const tailWindow = Math.min(fileSize, limit)
-      const windowStart = fileSize - tailWindow
-      const raw = await readRangeAsync(handle, windowStart, tailWindow)
-      const text = raw.toString('utf8')
-      const lines = text.split('\n')
-      // A trailing newline produces an empty final element; preserve it when counting lines.
-      const hasTrailingNewline = text.endsWith('\n')
-      const effectiveLines = hasTrailingNewline ? lines.slice(0, -1) : lines
-      const kept = effectiveLines.slice(-Math.max(1, Math.floor(options.tailLines)))
-      const content = kept.length > 0 ? kept.join('\n') + (hasTrailingNewline ? '\n' : '') : ''
-      const contentBytes = Buffer.byteLength(content, 'utf8')
-      const startOffset = Math.max(0, fileSize - contentBytes)
+      const rawTailLines = Number.isFinite(options.tailLines) ? options.tailLines : 1
+      const maxLines = Math.max(1, Math.floor(rawTailLines))
+      const tailBuffers: Buffer[] = []
+      let tailHead = 0
+      let tailBytes = 0
+      let totalRedactedBytes = 0
+
+      await streamRedactedLogLines(
+        handle,
+        streamOptions,
+        (redactedBuf) => {
+          totalRedactedBytes += redactedBuf.length
+          tailBuffers.push(redactedBuf)
+          tailBytes += redactedBuf.length
+          while (tailBuffers.length - tailHead > maxLines) {
+            tailBytes -= tailBuffers[tailHead]!.length
+            tailHead++
+          }
+          while (tailBuffers.length - tailHead > 1 && tailBytes - tailBuffers[tailHead]!.length >= limit) {
+            tailBytes -= tailBuffers[tailHead]!.length
+            tailHead++
+          }
+          if (tailHead >= 1024 && tailHead * 2 >= tailBuffers.length) {
+            tailBuffers.splice(0, tailHead)
+            tailHead = 0
+          }
+        },
+      )
+
+      const activeBuffers = tailHead > 0 ? tailBuffers.slice(tailHead) : tailBuffers
+      let tailBuf = activeBuffers.length === 0
+        ? Buffer.alloc(0)
+        : activeBuffers.length === 1
+          ? activeBuffers[0]!
+          : Buffer.concat(activeBuffers, tailBytes)
+
+      if (tailBuf.length > limit) {
+        tailBuf = trimLeadingUtf8ContinuationBytes(tailBuf.subarray(tailBuf.length - limit))
+      }
+
+      const content = tailBuf.toString('utf8')
+      const startOffset = Math.max(0, totalRedactedBytes - tailBuf.length)
       return {
         runId: options.runId,
         content,
         offset: startOffset,
-        nextOffset: fileSize,
+        nextOffset: totalRedactedBytes,
         truncated,
         eof: options.isTerminal,
         ...(options.review ? { review: options.review } : {}),
       }
     }
 
-    const requestedOffset = Math.max(0, Math.floor(options.offset ?? 0))
-    const safeOffset = Math.min(requestedOffset, fileSize)
-    const toRead = Math.min(limit, fileSize - safeOffset)
-    const slice = await readRangeAsync(handle, safeOffset, toRead)
+    const rawOffset = options.offset !== undefined && Number.isFinite(options.offset)
+      ? options.offset
+      : 0
+    const requestedOffset = Math.max(0, Math.floor(rawOffset))
+    let effectiveOffset = requestedOffset
+    let offsetAligned = false
+    let windowEnd = effectiveOffset > Number.MAX_SAFE_INTEGER - limit
+      ? Number.MAX_SAFE_INTEGER
+      : effectiveOffset + limit
+    const collected: Buffer[] = []
+    let collectedBytes = 0
+    let redactedPos = 0
+    let hasMore = false
+
+    await streamRedactedLogLines(
+      handle,
+      streamOptions,
+      (redactedBuf) => {
+        if (redactedBuf.length === 0) return
+        if (offsetAligned && redactedPos >= windowEnd) {
+          hasMore = true
+          return false
+        }
+        const lineStart = redactedPos
+        const lineEnd = lineStart + redactedBuf.length
+        redactedPos = lineEnd
+
+        if (!offsetAligned && lineEnd > requestedOffset) {
+          let localStart = Math.max(0, requestedOffset - lineStart)
+          while (localStart < redactedBuf.length && (redactedBuf[localStart]! & 0xc0) === 0x80) {
+            localStart++
+          }
+          effectiveOffset = lineStart + localStart
+          // Always allow at least one complete UTF-8 codepoint (1–4 bytes) so
+          // sequential pagination with a tiny limit (e.g. limit=1 on CJK/emoji)
+          // makes forward progress without emitting invalid UTF-8.
+          const firstCharBytes = localStart < redactedBuf.length
+            ? utf8CharByteLength(redactedBuf[localStart]!)
+            : 1
+          const effectiveLimit = Math.max(limit, firstCharBytes)
+          windowEnd = effectiveOffset > Number.MAX_SAFE_INTEGER - effectiveLimit
+            ? Number.MAX_SAFE_INTEGER
+            : effectiveOffset + effectiveLimit
+          offsetAligned = true
+        }
+
+        if (offsetAligned && lineEnd > effectiveOffset) {
+          const sliceStart = Math.max(lineStart, effectiveOffset)
+          const sliceEnd = Math.min(lineEnd, windowEnd)
+          if (sliceEnd > sliceStart) {
+            const piece = redactedBuf.subarray(sliceStart - lineStart, sliceEnd - lineStart)
+            collected.push(piece)
+            collectedBytes += piece.length
+          }
+        }
+
+        if (offsetAligned && lineEnd > windowEnd) {
+          hasMore = true
+          return false
+        }
+      },
+    )
+
+    const safeOffset = offsetAligned
+      ? effectiveOffset
+      : Math.min(requestedOffset, redactedPos)
+    const rawSlice = collected.length === 0
+      ? Buffer.alloc(0)
+      : collected.length === 1
+        ? collected[0]!
+        : Buffer.concat(collected, collectedBytes)
+    const slice = trimTrailingIncompleteUtf8Bytes(rawSlice)
+    const trimmedIncomplete = slice.length < rawSlice.length
     const nextOffset = safeOffset + slice.length
     return {
       runId: options.runId,
@@ -327,7 +584,7 @@ export async function readPipelineLogPage(
       offset: safeOffset,
       nextOffset,
       truncated,
-      eof: nextOffset >= fileSize && options.isTerminal,
+      eof: !hasMore && !trimmedIncomplete && nextOffset >= redactedPos && options.isTerminal,
       ...(options.review ? { review: options.review } : {}),
     }
   } finally {

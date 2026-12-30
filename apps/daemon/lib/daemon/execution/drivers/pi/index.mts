@@ -573,7 +573,7 @@ export class PiRun implements AgentRunHandle {
       } else {
         const shell = posixGateShell()
         const gate = 'IFS= read -r ready && [ "$ready" = start ] && exec "$@" </dev/null'
-        const launch: SpawnOptions = { cwd: spec.cwd, env, detached: true, windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] }
+        const launch: SpawnOptions = { cwd: spec.cwd, env, detached: process.platform !== 'win32', windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] }
         let ready = false
         if (shell) {
           child = spawn(shell, ['-c', gate, 'pi', command, ...launchArgs], launch)

@@ -1,27 +1,28 @@
 import { randomUUID } from 'node:crypto'
 import { hostname as osHostname } from 'node:os'
 import { resolveWrenyardPipelinesDir } from '@wrenyard/paths'
-import type {
-  PipelineConfig,
-  PipelineListParams,
-  PipelineListResult,
-  PipelineLogStream,
-  PipelineLogsParams,
-  PipelineLogsResult,
-  PipelineNotifyPolicy,
-  PipelineReviewVerdict,
-  PipelineRunsParams,
-  PipelineRunsResult,
-  PipelineRunSummary,
-  PipelineScheduleTrigger,
-  PipelineStopParams,
-  PipelineStopResult,
-  PipelineSummary,
-  PipelineToggleParams,
-  PipelineToggleResult,
-  PipelineTriggerParams,
-  PipelineTriggerResult,
-  PipelineTriggerSource,
+import {
+  PIPELINE_SKIP_EXIT_CODE,
+  type PipelineConfig,
+  type PipelineListParams,
+  type PipelineListResult,
+  type PipelineLogStream,
+  type PipelineLogsParams,
+  type PipelineLogsResult,
+  type PipelineNotifyPolicy,
+  type PipelineReviewVerdict,
+  type PipelineRunsParams,
+  type PipelineRunsResult,
+  type PipelineRunSummary,
+  type PipelineScheduleTrigger,
+  type PipelineStopParams,
+  type PipelineStopResult,
+  type PipelineSummary,
+  type PipelineToggleParams,
+  type PipelineToggleResult,
+  type PipelineTriggerParams,
+  type PipelineTriggerResult,
+  type PipelineTriggerSource,
 } from '@wrenyard/protocol/pipeline'
 import type { WrenyardServiceConfig } from '../../../config/types.mts'
 import { mergeEnv, projectEnv } from '../../../core/project/env.mts'
@@ -48,6 +49,7 @@ import {
 } from './review-gate.mts'
 import {
   createDetachedMonitor,
+  DETACHED_RESULT_GRACE_MS,
   isProcessAlive,
   launchAttachedCommand,
   launchDetachedCommand,
@@ -77,6 +79,35 @@ const ATTACHED_RESTART_INTERRUPTED_ERROR = '守护进程重启中断'
 export type { PipelineFailureEscalation }
 export type PipelineFailureEscalationHandler = (payload: PipelineFailureEscalation) => void | Promise<void>
 export type PipelineServiceLog = (level: 'info' | 'warn' | 'error', message: string, meta?: unknown) => void
+
+export interface CommandRunStatusInput {
+  exitCode: number | null | undefined
+  signal?: string | null
+  error?: string
+  cancelled?: boolean
+}
+
+export type CommandTerminalRunStatus = 'succeeded' | 'skipped' | 'failed' | 'cancelled'
+
+/**
+ * Resolve the terminal status of a pipeline command execution from its exit metadata.
+ * Cancellation takes precedence; otherwise an unsignaled, error-free exit with code `0`
+ * is `succeeded`, `PIPELINE_SKIP_EXIT_CODE` (78) is `skipped`, and all other exits are `failed`.
+ */
+export function resolveCommandRunStatus(input: CommandRunStatusInput): CommandTerminalRunStatus {
+  if (input.cancelled) {
+    return 'cancelled'
+  }
+  if (!input.signal && !input.error) {
+    if (input.exitCode === 0) {
+      return 'succeeded'
+    }
+    if (input.exitCode === PIPELINE_SKIP_EXIT_CODE) {
+      return 'skipped'
+    }
+  }
+  return 'failed'
+}
 
 export interface PipelineServiceOptions {
   workspaceRoot: string
@@ -128,7 +159,9 @@ export interface PipelineServiceOptions {
   cleanupIntervalMs?: number
   /** Poll interval for observing live detached runs (defaults to 200ms). */
   detachedPollMs?: number
-  /** Optional failure escalation callback invoked when an `escalate_on_failure: true` run ends in `failed`. */
+  /** Bounded grace duration (ms) to wait for `<runId>.result.json` after a detached PID exits (defaults to 2000ms). */
+  detachedResultGraceMs?: number
+  /** Optional failure escalation callback invoked when an `escalate_on_failure: true` run ends in `failed` or `blocked`. */
   onFailureEscalation?: PipelineFailureEscalationHandler
   log?: PipelineServiceLog
 }
@@ -259,6 +292,7 @@ export class PipelineService {
   private readonly retentionMs: number
   private readonly cleanupIntervalMs: number
   private readonly detachedPollMs: number
+  private readonly detachedResultGraceMs: number
   private readonly onFailureEscalation?: PipelineFailureEscalationHandler
   private readonly log: PipelineServiceLog
 
@@ -326,6 +360,7 @@ export class PipelineService {
     this.broadcastThrottleMs = options.broadcastThrottleMs ?? PIPELINE_BROADCAST_THROTTLE_MS
     this.cleanupIntervalMs = options.cleanupIntervalMs ?? PIPELINE_CLEANUP_INTERVAL_MS
     this.detachedPollMs = options.detachedPollMs ?? 200
+    this.detachedResultGraceMs = options.detachedResultGraceMs ?? DETACHED_RESULT_GRACE_MS
     this.onFailureEscalation = options.onFailureEscalation
   }
 
@@ -833,6 +868,17 @@ export class PipelineService {
       const current = this.store.getRun(run.runId) ?? run
       if (isTerminalRunStatus(current.status)) continue
 
+      if (current.status === 'reviewing') {
+        const persistedVerdict = current.review ?? await this.store.readReviewVerdict(current.runId).catch(() => undefined)
+        if (persistedVerdict && (persistedVerdict.status === 'blocked' || persistedVerdict.status === 'failed')) {
+          const def = this.definitions.get(pipelineKey(current.project, current.pipelineId))
+          const notifyPolicy: PipelineNotifyPolicy = def?.config.notify ?? 'failure'
+          const escalateOnFailure = def?.config.escalate_on_failure === true
+          await this.settleReviewedRun(current, persistedVerdict, notifyPolicy, escalateOnFailure, def?.checkoutPath)
+          continue
+        }
+      }
+
       const finishedAt = this.now().toISOString()
       const updated: PipelineRunSummary = {
         ...current,
@@ -859,6 +905,16 @@ export class PipelineService {
       const def = this.definitions.get(pipelineKey(run.project, run.pipelineId))
       const notifyPolicy: PipelineNotifyPolicy = def?.config.notify ?? 'failure'
       const escalateOnFailure = def?.config.escalate_on_failure === true
+      const checkoutPath = def?.checkoutPath
+
+      if (run.status === 'reviewing') {
+        const persistedVerdict = run.review ?? await this.store.readReviewVerdict(run.runId).catch(() => undefined)
+        if (persistedVerdict && (persistedVerdict.status === 'blocked' || persistedVerdict.status === 'failed')) {
+          await this.settleReviewedRun(run, persistedVerdict, notifyPolicy, escalateOnFailure, checkoutPath)
+          continue
+        }
+      }
+
       const resultPath = this.store.resultPath(run.runId)
 
       const existingResult = await readDetachedRunResult(resultPath).catch((error) => {
@@ -867,30 +923,36 @@ export class PipelineService {
       })
 
       if (existingResult) {
-        await this.settleDetachedRun(run, notifyPolicy, existingResult, escalateOnFailure)
+        await this.settleDetachedRun(run, notifyPolicy, existingResult, escalateOnFailure, checkoutPath)
         continue
       }
 
-      if (run.pid !== undefined && this.checkProcessAlive(run.pid)) {
+      if (run.pid !== undefined) {
+        if (this.checkProcessAlive(run.pid)) {
+          this.attachDetachedMonitor(run, notifyPolicy, 0, escalateOnFailure)
+          continue
+        }
+
+        // Known PID is already dead: re-read the official result file once in case rename just
+        // completed; if still absent, attach the same bounded monitor as live runs instead of
+        // immediately settling with exitCode: null.
+        const lateResult = await readDetachedRunResult(resultPath).catch(() => undefined)
+        if (lateResult) {
+          await this.settleDetachedRun(run, notifyPolicy, lateResult, escalateOnFailure, checkoutPath)
+          continue
+        }
+
         this.attachDetachedMonitor(run, notifyPolicy, 0, escalateOnFailure)
-        continue
-      }
-
-      // Re-check once after dead-PID observation to avoid race with result file rename.
-      const lateResult = await readDetachedRunResult(resultPath).catch(() => undefined)
-      if (lateResult) {
-        await this.settleDetachedRun(run, notifyPolicy, lateResult, escalateOnFailure)
         continue
       }
 
       await this.settleDetachedRun(run, notifyPolicy, {
         runId: run.runId,
-        ...(run.pid !== undefined ? { pid: run.pid } : {}),
         exitCode: null,
         signal: null,
         finishedAt: this.now().toISOString(),
         error: 'Detached 进程已退出但未写入结果文件',
-      }, escalateOnFailure)
+      }, escalateOnFailure, checkoutPath)
     }
   }
 
@@ -1315,6 +1377,7 @@ export class PipelineService {
         resultPath,
         initialOffset: logInitialOffset,
         pollMs: this.detachedPollMs,
+        resultGraceMs: this.detachedResultGraceMs,
         now: this.now,
         isProcessAlive: this.checkProcessAlive,
         onLogChunk: (payload) => this.enqueueLogChunk(run, payload),
@@ -1372,13 +1435,12 @@ export class PipelineService {
       run.error = result.error
     }
 
-    if (active.cancelledByUser || active.abortController.signal.aborted) {
-      run.status = 'cancelled'
-    } else if (result.exitCode === 0 && !result.signal && !result.error) {
-      run.status = 'succeeded'
-    } else {
-      run.status = 'failed'
-    }
+    run.status = resolveCommandRunStatus({
+      exitCode: result.exitCode,
+      signal: result.signal,
+      error: result.error,
+      cancelled: active.cancelledByUser || active.abortController.signal.aborted,
+    })
 
     this.store.upsertRun(run)
     await this.store.schedulePersist()
@@ -1403,6 +1465,7 @@ export class PipelineService {
       resultPath: this.store.resultPath(run.runId),
       initialOffset,
       pollMs: this.detachedPollMs,
+      resultGraceMs: this.detachedResultGraceMs,
       now: this.now,
       isProcessAlive: this.checkProcessAlive,
       onLogChunk: (payload) => this.enqueueLogChunk(run, payload),
@@ -1439,6 +1502,35 @@ export class PipelineService {
     this.markProjectRunning(run.project, run.runId)
   }
 
+  private async settleReviewedRun(
+    runState: PipelineRunSummary,
+    verdict: PipelineReviewVerdict,
+    notifyPolicy: PipelineNotifyPolicy,
+    escalateOnFailure: boolean,
+    checkoutPath?: string | null,
+  ): Promise<void> {
+    const current = this.store.getRun(runState.runId) ?? runState
+    if (isTerminalRunStatus(current.status)) return
+
+    const finishedAt = verdict.reviewedAt || this.now().toISOString()
+    const status: 'blocked' | 'failed' = verdict.status === 'blocked' ? 'blocked' : 'failed'
+    const updated: PipelineRunSummary = {
+      ...current,
+      status,
+      review: verdict,
+      error: current.error || verdict.summary,
+      finishedAt,
+      durationMs: this.computeDurationMs(current.startedAt ?? current.createdAt, finishedAt),
+    }
+
+    this.store.upsertRun(updated)
+    await this.store.schedulePersist()
+    this.enqueueRunUpdate(updated)
+    await this.flushBroadcasts()
+    await this.notifyBark(updated, notifyPolicy)
+    await this.escalateFailure(updated, escalateOnFailure, checkoutPath)
+  }
+
   private async settleDetachedRun(
     runState: PipelineRunSummary,
     notifyPolicy: PipelineNotifyPolicy,
@@ -1457,7 +1549,11 @@ export class PipelineService {
       finishedAt: result.finishedAt,
       durationMs: this.computeDurationMs(current.startedAt ?? current.createdAt, result.finishedAt),
       ...(result.error ? { error: result.error } : {}),
-      status: result.exitCode === 0 && !result.signal && !result.error ? 'succeeded' : 'failed',
+      status: resolveCommandRunStatus({
+        exitCode: result.exitCode,
+        signal: result.signal,
+        error: result.error,
+      }),
     }
 
     this.store.upsertRun(updated)
@@ -1801,12 +1897,13 @@ export class PipelineService {
       pipelineKey: `${run.project}:${run.pipelineId}`,
       project: run.project,
       pipelineId: run.pipelineId,
-      pipelineName: run.pipelineName,
+      pipelineName: redactDiagnosticText(run.pipelineName),
       runId: run.runId,
+      status: run.status === 'blocked' ? 'blocked' : 'failed',
       env: run.env,
       triggerKind: run.triggerType,
       triggerSource: run.triggerSource,
-      triggerReason: run.triggerReason,
+      triggerReason: redactDiagnosticText(run.triggerReason),
       ...(run.exitCode !== undefined ? { exitCode: run.exitCode } : {}),
       ...(run.signal !== undefined ? { signal: run.signal } : {}),
       ...(redactedError !== undefined ? { error: redactedError } : {}),
@@ -1828,7 +1925,7 @@ export class PipelineService {
     escalateOnFailure: boolean,
     checkoutPath?: string | null,
   ): Promise<void> {
-    if (!escalateOnFailure || run.status !== 'failed' || !this.onFailureEscalation) return
+    if (!escalateOnFailure || (run.status !== 'failed' && run.status !== 'blocked') || !this.onFailureEscalation) return
     try {
       const payload = await this.buildFailureEscalationPayload(run, checkoutPath)
       await this.onFailureEscalation(payload)

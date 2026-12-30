@@ -130,6 +130,102 @@ const REWAKE_STOPPED_COMMENT = '单据 Bot 多次未能推进已验证候选，�
 const FAILED_TURN_RETRY_MS = 60_000
 const FAILED_TURN_RETRY_MAX_MS = 30 * 60_000
 const TICKET_FAILURE_TTL_MS = 30_000
+const ACTIVITY_BROADCAST_THROTTLE_MS = 250
+const MAX_ACTIVITY_SUMMARY_CHARS = 32
+const MAX_ACTIVITY_SUMMARY_RAW_CHARS = 160
+
+const SENSITIVE_SUMMARY_PATTERNS = [
+  /(?:^|[\s"'`(])\/(?:Users|home|var|etc|tmp|private|opt|root|srv|Volumes|proc|sys|dev|mnt|bin|usr)\b/i,
+  /(?:^|[\s"'`(])\/[\w.-]+\/[\w.-]+/,
+  /(?:^|[\s"'`(])(?:\.\.?\/|~\/)[\w.-]/,
+  /(?:^|[\s"'`(])[\w.-]+\/[\w.-]+\/[\w.-]+/,
+  /[A-Za-z]:\\|\\\\[\w.-]+\\/,
+  /\b(?:file|state|https?|ssh|ftp):\/\//i,
+  /\b(?:bearer|token|password|passwd|secret|api[_-]?key)\b\s*[:=]?|\$\(|&&|\|\||[;|`<>]/i,
+  /^\s*[\[{]/,
+  /--[a-z0-9-]+=/i,
+] as const
+
+const READ_TOOLS = new Set([
+  'spec_read', 'instruction', 'read', 'read_file', 'readfile', 'read_text_file', 'fs_read_text_file',
+  'filesystem_read', 'view', 'view_file', 'view_file_outline', 'view_code_item', 'cat', 'open_file',
+  'get_file', 'read_notebook',
+])
+
+const SEARCH_TOOLS = new Set([
+  'grep', 'grep_search', 'grep_files', 'ripgrep', 'rg', 'search', 'search_files', 'codebase_search',
+  'codesearch', 'text_search', 'content_search', 'search_content', 'find', 'find_by_name', 'glob',
+  'glob_files', 'file_search', 'filesearch', 'find_files', 'ls', 'list', 'list_dir', 'listdir',
+  'list_files', 'listfiles', 'list_directory', 'lsdir', 'directory_tree',
+])
+
+const COMMAND_TOOLS = new Set([
+  'bash', 'shell', 'sh', 'exec', 'execute', 'run', 'run_command', 'runcommand', 'run_shell_command',
+  'shell_command', 'shellcommand', 'command', 'cmd', 'powershell', 'terminal', 'bash_tool',
+  'execute_command', 'executecommand', 'local_shell', 'localshell', 'run_in_terminal',
+])
+
+const EDIT_TOOLS = new Set([
+  'edit', 'edit_file', 'editfile', 'multiedit', 'multi_edit', 'replace_file_content',
+  'multi_replace_file_content', 'str_replace', 'str_replace_editor', 'str_replace_based_edit_tool',
+  'apply_patch', 'applypatch', 'apply_diff', 'applydiff', 'patch', 'patch_file',
+  'insert_edit_into_file', 'inserteditintofile', 'notebookedit', 'notebook_edit', 'filesystem_edit',
+  'write', 'write_file', 'writefile', 'write_text_file', 'write_to_file', 'fs_write',
+  'fs_write_text_file', 'filesystem_write', 'create_file', 'save_file',
+])
+
+const WEB_TOOLS = new Set(['search_web', 'web_search', 'websearch', 'web_fetch', 'fetch'])
+
+function sanitizeActivitySummary(args: Readonly<Record<string, unknown>> | undefined): string | undefined {
+  if (!args) return undefined
+  const raw = typeof args.summary === 'string' ? args.summary
+    : typeof args.toolSummary === 'string' ? args.toolSummary
+      : undefined
+  if (!raw) return undefined
+  const firstLine = raw.split(/\r?\n/).map(line => line.replace(/\s+/g, ' ').trim()).find(Boolean)
+  if (!firstLine) return undefined
+  if (Array.from(firstLine).length > MAX_ACTIVITY_SUMMARY_RAW_CHARS) return undefined
+  if (!/[\p{L}\p{N}]/u.test(firstLine)) return undefined
+  if (SENSITIVE_SUMMARY_PATTERNS.some(pattern => pattern.test(firstLine))) return undefined
+  const withoutTrailingDots = firstLine.replace(/(?:\.{3}|…)+$/, '').trim()
+  if (!withoutTrailingDots) return undefined
+  const chars = Array.from(withoutTrailingDots)
+  const clipped = chars.length > MAX_ACTIVITY_SUMMARY_CHARS - 1
+    ? chars.slice(0, MAX_ACTIVITY_SUMMARY_CHARS - 1).join('').trimEnd()
+    : withoutTrailingDots
+  return `${clipped}…`
+}
+
+/** Map a ticket-bot tool invocation to a concise, user-safe Chinese status phrase. */
+export function ticketBotToolActivityDetail(toolName: string, args?: Readonly<Record<string, unknown>>): string {
+  const summary = sanitizeActivitySummary(args)
+  if (summary) return summary
+  const normalized = toolName.toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_+|_+$/g, '')
+  if (
+    normalized === 'ticket_attachments_view'
+    || normalized === 'ticket_attachments_list'
+    || normalized === 'ticket_ac_mark'
+    || normalized.includes('evidence')
+    || normalized.includes('acceptance')
+  ) return '正在核验验收证据…'
+  if (normalized === 'ticket_deliver') return '正在交付单据…'
+  if (normalized === 'ticket_rework') return '正在安排返工…'
+  if (normalized === 'ticket_inspect' || normalized === 'ticket' || normalized.startsWith('ticket_')) return '正在查看单据…'
+  if (READ_TOOLS.has(normalized)) return '正在阅读文档…'
+  if (SEARCH_TOOLS.has(normalized)) return '正在检索代码…'
+  if (COMMAND_TOOLS.has(normalized)) return '正在执行命令…'
+  if (EDIT_TOOLS.has(normalized)) return '正在更新文件…'
+  if (normalized === 'agent_session') {
+    const op = typeof args?.op === 'string' ? args.op : undefined
+    if (op === 'list') return '正在查看会话状态…'
+    if (op === 'start' && args?.role === 'reviewer') return '正在安排评审会话…'
+    if (op === 'resume') return '正在安排执行员处理…'
+    return '正在调度会话…'
+  }
+  if (normalized === 'message') return '正在联络项目频道…'
+  if (WEB_TOOLS.has(normalized)) return '正在查询资料…'
+  return '正在处理单据…'
+}
 
 type ReviewHandoff = { trigger: MessageTrigger; summary: TicketReviewSummary; decisionId: string }
 /** A reviewer round the ticket Bot asked for: a new reviewer session, or the next run of an existing one. The candidate ties its report to the review round it belongs to. */
@@ -182,6 +278,10 @@ export class TicketChatService {
   private readonly liveRuns = new LiveTurns()
   /** Active `ticket-bot` runs observed via canonical `AgentEvent` broadcasts (`runId -> ticketKey`). */
   private readonly observedBotRuns = new Map<string, string>()
+  /** Tool call IDs already mapped to an activity phrase per observed `ticket-bot` run. */
+  private readonly observedBotTools = new Map<string, Set<string>>()
+  /** Per-ticket throttle state for broadcasting live activity detail changes. */
+  private readonly activityBroadcasts = new Map<string, { lastSentAt: number; timer?: ReturnType<typeof setTimeout> }>()
   private readonly subjects = new Map<string, { at: number | undefined; value: Promise<string> }>()
   /** The thrown turns of a ticket Bot in a row, and when its next attempt may start. In memory only: a restart tries once at once. */
   private readonly failures = new Map<string, { count: number; retryAt: number }>()
@@ -242,7 +342,7 @@ export class TicketChatService {
     const reviews = [...this.reviews.values()].filter(review => review.key === key)
     await Promise.allSettled([this.active.get(key), this.receiving.get(key), ...reviews.map(review => review.task)])
     this.lifetimes.delete(key)
-    this.activities.delete(key)
+    this.clearActivity(key)
     this.failures.delete(key)
     this.idleSince.delete(key)
     const channel = this.channel(key)
@@ -296,7 +396,9 @@ export class TicketChatService {
       if (event.owner?.kind === 'ticket-bot' && event.owner.ref) {
         const key = event.owner.ref
         this.observedBotRuns.set(event.runId, key)
-        this.setActivity(key, 'typing')
+        this.observedBotTools.set(event.runId, new Set())
+        this.clearActivityBroadcast(key)
+        this.setActivity(key, 'typing', undefined, true)
         void publishTicketBoardChanged(this.tickets.workspace, key)
       }
       return
@@ -305,34 +407,118 @@ export class TicketChatService {
     if (!key) return
     if (event.type === 'run.ended') {
       this.observedBotRuns.delete(event.runId)
+      this.observedBotTools.delete(event.runId)
       if (!this.active.has(key)) {
         if (event.status === 'failed' || event.status === 'timed_out') {
           this.setActivity(key, 'failed', event.error)
         } else if (this.isTyping(key)) {
-          this.activities.delete(key)
+          this.clearActivity(key)
         }
         void publishTicketBoardChanged(this.tickets.workspace, key)
       }
       return
     }
     const current = this.activities.get(key)
-    if (current?.status === 'typing') {
-      this.activities.set(key, { ...current, updatedAt: new Date(event.ts).toISOString() })
+    if (current?.status !== 'typing') return
+    if (event.type === 'tool.started') {
+      this.observedBotTools.get(event.runId)?.add(event.toolCallId)
+      this.updateTypingDetail(key, ticketBotToolActivityDetail(event.toolName, event.args), event.ts)
+      return
     }
+    if (event.type === 'tool.updated') {
+      const summary = sanitizeActivitySummary(event.args)
+      const tracked = this.observedBotTools.get(event.runId)
+      if (summary) {
+        tracked?.add(event.toolCallId)
+        this.updateTypingDetail(key, summary, event.ts)
+      } else if (event.toolName && !tracked?.has(event.toolCallId)) {
+        tracked?.add(event.toolCallId)
+        this.updateTypingDetail(key, ticketBotToolActivityDetail(event.toolName, event.args), event.ts)
+      } else {
+        this.activities.set(key, { ...current, updatedAt: new Date(event.ts).toISOString() })
+      }
+      return
+    }
+    if (event.type === 'tool.finished') {
+      this.observedBotTools.get(event.runId)?.delete(event.toolCallId)
+      this.activities.set(key, { ...current, updatedAt: new Date(event.ts).toISOString() })
+      return
+    }
+    if (event.type === 'text.delta') {
+      const text = event.delta || event.text || ''
+      if (text.trim()) {
+        this.updateTypingDetail(key, '正在输入…', event.ts)
+      } else {
+        this.activities.set(key, { ...current, updatedAt: new Date(event.ts).toISOString() })
+      }
+      return
+    }
+    this.activities.set(key, { ...current, updatedAt: new Date(event.ts).toISOString() })
+  }
+
+  private updateTypingDetail(key: string, detail: string, eventTs: number): void {
+    const current = this.activities.get(key)
+    if (current?.status !== 'typing') return
+    const updatedAt = new Date(eventTs).toISOString()
+    if (current.detail === detail) {
+      this.activities.set(key, { ...current, updatedAt })
+      return
+    }
+    this.activities.set(key, { ...current, detail, updatedAt })
+    this.scheduleActivityBroadcast(key)
+  }
+
+  private scheduleActivityBroadcast(key: string): void {
+    if (this.stopping) return
+    const now = Date.now()
+    const state = this.activityBroadcasts.get(key)
+    const elapsed = state ? now - state.lastSentAt : ACTIVITY_BROADCAST_THROTTLE_MS
+    if (elapsed >= ACTIVITY_BROADCAST_THROTTLE_MS) {
+      if (state?.timer) clearTimeout(state.timer)
+      this.activityBroadcasts.set(key, { lastSentAt: now })
+      void publishTicketBoardChanged(this.tickets.workspace, key)
+      return
+    }
+    if (state?.timer) return
+    const delay = Math.max(1, ACTIVITY_BROADCAST_THROTTLE_MS - elapsed)
+    const timer = setTimeout(() => {
+      const current = this.activityBroadcasts.get(key)
+      if (!current || current.timer !== timer) return
+      current.timer = undefined
+      if (this.stopping || !this.activities.has(key)) return
+      current.lastSentAt = Date.now()
+      void publishTicketBoardChanged(this.tickets.workspace, key)
+    }, delay)
+    timer.unref()
+    if (state) state.timer = timer
+    else this.activityBroadcasts.set(key, { lastSentAt: now, timer })
+  }
+
+  private clearActivity(key: string): void {
+    this.clearActivityBroadcast(key)
+    this.activities.delete(key)
+  }
+
+  private clearActivityBroadcast(key: string): void {
+    const state = this.activityBroadcasts.get(key)
+    if (state?.timer) clearTimeout(state.timer)
+    this.activityBroadcasts.delete(key)
   }
 
   /** When the last turn of the ticket Bot ended, or when it tries a failed turn again. */
   settledAt(key: string) { return Math.max(this.idleSince.get(key) ?? 0, this.failures.get(key)?.retryAt ?? 0) || undefined }
 
   /** Record whether the ticket Bot is typing or failed. */
-  private setActivity(key: string, status: BotActivity['status'], error?: string) {
+  private setActivity(key: string, status: BotActivity['status'], error?: string, resetDetail = false) {
     const current = this.activities.get(key)
-    if (current && current.status === status && status !== 'failed') return
+    if (current && current.status === status && status !== 'failed' && (!resetDetail || current.detail === undefined)) return
+    if (status === 'failed') this.clearActivityBroadcast(key)
     const now = new Date().toISOString()
     const reason = error?.replace(/\s+/g, ' ').trim().slice(0, 240)
     const activity: BotActivity = {
       botId: 'ticket-bot',
       status,
+      ...(status === 'typing' && !resetDetail && current?.status === 'typing' && current.detail && { detail: current.detail }),
       ...(status === 'failed' && { error: reason || '单据助手回复失败' }),
       startedAt: current?.status === 'typing' ? current.startedAt : now,
       updatedAt: now,
@@ -427,6 +613,8 @@ export class TicketChatService {
     this.unsubscribeReplies?.()
     this.unsubscribeAgentEvents()
     this.observedBotRuns.clear()
+    this.observedBotTools.clear()
+    for (const key of [...this.activityBroadcasts.keys()]) this.clearActivityBroadcast(key)
     await this.freezeBot()
     await Promise.allSettled([...this.receiving.values(), ...this.closing.values()])
   }
@@ -780,13 +968,13 @@ export class TicketChatService {
         this.failures.set(key, { count, retryAt: Date.now() + Math.min(FAILED_TURN_RETRY_MS * 2 ** (count - 1), FAILED_TURN_RETRY_MAX_MS) })
         console.warn(`Ticket bot failed for ${key}`, error)
       } else {
-        this.activities.delete(key)
+        this.clearActivity(key)
       }
       const pending = await channel.pending().catch(() => [])
       for (const { id } of pending) this.waiters.get(id)?.reject(error)
     }).finally(() => {
       this.active.delete(key)
-      if (this.isTyping(key)) this.activities.delete(key)
+      if (this.isTyping(key)) this.clearActivity(key)
       void publishTicketBoardChanged(this.tickets.workspace, key)
       if (worked) this.idleSince.set(key, Date.now())
       if (this.redispatch.delete(key)) this.dispatch(key, completeDuringDrain)
@@ -1081,7 +1269,7 @@ export class TicketChatService {
         turn.committed = true
         await channel.save(binding)
         if (error) this.setActivity(key, 'failed', error)
-        else if (!(await channel.pending()).some(trigger => !turn.triggers.includes(trigger.id))) this.activities.delete(key)
+        else if (!(await channel.pending()).some(trigger => !turn.triggers.includes(trigger.id))) this.clearActivity(key)
         for (const trigger of triggers) {
           const waiter = this.waiters.get(trigger.id)
           if (reply && !error) waiter?.resolve(reply)

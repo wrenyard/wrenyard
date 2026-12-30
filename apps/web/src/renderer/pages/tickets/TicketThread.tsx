@@ -1,17 +1,14 @@
 import { useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import type { ChannelCardActionParams, ChannelMessage, EvidenceCardPayload } from '@wrenyard/protocol/channel';
-import { ticketElapsedLabel, type BotActivity, type SessionPlanSummary, type TicketAttachment, type TicketSessionLink } from '@wrenyard/protocol/common';
+import type { BotActivity, TicketAttachment } from '@wrenyard/protocol/common';
 import { Archive, ArrowDown, ArrowRight, CircleCheck, CircleX, FileText, FolderGit2, GitBranch, GitCommitHorizontal, GitMerge, Info, Play, SquareTerminal, Timer, type LucideIcon } from 'lucide-react';
 import type { WorkspaceResult } from '../../../workspace-bridge';
 import { cn } from 'cn';
 import { ActionSheet, sheetAction } from '../../app/mobile/ActionSheet';
 import { useShellLayout } from '../../lib/layout';
-import { resolveModelDisplayParts, useModelDisplayCatalog } from '../../lib/model-display';
 import { normalizeRoleText } from '../../lib/role-labels';
-import { ClientIcon } from '../../components/ClientIcon';
 import { WorkStatusIcon } from '../../components/WorkStatusIcon';
-import { StatusDot } from '../../components/status-label';
-import { useNow, useNowPast } from '../../hooks/use-now';
+import { useNowPast } from '../../hooks/use-now';
 import { useDevices } from '../../lib/queries';
 import { offlineOwner, type OfflineOwner } from '../../lib/offline-owner';
 import { idleDeadlines, workStatus, type BoardTicket } from '../board/model';
@@ -61,50 +58,6 @@ function eventRow(compact: boolean) {
   return cn('flex items-center gap-2 text-xs leading-5 text-muted-foreground pointer-coarse:min-h-11', compact ? 'min-h-11' : 'min-h-8');
 }
 
-type LiveStage = NonNullable<Ticket['live_stage']>;
-
-function LiveEvent({ stage, plan, compact, inspect }: {
-  stage: LiveStage; plan?: SessionPlanSummary; compact: boolean; inspect: (target: NonNullable<LiveStage['inspect']>) => void;
-}) {
-  const now = useNow();
-  const modelCatalog = useModelDisplayCatalog();
-  const retry = stage.retry_at && Date.parse(stage.retry_at);
-  const start = stage.started_at && Date.parse(stage.started_at);
-  const clock = retry ? retry > now ? `${ticketElapsedLabel(retry - now)}后重试` : '等待重试' : start ? ticketElapsedLabel(now - start) : undefined;
-  const target = stage.inspect;
-  const detailParts = stage.detail && target?.kind === 'session' ? resolveModelDisplayParts(stage.detail, modelCatalog) : undefined;
-  const detail = detailParts ? detailParts.label : stage.detail;
-  const activePlan = plan ?? stage.plan;
-  const stageLabel = normalizeRoleText(stage.label);
-  const headline = [stageLabel, detail].filter(Boolean).join(' · ');
-  const planSummary = activePlan ? `${activePlan.completed}/${activePlan.total}${activePlan.current ? ` ${activePlan.current}` : ''}` : undefined;
-  const title = [headline, planSummary].filter(Boolean).join(' · ');
-  return <li data-event="live" aria-label="当前活动" className={eventRow(compact)}>
-    <span className="grid size-5 shrink-0 place-items-center"><StatusDot tone="running" /></span>
-    <span className="min-w-0 flex-1 truncate" title={title}>
-      {detailParts ? (
-        <>
-          {stageLabel}
-          {' · '}
-          <ClientIcon client={detailParts.clientId} size={13} className="mr-1 inline-block align-[-0.18em]" />
-          {detailParts.label}
-        </>
-      ) : headline}
-      {activePlan && (
-        <>
-          <span className="mx-1 text-muted-foreground/60">·</span>
-          <span data-slot="live-plan-count" className="font-mono tabular-nums text-foreground/80">{activePlan.completed}/{activePlan.total}</span>
-          {activePlan.current && <span data-slot="live-plan-current" className="ml-1 text-foreground/85">{activePlan.current}</span>}
-        </>
-      )}
-    </span>
-    {clock && <span className="shrink-0 tabular-nums">{clock}</span>}
-    {target && <button type="button" className={cn(eventLink, 'min-h-8 shrink-0')} onClick={() => inspect(target)}>
-      {target.kind === 'session' ? '查看会话' : target.kind === 'ci' ? '查看日志' : '查看记录'}
-    </button>}
-  </li>;
-}
-
 function EventText({ text, onClick, compact }: { text: string; onClick?: () => void; compact: boolean }) {
   const [expanded, setExpanded] = useState(false);
   const expandable = !onClick && text.includes('\n');
@@ -129,12 +82,6 @@ function threadRows(message: ThreadMessage): ThreadMessage[] {
     id: `${message.id}:${session.sessionId}:${session.title}`, createdAt: message.createdAt, authorId: 'system', authorKind: 'system',
     text: `系统派发了${normalizeRoleText(session.title)}`, event: { kind: 'session', session },
   }));
-}
-
-function sessionInRow(message: ThreadMessage | undefined, sessionId: string): TicketSessionLink | undefined {
-  const event = message?.event;
-  if ((event?.kind === 'round' || event?.kind === 'session') && event.session.sessionId === sessionId) return event.session;
-  return message?.sessions?.find(session => session.sessionId === sessionId);
 }
 
 const FOLD_THRESHOLD = 4;
@@ -168,7 +115,6 @@ const nearBottom = (parent: HTMLElement) => parent.scrollHeight - parent.scrollT
 interface Props {
   split?: boolean;
   ticket: Ticket;
-  sessions?: WorkspaceResult<'ticket.session.list'>;
   messages: readonly ThreadMessage[];
   syncTasks?: WorkspaceResult<'ticket.summaries'>;
   /** Only failures remain in the discussion. Typing appears above the composer. */
@@ -197,7 +143,7 @@ interface Props {
  * dividers, message rows, cards and compact press sheet as a channel Thread.
  * System events share the message gutter and never open a nested Thread.
  */
-export function TicketThread({ split = false, ticket, sessions, messages, syncTasks, activity, attachments = [], generation, onRevealCi, onRevealSession, onCardAction, onLoadOlder, hasMore = false, totalCount = messages.length, olderPending = false, olderError = false, pending, error, offline, renderTicketThumbnail, renderEvidenceThumbnail }: Props) {
+export function TicketThread({ split = false, ticket, messages, syncTasks, activity, attachments = [], generation, onRevealCi, onRevealSession, onCardAction, onLoadOlder, hasMore = false, totalCount = messages.length, olderPending = false, olderError = false, pending, error, offline, renderTicketThumbnail, renderEvidenceThumbnail }: Props) {
   const devices = useDevices();
   const tasks = new Map(syncTasks?.map(row => [row.key, row]));
   const now = useNowPast(idleDeadlines(syncTasks ?? []));
@@ -217,23 +163,35 @@ export function TicketThread({ split = false, ticket, sessions, messages, syncTa
   const atEnd = useRef(false);
   const previous = useRef({ split, length: messages.length });
   const latest = messages.at(-1)?.id;
-  const stage = offline || ticket.live_stage?.kind === 'ticket_bot' ? undefined : ticket.live_stage;
   const failure = activity?.status === 'failed' && !dismissed.includes(failureKey(activity)) ? activity : undefined;
   const dismiss = (run: BotActivity) => setDismissed([failureKey(run)]);
   // Channel decision cards belong to the channel, the work list and the decision area of the ticket.
   const rows = messages.filter(message => !message.cards?.some(card => card.kind === 'decision')).flatMap(threadRows);
-  const liveSessionId = stage?.inspect?.kind === 'session' ? stage.inspect.sessionId : undefined;
-  const liveSession = liveSessionId ? sessions?.find(item => item.sessionId === liveSessionId) : undefined;
-  const livePlan = liveSession?.plan ?? stage?.plan;
-  const tailSession = liveSessionId ? sessionInRow(rows.at(-1), liveSessionId) : undefined;
-  const hideLiveEvent = tailSession?.status === 'running';
   const originals = new Map(rows.map(message => [message.id, message]));
   // The channel timeline names a `ticket-bot` author after its ticket; this ticket supplies the key.
   const channelMessages: ChannelMessage[] = rows.map(message => ({
     id: message.id, channelId: '', authorId: message.authorId, authorKind: message.authorKind, text: message.text,
     cards: message.cards, createdAt: message.createdAt, ...(message.authorId === 'ticket-bot' && { ticketKey: key }),
   }));
-  const entries = timelineEntries(channelMessages).map(entry => entry.message.cards?.length ? { ...entry, continued: false } : entry);
+  // Comments linked to a transition/rework history record never silently merge with neighboring replies,
+  // and messages from different underlying feeds (ticket comments vs chat journal) keep their own header.
+  const boundCommentIds = new Set(
+    ticket.history
+      .filter(entry => entry.comment_id && (entry.action === 'transition' || entry.field === 'rework'))
+      .map(entry => `comment:${entry.comment_id}`),
+  );
+  const isTicketComment = (id: string) => id.startsWith('comment:');
+  const rawEntries = timelineEntries(channelMessages);
+  const entries = rawEntries.map((entry, index) => {
+    const previous = index > 0 ? rawEntries[index - 1] : undefined;
+    const separate = Boolean(
+      entry.message.cards?.length
+      || boundCommentIds.has(entry.message.id)
+      || (previous && boundCommentIds.has(previous.message.id))
+      || (previous && isTicketComment(entry.message.id) !== isTicketComment(previous.message.id)),
+    );
+    return separate ? { ...entry, continued: false } : entry;
+  });
 
   function updatePosition(parent: HTMLElement) {
     atEnd.current = nearBottom(parent);
@@ -251,15 +209,7 @@ export function TicketThread({ split = false, ticket, sessions, messages, syncTa
     previous.current = { split, length: messages.length };
     parent.addEventListener('scroll', onScroll);
     return () => parent.removeEventListener('scroll', onScroll);
-  }, [split, latest, messages.length, ticket.live_stage?.kind, activity?.status, !!failure]);
-
-  function inspect(target: NonNullable<LiveStage['inspect']>) {
-    if (target.kind === 'session') return onRevealSession(target.sessionId);
-    if (target.kind === 'discussion') return end.current?.parentElement?.scrollIntoView?.({ block: 'start' });
-    const item = ticket.ci.items[target.index];
-    if (item) onRevealCi({ command: item.command, source: item.source,
-      index: ticket.ci.items.slice(0, target.index).filter(other => other.source === item.source).length });
-  }
+  }, [split, latest, messages.length, activity?.status, !!failure]);
 
   function syncResults({ created_tasks: created = [], covered_tasks: covered = [] }: ThreadMessage) {
     if (!created.length && !covered.length) return null;
@@ -299,8 +249,8 @@ export function TicketThread({ split = false, ticket, sessions, messages, syncTa
       const title = event.kind === 'round' ? [`第 ${event.round} 轮`, ...event.absorbed].join('\n') : message.text;
       return <li key={message.id} data-event={event.kind} data-message-id={message.id} title={title}
         className={eventRow(compact)}>
-        <span className={cn('grid size-5 shrink-0 place-items-center', tone === 'success' && 'text-success', tone === 'destructive' && 'text-destructive')}>
-          <Icon className="size-3.5" aria-hidden="true" />
+        <span data-event-icon="" className={cn('inline-flex size-[18px] shrink-0 items-center justify-start', tone === 'success' && 'text-success', tone === 'destructive' && 'text-destructive')}>
+          <Icon className="size-4" aria-hidden="true" />
         </span>
         {event.kind === 'round' || event.kind === 'session' ? <div className="flex min-w-0 items-center gap-1.5">
           <span className="shrink-0">{dispatch}</span>
@@ -341,7 +291,7 @@ export function TicketThread({ split = false, ticket, sessions, messages, syncTa
       </div>}
       {original.attachments?.length ? <TicketMessageMedia message={original} ticketKey={key} generation={generation} attachments={[...attachments]} /> : null}
       {!!original.sessions?.length && <div className="mt-1.5 flex flex-wrap gap-1.5">
-        {original.sessions.map(session => <TicketSessionCard key={`${session.sessionId}:${session.title}`} session={session} compact={compact} offline={!!offline}
+        {original.sessions.map(session => <TicketSessionCard key={`${session.sessionId}:${session.title}:${session.createdAt}`} session={session} compact={compact} offline={!!offline}
           onOpen={onRevealSession} />)}
       </div>}
     </MessageRow>;
@@ -352,32 +302,31 @@ export function TicketThread({ split = false, ticket, sessions, messages, syncTa
     return !!event && event.kind !== 'round' && event.kind !== 'session';
   });
   return <section aria-label="Thread" className="flex min-w-0 flex-1 flex-col">
-    {hasMore && <div className={cn('px-5 py-2 text-xs text-muted-foreground', compact && 'px-4')}>
+    {hasMore && <div className="py-2 text-xs text-muted-foreground">
       <button type="button" className="min-h-8 text-primary hover:underline" disabled={olderPending} onClick={onLoadOlder}>
         {olderPending ? '正在加载更早记录…' : `加载更早记录${totalCount > messages.length ? `（剩余 ${totalCount - messages.length} 条）` : ''}`}
       </button>
       {olderError && <span role="alert" className="ml-2 text-destructive">加载失败</span>}
     </div>}
-    {pending && <p role="status" className={cn('text-xs text-muted-foreground', compact ? 'px-4' : 'px-5')}>正在读取讨论串…</p>}
-    {error && <p role="alert" className={cn('text-xs text-destructive', compact ? 'px-4' : 'px-5')}>{error}</p>}
+    {pending && <p role="status" className="text-xs text-muted-foreground">正在读取讨论串…</p>}
+    {error && <p role="alert" className="text-xs text-destructive">{error}</p>}
     <ol aria-label="讨论串消息" className="flex-1 pb-3">
       {blocks.map((block, blockIndex) => {
-        if (block.kind === 'entry') return [block.entry.day && <DayDivider key={`day-${blockIndex}`} label={block.entry.day} />, renderEntry(block.entry)];
+        if (block.kind === 'entry') return [block.entry.day && <DayDivider key={`day-${blockIndex}`} label={block.entry.day} className="px-0 sm:px-0" />, renderEntry(block.entry)];
         const { entries: run } = block;
         const first = run[0]!;
         const open = unfolded.includes(first.message.id);
         const hidden = run.length >= FOLD_THRESHOLD && !open ? run.length - FOLD_VISIBLE : 0;
         const shown = hidden ? run.slice(run.length - FOLD_VISIBLE) : run;
         const toggleClass = cn(eventLink, 'min-h-8 text-xs text-primary', compact && 'min-h-11');
-        return [first.day && <DayDivider key={`day-${blockIndex}`} label={first.day} />,
-          hidden > 0 && <li key={`more-${blockIndex}`} className="pl-7"><button type="button" aria-expanded={false} className={toggleClass}
+        return [first.day && <DayDivider key={`day-${blockIndex}`} label={first.day} className="px-0 sm:px-0" />,
+          hidden > 0 && <li key={`more-${blockIndex}`} className="pl-[26px]"><button type="button" aria-expanded={false} className={toggleClass}
             onClick={() => setUnfolded(ids => [...ids, first.message.id])}>展开 {hidden} 条系统事件</button></li>,
           ...shown.map(renderEntry),
-          open && run.length >= FOLD_THRESHOLD && <li key={`less-${blockIndex}`} className="pl-7"><button type="button" aria-expanded="true" className={toggleClass}
+          open && run.length >= FOLD_THRESHOLD && <li key={`less-${blockIndex}`} className="pl-[26px]"><button type="button" aria-expanded="true" className={toggleClass}
             onClick={() => setUnfolded(ids => ids.filter(id => id !== first.message.id))}>收起系统事件</button></li>];
       })}
-      {failure && <BotActivityRow run={failure} name="单据助手" onDismiss={dismiss} />}
-      {stage && !hideLiveEvent && <LiveEvent stage={stage} plan={livePlan} compact={compact} inspect={inspect} />}
+      {failure && <BotActivityRow run={failure} name="单据助手" layout="stacked" onDismiss={dismiss} />}
       <li ref={end} aria-hidden="true" className="h-px" />
     </ol>
     {unseen > 0 && <div className="sticky bottom-3 h-0">

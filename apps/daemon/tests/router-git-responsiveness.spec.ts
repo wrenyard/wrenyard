@@ -127,7 +127,7 @@ it.for([1, 4])('handles %i unexpected fast-forward failures on a verified delive
     } })
   vi.spyOn(worktrees, 'cleanupWorktree').mockResolvedValue(null)
   await engine.reconcile()
-  for (const [index, delay] of [15_000, 45_000, 90_000].slice(0, failures).entries()) {
+  for (const [index, delay] of [5_000, 15_000, 30_000].slice(0, failures).entries()) {
     const due = Date.now() + delay
     expect(engine.state.readTodo(id)).toMatchObject({ status: 'ready', delivery_intent: { step: 'verified' },
       router_retry: { attempts: index + 1, retry_at: new Date(due).toISOString() } })

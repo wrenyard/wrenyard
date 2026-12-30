@@ -132,6 +132,78 @@ describe('Ticket subtitle', () => {
     expect(host.querySelector('[data-property="delivery"]')?.textContent).toBe('交付到：无');
     expect(host.querySelector('button[data-property="delivery"]')).toBeNull();
   });
+
+  it('distinguishes yellow warning and red error severity on blocked ticket subtitles with auto-resume hint', async () => {
+    const dirtyTarget = ticket({
+      status: 'blocked',
+      blocked_kind: 'dirty_target',
+      blocked_severity: 'warning',
+      blocked_reason: '主目录冲突 · main 改动重叠',
+      auto_resume: { kind: 'checkout_ready', branch: 'main', paths: ['src/app.ts'] },
+    });
+    await act(() => root.render(<QueryClientProvider client={cache}><TicketSubtitle ticket={dirtyTarget} api={bridge()} generation={1} /></QueryClientProvider>));
+    expect(host.querySelector('[data-property="status"]')?.getAttribute('data-severity')).toBe('warning');
+    expect(host.querySelector('[data-property="live"]')?.getAttribute('data-severity')).toBe('warning');
+    expect(host.querySelector('[data-property="live"]')?.textContent).toContain('主目录冲突');
+    const warnReason = host.querySelector('[data-property="blocked"]')!;
+    expect(warnReason.getAttribute('data-severity')).toBe('warning');
+    expect(warnReason.className).toContain('text-warning');
+    expect(warnReason.textContent).toContain('清理 main 重叠改动（src/app.ts）后自动继续');
+
+    const worktreeError = ticket({
+      status: 'blocked',
+      blocked_kind: 'worktree_damaged',
+      blocked_severity: 'error',
+      blocked_reason: '工作树异常 · 目录丢失',
+    });
+    await act(() => root.render(<QueryClientProvider client={cache}><TicketSubtitle ticket={worktreeError} api={bridge()} generation={1} /></QueryClientProvider>));
+    expect(host.querySelector('[data-property="status"]')?.getAttribute('data-severity')).toBe('error');
+    expect(host.querySelector('[data-property="live"]')?.getAttribute('data-severity')).toBe('error');
+    expect(host.querySelector('[data-property="live"]')?.textContent).toContain('工作树异常');
+    const errReason = host.querySelector('[data-property="blocked"]')!;
+    expect(errReason.getAttribute('data-severity')).toBe('error');
+    expect(errReason.className).toContain('text-destructive');
+  });
+
+  it.each([
+    { type: 'task' as const, project: 'wrenyard', expectedText: 'WRENYARD', iconName: 'bird', iconClass: '.lucide-bird' },
+    { type: 'bug' as const, project: 'gol', expectedText: 'GOL', iconName: 'gamepad-2', iconClass: '.lucide-gamepad-2' },
+    { type: 'subtask' as const, project: 'saa', expectedText: 'SAA', iconName: 'compass', iconClass: '.lucide-compass' },
+    { type: 'story' as const, project: 'wrenyard', expectedText: 'WRENYARD', iconName: 'bird', iconClass: '.lucide-bird' },
+    { type: 'epic' as const, project: '  demo  ', expectedText: 'DEMO', iconName: undefined, iconClass: 'svg' },
+  ])('renders uppercase project badge with resolved 12px icon for $type ticket ($project)', async ({ type, project, expectedText, iconName, iconClass }) => {
+    const record = ticket({ type, project });
+    await act(() => root.render(<QueryClientProvider client={cache}><TicketSubtitle ticket={record} api={bridge()} generation={1} /></QueryClientProvider>));
+    const badge = host.querySelector<HTMLElement>('[data-property="project"]')!;
+    expect(badge).toBeTruthy();
+    expect(badge.getAttribute('data-slot')).toBe('badge');
+    expect(badge.textContent).toBe(expectedText);
+    expect(badge.getAttribute('title')).toBe(expectedText);
+    if (iconName) expect(badge.getAttribute('data-project-icon')).toBe(iconName);
+    const svg = badge.querySelector(iconClass)!;
+    expect(svg).toBeTruthy();
+    expect(svg.getAttribute('width')).toBe('12');
+    expect(svg.getAttribute('height')).toBe('12');
+    expect(svg.getAttribute('aria-hidden')).toBe('true');
+    const label = badge.querySelector('.font-mono')!;
+    expect(label.textContent).toBe(expectedText);
+    const status = host.querySelector('[data-property="status"]')!;
+    const priority = host.querySelector('[data-property="priority"]')!;
+    expect(status.compareDocumentPosition(badge) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(badge.compareDocumentPosition(priority) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+  });
+
+  it.each([
+    { type: 'task' as const, project: null },
+    { type: 'task' as const, project: '' },
+    { type: 'task' as const, project: '   ' },
+    { type: 'story' as const, project: null },
+    { type: 'epic' as const, project: '' },
+  ])('omits project badge when project is empty for $type ticket', async ({ type, project }) => {
+    const record = ticket({ type, project });
+    await act(() => root.render(<QueryClientProvider client={cache}><TicketSubtitle ticket={record} api={bridge()} generation={1} /></QueryClientProvider>));
+    expect(host.querySelector('[data-property="project"]')).toBeNull();
+  });
 });
 
 describe('Ticket detail canvas', () => {
@@ -150,10 +222,13 @@ describe('Ticket detail canvas', () => {
     detail = ticket({ live_stage: { kind: 'project_ci', label: '正在运行项目 CI', started_at, detail: command,
       inspect: { kind: 'ci', index: 6, log_uri } }, ci: { items, passed: 6, total: 7 } });
     const { article } = await render(390, api);
-    const event = article.querySelector('ol[aria-label="讨论串消息"] > li[data-event="live"]')!;
+    expect(article.querySelector('ol[aria-label="讨论串消息"] [data-event="live"]')).toBeNull();
+    const form = article.querySelector('[data-composer]')!;
+    const event = form.parentElement!.querySelector('[data-event="live"]')!;
     const tab = article.querySelector('[role="tab"][id$="-verification"]')!;
     expect(article.querySelector('section[aria-label="当前活动"]')).toBeNull();
-    expect(event.previousElementSibling?.getAttribute('data-message-id')).toBe('round');
+    expect(form.parentElement?.classList).toContain('sticky');
+    expect(event.nextElementSibling).toBe(form);
     expect(event.querySelector('[data-live]')).toBeTruthy();
     expect(event.textContent).toContain('正在运行项目 CI · pnpm check');
     expect(event.textContent).toContain('5 秒');
@@ -190,44 +265,74 @@ describe('Ticket detail canvas', () => {
     expect(log).not.toHaveBeenCalled();
   });
 
-  it('counts down in the thread and opens the indicated transcript alongside running sessions', async ({ onTestFinished }) => {
+  it('counts down above the composer, omits dead discussion buttons and opens valid targets', async ({ onTestFinished }) => {
     vi.useFakeTimers({ now: base });
     onTestFinished(() => vi.useRealTimers());
     detail = ticket({ live_stage: { kind: 'waiting_backoff', label: '等待重试', retry_at: new Date(Date.now() + 9000).toISOString(), inspect: { kind: 'discussion' } } });
     const { article, api } = await render(1200);
-    const event = article.querySelector('ol > li[data-event="live"]')!;
+    expect(article.querySelector('ol[aria-label="讨论串消息"] [data-event="live"]')).toBeNull();
+    const event = article.querySelector('[data-event="live"]')!;
+    expect(event.querySelector('svg[data-status-icon="waiting"]')).toBeTruthy();
     expect(event.textContent).toContain('9 秒后重试');
+    expect(event.querySelector('button')).toBeNull();
+    expect(event.textContent).not.toContain('查看记录');
     await act(async () => { await vi.advanceTimersByTimeAsync(1000); });
     expect(event.textContent).toContain('8 秒后重试');
-    const scroll = vi.spyOn(event.parentElement!, 'scrollIntoView');
-    await click(event.querySelector('button')!);
-    expect(scroll).toHaveBeenCalledWith({ block: 'start' });
+
+    // Syncing target branch to worktree shows clear target phrasing without any dead button.
+    detail = ticket({ live_stage: { kind: 'rebase', label: '正在同步目标分支到工作树', detail: 'main', inspect: { kind: 'discussion' } } });
+    await render(1200, api);
+    const rebaseEvent = article.querySelector('[data-event="live"]')!;
+    expect(rebaseEvent.textContent).toContain('正在同步目标分支到工作树 · main');
+    expect(rebaseEvent.querySelector('button')).toBeNull();
+
+    // Missing CI target index also omits the action button so no dead link is rendered.
+    detail = ticket({ live_stage: { kind: 'project_ci', label: '正在运行项目 CI', detail: 'pnpm check', inspect: { kind: 'ci', index: 99, log_uri: 'ci/missing.log' } } });
+    await render(1200, api);
+    expect(article.querySelector('[data-event="live"] button')).toBeNull();
+
+    // Legacy infrastructure-backoff jargon is replaced with human-friendly copy while quota pauses show exact cause.
+    detail = ticket({
+      live_stage: { kind: 'waiting_backoff', phase: 'waiting', label: '基础设施退避等待', detail: 'board_locked', retry_at: new Date(Date.now() + 15_000).toISOString() },
+    });
+    await render(1200, api);
+    const sanitized = article.querySelector('[data-event="live"]')!;
+    expect(sanitized.textContent).toContain('等待继续');
+    expect(sanitized.textContent).not.toContain('基础设施退避');
+    expect(sanitized.textContent).not.toContain('board_locked');
+
+    detail = ticket({
+      upstream_paused: { reason: 'upstream_paused', pause_kind: 'upstream_quota', pause_detail: 'HTTP 429', paused_at: at, resume_after: new Date(Date.now() + 30_000).toISOString(), count: 1 },
+      live_stage: { kind: 'waiting_backoff', phase: 'waiting', label: '模型限流', detail: 'HTTP 429', retry_at: new Date(Date.now() + 30_000).toISOString() },
+    });
+    await render(1200, api);
+    const quotaEvent = article.querySelector('[data-event="live"]')!;
+    expect(quotaEvent.querySelector('svg[data-status-icon="waiting"]')).toBeTruthy();
+    expect(quotaEvent.textContent).toContain('模型限流 · HTTP 429');
+    expect(quotaEvent.textContent).toContain('30 秒后重试');
     const started_at = new Date(Date.now() - 5000).toISOString();
-    // The running card ticks from the session's start like the sessions tab; a stage that restarted later does not reset it.
+    // The running card ticks from the session's start like the sessions tab; the persistent composer bar opens the live session.
     detail = ticket({ live_stage: { kind: 'worker', label: 'Worker 正在执行', started_at, inspect: { kind: 'session', sessionId: session.sessionId } } });
     await render(1200, api);
     expect(article.querySelector('ol > li[data-event="live"]')).toBeNull();
+    const liveBar = article.querySelector('[data-event="live"]')!;
+    expect(liveBar.textContent).toContain('执行员正在执行');
+    expect(liveBar.querySelector('button')?.textContent).toBe('查看会话');
     const card = article.querySelector<HTMLButtonElement>('ol button[aria-label="编码实施 · 运行中"]')!;
     // Measured from the session's start, never from the later stage start.
     expect(card.textContent).toContain(ticketElapsedLabel(Date.now() - (base - 60_000)));
     expect(card.textContent).not.toContain('5 秒');
     await act(async () => { await vi.advanceTimersByTimeAsync(1000); });
     expect(card.textContent).toContain(ticketElapsedLabel(Date.now() - (base - 60_000)));
-    await click(card);
+    await click(liveBar.querySelector('button')!);
     expect(getSidePanelState()).toMatchObject({ view: 'transcript', sessionId: session.sessionId });
-
-    const chat = await api.ticket.chat.list({ key: detail.key });
-    vi.spyOn(api.ticket.chat, 'list').mockResolvedValue({ ...chat, messages: [...chat.messages,
-      { id: 'reply', authorId: 'local', authorKind: 'user', authorName: 'You', text: 'I have another update.', createdAt: at }], });
-    await render(1200, api);
-    expect(article.querySelector('ol > li[data-event="live"]')?.textContent).toContain('执行员正在执行');
   });
-  it('keeps one Bot status above the sticky composer while other work stays in the thread', async () => {
+  it('unifies router live stage and ticket Bot status directly above the sticky composer', async () => {
     detail = ticket({ live_stage: { kind: 'ticket_bot', label: '单据助手正在处理' } });
     const { article, api } = await render(390);
     const form = article.querySelector('[data-composer]')!;
     expect(form.parentElement?.classList).toContain('sticky');
-    expect(form.previousElementSibling?.textContent).toBe('单据助手正在思考…');
+    expect(form.previousElementSibling?.textContent).toBe('单据助手 · 正在思考…');
     expect(article.querySelector('[data-event="live"], [aria-label="Thread"] [data-bot-activity]')).toBeNull();
     const chat = await api.ticket.chat.list({ key: detail.key });
     const list = vi.spyOn(api.ticket.chat, 'list').mockResolvedValue({ ...chat, activeRuns: [
@@ -235,15 +340,52 @@ describe('Ticket detail canvas', () => {
     ] });
     await render(390, api);
     expect(article.querySelectorAll('[data-bot-activity]')).toHaveLength(1);
-    expect(form.previousElementSibling?.textContent).toBe('单据助手正在回复…');
+    expect(form.previousElementSibling?.textContent).toBe('单据助手 · 正在输入…');
     expect(form.previousElementSibling?.querySelector('[data-live]')).toBeTruthy();
+    expect(form.previousElementSibling?.className).toContain('overflow-hidden');
+    expect(form.previousElementSibling?.querySelector('span.truncate')?.getAttribute('title')).toBe('单据助手 · 正在输入…');
+
+    // Dynamic activity detail renders live tool progress above the composer on mobile and desktop.
+    list.mockResolvedValue({ ...chat, activeRuns: [
+      { botId: 'ticket-bot', status: 'typing', detail: '正在查看单据…', startedAt: at, updatedAt: at },
+    ] });
+    await render(390, api);
+    expect(form.previousElementSibling?.textContent).toBe('单据助手 · 正在查看单据…');
+    expect(form.previousElementSibling?.querySelector('span.truncate')?.getAttribute('title')).toBe('单据助手 · 正在查看单据…');
+
     detail = ticket({ live_stage: { kind: 'preflight', label: '正在准备工作树', detail: 'main' } });
+    list.mockResolvedValue({ ...chat, activeRuns: [
+      { botId: 'ticket-bot', status: 'typing', detail: '正在阅读文档…', startedAt: at, updatedAt: at },
+    ] });
     await render(1200, api);
-    expect(article.querySelector('ol > [data-event="live"]')?.textContent).toBe('正在准备工作树 · main');
-    expect(form.previousElementSibling?.textContent).toBe('单据助手正在回复…');
+    expect(article.querySelector('ol [data-event="live"]')).toBeNull();
+    const stickyFooter = form.parentElement!;
+    expect(stickyFooter.querySelectorAll('[role="status"]')).toHaveLength(1);
+    expect(stickyFooter.querySelector('[data-event="live"]')?.textContent).toBe('正在准备工作树 · main');
+    expect(article.querySelector('[data-bot-activity]')).toBeNull();
+    expect(form.previousElementSibling?.getAttribute('data-event')).toBe('live');
+
+    detail = ticket({
+      live_stage: { kind: 'project_ci', phase: 'merging', label: '正在运行交付校验', detail: 'pnpm check', inspect: { kind: 'ci', index: 0 } },
+      ci: {
+        items: [{ command: 'pnpm check', source: 'project', state: 'running', started_at: at }],
+        passed: 0,
+        total: 1,
+      },
+    });
+    list.mockResolvedValue({ ...chat, activeRuns: [
+      { botId: 'ticket-bot', status: 'typing', detail: '正在交付单据…', startedAt: at, updatedAt: at },
+    ] });
+    await render(1200, api);
+    expect(stickyFooter.querySelectorAll('[role="status"]')).toHaveLength(1);
+    expect(stickyFooter.querySelector('[data-event="live"]')?.textContent).toContain('正在运行交付校验 · pnpm check');
+    expect(stickyFooter.querySelector('[data-event="live"] button')?.textContent).toBe('查看日志');
+    expect(article.querySelector('[data-bot-activity]')).toBeNull();
+
     list.mockResolvedValue(chat);
     await render(1200, api);
     expect(article.querySelector('[data-bot-activity]')).toBeNull();
+    expect(form.previousElementSibling?.getAttribute('data-event')).toBe('live');
   });
 
   it('shows a full description, stacked discussion, ordered sections and remembered disclosure state', async () => {
@@ -332,7 +474,7 @@ describe('Ticket detail canvas', () => {
     pending.resolve(rows);
     await act(async () => vi.waitFor(() => expect(buttons()[0].textContent).toContain('待验收')));
     expect(buttons().map(button => button.firstElementChild?.getAttribute('aria-label'))).toEqual([
-      '等待决策', '正在编码', '验收中', '受阻', '已完成', '排队中', '已取消', '已完成', '未启动', '已完成',
+      '等待决策', '编码中', '交付中', '受阻', '已完成', '排队中', '已取消', '已完成', '未启动', '已完成',
     ]);
     const ordered = [approve, draw, verify, share, save, exportTask, print, formats, epic, prepare];
     const labels = { epic: '史诗', story: 'Story', task: '任务', bug: '缺陷', subtask: '子任务' };
@@ -784,7 +926,8 @@ describe('Ticket detail canvas', () => {
     expect(plainRow.querySelector('[data-slot="session-tool-calls"]')?.getAttribute('aria-label')).toBe('6 次工具调用');
     expect(plainMetrics.textContent).not.toContain('步');
 
-    const liveRow = article.querySelector('ol[aria-label="讨论串消息"] > li[data-event="live"]')!;
+    expect(article.querySelector('ol[aria-label="讨论串消息"] [data-event="live"]')).toBeNull();
+    const liveRow = article.querySelector('[data-event="live"]')!;
     expect(liveRow.querySelector('[data-slot="live-plan-count"]')?.textContent).toBe('2/6');
     expect(liveRow.querySelector('[data-slot="live-plan-current"]')?.textContent).toBe('实现悬停待办清单卡片');
   });

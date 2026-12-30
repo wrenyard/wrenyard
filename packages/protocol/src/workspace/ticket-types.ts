@@ -163,10 +163,41 @@ export interface TicketCiRun {
   started_at: string
   items: TicketCiResult[]
 }
+export const TICKET_SEVERITIES = ['warning', 'error'] as const
+export type TicketSeverity = typeof TICKET_SEVERITIES[number]
+
+export const TICKET_BLOCKED_KINDS = [
+  'dirty_target',
+  'disk_space',
+  'agent_unavailable',
+  'conflict',
+  'worktree_damaged',
+  'system_error',
+  'gate_failed',
+] as const
+export type TicketBlockedKind = typeof TICKET_BLOCKED_KINDS[number]
+
+export const TICKET_BLOCKED_SEVERITY: Record<TicketBlockedKind, TicketSeverity> = {
+  dirty_target: 'warning',
+  disk_space: 'warning',
+  agent_unavailable: 'warning',
+  conflict: 'warning',
+  worktree_damaged: 'error',
+  system_error: 'error',
+  gate_failed: 'error',
+}
+
+export interface TicketAutoResume {
+  kind: 'checkout_ready'
+  branch: string
+  paths: string[]
+}
+
 export const TICKET_LIVE_STAGE_KINDS = ['worker', 'reviewer', 'planner', 'ticket_bot', 'preflight', 'rebase', 'acceptance',
   'spec_tests', 'project_ci', 'merge', 'cleanup', 'waiting_backoff', 'waiting_lock'] as const
 export interface TicketLiveStage {
   kind: typeof TICKET_LIVE_STAGE_KINDS[number]
+  phase?: import('./ticket-phase.ts').TicketRunPhase
   label: string
   detail?: string
   plan?: SessionPlanSummary
@@ -210,6 +241,11 @@ export interface TicketReviewSummary {
   reason: string
 }
 export type ReworkVerification = 'media' | 'spec_tests'
+/** Failed automation pipeline linked to a fix ticket so completion wakes the project Owner Bot. */
+export interface TicketPipelineFailureLink {
+  pipelineKey: string
+  runId: string
+}
 export interface TicketDeliveryMeta {
   /** The Router neither dispatches a Worker nor delivers while this is set. */
   awaiting_decision?: AwaitingDecision
@@ -222,6 +258,8 @@ export interface TicketDeliveryMeta {
   worker_request?: { id: string; text: string; turnId?: string }
   /** Absent until a ticket raised from a person's own words asks a channel Bot to complete it. */
   enrichment?: TicketEnrichment
+  /** Linked failed automation pipeline for post-fix rerun verification. */
+  pipeline_failure?: TicketPipelineFailureLink
   last_failure?: TicketFailure
   integration_failure?: IntegrationFailure
   ci_runs?: TicketCiRun[]
@@ -298,6 +336,12 @@ export interface PlannerState {
 export interface TicketSessionContinuation {
   readonly runId: string
   readonly createdAt: string
+  /** Last status update timestamp of this continuation run; its end time once settled. */
+  readonly updatedAt?: string
+  /** Lifecycle status of this continuation run, frozen once settled or superseded. */
+  readonly status?: TicketSessionStatus
+  /** Model used by this continuation run. */
+  readonly model?: string
   readonly origin?: Extract<TicketSessionOrigin, { by: 'ticket-bot' }>
 }
 
@@ -318,6 +362,12 @@ export interface TicketSessionRef {
   /** The initial run predates recorded origins, even though later Bot turns are known. */
   readonly legacyStart?: true
   readonly continuations?: TicketSessionContinuation[]
+  /** Terminal status of the initial run, frozen once a continuation starts. */
+  readonly initialStatus?: TicketSessionStatus
+  /** End timestamp of the initial run, frozen once a continuation starts. */
+  readonly initialUpdatedAt?: string
+  /** Model of the initial run, frozen once a continuation starts. */
+  readonly initialModel?: string
   readonly createdAt: string
   readonly updatedAt: string
 }
@@ -484,6 +534,9 @@ export interface Ticket {
   blocks: string[]
   blocked_by: string[]
   blocked_reason: string | null
+  blocked_kind?: TicketBlockedKind | null
+  blocked_severity?: TicketSeverity | null
+  auto_resume?: TicketAutoResume | null
   resolution: TicketResolution | null
   spec_paths: string[]
   spec_tests: SpecTestItem[]
@@ -563,7 +616,8 @@ export interface TicketFilter {
 export const TICKET_ACTIVE_KINDS = ['agent', 'bot', 'ci', 'preparing', 'system_wait'] as const
 export const TICKET_SYSTEM_STAGES = ['preflight', 'rebase', 'merge', 'cleanup', 'waiting_lock', 'waiting_backoff'] as const
 export interface TicketQueueRow extends Pick<TicketSummary, 'key' | 'title' | 'project' | 'type' | 'status' | 'priority' | 'env' |
-  'updated_at' | 'completed_at' | 'labels' | 'syncState' | 'inboxVisible' | 'upstream_paused' | 'run_state' | 'waitingReason' | 'waitingDetail'> {
+  'updated_at' | 'completed_at' | 'labels' | 'syncState' | 'inboxVisible' | 'upstream_paused' | 'run_state' | 'waitingReason' | 'waitingDetail' |
+  'blocked_kind' | 'blocked_severity' | 'auto_resume'> {
   /** Direct parent used to associate execution tickets with an Epic or Story preview. */
   parent?: TicketSummary['parent']
   activeSessions: number
@@ -625,6 +679,8 @@ export interface CreateInput extends TicketLinks {
   sourceChannelId?: string
   sourceThreadId?: string
   external_source?: TicketExternalSource
+  /** Optional failed automation pipeline linked to this fix ticket (`pipelineKey` and `runId`). */
+  pipeline_failure?: TicketPipelineFailureLink
   type?: TicketType
   status?: TicketStatus
   priority?: TicketPriority
@@ -666,6 +722,8 @@ export interface UpdateInput {
   specs?: SpecEdits
   /** Replace all AC declarations before the ticket first enters review. */
   ac?: TicketACInput[]
+  /** Acceptance criteria this execution ticket is responsible for. */
+  story_ac_ids?: string[]
 }
 
 export interface TicketFileRead {

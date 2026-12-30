@@ -9,7 +9,7 @@ import { useConfirm } from '../../hooks/use-confirm';
 import { useShellLayout } from '../../lib/layout';
 import { columnLabels } from '../board/model';
 import { statusTone } from '../board/status';
-import { StatusDot } from '../../components/status-label';
+import { StatusDotSlot } from '../../components/status-label';
 import { usePlanningMutation } from './planning-queries';
 
 const planningFailures = new Map<string, string>();
@@ -18,7 +18,7 @@ export function PlanningStatusBadge({ status, className, interactive = true }: {
   status: WorkspaceResult<'ticket.get'>['status']; className?: string; interactive?: boolean;
 }) {
   return <span className={cn('inline-flex min-w-0 items-center gap-1.5', className)}>
-    <StatusDot tone={statusTone(status)} />
+    <StatusDotSlot tone={statusTone(status)} />
     <span className="truncate">{columnLabels[status]}</span>
     {interactive && <ChevronDown size={13} aria-hidden="true"
       className="shrink-0 text-faint-foreground/70 transition-colors group-hover/status:text-muted-foreground group-aria-expanded/status:text-foreground" />}
@@ -139,17 +139,17 @@ export function PlanningStatus({ api, generation, node, children, className }: {
       </form> : <div className="flex flex-col items-stretch gap-0.5">
         {destinations.includes('in_progress') && <Button variant="ghost" size="sm" className={cn('w-full justify-start gap-2 px-2 text-left', touch)} disabled={transition.isPending}
           onPointerDown={event => { event.preventDefault(); event.stopPropagation(); }}
-          onClick={event => { event.preventDefault(); event.stopPropagation(); move('in_progress'); }}><StatusDot tone={statusTone('in_progress')} />开始进行</Button>}
+          onClick={event => { event.preventDefault(); event.stopPropagation(); move('in_progress'); }}><StatusDotSlot tone={statusTone('in_progress')} />开始进行</Button>}
         {destinations.includes('done') && <Button variant="ghost" size="sm" className={cn('w-full justify-start gap-2 px-2 text-left', touch)} disabled={transition.isPending}
           onPointerDown={event => { event.preventDefault(); event.stopPropagation(); }}
-          onClick={event => { event.preventDefault(); event.stopPropagation(); move('done'); }}><StatusDot tone={statusTone('done')} />标记完成</Button>}
+          onClick={event => { event.preventDefault(); event.stopPropagation(); move('done'); }}><StatusDotSlot tone={statusTone('done')} />标记完成</Button>}
         {destinations.includes('backlog') && <Button variant="ghost" size="sm" className={cn('w-full justify-start gap-2 px-2 text-left', touch)} disabled={transition.isPending}
           onPointerDown={event => { event.preventDefault(); event.stopPropagation(); }}
-          onClick={event => { event.preventDefault(); event.stopPropagation(); move('backlog'); }}><StatusDot tone={statusTone('backlog')} />退回未启动</Button>}
+          onClick={event => { event.preventDefault(); event.stopPropagation(); move('backlog'); }}><StatusDotSlot tone={statusTone('backlog')} />退回未启动</Button>}
         {destinations.includes('cancelled') && <Button variant="ghost" size="sm" className={cn('w-full justify-start gap-2 px-2 text-left text-destructive', touch)} disabled={transition.isPending} onClick={() => {
           transition.reset();
           setCancelling(true);
-        }}><StatusDot tone={statusTone('cancelled')} />取消…</Button>}
+        }}><StatusDotSlot tone={statusTone('cancelled')} />取消…</Button>}
       </div>}
       {errorMessage ? <p role="alert" className="max-w-64 wrap-anywhere text-xs text-destructive">{errorMessage}</p> : null}
     </PopoverContent>

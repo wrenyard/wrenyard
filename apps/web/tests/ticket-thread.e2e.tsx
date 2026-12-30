@@ -202,7 +202,7 @@ describe('Ticket thread', () => {
     const titles = () => events().map(node => node.title);
     expect(events().map(node => node.dataset.event)).toEqual(['round', 'notice', 'archived', 'ac', 'ci']);
     expect(titles()).toEqual([expect.stringContaining('状态：待处理 → 进行中'), '已更新资料', '历史自动修复记录（已折叠）', 'AC「Caption is visible」未通过', '合入前 CI 未通过：`pnpm test` 退出 1']);
-    expect(events().every(node => node.firstElementChild?.classList.contains('size-5') && node.querySelector('time') && !node.querySelector('pre'))).toBe(true);
+    expect(events().every(node => node.firstElementChild?.classList.contains('size-[18px]') && node.querySelector('time') && !node.querySelector('pre'))).toBe(true);
     expect(events().filter(node => node.querySelector('button')).map(node => node.dataset.event)).toEqual(['round', 'archived', 'ci']);
     expect(thread.textContent).not.toMatch(/system/);
     const failed = thread.querySelector('[data-event="ci"]')!;
@@ -310,9 +310,40 @@ describe('Ticket thread', () => {
     expect(rounds[0].textContent).toContain('系统派发了');
     expect(rounds[1].textContent).toContain('第 2 轮派发了');
     expect(rounds[1].getAttribute('title')).toContain('状态：待处理 → 进行中');
-    expect(rounds[1].querySelector('button[aria-label="编码实施 · 运行中"]')?.textContent).toContain('Pi · Worker');
+    const roundButton = rounds[1].querySelector('button[aria-label="编码实施 · 运行中"]')!;
+    expect(roundButton.textContent).toContain('Worker');
+    expect(roundButton.textContent).not.toContain('Pi · Worker');
+    expect(roundButton.querySelector('[data-client-icon="pi"]')?.getAttribute('aria-label')).toBe('Pi');
+    expect(roundButton.getAttribute('title')).toContain('Pi · Worker');
+    expect(roundButton.className).toContain('rounded-sm');
+    expect(roundButton.className).not.toContain('rounded-full');
     expect(timeline.querySelectorAll('[data-event="notice"]')).toHaveLength(4);
     expect(timeline.textContent).not.toContain('展开');
+  });
+
+  it('keeps transition lines concise and never merges rework-linked comments with following bot replies', async () => {
+    const { key } = await api.ticket.create({ title: 'Rework comment boundary', project: 'sample' });
+    const brief = '请去除系统状态行里的重复原因，并保持返工回复标题清晰。';
+    vi.setSystemTime(base);
+    TicketBoard.run(workspace, false, board => board.claim(key, { todo_id: todo, worktree_id: todo, branch: `wrenyard/${todo}` }));
+    vi.setSystemTime(base + 60_000);
+    TicketBoard.run(workspace, false, board => board.queueRework(key, brief, 'bot:sample-bot'));
+    vi.setSystemTime(base + 60_045);
+    TicketBoard.run(workspace, false, board => board.comment(key, '已按照评论要求安排返工。', 'bot:sample-bot'));
+
+    const panel = await openTicket(key);
+    const thread = panel.querySelector('[aria-label="Thread"]')!;
+    const statusLines = [...thread.querySelectorAll<HTMLElement>('[data-event="status"]')].map(node => node.textContent);
+    expect(statusLines.some(line => line?.includes('状态：进行中 → 待处理'))).toBe(true);
+    expect(statusLines.some(line => line?.includes(brief))).toBe(false);
+
+    const reworkRow = thread.querySelector<HTMLElement>('[data-message-id="comment:c1"]')!;
+    const followUpRow = thread.querySelector<HTMLElement>('[data-message-id="comment:c2"]')!;
+    expect(reworkRow.getAttribute('data-continued')).not.toBe('true');
+    expect(reworkRow.querySelector('strong')?.textContent).toBe('#sample');
+    expect(followUpRow.getAttribute('data-continued')).not.toBe('true');
+    expect(followUpRow.querySelector('strong')?.textContent).toBe('#sample');
+    expect(followUpRow.textContent).toContain('已按照评论要求安排返工。');
   });
 
   it('keeps the composer at the bottom and sends on Enter without a Thread reply action', async () => {
@@ -360,15 +391,16 @@ describe('Ticket thread', () => {
     expect(thread.querySelector('[data-message-id="next-day"]')?.className).toContain('px-0');
   }, 30_000);
 
-  // Source: Independent Bot Harness spec, section 9 (2026-12-11): the ticket Bot shows only typing
-  // while working (no phase or elapsed time), polls each second until it finishes, and shows a dismissible failure row on error.
+  // Source: Independent Bot Harness spec, section 9 (2026-12-11): when an execution stage is already active,
+  // only that single status row appears above the composer while the ticket Bot still polls every second,
+  // and errors render as a dismissible failure row in the thread.
   it('shows the ticket Bot as typing while working and as a dismissible failure on error', async () => {
     const { key } = await richTicket();
     const chatKey = ['workspace', generation, 'ticket', key, 'chat'];
     const startedAt = new Date(base + day + 8 * 60_000).toISOString();
     vi.setSystemTime(base + day + 8 * 60_000 + 12_000);
-    // The daemon reports typing with every read of the discussion until the turn ends.
-    let runs: BotActivity[] = [{ botId: 'ticket-bot', status: 'typing', startedAt, updatedAt: startedAt }];
+    // The daemon reports typing with live action detail until the turn ends.
+    let runs: BotActivity[] = [{ botId: 'ticket-bot', status: 'typing', detail: '正在查看单据…', startedAt, updatedAt: startedAt }];
     const read = api.ticket.chat.list;
     const list = vi.spyOn(api.ticket.chat, 'list').mockImplementation(async params => ({ ...await read(params), activeRuns: runs }));
     vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval', 'Date'] });
@@ -378,23 +410,40 @@ describe('Ticket thread', () => {
       const panel = await openTicket(key);
       await settle();
       const thread = panel.querySelector('[aria-label="Thread"]')!;
-      const status = panel.querySelector('[data-composer]')!.previousElementSibling!;
-      expect(status.getAttribute('data-bot-activity')).toBe('ticket-bot');
-      expect(status.textContent).toBe('单据助手正在回复…');
+      const form = panel.querySelector('[data-composer]')!;
+      const footer = form.parentElement!;
+      const status = form.previousElementSibling!;
+      expect(footer.querySelectorAll('[role="status"]')).toHaveLength(1);
+      expect(status.getAttribute('data-event')).toBe('live');
       expect(status.getAttribute('aria-live')).toBe('polite');
+      expect(status.textContent).toContain('执行员正在执行');
+      expect(panel.querySelector('[data-bot-activity]')).toBeNull();
       expect(thread.querySelector('[data-bot-activity]')).toBeNull();
       const reads = () => list.mock.calls.length;
-      // A typing turn reads every second.
+      // A typing turn still polls every second while keeping the single live execution stage row above the composer.
+      runs = [{ botId: 'ticket-bot', status: 'typing', detail: '正在阅读文档…', startedAt, updatedAt: new Date(base + day + 8 * 60_000 + 12_500).toISOString() }];
       const working = reads();
       await act(async () => { vi.advanceTimersByTime(999); });
       expect(reads()).toBe(working);
       await act(async () => { vi.advanceTimersByTime(1); });
       await settle();
       expect(reads()).toBe(working + 1);
-      // A failed turn shows a dismissible alert without fast polling.
+      expect(footer.querySelectorAll('[role="status"]')).toHaveLength(1);
+      expect(form.previousElementSibling?.getAttribute('data-event')).toBe('live');
+      expect(panel.querySelector('[data-bot-activity]')).toBeNull();
+      // Legacy peers without detail also keep the single status row cleanly.
+      runs = [{ botId: 'ticket-bot', status: 'typing', startedAt, updatedAt: new Date(base + day + 8 * 60_000 + 12_800).toISOString() }];
+      await act(() => cache.refetchQueries({ queryKey: chatKey }));
+      await settle();
+      expect(footer.querySelectorAll('[role="status"]')).toHaveLength(1);
+      expect(form.previousElementSibling?.getAttribute('data-event')).toBe('live');
+      expect(panel.querySelector('[data-bot-activity]')).toBeNull();
+      // A failed turn shows a dismissible alert in the thread without fast polling.
       runs = [{ botId: 'ticket-bot', status: 'failed', error: '模型不可用', startedAt, updatedAt: new Date(base + day + 8 * 60_000 + 13_000).toISOString() }];
       await act(() => cache.refetchQueries({ queryKey: chatKey }));
       await settle();
+      expect(footer.querySelectorAll('[role="status"]')).toHaveLength(1);
+      expect(footer.querySelector('[data-bot-activity]')).toBeNull();
       const failedRow = thread.querySelector<HTMLElement>('ol > li[data-bot-activity="ticket-bot"]')!;
       expect(failedRow.querySelector('[role="alert"]')?.textContent).toBe('回复失败：模型不可用');
       const failedReads = reads();
@@ -405,10 +454,11 @@ describe('Ticket thread', () => {
       expect(reads()).toBe(failedReads + 1);
       await act(() => failedRow.querySelector<HTMLButtonElement>('button[aria-label="关闭 单据助手 的失败提示"]')!.click());
       expect(thread.querySelector('[data-bot-activity]')).toBeNull();
-      // The turn ends: no activity row remains.
+      // The turn ends: no bot activity row remains.
       runs = [];
       await act(() => cache.refetchQueries({ queryKey: chatKey }));
       await settle();
+      expect(footer.querySelectorAll('[role="status"]')).toHaveLength(1);
       expect(panel.querySelector('[data-bot-activity]')).toBeNull();
     } finally { vi.useRealTimers(); notifyManager.setScheduler(defaultScheduler); }
   }, 30_000);

@@ -14,6 +14,18 @@ import { isReadonlyTool, remoteReadonlyInvoker, type ReadonlyToolDevices } from 
 import { MESSAGE_TOOL, messageTrigger, type MessageDeliveryResult, type MessageScope, type MessageTrigger } from './message-trigger.mts'
 import { TICKET_AUTHORING_TEMPLATE } from '@wrenyard/protocol/workspace'
 import { TICKET_STATUSES } from '@wrenyard/protocol/common'
+import {
+  parsePipelineKey,
+  type PipelineConfig,
+  type PipelineListResult,
+  type PipelineLogsResult,
+  type PipelineReviewVerdict,
+  type PipelineRunsResult,
+  type PipelineRunSummary,
+  type PipelineSummary,
+  type PipelineTriggerResult,
+} from '@wrenyard/protocol/pipeline'
+import { redactDiagnosticText } from '../../execution/index.mts'
 import { methodRegistry, type WrenyardMethod } from '../../../protocol/registry.mts'
 import { TicketBoard } from '../../../core/ticket/store.mts'
 import { discoverProjects } from '../../../core/project/loader.mts'
@@ -186,6 +198,7 @@ const RPC_TOOLS = {
   ticket_deliver: 'ticket.deliver', ticket_reopen: 'ticket.reopen',
   ticket_comment: 'ticket.comment', ticket_close: 'ticket.close', ticket_link: 'ticket.link', ticket_unlink: 'ticket.unlink', ticket_spec: 'ticket.spec',
   project_list: 'project.list', project_describe: 'project.describe', project_status: 'project.status', project_diff: 'project.diff', project_worktree_list: 'project.worktree.list',
+  pipeline_list: 'pipeline.list', pipeline_logs: 'pipeline.logs', pipeline_run: 'pipeline.trigger',
   workspace_vcs_status: 'workspace.vcs.status', workspace_vcs_diff: 'workspace.vcs.diff',
   workspace_vcs_commit: 'workspace.vcs.commit', workspace_vcs_push: 'workspace.vcs.push', workspace_vcs_pull: 'workspace.vcs.pull',
 } satisfies Record<string, WrenyardMethod>
@@ -212,6 +225,9 @@ export function rpcToolSpec(name: string, method: WrenyardMethod): ToolSpec {
     : name === 'ticket_diff' ? 'Read patches for a ticket, optionally limited to paths or a commit.'
     : name === 'ticket_chat_read' ? 'Read the latest 10 discussion messages. Pass before to page backwards.'
     : name === 'project_list' ? 'Page through projects (50 by default). Use project_describe for configuration.'
+    : name === 'pipeline_list' ? 'List automation pipelines in your authorized project scope, including enabled state and latest run summary (runId, status, finishedAt).'
+    : name === 'pipeline_logs' ? 'Read redacted log output for a pipeline run in your authorized project scope. Pass runId and project (and optionally pipelineId, tailLines, offset, limit).'
+    : name === 'pipeline_run' ? 'Trigger a rerun of an authorized project automation pipeline, reusing existing concurrency guards and pre-execution review gates. Provide project, pipelineId and a clear reason.'
     : name === 'ticket_update' ? 'Update a ticket. Follow the ticket_create template for title and description. Only a human can edit Epic intent. You may change the title, story_fields and spec test definitions of a backlog Story in any authorized project. Before changing a Story, ask the user about each change as 「原：…」→「改：…」 with the reason and wait for agreement. Send story_fields for a Story, never description. A Story in in_progress, done or cancelled cannot be modified: create a new Story and ask the user to set supersedes to the old one. Never rewrite a person’s own words (human_input); writing description completes a pending enrichment round.'
     : name === 'ticket_start' ? 'Start a backlog Story to trigger planning, or resume a blocked ticket.'
     : name === 'ticket_deliver' ? 'Merge all commits on a clean Task, Bug or Subtask worktree. Repeat to retry. Deliver directly even with missing evidence. Pending and failed ACs become skipped only on successful merge. In authorized projects you may set ignore_checks to bypass spec tests and CI.'
@@ -257,6 +273,7 @@ export const WORKSPACE_FILES_LIST: ToolSpec = {
 /** The same permissions gate declaration and execution. */
 export function agentToolSpecs(permissions: readonly BotPermission[], project?: { allProjects: boolean }): BotTool[] {
   const tools: BotTool[] = [...TOOL_SPECS, ...rpcSpecs].filter(spec => {
+    if (!project && spec.name.startsWith('pipeline_')) return false
     if (project && !project.allProjects && spec.name.startsWith('workspace_vcs_')) return false
     const permission = toolPermission(spec.name)
     return permission === undefined || permissions.includes(permission)
@@ -323,6 +340,53 @@ function unknownProject(project: unknown): Error {
   return new Error(`Project '${String(project)}' is not registered`)
 }
 
+function forbiddenPipelineProject(project: unknown): Error {
+  return new Error(`Project '${String(project)}' is outside this Bot's authorized project scope.`)
+}
+
+function redactPipelineReview(verdict: PipelineReviewVerdict | undefined): PipelineReviewVerdict | undefined {
+  if (!verdict) return undefined
+  return {
+    ...verdict,
+    summary: redactDiagnosticText(verdict.summary),
+    findings: verdict.findings.map(finding => ({
+      ...finding,
+      summary: redactDiagnosticText(finding.summary),
+    })),
+  }
+}
+
+type BotPipelineRunSummary = Omit<PipelineRunSummary, 'logPath'>
+
+function redactPipelineRun(run: PipelineRunSummary): BotPipelineRunSummary {
+  const { logPath: _logPath, ...rest } = run
+  const review = redactPipelineReview(rest.review)
+  return {
+    ...rest,
+    pipelineName: redactDiagnosticText(rest.pipelineName),
+    triggerReason: redactDiagnosticText(rest.triggerReason),
+    ...(rest.error !== undefined ? { error: redactDiagnosticText(rest.error) } : {}),
+    ...(review !== undefined ? { review } : {}),
+  }
+}
+
+type BotPipelineSummary = Omit<PipelineSummary, 'config' | 'lastRun'> & {
+  config: Omit<PipelineConfig, 'command'>
+  lastRun?: BotPipelineRunSummary
+}
+
+function redactPipelineSummary(summary: PipelineSummary): BotPipelineSummary {
+  const { command: _command, ...config } = summary.config
+  return {
+    ...summary,
+    config: {
+      ...config,
+      name: redactDiagnosticText(config.name),
+    },
+    ...(summary.lastRun ? { lastRun: redactPipelineRun(summary.lastRun) } : {}),
+  }
+}
+
 /**
  * Build the tool executor over the daemon services. The returned function maps
  * one model tool call onto one `done` payload or one `failed` message and never
@@ -358,12 +422,62 @@ export function createAgentToolRunner(deps: ReadonlyToolDevices & { rpc: Pick<Rp
         }
         if (allowedProjects && method.startsWith('workspace.vcs.')) return failed('Workspace version control requires access to all projects.')
         if (method === 'ticket.create' && allowedProjects && args.project == null) return failed('project is required for a Bot with a project scope.')
+        if (method === 'ticket.create' && allowedProjects && isPlainObject(args.pipeline_failure)) {
+          const parsed = typeof args.pipeline_failure.pipelineKey === 'string' ? parsePipelineKey(args.pipeline_failure.pipelineKey) : null
+          if (parsed && !projectAllowed(access, parsed.project)) throw forbiddenPipelineProject(parsed.project)
+        }
         // A scoped Bot names exactly a registered project: an unregistered ID below a grant would otherwise reach the board, whose error lists every project.
         if (method === 'project.diff' || method === 'project.worktree.list') requireString(args, 'project', 'A project is required.')
         const scopedProject = allowedProjects && (method === 'ticket.create' || method === 'project.describe')
         const namedProject = isReadonlyTool(method) && method.startsWith('project.') && (method !== 'project.status' || args.project !== undefined)
         if ((scopedProject || namedProject) && (!projectAllowed(access, args.project) || !discoverProjects(ctx.workspaceRoot, true).has(args.project as string))) {
           throw unknownProject(args.project)
+        }
+        if (method === 'pipeline.list' && args.project !== undefined) {
+          const project = requireString(args, 'project', 'project must be a nonempty string.')
+          if (!projectAllowed(access, project)) throw forbiddenPipelineProject(project)
+        }
+        if (method === 'pipeline.trigger') {
+          const project = requireString(args, 'project', 'A project is required.')
+          requireString(args, 'pipelineId', 'A pipelineId is required.')
+          if (!projectAllowed(access, project)) throw forbiddenPipelineProject(project)
+        }
+        if (method === 'pipeline.logs') {
+          const runId = requireString(args, 'runId', 'runId is required.')
+          if (args.project !== undefined) {
+            const project = requireString(args, 'project', 'project must be a nonempty string.')
+            if (!projectAllowed(access, project)) throw forbiddenPipelineProject(project)
+          } else if (allowedProjects) {
+            let resolvedProject: string | undefined
+            let resolvedPipelineId: string | undefined
+            try {
+              const listed = await deps.rpc.invoke('pipeline.list', { includeDisabled: true }) as PipelineListResult
+              const matched = listed.pipelines.find(summary => summary.lastRun?.runId === runId)
+              if (matched) {
+                if (!projectAllowed(access, matched.project)) throw forbiddenPipelineProject(matched.project)
+                resolvedProject = matched.project
+                resolvedPipelineId = matched.config.id
+              }
+            } catch (error) {
+              if (error instanceof Error && error.message.includes('authorized project scope')) throw error
+            }
+            if (!resolvedProject) {
+              try {
+                const recent = await deps.rpc.invoke('pipeline.runs', { limit: 200 }) as PipelineRunsResult
+                const matchedRun = recent.runs.find(run => run.runId === runId)
+                if (matchedRun) {
+                  if (!projectAllowed(access, matchedRun.project)) throw forbiddenPipelineProject(matchedRun.project)
+                  resolvedProject = matchedRun.project
+                  resolvedPipelineId = matchedRun.pipelineId
+                }
+              } catch (error) {
+                if (error instanceof Error && error.message.includes('authorized project scope')) throw error
+              }
+            }
+            if (!resolvedProject) throw new Error('project is required when reading pipeline logs for a scoped Bot.')
+            args.project = resolvedProject
+            if (args.pipelineId === undefined && resolvedPipelineId) args.pipelineId = resolvedPipelineId
+          }
         }
         const invokeContext = { relayHops: (ctx.relayHops ?? 0) + 1, wakeSource: ctx.wakeSource, enrichment: ctx.enrichment,
           channelHumanInput: ctx.channelHumanInput, actor: `bot:${ctx.botId}`, signal: ctx.signal, allProjects: access === '*',
@@ -412,6 +526,29 @@ export function createAgentToolRunner(deps: ReadonlyToolDevices & { rpc: Pick<Rp
         const invoke = async (params: Record<string, unknown>) => {
           const result = remote ? await remote(params) : await deps.rpc.invoke(method, params, invokeContext)
           if (method === 'ticket.get') checkTicket(access, result as TicketView)
+          if (method === 'pipeline.list') {
+            const listed = result as PipelineListResult
+            return {
+              pipelines: listed.pipelines
+                .filter(summary => projectAllowed(access, summary.project))
+                .map(redactPipelineSummary),
+            }
+          }
+          if (method === 'pipeline.logs') {
+            const logs = result as PipelineLogsResult
+            const review = redactPipelineReview(logs.review)
+            return {
+              // Complete log lines are already redacted before pagination on both local and
+              // Mesh-forwarded reads; do not re-redact paginated slices or byte offsets and
+              // requested limits can diverge (e.g. expanding `token=[` to `token=[REDACTED]`).
+              ...logs,
+              ...(review !== undefined ? { review } : {}),
+            }
+          }
+          if (method === 'pipeline.trigger') {
+            const triggered = result as PipelineTriggerResult
+            return { ...triggered, run: redactPipelineRun(triggered.run) }
+          }
           return result
         }
         const output = readOptions[method] ? await botRead(method, args, ctx.workspaceRoot, invoke, invokeContext.allowedProjects) : await invoke(args)

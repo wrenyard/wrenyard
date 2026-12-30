@@ -142,16 +142,16 @@ it.each<[string, Partial<TicketQueueRow>, boolean]>([
   ['受阻', { status: 'blocked', reviewNeeded: true }, false],
   ['等待决策', { decision: { channelId: 'channel', messageId: 'choice', cardIndex: 0 } }, false],
   ['受阻', { status: 'blocked', activeKind: 'agent', activeSessions: 1 }, false],
-  ['限流等待', { upstream_paused: pause, activeKind: 'ci' }, false],
-  ['验收中', { activeKind: 'ci', activeSessions: 1 }, false],
-  ['助手处理中', { activeKind: 'bot', activeSessions: 1, automation: true }, false],
-  ['正在编码', { activeKind: 'agent', gateFailed: true }, false],
+  ['模型限流', { upstream_paused: pause, activeKind: 'ci' }, false],
+  ['交付中', { activeKind: 'ci', activeSessions: 1 }, false],
+  ['验收中', { activeKind: 'bot', activeSessions: 1, automation: true }, false],
+  ['编码中', { activeKind: 'agent', gateFailed: true }, false],
   ['工作中', {}, false],
   ['排队中', { status: 'todo' }, false],
   ['已完成', { status: 'done', activeKind: 'bot' }, false],
-  ['正在编码', { activeSessions: 1 }, false],
-  ['正在交付', { activeKind: 'preparing', automation: true }, false],
-  ['正在交付', { activeKind: 'system_wait', automation: true }, false],
+  ['编码中', { activeSessions: 1 }, false],
+  ['交付中', { activeKind: 'preparing', automation: true }, false],
+  ['交付中', { activeKind: 'system_wait', automation: true }, false],
   ['工作中', { automation: true }, false],
   ['工作中', { activeKind: 'system_wait', activeStage: 'waiting_backoff' }, true],
   ['工作中', { activeKind: 'bot', upstream_paused: pause }, true],
@@ -196,13 +196,14 @@ it('shows an upstream pause in the work queue and ticket detail until the worker
     paused: { reason: 'upstream_paused', phase: 'worker', pause_kind: 'upstream_quota', pause_detail: 'HTTP 429', count: 1,
       paused_at: now, resume_after: new Date(Date.now() + 60000).toISOString(), elapsed_ms: 0, forced: false, pi_session_id: 'private' } });
   await mount();
-  const row = rows('工作中')[0];
-  expect(row.textContent).toContain('限流等待 · 1 分钟后重试');
+  const row = rows('排队中')[0];
+  expect(row.firstElementChild?.getAttribute('aria-label')).toBe('模型限流 · 1 分钟后重试');
+  expect(row.lastElementChild?.textContent).not.toContain('模型限流');
   expect(row.textContent).not.toContain('门禁未通过');
+  expect(list('工作中')).toBeNull();
   await click(row);
-  await wait(() => expect(canvas()?.querySelector('[data-property="live"]')?.textContent).toBe('限流等待 · 1 分钟后重试'));
-  expect(canvas()?.textContent).toContain('HTTP 429');
-  expect(canvas()?.textContent).toContain('自动重试');
+  await wait(() => expect(canvas()?.querySelector('[data-property="live"]')?.textContent).toBe('模型限流 · 1 分钟后重试'));
+  expect(canvas()?.textContent).toContain('模型限流 (HTTP 429) · 1 分钟后重试');
   expect(canvas()?.textContent).not.toContain('门禁未通过');
   expect((await api.ticket.get({ key })).upstream_paused).not.toHaveProperty('pi_session_id');
   state.writeTodo({ ...state.readTodo(id), paused: undefined });
@@ -265,14 +266,14 @@ it('ST-4 keeps every execution ticket in one group and shows the question of a q
   const ticket = (key: string, fields: Partial<TicketQueueRow>): TicketQueueRow => ({ key, title: `Title ${key}`, type: 'task', project: 'demo',
     status: 'in_progress', labels: [], priority: 'medium', activeSessions: 0, updated_at: ago(3600), ...fields });
   const tickets = [
-    ticket('DEMO-1', { decision: decision('one'), reviewNeeded: true, run_state: { phase: 'bot_working' } }),
+    ticket('DEMO-1', { decision: decision('one'), reviewNeeded: true, run_state: { phase: 'reviewing' } }),
     ticket('DEMO-2', { status: 'blocked', blockedReason: 'Target branch is missing' }),
-    ticket('DEMO-3', { gateFailed: true, run_state: { phase: 'bot_working' } }),
+    ticket('DEMO-3', { gateFailed: true, run_state: { phase: 'reviewing' } }),
     ticket('DEMO-4', { gateFailed: true, run_state: { idle_since: ago(61) } }),
     ticket('DEMO-5', { run_state: { idle_since: ago(59) } }),
     ticket('DEMO-6', { run_state: { idle_since: ago(61) } }),
-    ticket('DEMO-7', { run_state: { phase: 'paused_recoverable', idle_since: ago(-300) } }),
-    ticket('DEMO-8', { reviewNeeded: true, run_state: { phase: 'bot_working' } }),
+    ticket('DEMO-7', { run_state: { phase: 'waiting', idle_since: ago(-300) } }),
+    ticket('DEMO-8', { reviewNeeded: true, run_state: { phase: 'reviewing' } }),
     ticket('DEMO-9', { status: 'todo' }),
     ticket('DEMO-10', { status: 'todo', decision: decision('ten'), reviewNeeded: true }),
     ticket('DEMO-11', { status: 'done', completed_at: ago(60) }),
@@ -285,8 +286,8 @@ it('ST-4 keeps every execution ticket in one group and shows the question of a q
   const attention = work.attention.flatMap(item => 'ticket' in item ? [item.ticket.key] : []);
   const groups = { attention, working: work.working.map(row => row.key), queued: work.queued.map(row => row.key), completed: work.completed.map(row => row.key) };
   expect(groups.attention.sort()).toEqual(['DEMO-1', 'DEMO-2', 'DEMO-4', 'DEMO-6']);
-  expect(groups.working).toEqual(['DEMO-3', 'DEMO-5', 'DEMO-7', 'DEMO-8']);
-  expect(groups.queued).toEqual(['DEMO-9', 'DEMO-10']);
+  expect(groups.working).toEqual(['DEMO-3', 'DEMO-5', 'DEMO-8']);
+  expect(groups.queued).toEqual(['DEMO-7', 'DEMO-9', 'DEMO-10']);
   expect(groups.completed).toEqual(['DEMO-11']);
   const all = Object.values(groups).flat();
   expect(new Set(all).size).toBe(all.length);
@@ -296,9 +297,10 @@ it('ST-4 keeps every execution ticket in one group and shows the question of a q
   const status = (group: string, text: string) => rows(group).find(row => row.textContent?.includes(text))?.firstElementChild?.getAttribute('aria-label');
   expect(status('需要关注', 'Question ten')).toBe('等待决策');
   expect(status('排队中', 'DEMO-10')).toBe('排队中');
-  expect(status('需要关注', 'DEMO-4')).toBe('门禁未通过');
-  expect(status('需要关注', 'DEMO-6')).toBe('等待处理');
-  expect(status('工作中', 'DEMO-8')).toBe('助手处理中');
+  expect(status('排队中', 'DEMO-7')).toBe('等待继续 · 5 分钟后重试');
+  expect(status('需要关注', 'DEMO-4')).toBe('严重门禁失败');
+  expect(status('需要关注', 'DEMO-6')).toBe('停滞待查');
+  expect(status('工作中', 'DEMO-8')).toBe('验收中');
   await click(rows('需要关注').find(row => row.textContent?.includes('Question ten'))!);
   expect(getSidePanelState()).toMatchObject({ view: 'ticket', ticketKey: 'DEMO-10' });
 });
@@ -326,7 +328,7 @@ it('ST-5 moves an idle ticket to attention on the clock alone and opens its chan
   expect(read.mock.calls.filter(([method]) => method === 'ticket.summaries')).toEqual([]);
   const row = (title: string) => rows('需要关注').find(item => item.textContent?.includes(title))!;
   const icon = row('Export totals').firstElementChild!;
-  expect(icon.getAttribute('aria-label')).toBe('等待处理');
+  expect(icon.getAttribute('aria-label')).toBe('停滞待查');
   expect(icon.querySelector('.lucide-circle-pause.text-warning')).toBeTruthy();
   expect(host.querySelector('button[aria-label="工作"]')?.getAttribute('aria-description')).toBe('2 项未完成，含 2 项需关注');
 
@@ -341,29 +343,50 @@ it('ST-5 moves an idle ticket to attention on the clock alone and opens its chan
 // Source: unified ticket status and work queue spec, section 5.
 it('ST-2 counts down to the retry of a cooldown and shows only the pause without a retry time', async () => {
   const base = Date.parse('2026-06-01T12:00:00Z');
-  vi.useFakeTimers({ toFake: ['Date', 'setInterval', 'clearInterval'], now: base });
+  vi.useFakeTimers({ toFake: ['Date', 'setInterval', 'clearInterval', 'setTimeout', 'clearTimeout'], now: base });
   const at = (minutes: number) => new Date(base + minutes * 60_000).toISOString();
   const ticket = (key: string, fields: Partial<TicketQueueRow>): TicketQueueRow => ({ key, title: `Title ${key}`, type: 'task', project: 'demo',
     status: 'in_progress', labels: [], priority: 'medium', activeSessions: 0, updated_at: at(0), ...fields });
   const tickets = [
-    ticket('DEMO-1', { upstream_paused: { ...pause, paused_at: at(0), resume_after: at(3) }, run_state: { phase: 'paused_recoverable', idle_since: at(3) } }),
-    ticket('DEMO-2', { run_state: { phase: 'paused_recoverable', idle_since: at(3) } }),
-    ticket('DEMO-3', { run_state: { phase: 'paused_recoverable' } }),
+    ticket('DEMO-1', { upstream_paused: { ...pause, paused_at: at(0), resume_after: at(3) }, run_state: { phase: 'waiting', idle_since: at(3) } }),
+    ticket('DEMO-2', { run_state: { phase: 'waiting', idle_since: at(3) } }),
+    ticket('DEMO-3', { run_state: { phase: 'waiting' } }),
   ];
   await act(() => root.render(<QueryClientProvider client={cache}><WorkQueue work={groupWork(tickets, [], undefined, undefined, base)}
     tickets={tickets} generation={generation} api={api} /></QueryClientProvider>));
-  const labels = () => rows('工作中').map(row => {
+  expect(list('工作中')).toBeNull();
+  const labels = () => rows('排队中').map(row => {
     const label = row.firstElementChild!.getAttribute('aria-label')!;
-    expect(row.firstElementChild!.querySelector('.lucide-pause.text-muted-foreground')).toBeTruthy();
-    expect(row.lastElementChild!.textContent).toContain(label);
+    expect(row.firstElementChild!.querySelector('svg[data-status-icon="waiting"].text-muted-foreground')).toBeTruthy();
+    expect(row.lastElementChild!.textContent).not.toContain(label);
     return label;
   });
-  expect(labels()).toEqual(['限流等待 · 3 分钟后重试', '限流等待 · 3 分钟后重试', '限流等待']);
-  expect(rows('工作中')[0].querySelector('[title*="HTTP 429"]')?.textContent).toBe('限流等待 · 3 分钟后重试');
-  await act(async () => { vi.advanceTimersByTime(150_000); });
-  expect(labels()).toEqual(['限流等待 · 1 分钟后重试', '限流等待 · 1 分钟后重试', '限流等待']);
+  expect(labels()).toEqual(['模型限流 · 3 分钟后重试', '等待继续 · 3 分钟后重试', '等待设备计算资源']);
+
+  const hoverTooltip = async (target: Element) => {
+    await act(async () => {
+      for (const type of ['pointerover', 'mouseenter', 'mousemove']) {
+        target.dispatchEvent(new PointerEvent(type, { bubbles: true, pointerType: 'mouse' }));
+      }
+      await vi.advanceTimersByTimeAsync(1000);
+    });
+    const text = document.querySelector('[data-slot="tooltip-content"]')?.textContent;
+    await act(async () => {
+      target.dispatchEvent(new PointerEvent('pointerleave', { bubbles: true, pointerType: 'mouse' }));
+      target.dispatchEvent(new MouseEvent('mouseleave', { bubbles: true }));
+      await vi.advanceTimersByTimeAsync(1000);
+    });
+    return text;
+  };
+  expect(await hoverTooltip(rows('排队中')[0].firstElementChild!)).toBe('模型限流 (HTTP 429) · 3 分钟后重试');
+  expect(await hoverTooltip(rows('排队中')[1].firstElementChild!)).toBe('等待继续 · 3 分钟后重试');
+  expect(await hoverTooltip(rows('排队中')[2].firstElementChild!)).toBe('等待设备计算资源');
+
+  await act(async () => { vi.advanceTimersByTime(144_000); });
+  expect(labels()).toEqual(['模型限流 · 1 分钟后重试', '等待继续 · 1 分钟后重试', '等待设备计算资源']);
   await act(async () => { vi.advanceTimersByTime(30_000); });
-  expect(labels()).toEqual(['限流等待', '限流等待', '限流等待']);
+  expect(labels()).toEqual(['模型限流', '等待设备计算资源', '等待设备计算资源']);
+  expect(await hoverTooltip(rows('排队中')[0].firstElementChild!)).toBe('模型限流 (HTTP 429)');
 });
 
 // Channel ask_question and tiered Bot authority contract.
@@ -700,7 +723,7 @@ it('resolves a standalone channel decision from the canvas without switching to 
   expect(location.search).toBe(`?id=${channel.id}&thread=${message.id}&message=${message.id}`);
 });
 
-it('ST-1 shows clock icon, 等待磁盘空间 copy, and GB comparison tooltip for disk-waiting todo tickets in queued group', async () => {
+it('ST-1 shows warning icon, 磁盘不足 copy, and GB comparison tooltip in attention group for disk-waiting todo tickets', async () => {
   const gib = 1024 ** 3;
   const waitingDetail = { availableBytes: Math.round(3.2 * gib), requiredBytes: 6 * gib };
   const baseTicket: TicketQueueRow = {
@@ -712,29 +735,32 @@ it('ST-1 shows clock icon, 等待磁盘空间 copy, and GB comparison tooltip fo
     const devices = { settled: true, nodes: [{ name: 'alpha', online: !offline, isSelf: false }] };
     await act(() => root.render(<QueryClientProvider client={cache}><WorkQueue work={groupWork(tickets, [], devices)}
       tickets={tickets} generation={generation} devices={devices} api={api} /></QueryClientProvider>));
-    return rows('排队中')[0];
   };
 
-  // Unfinished prerequisite takes precedence over disk wait.
-  const blockedRow = await renderQueue([
+  // Unfinished prerequisite takes precedence over disk wait and keeps the ticket queued.
+  await renderQueue([
     { ...baseTicket, blockedBy: ['DEMO-1'] },
     { ...baseTicket, key: 'DEMO-1', status: 'in_progress', waitingReason: undefined, waitingDetail: undefined },
   ]);
+  const blockedRow = rows('排队中')[0];
   expect(blockedRow.firstElementChild?.getAttribute('aria-label')).toBe('等待 DEMO-1');
-  expect(blockedRow.textContent).not.toContain('等待磁盘空间');
+  expect(blockedRow.textContent).not.toContain('磁盘不足');
 
-  // Once prerequisite is archived (or absent), queued row shows disk wait icon, short copy, and tooltip.
-  const waitingRow = await renderQueue([
+  // Once prerequisite is archived (or absent), disk-waiting todo ticket moves to attention as yellow warning.
+  await renderQueue([
     { ...baseTicket, blockedBy: ['DEMO-1'] },
     { ...baseTicket, key: 'DEMO-1', status: 'done', waitingReason: undefined, waitingDetail: undefined },
   ]);
+  expect(list('排队中')).toBeNull();
+  const waitingRow = rows('需要关注')[0];
   expectTicketLayout(waitingRow, 'regular');
+  expect(waitingRow.getAttribute('data-severity')).toBe('warning');
   const icon = waitingRow.firstElementChild!;
-  expect(icon.querySelector('.lucide-clock.text-muted-foreground')?.getAttribute('width')).toBe('17');
-  expect(icon.getAttribute('aria-label')).toBe('等待磁盘空间');
-  expect(waitingRow.textContent).toContain('等待磁盘空间');
+  expect(icon.querySelector('.lucide-triangle-alert.text-warning')?.getAttribute('width')).toBe('17');
+  expect(icon.getAttribute('aria-label')).toBe('磁盘不足');
+  expect(waitingRow.textContent).toContain('磁盘不足');
 
-  const statusText = [...waitingRow.querySelectorAll('span')].find(node => node.textContent === '等待磁盘空间')!;
+  const statusText = [...waitingRow.querySelectorAll('span')].find(node => node.textContent === '磁盘不足')!;
   expect(statusText).toBeTruthy();
 
   vi.useFakeTimers();
@@ -744,7 +770,7 @@ it('ST-1 shows clock icon, 等待磁盘空间 copy, and GB comparison tooltip fo
     }
     await vi.advanceTimersByTimeAsync(1000);
   });
-  expect(document.querySelector('[data-slot="tooltip-content"]')?.textContent).toBe('等待磁盘空间 · 可用 3.2 GB / 需预留 6.0 GB');
+  expect(document.querySelector('[data-slot="tooltip-content"]')?.textContent).toBe('磁盘不足 · 剩余 3.2 GB / 需 6.0 GB');
   await act(async () => {
     icon.dispatchEvent(new PointerEvent('pointerleave', { bubbles: true, pointerType: 'mouse' }));
     icon.dispatchEvent(new MouseEvent('mouseleave', { bubbles: true }));
@@ -757,17 +783,190 @@ it('ST-1 shows clock icon, 等待磁盘空间 copy, and GB comparison tooltip fo
     }
     await vi.advanceTimersByTimeAsync(1000);
   });
-  expect(document.querySelector('[data-slot="tooltip-content"]')?.textContent).toBe('可用 3.2 GB / 需预留 6.0 GB');
+  expect(document.querySelector('[data-slot="tooltip-content"]')?.textContent).toBe('剩余 3.2 GB / 需 6.0 GB');
   vi.useRealTimers();
 
-  // Offline device hides live disk wait state.
-  const offlineRow = await renderQueue([baseTicket], true);
+  // Offline device hides live disk wait state and keeps ticket queued.
+  await renderQueue([baseTicket], true);
+  const offlineRow = rows('排队中')[0];
   expect(offlineRow.firstElementChild?.getAttribute('aria-label')).toBe('排队中');
-  expect(offlineRow.textContent).not.toContain('等待磁盘空间');
+  expect(offlineRow.textContent).not.toContain('磁盘不足');
 
-  // Clearing waitingReason returns to ordinary queued circle icon.
-  const recoveredRow = await renderQueue([{ ...baseTicket, waitingReason: undefined, waitingDetail: undefined }]);
+  // Clearing waitingReason returns to ordinary queued circle icon in queued group.
+  await renderQueue([{ ...baseTicket, waitingReason: undefined, waitingDetail: undefined }]);
+  const recoveredRow = rows('排队中')[0];
   expect(recoveredRow.firstElementChild?.getAttribute('aria-label')).toBe('排队中');
   expect(recoveredRow.querySelector('.lucide-circle')).toBeTruthy();
-  expect(recoveredRow.textContent).not.toContain('等待磁盘空间');
+  expect(recoveredRow.textContent).not.toContain('磁盘不足');
+});
+
+it('layers red error and yellow warning attention items strictly across all 4 groups', async () => {
+  const now = Date.parse('2026-06-01T12:00:00Z');
+  vi.useFakeTimers({ toFake: ['Date', 'setInterval', 'clearInterval', 'setTimeout', 'clearTimeout'], now });
+  const ago = (seconds: number) => new Date(now - seconds * 1000).toISOString();
+  const row = (key: string, fields: Partial<TicketQueueRow>): TicketQueueRow => ({
+    key, title: `Task ${key}`, type: 'task', project: 'demo', status: 'in_progress',
+    env: 'local', labels: [], priority: 'medium', activeSessions: 0, updated_at: ago(120), ...fields,
+  });
+  const tickets: TicketQueueRow[] = [
+    row('DEMO-1', { status: 'blocked', blocked_kind: 'dirty_target', blocked_severity: 'warning', blockedReason: '主目录冲突 · main 改动重叠', auto_resume: { kind: 'checkout_ready', branch: 'main', paths: ['src/index.ts'] }, updated_at: ago(500) }),
+    row('DEMO-2', { status: 'blocked', blocked_kind: 'worktree_damaged', blocked_severity: 'error', blockedReason: '工作树异常 · 目录丢失', updated_at: ago(300) }),
+    row('DEMO-3', { status: 'blocked', blocked_kind: 'system_error', blocked_severity: 'error', blockedReason: '系统异常 · Git 进程崩溃', updated_at: ago(100) }),
+    row('DEMO-4', { status: 'blocked', blocked_kind: 'agent_unavailable', blocked_severity: 'warning', blockedReason: '模型不可用 · 候选全部失败', updated_at: ago(200) }),
+    row('DEMO-5', { run_state: { phase: 'cooking' } }),
+    row('DEMO-6', { run_state: { phase: 'reviewing' } }),
+    row('DEMO-7', { run_state: { phase: 'merging' } }),
+    row('DEMO-8', { run_state: { phase: 'waiting', idle_since: ago(-180) }, upstream_paused: { ...pause, paused_at: ago(10), resume_after: ago(-180) } }),
+    row('DEMO-9', { status: 'todo' }),
+    row('DEMO-10', { status: 'done', completed_at: ago(30) }),
+  ];
+  const work = groupWork(tickets, [], undefined, undefined, now);
+  await act(() => root.render(<QueryClientProvider client={cache}><WorkQueue work={work} tickets={tickets} generation={generation} api={api} /></QueryClientProvider>));
+
+  // Red errors sort strictly before yellow warnings in attention.
+  const attentionRows = rows('需要关注');
+  expect(attentionRows.map(item => item.getAttribute('data-severity'))).toEqual(['error', 'error', 'warning', 'warning']);
+  expect(titles('需要关注')).toEqual(['Task DEMO-2', 'Task DEMO-3', 'Task DEMO-1', 'Task DEMO-4']);
+  expect(queue().querySelector('[data-severity-count="error"]')?.textContent).toContain('2 异常');
+  expect(queue().querySelector('[data-severity-count="warning"]')?.textContent).toContain('2 提醒');
+
+  // Working contains only cooking, reviewing, merging; subtitles omit duplicate status text so device names stay intact.
+  expect(titles('工作中')).toEqual(['Task DEMO-5', 'Task DEMO-6', 'Task DEMO-7']);
+  expect(rows('工作中').map(item => item.querySelector('svg')?.getAttribute('data-status-icon'))).toEqual(['cooking', 'reviewing', 'merging']);
+  expect(rows('工作中').map(item => [...item.lastElementChild!.lastElementChild!.children].map(el => el.textContent))).toEqual([
+    ['DEMO-5', 'local'],
+    ['DEMO-6', 'local'],
+    ['DEMO-7', 'local'],
+  ]);
+  for (const item of rows('工作中')) {
+    const envSpan = item.lastElementChild!.lastElementChild!.children[1];
+    expect(envSpan.className).not.toContain('max-w-1/2');
+  }
+
+  // Attention rows keep blocked/error reasons in subtitles.
+  expect(attentionRows[0].lastElementChild!.lastElementChild!.textContent).toContain('工作树异常 · 目录丢失');
+  expect(attentionRows[2].lastElementChild!.lastElementChild!.textContent).toContain('主目录冲突 · main 改动重叠');
+
+  // Queued contains started waiting (rate limit) ahead of unstarted todo; waiting subtitle omits duplicate status text.
+  expect(titles('排队中')).toEqual(['Task DEMO-8', 'Task DEMO-9']);
+  expect(rows('排队中')[0].querySelector('svg')?.getAttribute('data-status-icon')).toBe('waiting');
+  expect([...rows('排队中')[0].lastElementChild!.lastElementChild!.children].map(el => el.textContent)).toEqual(['DEMO-8', 'local']);
+  expect(rows('排队中')[1].querySelector('.lucide-circle')).toBeTruthy();
+
+  // Completed contains recent completions.
+  expect(titles(recent)).toEqual(['Task DEMO-10']);
+
+  // Blocked error icon tooltip does not repeat the status prefix already in blockedReason.
+  const worktreeIcon = attentionRows[0].firstElementChild!;
+  await act(async () => {
+    for (const type of ['pointerover', 'mouseenter', 'mousemove']) {
+      worktreeIcon.dispatchEvent(new PointerEvent(type, { bubbles: true, pointerType: 'mouse' }));
+    }
+    await vi.advanceTimersByTimeAsync(1000);
+  });
+  expect(document.querySelector('[data-slot="tooltip-content"]')?.textContent).toBe('工作树异常 · 目录丢失');
+});
+
+it('shows right-aligned unread dots for unread execution tickets and invokes onReadTicket only on explicit click', async () => {
+  const now = new Date().toISOString();
+  const onReadTicket = vi.fn();
+  const tickets: TicketQueueRow[] = [
+    { key: 'DEMO-1', title: 'Finished task', type: 'task', project: 'demo', status: 'done', completed_at: now, env: 'alpha', labels: [], priority: 'medium', activeSessions: 0, updated_at: now },
+    { key: 'DEMO-2', title: 'Read bug', type: 'bug', project: 'demo', status: 'done', completed_at: now, env: 'alpha', labels: [], priority: 'medium', activeSessions: 0, updated_at: now },
+    { key: 'DEMO-3', title: 'Story awaiting review', type: 'story', project: 'demo', status: 'in_progress', reviewNeeded: true, env: 'alpha', labels: [], priority: 'medium', activeSessions: 0, updated_at: now },
+  ];
+  await act(() => root.render(<QueryClientProvider client={cache}>
+    <WorkQueue work={groupWork(tickets)} tickets={tickets} generation={generation} api={api}
+      unreadTicketKeys={new Set(['DEMO-1', 'DEMO-3'])} onReadTicket={onReadTicket} />
+  </QueryClientProvider>));
+
+  const unreadRow = rows(recent).find(row => row.textContent?.includes('Finished task'))!;
+  const readRow = rows(recent).find(row => row.textContent?.includes('Read bug'))!;
+  const storyRow = rows('需要关注').find(row => row.textContent?.includes('Story awaiting review'))!;
+
+  const dot = unreadRow.querySelector('[data-unread-dot="true"]');
+  expect(dot).not.toBeNull();
+  expect(dot?.getAttribute('aria-label')).toBe('有未读动态');
+  expect(unreadRow.getAttribute('data-unread')).toBe('true');
+  expect(readRow.querySelector('[data-unread-dot="true"]')).toBeNull();
+  expect(storyRow.querySelector('[data-unread-dot="true"]')).toBeNull();
+
+  await click(readRow);
+  await click(storyRow);
+  expect(onReadTicket).not.toHaveBeenCalled();
+
+  await click(unreadRow);
+  expect(onReadTicket).toHaveBeenCalledTimes(1);
+  expect(onReadTicket).toHaveBeenCalledWith('DEMO-1');
+});
+
+it('synchronizes unread completion dots bidirectionally between WorkQueue and the activity feed without auto-clearing defaults or stories', async () => {
+  const { taskOne, bugTwo, storyKey } = TicketBoard.run(dir, false, board => {
+    const t1 = board.create({ title: 'Export monthly report', type: 'task' });
+    board.move(t1.key, 'in_progress', 'local');
+    recordMerge(board, t1.key);
+    const t2 = board.create({ title: 'Fix CSV escaping', type: 'bug' });
+    board.move(t2.key, 'in_progress', 'local');
+    recordMerge(board, t2.key);
+    const story = board.create({ title: 'Reporting story', type: 'story' });
+    board.move(story.key, 'in_progress', 'local');
+    board.move(story.key, 'done', 'local');
+    return { taskOne: t1.key, bugTwo: t2.key, storyKey: story.key };
+  });
+
+  // Pre-seed sessionStorage so AppShell auto-selects taskOne on initial mount; this must NOT clear its unread dot.
+  sessionStorage.setItem(`wrenyard.work.selection:${generation}`, taskOne);
+  await mount('/work', 'regular');
+
+  const bell = () => host.querySelector<HTMLButtonElement>('button[aria-label="动态"]')!;
+  const bellCount = () => bell().querySelector('[data-activity-badge]') ? bell().getAttribute('aria-description')?.split(' ')[0] : undefined;
+  const recentRow = (label: string) => rows(recent).find(row => row.textContent?.includes(label))!;
+  const hasDot = (label: string) => recentRow(label).querySelector('[data-unread-dot="true"]') !== null;
+
+  await wait(() => {
+    expect(hasDot('Export monthly report')).toBe(true);
+    expect(hasDot('Fix CSV escaping')).toBe(true);
+    expect(bellCount()).toBe('3');
+  });
+  // Auto-selection opened taskOne in the canvas without clearing its unread dot.
+  await wait(() => expect(title()).toBe('Export monthly report'));
+  expect(hasDot('Export monthly report')).toBe(true);
+
+  // Explicitly clicking taskOne in WorkQueue clears its dot in both WorkQueue and the activity feed.
+  await click(recentRow('Export monthly report'));
+  await wait(() => {
+    expect(hasDot('Export monthly report')).toBe(false);
+    expect(hasDot('Fix CSV escaping')).toBe(true);
+    expect(bellCount()).toBe('2');
+  });
+
+  // Open the activity feed: taskOne is read, while bugTwo and the Story completion remain unread.
+  await click(bell());
+  const feedDialog = () => document.querySelector('[role="dialog"][aria-label="动态"]')!;
+  await wait(() => expect(feedDialog()).toBeTruthy());
+  const unreadFeedRows = () => [...feedDialog().querySelectorAll('li > button')].filter(item => item.querySelector('[data-unread-dot]'));
+  expect(unreadFeedRows().map(item => item.textContent)).toEqual(expect.arrayContaining([
+    expect.stringContaining(bugTwo),
+    expect.stringContaining(storyKey),
+  ]));
+  expect(unreadFeedRows().some(item => item.textContent?.includes(taskOne))).toBe(false);
+
+  // Marking bugTwo read in the activity feed also clears its red dot in WorkQueue, while keeping Story unread.
+  const bugFeedRow = unreadFeedRows().find(item => item.textContent?.includes(bugTwo))!;
+  await click(bugFeedRow);
+  await wait(() => {
+    expect(hasDot('Fix CSV escaping')).toBe(false);
+    expect(bellCount()).toBe('1');
+  });
+
+  // Reopen the feed and verify only the Story notification remains unread, then clear it via the CheckCheck icon button.
+  await click(bell());
+  await wait(() => expect(feedDialog()).toBeTruthy());
+  expect(unreadFeedRows()).toHaveLength(1);
+  expect(unreadFeedRows()[0]!.textContent).toContain(storyKey);
+  await click(feedDialog().querySelector<HTMLButtonElement>('button[aria-label="全部已读"]')!);
+  await wait(() => expect(bellCount()).toBeUndefined());
+
+  // Wait for background markRead persistence before workspace teardown.
+  await service.activityRead.read();
 });

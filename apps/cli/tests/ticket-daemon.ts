@@ -2,7 +2,9 @@ import { randomUUID } from 'node:crypto'
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { setTimeout as delay } from 'node:timers/promises'
 import { fileURLToPath } from 'node:url'
+import { WrenyardIpcClient } from '@wrenyard/control'
 import { DaemonProcess } from '@wrenyard/daemon/supervisor'
 import type { WrenyardServiceConfig } from '@wrenyard/daemon/config'
 import { onTestFinished, vi } from 'vitest'
@@ -66,6 +68,23 @@ export function createTicketDaemon() {
     let stderr = ''
     daemon.child?.stderr?.on('data', chunk => { stderr = (stderr + chunk).slice(-4000) })
     try { await ready } catch (error) { throw new Error(`Test daemon startup failed\n${stderr}`, { cause: error }) }
+    // Wait for the daemon's initial startup poll to finish before tests create tickets or drive manual ticks.
+    const client = new WrenyardIpcClient({ path: socket })
+    try {
+      const deadline = Date.now() + 15_000
+      while (true) {
+        if (!daemon.running) throw new Error(`Test daemon exited during initial poll\n${stderr}`)
+        const status = await client.request<{ heartbeat: string | null }>('router.status', {})
+        if (status.heartbeat) {
+          const tick = await client.request<{ skipped?: string }>('router.tick', { dryRun: true })
+          if (!tick.skipped) break
+        }
+        if (Date.now() >= deadline) throw new Error(`Test daemon initial poll timed out\n${stderr}`)
+        await delay(25)
+      }
+    } finally {
+      client.close()
+    }
   }
   return { root, workspace, state, config, socket, start }
 }

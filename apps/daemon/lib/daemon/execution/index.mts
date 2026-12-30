@@ -110,6 +110,7 @@ export {
   type StoredTail,
 } from './live-turn.mts'
 export {
+  redactDiagnosticLineAsync,
   redactDiagnosticText,
   redactEvent,
   redactForLog,

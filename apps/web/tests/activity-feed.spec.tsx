@@ -75,7 +75,9 @@ const badge = () => bell().querySelector('[data-activity-badge]') ? bell().getAt
 const panel = () => document.querySelector('[role="dialog"][aria-label="动态"]');
 const unread = () => panel()?.querySelectorAll('[data-unread-dot]').length ?? 0;
 const show = () => act(() => bell().click());
-const click = (label: string) => act(() => [...panel()!.querySelectorAll('button')].find(button => button.textContent?.includes(label))!.click());
+const click = (label: string) => act(() => [...panel()!.querySelectorAll('button')]
+  .find(button => button.getAttribute('aria-label') === label || button.textContent?.includes(label))!.click());
+const markAllButton = () => panel()?.querySelector<HTMLButtonElement>('button[aria-label="全部已读"]');
 /** The page reloads with the same browser storage. */
 async function reloadShell() {
   await act(() => root.unmount());
@@ -328,4 +330,85 @@ it('merges bot alerts into chronological date groups in reverse time order witho
   } finally {
     vi.useRealTimers();
   }
+});
+
+it('places the mark-all-read CheckCheck icon button in the first group header and hides it in empty state', async () => {
+  await renderShell();
+  await show();
+
+  const sections = [...panel()!.querySelectorAll('section')];
+  expect(sections).toHaveLength(2);
+  // No standalone sticky top bar above the sections.
+  expect(panel()!.querySelector('.sticky')).toBeNull();
+
+  const firstHeader = sections[0]!.querySelector('h2')!.parentElement!;
+  const button = markAllButton()!;
+  expect(button).toBeTruthy();
+  expect(firstHeader.contains(button)).toBe(true);
+  expect(firstHeader.className).toContain('justify-between');
+  expect(sections[1]!.querySelector('button[aria-label="全部已读"]')).toBeNull();
+  expect(button.getAttribute('title')).toBe('全部已读');
+  expect(button.querySelector('svg.lucide-check-check')).not.toBeNull();
+  expect(button.className).toContain('pointer-coarse:min-h-11');
+  expect(button.className).toContain('pointer-coarse:min-w-11');
+  expect(button.disabled).toBe(false);
+
+  vi.useFakeTimers();
+  try {
+    await act(async () => {
+      for (const type of ['pointerover', 'mouseenter', 'mousemove']) {
+        button.dispatchEvent(new PointerEvent(type, { bubbles: true, pointerType: 'mouse' }));
+      }
+      await vi.advanceTimersByTimeAsync(1000);
+    });
+    expect(document.querySelector('[data-slot="tooltip-content"]')?.textContent).toBe('全部已读');
+  } finally {
+    vi.useRealTimers();
+  }
+
+  // Marking all read disables the button even though the review item remains unread.
+  await click('全部已读');
+  expect(markAllButton()!.disabled).toBe(true);
+  expect(unread()).toBe(1);
+
+  // Empty state renders no mark-all-read bar or icon button.
+  await act(async () => {
+    vi.useFakeTimers();
+    try {
+      queryClient.setQueryData(queryKey, { items: [] });
+      await vi.advanceTimersByTimeAsync(0);
+    } finally { vi.useRealTimers(); }
+  });
+  expect(panel()!.textContent).toContain('最近 7 天没有动态');
+  expect(markAllButton()).toBeNull();
+});
+
+it('batch-marks unread non-review items for a single ticket without affecting reviews or story items', async () => {
+  const now = Date.now();
+  const ticketItems: ActivityItem[] = [
+    { id: 'TKT-1:done:1', kind: 'done', title: '导出报表', ticketKey: 'TKT-1', ticketType: 'task', at: new Date(now - 2000).toISOString() },
+    { id: 'TKT-1:done:2', kind: 'done', title: '导出报表（重跑）', ticketKey: 'TKT-1', ticketType: 'task', at: new Date(now - 1000).toISOString() },
+    { id: 'TKT-1:review:1', kind: 'review', title: '确认导出范围', ticketKey: 'TKT-1', ticketType: 'task', at: new Date(now - 3000).toISOString() },
+    { id: 'TKT-2:done:1', kind: 'done', title: '用户故事完成', ticketKey: 'TKT-2', ticketType: 'story', at: new Date(now - 1500).toISOString() },
+  ];
+  let latest!: ReturnType<typeof useActivityReadState>;
+  function Harness() {
+    latest = useActivityReadState(ticketItems);
+    return null;
+  }
+  await act(() => root.render(<Harness />));
+  expect([...latest.unreadIds].sort()).toEqual(['TKT-1:done:1', 'TKT-1:done:2', 'TKT-1:review:1', 'TKT-2:done:1']);
+
+  await act(() => { latest.markTicketRead('TKT-1'); });
+  expect([...latest.unreadIds].sort()).toEqual(['TKT-1:review:1', 'TKT-2:done:1']);
+  expect(nodes.markRead).toHaveBeenCalledTimes(1);
+  expect(nodes.markRead).toHaveBeenCalledWith({
+    lastReadAt: new Date(0).toISOString(),
+    readIds: ['TKT-1:done:1', 'TKT-1:done:2'],
+  });
+
+  // Calling again for an already-read ticket does not emit redundant sync writes.
+  nodes.markRead.mockClear();
+  await act(() => { latest.markTicketRead('TKT-1'); });
+  expect(nodes.markRead).not.toHaveBeenCalled();
 });

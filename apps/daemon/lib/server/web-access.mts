@@ -28,7 +28,7 @@ export function webAccess(config?: WebConfig, publicUrl?: string) {
   const issuer = config?.cfAccess && `https://${config.cfAccess.teamDomain}`
   const jwks = issuer && createRemoteJWKSet(new URL('/cdn-cgi/access/certs', issuer))
   const allowedOrigins = config?.allowedOrigins ?? [hostedWebOrigin]
-  return async (headers: IncomingHttpHeaders, port: number | null, documentNavigation: boolean, _method?: string): Promise<WebAccess> => {
+  return async (headers: IncomingHttpHeaders, port: number | null, documentNavigation: boolean, method?: string, readonlyMedia = false): Promise<WebAccess> => {
     const host = headers.host
     // A request that arrived through a gateway names the reserved host: it is never this device's own loopback request.
     const viaGateway = host === MESH_REQUEST_HOST
@@ -37,8 +37,10 @@ export function webAccess(config?: WebConfig, publicUrl?: string) {
     const requestOrigin = headers.origin
     const corsOrigin = requestOrigin && requestOrigin !== origin && allowedOrigins.includes(requestOrigin) ? requestOrigin : undefined
     const accessRedirect = !local && documentNavigation && headers['sec-fetch-mode'] === 'navigate' && headers['sec-fetch-dest'] === 'document'
+    // Browser-initiated downloads ("Save video as..." / native player download) omit Origin and send sec-fetch-site: cross-site.
+    const localMediaRead = local && readonlyMedia && (method === 'GET' || method === 'HEAD')
     if ((requestOrigin !== undefined && requestOrigin !== origin && corsOrigin === undefined)
-      || (headers['sec-fetch-site'] === 'cross-site' && !accessRedirect && corsOrigin === undefined)) return { status: 403 }
+      || (headers['sec-fetch-site'] === 'cross-site' && !accessRedirect && !localMediaRead && corsOrigin === undefined)) return { status: 403 }
     if (local) {
       // A tunnel must preserve its public Host. The loopback exception is for direct requests.
       const forwarded = Object.keys(headers).some(name => name === 'forwarded' || name.startsWith('x-forwarded-') || name.startsWith('cf-'))

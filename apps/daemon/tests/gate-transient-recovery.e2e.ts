@@ -615,7 +615,7 @@ describe('Transient integration CI backoff retry in TicketDelivery (L2)', () => 
     expect(commandRuns(ciCmd)).toBe(2)
   })
 
-  it('probes a deterministic failure on the target and protects the original Worker budget', async () => {
+  it('fails a deterministic integration CI check without baseline probing and allows requesting a Worker round', async () => {
     const ciCmd = registerCommand('deterministic-ci-fail', ({ err }) => {
       err('FAIL src/core.spec.ts: expected 42 to be 0\n')
       return 1
@@ -627,21 +627,26 @@ describe('Transient integration CI backoff retry in TicketDelivery (L2)', () => 
     })
 
     await router.tick(routerOptions)
-    expect(commandRuns(ciCmd)).toBe(2)
+    expect(commandRuns(ciCmd)).toBe(1)
     expect(head(worktreePath)).toBe(candidate)
     expect(head(checkout)).toBe(base)
-    expect(() => TicketBoard.run(workspace, false, board => board.requestWorkerRound(key, { id: 'repair', text: 'Retry' }, 3)))
-      .toThrow(/target branch/)
-    expect(view(key).meta?.worker_rounds ?? 0).toBe(0)
-    expect(view(key)).toMatchObject({
+    const failed = view(key)
+    expect(failed.meta?.worker_rounds ?? 0).toBe(0)
+    expect(failed).toMatchObject({
       status: 'in_progress',
       meta: {
         last_failure: { code: 'integration_ci_failed' },
-        integration_failure: { code: 'integration_ci_failed', exit: 1, baseline: { commit: base } },
+        integration_failure: { code: 'integration_ci_failed', exit: 1 },
       },
     })
+    expect(failed.meta?.integration_failure).not.toHaveProperty('baseline')
     expect(router.state.readTodo(todoId).transient_gate_retry).toBeUndefined()
     expect(events).toMatchObject([{ kind: 'gateFailed', key, code: 'integration_ci_failed' }])
+    const reworked = TicketBoard.run(workspace, false, board => board.requestWorkerRound(key, { id: 'repair', text: 'Retry' }, 3))
+    expect(reworked.meta).toMatchObject({
+      worker_rounds: 1,
+      worker_request: { id: 'repair', text: 'Retry' },
+    })
   })
 })
 

@@ -81,3 +81,30 @@ it('routes --ac to story_fields.acceptance_criteria when updating a Story withou
   }))
   expect(ticketRequest.mock.calls.at(-1)?.[1].ac).toBeUndefined()
 })
+
+it('sends repeatable --story-ac-id flags on ticket create and update', async () => {
+  expect(await handleTicket([
+    'create', '--title', '实现导出', '--parent', 'TKT-1', '--story-ac-id', 'ac1', '--story-ac-id', 'ac2', '--config', 'test-config.json',
+  ])).toBe(0)
+  expect(ticketRequest).toHaveBeenLastCalledWith('ticket.create', expect.objectContaining({
+    type: 'task',
+    parent: 'TKT-1',
+    story_ac_ids: ['ac1', 'ac2'],
+  }))
+
+  expect(await handleTicket([
+    'update', 'TKT-2', '--story-ac-id', 'ac2', '--story-ac-id', 'ac3', '--config', 'test-config.json',
+  ])).toBe(0)
+  expect(ticketRequest).toHaveBeenLastCalledWith('ticket.update', expect.objectContaining({
+    key: 'TKT-2',
+    story_ac_ids: ['ac2', 'ac3'],
+  }))
+
+  expect(await handleTicket(['create', '--title', '无绑定任务', '--config', 'test-config.json'])).toBe(0)
+  expect(ticketRequest.mock.calls.at(-1)?.[1].story_ac_ids).toBeUndefined()
+})
+
+it('rejects empty --story-ac-id values before sending the request', async () => {
+  await expectRejected(['create', '--title', '实现导出', '--story-ac-id', ' '])
+  await expectRejected(['update', 'TKT-2', '--story-ac-id', ''])
+})

@@ -5,6 +5,9 @@
 
 import { execFile, type ExecFileException } from 'node:child_process'
 import { execBatchFile, type BatchExecOptions } from '@wrenyard/execution'
+import { withCheckoutWorkersLimit } from './git-args.mts'
+
+export { withCheckoutWorkersLimit } from './git-args.mts'
 
 /** Captured result of one `git` invocation. */
 export interface GitRunResult {
@@ -25,9 +28,10 @@ export async function runGit(
   args: readonly string[],
   opts?: Omit<BatchExecOptions, 'cwd'> & { gitBin?: string; work?: 'git' },
 ): Promise<GitRunResult> {
+  const gitArgs = withCheckoutWorkersLimit(args)
   if (opts?.work) {
     try {
-      const output = await execBatchFile(opts.gitBin ?? 'git', args, { ...opts, cwd, maxBuffer: opts.maxBuffer ?? 64 * 1024 * 1024 }, opts.work)
+      const output = await execBatchFile(opts.gitBin ?? 'git', gitArgs, { ...opts, cwd, maxBuffer: opts.maxBuffer ?? 64 * 1024 * 1024 }, opts.work)
       return { ...output, code: 0 }
     } catch (error) {
       const { code, stdout, stderr } = error as ExecFileException & Partial<GitRunResult>
@@ -40,7 +44,7 @@ export async function runGit(
   return new Promise((resolve) => {
     const child = execFile(
       opts?.gitBin ?? 'git',
-      args,
+      gitArgs,
       {
         cwd,
         encoding: 'utf8',

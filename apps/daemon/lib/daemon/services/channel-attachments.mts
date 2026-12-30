@@ -121,6 +121,12 @@ export class ChannelAttachmentFiles {
     if (!attachmentDigest.test(file.sha256)) return null
     const path = join(await this.#directory(channelId), file.sha256)
     const inline = imageTypes.has(file.mime) || file.mime.startsWith('video/')
-    return { path, mime: file.mime, digest: file.sha256, bytes: file.bytes, ...(!inline && { downloadName: file.name }) }
+    return {
+      path,
+      mime: file.mime,
+      digest: file.sha256,
+      bytes: file.bytes,
+      ...(inline ? { inlineName: file.name } : { downloadName: file.name }),
+    }
   }
 }

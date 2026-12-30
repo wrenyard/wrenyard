@@ -106,7 +106,7 @@ describe('Loopback cross-origin access for the hosted Web App', () => {
     expect(cross.status).toBe(200)
     expect(cross.headers['access-control-allow-origin']).toBe(hostedOrigin)
     expect(cross.headers.vary).toBe('Origin')
-    expect(cross.headers['access-control-expose-headers']).toBe('content-length, content-range, content-type')
+    expect(cross.headers['access-control-expose-headers']).toBe('content-length, content-range, content-type, content-disposition')
     expect(cross.headers['access-control-allow-credentials']).toBe('true')
     expect(JSON.parse(cross.body)).toMatchObject({ envName: 'studio-pc' })
     const sameOrigin = await send(new URL('/api/health', url), { host, origin: url.origin })

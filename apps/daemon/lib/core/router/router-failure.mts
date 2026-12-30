@@ -4,13 +4,23 @@ import { ProjectConfigError } from '../project/manager.mts'
 import { reviewIntentHash } from '../ticket/intent-tree.mts'
 import { portableTicketText } from '../ticket/portable-text.mts'
 import { TicketError, type TicketView } from '../ticket/types.mts'
+import { INTERNAL_RETRY_DELAYS_MS } from './infrastructure-retry.mts'
 import type { RuntimeTodoRecord } from './types.mts'
 
-const retryDelays = [15_000, 45_000, 90_000]
+export const ROUTER_RETRY_DELAYS_MS = INTERNAL_RETRY_DELAYS_MS
+export const MAX_ROUTER_RETRIES = ROUTER_RETRY_DELAYS_MS.length
 const beforeMerge = new Set(['preflight', 'delivery_rebase', 'spec_tests', 'project_ci', 'merge_ff'])
+const UNRECOVERABLE_ERRNO_CODES = new Set(['EACCES', 'EPERM', 'EINVAL', 'ENOENT', 'ERR_ASSERTION', 'ERR_INVALID_ARG_TYPE'])
 
 export function knownRouterError(error: unknown): error is TicketError | ProjectConfigError {
   return (error instanceof TicketError || error instanceof ProjectConfigError) && !['invalid_file', 'board_locked'].includes(error.code)
+}
+
+export function isUnrecoverableRouterError(error: unknown): boolean {
+  if (error instanceof ProjectConfigError || error instanceof TypeError || error instanceof SyntaxError ||
+      error instanceof ReferenceError || error instanceof RangeError) return true
+  const code = (error as NodeJS.ErrnoException | null)?.code
+  return Boolean(code && UNRECOVERABLE_ERRNO_CODES.has(code))
 }
 
 function diagnosticText(text: string): string {
@@ -43,16 +53,17 @@ export function currentRouterRetry(todo: RuntimeTodoRecord, ticket: TicketView) 
   if (retry && retry.candidate_commit === ticket.meta?.candidate_commit && retry.review_hash === reviewIntentHash(ticket)) return retry
 }
 
+export function hasExhaustedRouterRetry(todo: RuntimeTodoRecord, ticket: TicketView): boolean {
+  return (currentRouterRetry(todo, ticket)?.attempts ?? 0) >= MAX_ROUTER_RETRIES
+}
+
 export function nextRouterRetry(todo: RuntimeTodoRecord, ticket: TicketView, stage: string, error: unknown, now: number) {
   const candidate = ticket.meta?.candidate_commit
   if (!candidate || candidate !== todo.candidate_commit || ticket.meta?.pending_cleanup || ticket.meta?.last_failure ||
       todo.delivery_intent?.step === 'applied' || !beforeMerge.has(stage) ||
-      error instanceof TicketError || error instanceof ProjectConfigError ||
-      error instanceof TypeError || error instanceof SyntaxError || error instanceof ReferenceError || error instanceof RangeError) return
-  const code = (error as NodeJS.ErrnoException | null)?.code
-  if (code && ['EACCES', 'EPERM', 'EINVAL', 'ENOENT', 'ERR_ASSERTION', 'ERR_INVALID_ARG_TYPE'].includes(code)) return
+      error instanceof TicketError || isUnrecoverableRouterError(error)) return
   const used = currentRouterRetry(todo, ticket)?.attempts ?? 0
-  const delay = retryDelays[used]
+  const delay = ROUTER_RETRY_DELAYS_MS[used]
   if (delay === undefined) return
   return { candidate_commit: candidate, review_hash: reviewIntentHash(ticket),
     attempts: used + 1, retry_at: new Date(now + delay).toISOString() }

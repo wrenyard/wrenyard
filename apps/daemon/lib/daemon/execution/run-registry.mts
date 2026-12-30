@@ -55,7 +55,7 @@ const GROUP_IDENTITY_ERROR = 'Could not identify the spawned process group.'
 
 function query(file: string, args: string[], options: ExecFileOptions = {}, signal?: AbortSignal): Promise<string> {
   return new Promise((resolve, reject) => {
-    execFile(file, args, { ...options, ...(signal ? { signal } : {}), encoding: 'utf8', timeout: PROBE_TIMEOUT_MS, killSignal: 'SIGKILL' },
+    execFile(file, args, { ...options, ...(signal ? { signal } : {}), encoding: 'utf8', timeout: PROBE_TIMEOUT_MS, killSignal: 'SIGKILL', windowsHide: true },
       (error, stdout) => { if (error) reject(error); else resolve(stdout) })
   })
 }
@@ -179,7 +179,7 @@ class WindowsProcessProbe {
 
   private start(): ChildProcess {
     const child = spawn('powershell.exe', ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command', WINDOWS_PROBE_SCRIPT],
-      { windowsHide: true, stdio: ['pipe', 'pipe', 'ignore'] })
+      { detached: false, windowsHide: true, stdio: ['pipe', 'pipe', 'ignore'] })
     const generation = ++this.generation
     this.child = child
     child.stdout?.setEncoding('utf8')

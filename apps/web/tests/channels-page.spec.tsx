@@ -132,13 +132,15 @@ describe('Channel timeline and drawer', () => {
     const main = await renderConversation();
     expect(main).toMatch(/<strong[^>]*>#design<\/strong>/);
     expect(main).toContain('lucide-hash');
-    expect(main).not.toContain('role="img"');
+    expect(main).not.toContain('<span role="img"');
+    expect(main).toContain('data-client-icon="pi"');
+    expect(main).toContain('aria-label="Pi"');
     const typedCard = renderToStaticMarkup(<CardSummary card={{ ...cards[0], ticketType: 'epic' }} />);
     expect(typedCard).toContain('lucide-zap');
     expect(main).toContain('查看 Thread · 1 条回复');
     expect(main).not.toContain('Thread reply only');
     expect(main.match(/data-card-kind="([\w-]+)"/g)).toEqual(cards.map(card => `data-card-kind="${card.kind}"`));
-    for (const label of ['Design export', '1 个附件', 'Pi · Model', 'Choose a layout', 'Grid', 'Diff', '3 次提交']) expect(main).toContain(label);
+    for (const label of ['Design export', '1 个附件', 'title="Pi · Model"', 'Choose a layout', 'Grid', 'Diff', '3 次提交']) expect(main).toContain(label);
     expect(main).toMatch(/测试 <span class="font-mono tabular-nums">1\/2<\/span>/);
     expect(main).not.toMatch(/批准开干|打回返工/);
     const thread = await renderConversation(message.id);

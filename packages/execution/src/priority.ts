@@ -77,7 +77,7 @@ function launch({ file, args, argv0, windowsVerbatimArguments, inheritStdin = fa
     process.send({ priorityError: category })
   }
   if (process.connected) process.disconnect()
-  const child = spawn(file, args, { argv0, windowsVerbatimArguments, windowsHide: true, stdio: [inheritStdin ? 0 : 'ignore', 1, 2] })
+  const child = spawn(file, args, { argv0, windowsVerbatimArguments, detached: false, windowsHide: true, stdio: [inheritStdin ? 0 : 'ignore', 1, 2] })
   child.once('error', error => { process.stderr.write(error.message + '\\n'); process.exitCode = 127 })
   child.once('exit', (code, signal) => { process.exitCode = code ?? 128 + (constants.signals[signal] || 0) })
 }
@@ -96,15 +96,15 @@ function outputStdio(options: SpawnOptions, index: 1 | 2) {
 }
 
 export function spawnWindowsBatch(file: string, args: readonly string[], options: SpawnOptions, work: ProcessWork): ChildProcess {
-  const { argv0, windowsVerbatimArguments, ...launcherOptions } = options
+  const { argv0, windowsVerbatimArguments, detached: _detached, ...launcherOptions } = options
   const stdin = typeof options.stdio === 'string' ? options.stdio : options.stdio?.[0] ?? 'ignore'
   const child = spawn(launcherNode(), ['--eval', windowsLauncher], {
-    ...launcherOptions, stdio: [stdin, outputStdio(options, 1), outputStdio(options, 2), 'ipc'],
+    ...launcherOptions, detached: false, windowsHide: true, stdio: [stdin, outputStdio(options, 1), outputStdio(options, 2), 'ipc'],
   })
   if (!child.pid) {
     // No launcher PID means the OS never created it and it could not have run the payload.
     child.once('error', error => priorityFailure(work, error))
-    return spawn(file, args, options)
+    return spawn(file, args, { ...options, detached: false, windowsHide: true })
   }
   child.on('message', (message: { priorityError?: string }) => {
     if (message.priorityError) priorityFailure(work, { code: message.priorityError })
@@ -154,7 +154,7 @@ export interface BatchExecOptions {
 export async function execBatchFile(file: string, args: readonly string[], options: BatchExecOptions, work: ProcessWork): Promise<{ stdout: string; stderr: string }> {
   const { signal, timeout, input, maxBuffer = 1024 * 1024 } = options
   signal?.throwIfAborted()
-  const child = spawnBatch(file, args, { cwd: options.cwd, env: options.env, detached: true,
+  const child = spawnBatch(file, args, { cwd: options.cwd, env: options.env, detached: process.platform !== 'win32',
     windowsHide: true, stdio: [input === undefined ? 'ignore' : 'pipe', 'pipe', 'pipe'] }, work)
   return new Promise((resolve, reject) => {
     let failure: unknown

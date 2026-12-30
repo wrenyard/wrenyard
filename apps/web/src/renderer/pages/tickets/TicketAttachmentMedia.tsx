@@ -6,7 +6,6 @@ import type { TicketAttachment } from '@wrenyard/protocol/common';
 import { ticketPreviewUrl } from '../../../ticket-evidence';
 import type { WorkspaceResult } from '../../../workspace-bridge';
 import { openLightbox, useLightboxItem } from '../../components/lightbox-store';
-import { LocalMediaLink } from '../../components/local-media-link';
 import { ShareMediaButton } from '../../components/share-media-button';
 import { ChannelMarkdown } from '../channels/ChannelMarkdown';
 import { claimVideoSlot, releaseVideoSlot, useVideoSlot } from '../../lib/active-video-slot';
@@ -60,20 +59,17 @@ export function InlineTicketMedia({ source, label, video, thumbnail, fileActions
   );
   const headerActions = fileActions && !thumbnail && (waitingForPlay || !error)
     ? createPortal(
-        <span className="inline-flex items-center">
-          {localUrl && !loading && <LocalMediaLink href={localUrl} />}
-          <ShareMediaButton
-            key={source}
-            src={source}
-            name={label}
-            mediaType={video ? 'video' : 'image'}
-            credentials={crossOrigin === 'use-credentials' ? 'include' : undefined}
-            className={cn(
-              'text-muted-foreground hover:text-foreground',
-              compact && 'size-11 [&_svg]:size-5',
-            )}
-          />
-        </span>,
+        <ShareMediaButton
+          key={source}
+          src={source}
+          name={label}
+          mediaType={video ? 'video' : 'image'}
+          credentials={crossOrigin === 'use-credentials' ? 'include' : undefined}
+          className={cn(
+            'text-muted-foreground hover:text-foreground',
+            compact && 'size-11 [&_svg]:size-5',
+          )}
+        />,
         fileActions,
       )
     : null;

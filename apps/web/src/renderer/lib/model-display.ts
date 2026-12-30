@@ -65,6 +65,11 @@ export function useFormattedModelParts(modelId: string | undefined): FormattedMo
   return resolveModelDisplayParts(modelId, catalog);
 }
 
+/** Label shown beside `<ClientIcon />`: model codename only for known client icons, or full `客户端 · 模型` fallback. */
+export function compactModelLabel(parts: FormattedModelDisplay): string {
+  return parts.clientIcon !== 'unknown' ? parts.model : parts.label;
+}
+
 /** Format a canonical model id (`acp:agy/gemini-helium`, `magpie/group/astra-6.3`, …) as `客户端 · 模型名称`. */
 export function useFormattedModelName(modelId: string | undefined): string {
   const catalog = useModelDisplayCatalog();

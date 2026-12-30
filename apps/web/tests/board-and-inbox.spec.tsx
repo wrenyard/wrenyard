@@ -177,10 +177,10 @@ defineSpecSuite({ name: 'Active workers on tickets', requireItemIds: true, featu
         expect(element.textContent).not.toMatch(/运行中|占用运行槽/);
       }
     }
-    checkRows('正在编码');
+    checkRows('编码中');
     TicketBoard.run(dir, false, board => board.updateSession(active.key, { sessionId: 'router-worker', status: 'completed' }, 'router'));
     await renderList(await ticket.list());
-    checkRows('正在编码');
+    checkRows('编码中');
     TicketBoard.run(dir, false, board => board.updateSession(active.key, { sessionId: 'worker', status: 'failed' }, 'router'));
     await renderList(await ticket.list());
     checkRows('工作中');

@@ -1,5 +1,5 @@
 import { canPlanTicket, ticketStatusDestinations } from '@wrenyard/protocol/common';
-import { ticketQueueActivity, ticketQueueRow } from '@wrenyard/protocol/workspace';
+import { ticketQueueActivity, ticketQueueRow, ticketSeverity } from '@wrenyard/protocol/workspace';
 import { cn } from 'cn';
 import { ChevronDown, GitBranch, GitMerge, Monitor, X } from 'lucide-react';
 import { useState, type ComponentProps } from 'react';
@@ -15,7 +15,8 @@ import { useOfflineOwner } from '../../lib/queries';
 import { useIntentMutation } from './IntentControls';
 import { copyToClipboard } from '../channels/shell-actions';
 import { PRIORITY_LABELS, PriorityIcon } from '../board/PriorityIcon';
-import { boundWorktree, columnLabels, isStalled, pauseDetail, pauseLabel, workStatus } from '../board/model';
+import { formatProjectGroupTitle, resolveProjectIcon } from '../board/ProjectGroupIcon';
+import { autoResumeDetail, boundWorktree, columnLabels, diskWaitDetail, isStalled, pauseDetail, pauseReasonLabel, workSeverity, workStatus } from '../board/model';
 import { statusTone } from '../board/status';
 import { IntentProgressBar } from './IntentProgressBar';
 import { PlanningStatus } from './PlanningStatus';
@@ -26,6 +27,17 @@ function SubtitleBadge({ className, ...props }: ComponentProps<'span'>) {
   return <span {...props} data-slot="badge" className={cn(
     'inline-flex h-6 min-w-0 max-w-full items-center gap-1.5 rounded-md border border-border/60 bg-surface-container-low px-2 text-[11.5px] leading-none whitespace-nowrap',
     className)} />;
+}
+
+function ProjectBadge({ project }: { project: string }) {
+  const trimmed = project.trim();
+  if (!trimmed) return null;
+  const { name, icon: Icon } = resolveProjectIcon(trimmed);
+  const label = formatProjectGroupTitle(trimmed);
+  return <SubtitleBadge data-property="project" data-project-icon={name} title={label}>
+    <Icon size={12} className="shrink-0 text-muted-foreground" aria-hidden="true" />
+    <span className="max-w-[14rem] truncate font-mono font-medium text-foreground">{label}</span>
+  </SubtitleBadge>;
 }
 
 function DeliveryBadge({ ticket }: { ticket: Ticket }) {
@@ -70,11 +82,17 @@ function LiveStatus({ ticket, api, generation, now }: { ticket: Ticket; api: Wor
   const row = ticketQueueRow({ ...ticket, ...(ticket.live_stage && ticketQueueActivity(ticket.live_stage.kind)), comment_count: 0 });
   const status = workStatus(row, now, false, new Map(prerequisites.data?.map(item => [item.key, item])));
   if (status === 'working' || status === row.status) return null;
-  const capsule = <SubtitleBadge data-property="live" className="pl-1 font-medium text-foreground">
+  const severity = workSeverity(status);
+  const capsule = <SubtitleBadge data-property="live" data-severity={severity} className={cn(
+    'pl-1 font-medium',
+    severity === 'warning' ? 'border-warning/30 bg-warning/10 text-warning'
+      : severity === 'error' ? 'border-destructive/30 bg-destructive/10 text-destructive'
+      : 'text-foreground',
+  )}>
     <WorkStatusIcon status={status} /><WorkStatusText status={status} />
   </SubtitleBadge>;
   // A stalled ticket continues in the channel topic of its project Bot.
-  const topic = isStalled(status) ? row.run_state?.topic : undefined;
+  const topic = ticket.status === 'in_progress' && isStalled(status) ? row.run_state?.topic : undefined;
   if (!topic) return capsule;
   return <button type="button" className="inline-flex min-w-0 max-w-full items-center rounded-md" title="打开频道话题"
     onClick={() => openChannelPanel({ view: 'thread', ...topic, generation }, true)}>{capsule}</button>;
@@ -116,25 +134,36 @@ export function TicketSubtitle({ ticket, api, generation }: { ticket: Ticket; ap
   const offline = useOfflineOwner(ticket);
   const now = useNow();
   const live = !planning && !offline && ticket.status !== 'backlog';
+  const row = ticketQueueRow({ ...ticket, ...(ticket.live_stage && ticketQueueActivity(ticket.live_stage.kind)), comment_count: 0 });
+  const blockedSeverity = ticket.status === 'blocked' ? ticketSeverity(row, now) : undefined;
   // The live capsule of an execution ticket shows the pause next to the stored status.
   const paused = !live && ticket.upstream_paused;
-  const tone = paused ? 'muted' : statusTone(ticket.status);
+  const tone = paused ? 'muted'
+    : ticket.status === 'blocked' ? (blockedSeverity === 'warning' ? 'warning' : 'danger')
+    : statusTone(ticket.status);
   const canTransition = planning && !ticket.upstream_paused && ticketStatusDestinations(ticket.type, ticket.status).length > 0;
-  const status = <SubtitleBadge data-property="status" className={cn('font-medium',
+  const pausedTitle = paused ? pauseReasonLabel(paused) : undefined;
+  const status = <SubtitleBadge data-property="status" data-severity={blockedSeverity} className={cn('font-medium',
     canTransition && 'transition-[filter,background-color] group-hover/status:brightness-95 group-aria-expanded/status:brightness-95',
     tone === 'active' || tone === 'success' ? 'border-success/20 bg-success/10 text-success'
       : tone === 'warning' ? 'border-warning/20 bg-warning/10 text-warning'
       : tone === 'danger' ? 'border-destructive/20 bg-destructive/10 text-destructive'
       : 'bg-surface-container text-muted-foreground')}>
-    <StatusDot tone={tone} />{paused ? pauseLabel : columnLabels[ticket.status]}
+    <StatusDot tone={tone} />{pausedTitle ?? columnLabels[ticket.status]}
     {canTransition && <ChevronDown size={13} aria-hidden="true" />}
   </SubtitleBadge>;
   const reason = ticket.status === 'cancelled' ? ticket.cancelled_reason : ticket.status === 'blocked' ? ticket.blocked_reason : undefined;
+  const resumeHint = ticket.status === 'blocked' ? autoResumeDetail(ticket.auto_resume) : undefined;
+  const diskDetail = !offline && ticket.status === 'todo' && ticket.waitingReason === 'disk_space'
+    ? diskWaitDetail(ticket.waitingDetail)
+    : undefined;
   return <div aria-label="单据摘要" className="mt-2 min-w-0 text-xs text-muted-foreground">
     <div className="flex min-w-0 flex-wrap items-center gap-1.5">
       {canTransition ? <PlanningStatus api={api.ticket} generation={generation} node={ticket}>{status}</PlanningStatus> : status}
       {live && <LiveStatus ticket={ticket} api={api} generation={generation} now={now} />}
-      {ticket.upstream_paused && <span data-property="pause" className="font-mono tabular-nums">{pauseDetail(ticket.upstream_paused)}</span>}
+      {ticket.upstream_paused && <span data-property="pause" className="min-w-0 break-words font-mono tabular-nums">{pauseDetail(ticket.upstream_paused, now)}</span>}
+      {diskDetail && <span data-property="disk-wait" className="min-w-0 break-words font-mono tabular-nums text-warning">{diskDetail}</span>}
+      {ticket.project && <ProjectBadge project={ticket.project} />}
       {!planning && <DeliveryBadge ticket={ticket} />}
       {ticket.type === 'story' && ticket.supersedes && <RelationBadge property="supersedes" label="取代 " target={ticket.supersedes}
         ariaLabel={`取代 ${ticket.supersedes}，打开被取代的 Story`} onClick={() => pushSidePanel({ view: 'ticket', ticketKey: ticket.supersedes!, generation })} />}
@@ -154,7 +183,10 @@ export function TicketSubtitle({ ticket, api, generation }: { ticket: Ticket; ap
       <time className="whitespace-nowrap text-xs tabular-nums text-muted-foreground" dateTime={ticket.updated_at}>{formatRelativeUpdated(ticket.updated_at, now)}</time>
     </div>
     <TicketLabelsRow ticket={ticket} api={api} generation={generation} offline={!!offline} />
-    {reason && <p data-property={ticket.status === 'cancelled' ? 'cancelled' : 'blocked'} title={reason}
-      className={ticket.status === 'blocked' ? 'mt-2 text-destructive' : 'mt-2'}>{reason}</p>}
+    {reason && <p data-property={ticket.status === 'cancelled' ? 'cancelled' : 'blocked'} data-severity={blockedSeverity} title={reason}
+      className={cn('mt-2', ticket.status === 'blocked' && (blockedSeverity === 'warning' ? 'text-warning' : 'text-destructive'))}>
+      {reason}
+      {resumeHint && !reason.includes(resumeHint) && <span className="ml-1.5 text-muted-foreground">· {resumeHint}</span>}
+    </p>}
   </div>;
 }

@@ -1,15 +1,19 @@
 // @vitest-environment happy-dom
 // @vitest-environment-options {"url":"https://127.0.0.1:1/automation"}
 // Spec tests ST-1, ST-3, ST-4 + E2E acceptance e1 & e2 for the Automation monitoring page.
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
 import { defaultScheduler, notifyManager, QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import React, { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
+import { renderToStaticMarkup } from 'react-dom/server';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import type {
-  PipelineLogsResult,
-  PipelineReviewVerdict,
-  PipelineRunSummary,
-  PipelineSummary,
+import {
+  PIPELINE_SKIP_EXIT_CODE,
+  type PipelineLogsResult,
+  type PipelineReviewVerdict,
+  type PipelineRunSummary,
+  type PipelineSummary,
 } from '@wrenyard/protocol/pipeline';
 import { isShellPage, SHELL_PAGES } from '../src/shell-contract';
 import { WORKSPACE_METHODS, type WorkspaceBridge } from '../src/workspace-bridge';
@@ -18,7 +22,16 @@ import { MobileTabBar } from '../src/renderer/app/mobile/MobileTabBar';
 import { LayoutProvider, type ShellLayout } from '../src/renderer/lib/layout';
 import { DEVICE_OFFLINE_NOTICE, type Devices } from '../src/renderer/lib/offline-owner';
 import { emit } from '../src/renderer/lib/window-events';
-import { AutomationPage, automationNavStatus } from '../src/renderer/pages/automation';
+import {
+  AutomationPage,
+  PIPELINE_VISUAL_STATES,
+  PipelineStatusIcon,
+  PipelineStatusLabel,
+  automationNavStatus,
+  pipelineStateLabel,
+  pipelineVisualState,
+  type PipelineVisualState,
+} from '../src/renderer/pages/automation';
 
 const copyTextMock = vi.hoisted(() => vi.fn(async () => {}));
 vi.mock('../src/renderer/lib/desktop', async original => ({
@@ -355,17 +368,25 @@ describe('ST-3 & e1: pipeline list grouped by project, four elements, status fil
     // Detail header displays uppercase project ID while preserving original pipeline ID.
     expect(host.querySelector('[data-automation-detail-header] p')?.textContent).toBe('ALPHA / ci-build');
 
-    // Four elements per row: status dot, name, trigger short label, owning device badge.
+    // Four elements per row: semantic status icon, name, trigger short label, owning device badge.
     const ciRow = host.querySelector<HTMLButtonElement>('[data-pipeline-row="alpha:ci-build"]')!;
     expect(ciRow.querySelector('[data-pipeline-status]')?.getAttribute('data-pipeline-status')).toBe('running');
+    expect(ciRow.querySelector('[data-status-icon="running"]')).not.toBeNull();
+    expect(ciRow.querySelector('[data-status-dot]')).toBeNull();
     expect(ciRow.textContent).toContain('CI 构建与测试');
     expect(ciRow.querySelector('[data-pipeline-trigger]')?.textContent).toBe('分支 · main');
     expect(ciRow.querySelector('[data-pipeline-env="mac-mini"]')?.textContent).toContain('mac-mini');
+
+    // Review-blocked pipeline displays exact blocked state in list row while remaining under failed filter.
+    const blockedRow = host.querySelector<HTMLButtonElement>('[data-pipeline-row="alpha:nightly-release"]')!;
+    expect(blockedRow.querySelector('[data-pipeline-status]')?.getAttribute('data-pipeline-status')).toBe('blocked');
+    expect(blockedRow.querySelector('[data-status-icon="blocked"]')).not.toBeNull();
 
     // Offline device row is greyed out and clearly marked offline.
     const offlineRow = host.querySelector<HTMLButtonElement>('[data-pipeline-row="beta:arm-smoke"]')!;
     expect(offlineRow.getAttribute('data-device-offline')).toBe('true');
     expect(offlineRow.querySelector('[data-pipeline-status]')?.getAttribute('data-pipeline-status')).toBe('offline');
+    expect(offlineRow.querySelector('[data-status-icon="offline"]')).not.toBeNull();
     expect(offlineRow.querySelector('[data-pipeline-env="offline-arm"]')?.textContent).toContain('offline-arm · 离线');
 
     // Filter: 运行中 -> only CI 构建与测试 (alpha group only).
@@ -601,5 +622,266 @@ describe('ST-4 & e2: pipeline controls, readonly config summary, offline disable
     });
     expect(spies.toggle).not.toHaveBeenCalled();
     expect(spies.trigger).not.toHaveBeenCalled();
+  });
+});
+
+describe('Semantic pipeline status icons, 11-state derivation, and skipped run presentation', () => {
+  it('renders unified 24x24 strokeWidth=1.5 inline SVG icons for all 11 visual states with restrained active motion and reduced-motion CSS', () => {
+    expect(PIPELINE_VISUAL_STATES).toEqual([
+      'queued',
+      'reviewing',
+      'running',
+      'succeeded',
+      'failed',
+      'blocked',
+      'skipped',
+      'cancelled',
+      'disabled',
+      'offline',
+      'idle',
+    ]);
+
+    const expectedTone: Record<PipelineVisualState, string> = {
+      queued: 'text-muted-foreground',
+      reviewing: 'text-muted-foreground',
+      running: 'text-muted-foreground',
+      succeeded: 'text-success',
+      failed: 'text-destructive',
+      blocked: 'text-destructive',
+      skipped: 'text-muted-foreground',
+      cancelled: 'text-muted-foreground',
+      disabled: 'text-faint-foreground',
+      offline: 'text-faint-foreground',
+      idle: 'text-faint-foreground',
+    };
+    const activeStates = new Set<PipelineVisualState>(['queued', 'reviewing', 'running']);
+    const geometries = new Set<string>();
+
+    for (const state of PIPELINE_VISUAL_STATES) {
+      const html = renderToStaticMarkup(<PipelineStatusIcon state={state} tooltip={false} />);
+      expect(html).toContain(`data-pipeline-status="${state}"`);
+      expect(html).toContain(`aria-label="${pipelineStateLabel(state)}"`);
+      expect(html).toContain(`data-status-icon="${state}"`);
+      expect(html).toContain('viewBox="0 0 24 24"');
+      expect(html).toContain('fill="none"');
+      expect(html).toContain('stroke="currentColor"');
+      expect(html).toContain('stroke-width="1.5"');
+      expect(html.match(/stroke-width="/g)).toHaveLength(1);
+      expect(html).not.toContain('fill="currentColor"');
+
+      const classes = html.match(/<svg[^>]* class="([^"]*)"/)![1]!.split(' ');
+      expect(classes).toEqual(expect.arrayContaining([
+        'pipeline-status-svg',
+        `pipeline-icon-${state}`,
+        expectedTone[state],
+      ]));
+      if (activeStates.has(state)) {
+        expect(classes).toEqual(expect.arrayContaining([
+          'motion-reduce:animate-none',
+          '[[data-motion=reduce]_&amp;]:animate-none',
+        ]));
+      }
+
+      const innerMarkup = html.match(/<svg[^>]*>(.*)<\/svg>/)![1]!;
+      geometries.add(innerMarkup);
+
+      const labelHtml = renderToStaticMarkup(<PipelineStatusLabel state={state} />);
+      expect(labelHtml).toContain(`data-pipeline-status-label="${state}"`);
+      expect(labelHtml).toContain(pipelineStateLabel(state));
+      expect(labelHtml).not.toContain('data-status-dot');
+    }
+
+    // Every one of the 11 states has a distinct icon geometry.
+    expect(geometries.size).toBe(11);
+
+    // Verify reduced-motion-safe CSS keyframes and overrides in globals.css.
+    const css = readFileSync(resolve(import.meta.dirname, '../src/renderer/globals.css'), 'utf8');
+    for (const keyframe of [
+      'pipeline-queued-orbit',
+      'pipeline-reviewing-scan',
+      'pipeline-running-orbit',
+      'pipeline-running-pulse',
+    ]) {
+      expect(css).toContain(`@keyframes ${keyframe}`);
+    }
+    expect(css).toContain('@media (prefers-reduced-motion: no-preference)');
+    expect(css).toContain('@media (prefers-reduced-motion: reduce)');
+    expect(css).toContain('.pipeline-status-svg');
+    expect(css).toContain('html[data-motion="reduce"] .pipeline-status-svg');
+  });
+
+  it('derives all 11 PipelineVisualState values accurately and prevents skipped runs from triggering running/failed filters or nav dots', () => {
+    const base = (overrides: Partial<PipelineSummary> = {}) => makePipeline({
+      project: 'core',
+      config: { id: 'job', name: 'Job', env: 'mac-mini' },
+      ...overrides,
+    });
+    const run = (status: PipelineRunSummary['status'], runId = 'r-1') => makeRun({
+      runId,
+      project: 'core',
+      pipelineId: 'job',
+      env: 'mac-mini',
+      status,
+    });
+
+    expect(pipelineVisualState(base({ lastRun: run('succeeded') }), true)).toBe('offline');
+    expect(pipelineVisualState(base({ activeRunId: 'r-1', lastRun: run('queued', 'r-1') }), false)).toBe('queued');
+    expect(pipelineVisualState(base({ activeRunId: 'r-1', lastRun: run('reviewing', 'r-1') }), false)).toBe('reviewing');
+    expect(pipelineVisualState(base({ activeRunId: 'r-1', lastRun: run('running', 'r-1') }), false)).toBe('running');
+    expect(pipelineVisualState(base({ activeRunId: 'r-new', lastRun: run('succeeded', 'r-old') }), false)).toBe('running');
+    expect(pipelineVisualState(base({ enabled: false, lastRun: run('failed') }), false)).toBe('disabled');
+    expect(pipelineVisualState(base({ lastRun: run('succeeded') }), false)).toBe('succeeded');
+    expect(pipelineVisualState(base({ lastRun: run('failed') }), false)).toBe('failed');
+    expect(pipelineVisualState(base({ lastRun: run('blocked') }), false)).toBe('blocked');
+    expect(pipelineVisualState(base({ lastRun: run('skipped') }), false)).toBe('skipped');
+    expect(pipelineVisualState(base({ lastRun: run('cancelled') }), false)).toBe('cancelled');
+    expect(pipelineVisualState(base(), false)).toBe('idle');
+
+    // Skipped pipelines must not trip the primary nav badge or running/failed counters.
+    const skippedOnly = [
+      base({ config: { id: 'skip-a', name: 'Skip A', env: 'mac-mini' }, lastRun: run('skipped', 'r-skip-1') }),
+      base({ config: { id: 'cancel-b', name: 'Cancel B', env: 'mac-mini' }, lastRun: run('cancelled', 'r-cancel-1') }),
+      base({ config: { id: 'idle-c', name: 'Idle C', env: 'mac-mini' } }),
+    ];
+    expect(automationNavStatus(skippedOnly)).toEqual({ runningCount: 0, failedCount: 0, dot: null });
+  });
+
+  it('replaces status dots across list, detail header, and history, hides red exit 78 badge on skipped runs, and renders each skipped run individually', async () => {
+    const skippedRunLatest = makeRun({
+      runId: 'run-skip-3',
+      project: 'core',
+      pipelineId: 'watch-deploy',
+      env: 'mac-mini',
+      status: 'skipped',
+      exitCode: PIPELINE_SKIP_EXIT_CODE,
+      triggerReason: '仅文档变更，跳过构建',
+      createdAt: '2026-12-30T12:00:00.000Z',
+    });
+    const skippedRunMid = makeRun({
+      runId: 'run-skip-2',
+      project: 'core',
+      pipelineId: 'watch-deploy',
+      env: 'mac-mini',
+      status: 'skipped',
+      exitCode: PIPELINE_SKIP_EXIT_CODE,
+      triggerReason: '命中跳过条件（无源码变更）',
+      createdAt: '2026-12-30T11:00:00.000Z',
+    });
+    const skippedRunOld = makeRun({
+      runId: 'run-skip-1',
+      project: 'core',
+      pipelineId: 'watch-deploy',
+      env: 'mac-mini',
+      status: 'skipped',
+      exitCode: PIPELINE_SKIP_EXIT_CODE,
+      triggerReason: '定时空跑跳过',
+      createdAt: '2026-12-30T10:00:00.000Z',
+    });
+    const failedRun = makeRun({
+      runId: 'run-fail-0',
+      project: 'core',
+      pipelineId: 'watch-deploy',
+      env: 'mac-mini',
+      status: 'failed',
+      exitCode: 2,
+      triggerReason: '单元测试失败',
+      createdAt: '2026-12-30T09:00:00.000Z',
+    });
+
+    const pipelines: PipelineSummary[] = [
+      makePipeline({
+        project: 'core',
+        config: { id: 'watch-deploy', name: '条件触发部署', env: 'mac-mini' },
+        lastRun: skippedRunLatest,
+      }),
+      makePipeline({
+        project: 'core',
+        activeRunId: 'run-q-1',
+        config: { id: 'queued-job', name: '排队构建', env: 'mac-mini' },
+        lastRun: makeRun({
+          runId: 'run-q-1',
+          project: 'core',
+          pipelineId: 'queued-job',
+          env: 'mac-mini',
+          status: 'queued',
+          exitCode: undefined,
+        }),
+      }),
+      makePipeline({
+        project: 'core',
+        activeRunId: 'run-rev-1',
+        config: { id: 'review-job', name: '安全审查中', env: 'mac-mini' },
+        lastRun: makeRun({
+          runId: 'run-rev-1',
+          project: 'core',
+          pipelineId: 'review-job',
+          env: 'mac-mini',
+          status: 'reviewing',
+          exitCode: undefined,
+        }),
+      }),
+    ];
+
+    const { api, spies } = createMockApi();
+    spies.runs.mockImplementation(async params => {
+      if (params?.pipelineId === 'watch-deploy') {
+        return { runs: [skippedRunLatest, skippedRunMid, skippedRunOld, failedRun], hasMore: false };
+      }
+      return { runs: [], hasMore: false };
+    });
+
+    await renderAutomation({ layout: 'regular', pipelines, api });
+
+    await act(async () => {
+      host.querySelector<HTMLButtonElement>('[data-pipeline-row="core:watch-deploy"]')!.click();
+    });
+
+    await vi.waitFor(() => {
+      expect(host.querySelector('[data-automation-detail="core:watch-deploy"]')).not.toBeNull();
+      expect(host.querySelectorAll('[data-run-item]')).toHaveLength(4);
+    });
+
+    // No solid StatusDot / StatusDotSlot elements remain in AutomationPage or PipelineDetail.
+    expect(host.querySelector('[data-status-dot]')).toBeNull();
+    expect(host.querySelector('[data-status-dot-slot]')).toBeNull();
+
+    // List rows and detail header show exact derived states (queued, reviewing, skipped).
+    expect(host.querySelector('[data-pipeline-row="core:watch-deploy"] [data-pipeline-status]')?.getAttribute('data-pipeline-status')).toBe('skipped');
+    expect(host.querySelector('[data-pipeline-row="core:queued-job"] [data-pipeline-status]')?.getAttribute('data-pipeline-status')).toBe('queued');
+    expect(host.querySelector('[data-pipeline-row="core:review-job"] [data-pipeline-status]')?.getAttribute('data-pipeline-status')).toBe('reviewing');
+    expect(host.querySelector('[data-automation-detail-header] [data-pipeline-status]')?.getAttribute('data-pipeline-status')).toBe('skipped');
+
+    // Filter counts: running = 2 (queued + reviewing), failed = 0 (skipped is NOT failed).
+    expect(host.querySelector('[data-filter="all"]')?.textContent).toContain('3');
+    expect(host.querySelector('[data-filter="running"]')?.textContent).toContain('2');
+    expect(host.querySelector('[data-filter="failed"]')?.textContent).toContain('0');
+
+    await act(async () => {
+      host.querySelector<HTMLButtonElement>('[data-filter="failed"]')!.click();
+    });
+    expect(host.querySelectorAll('[data-pipeline-row]')).toHaveLength(0);
+
+    await act(async () => {
+      host.querySelector<HTMLButtonElement>('[data-filter="all"]')!.click();
+    });
+
+    // Every consecutive skipped run renders as its own independent row (not collapsed).
+    const skippedItems = [...host.querySelectorAll<HTMLLIElement>('[data-run-item][data-run-status="skipped"]')];
+    expect(skippedItems.map(el => el.getAttribute('data-run-item'))).toEqual([
+      'run-skip-3',
+      'run-skip-2',
+      'run-skip-1',
+    ]);
+    for (const item of skippedItems) {
+      expect(item.querySelector('[data-status-icon="skipped"]')).not.toBeNull();
+      expect(item.textContent).toContain('已跳过');
+      // Skipped runs with exit code 78 must NOT render a red exit 78 error badge.
+      expect(item.textContent).not.toContain('exit 78');
+    }
+
+    // Non-skipped failed run still displays its non-zero exit code badge.
+    const failedItem = host.querySelector<HTMLLIElement>('[data-run-item="run-fail-0"]')!;
+    expect(failedItem.querySelector('[data-status-icon="failed"]')).not.toBeNull();
+    expect(failedItem.textContent).toContain('exit 2');
   });
 });

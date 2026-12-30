@@ -221,8 +221,8 @@ export const WAITING_PHASE_LABEL = '等待恢复';
 
 /** Chinese label for why the active turn is waiting for recovery. */
 export const WAITING_REASON_LABEL: Record<TurnWaitingState['reason'], string> = {
-  admission: '等待线路允许探测',
-  recovery: '等待线路恢复',
+  admission: '等待模型就绪',
+  recovery: '等待模型恢复',
   quota_exhausted: '免费额度耗尽',
 };
 
@@ -242,14 +242,14 @@ export function waitingStatusText(state: TurnWaitingState): string {
   // time, distinct from the generic recovery wording.
   if (state.reason === 'quota_exhausted') {
     const reset = state.retryAt === undefined ? Number.NaN : Date.parse(state.retryAt);
-    if (!Number.isFinite(reset)) return '免费额度耗尽，恢复时间未知';
+    if (!Number.isFinite(reset)) return '免费额度耗尽 · 恢复时间未知';
     const at = new Date(reset);
-    return `免费额度耗尽，预计 ${pad2(at.getHours())}:${pad2(at.getMinutes())}:${pad2(at.getSeconds())} 恢复`;
+    return `免费额度耗尽 · ${pad2(at.getHours())}:${pad2(at.getMinutes())}:${pad2(at.getSeconds())} 恢复`;
   }
   const parsed = state.retryAt === undefined ? Number.NaN : Date.parse(state.retryAt);
-  if (!Number.isFinite(parsed)) return '正在等待恢复，预计重试时间：未知';
+  if (!Number.isFinite(parsed)) return '等待恢复 · 重试时间未知';
   const at = new Date(parsed);
-  return `正在等待恢复，预计 ${pad2(at.getHours())}:${pad2(at.getMinutes())}:${pad2(at.getSeconds())} 重试`;
+  return `等待恢复 · ${pad2(at.getHours())}:${pad2(at.getMinutes())}:${pad2(at.getSeconds())} 重试`;
 }
 
 /** The first line of an error message, trimmed and truncated for display. */

@@ -65,11 +65,11 @@ function renderGlyph(id: ClientIconId) {
       );
     case 'pi':
       return (
-        <g fill="none" stroke="currentColor" strokeWidth="2.3" strokeLinecap="round" strokeLinejoin="round">
-          <path d="M4 7.6C4.7 6.5 5.8 5.8 7.2 5.8H19.8" />
-          <path d="M9.2 5.8V16.6C9.2 17.9 8.6 18.9 7.6 19.5" />
-          <path d="M15.4 5.8V16.7C15.4 18.2 16.4 19.3 17.8 19.3C18.6 19.3 19.3 19 19.8 18.4" />
-        </g>
+        <path
+          fill="currentColor"
+          fillRule="evenodd"
+          d="M4.5 2h15v10h-5v5h-5v5h-5V2Zm5 5v5h5V7h-5Z"
+        />
       );
     case 'claude':
       return (

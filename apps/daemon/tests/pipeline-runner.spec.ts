@@ -8,6 +8,7 @@ import { PassThrough } from 'node:stream'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import Ajv2020 from 'ajv/dist/2020.js'
 import {
+  PIPELINE_SKIP_EXIT_CODE,
   pipelineLogsResultSchema,
   pipelineReviewVerdictSchema,
   type PipelineConfig,
@@ -16,8 +17,10 @@ import { invalidateProjectCache } from '../lib/core/project/loader.mts'
 import type { AgentEventListener, AgentRunHandle, AgentRunOptions, AgentRunOutcome, AgentRunSpec } from '../lib/daemon/execution/index.mts'
 import type { BarkDeliveryResult, BarkNotificationInput } from '../lib/daemon/services/bark.mts'
 import {
+  buildPipelineReviewQuestion,
   createPiPipelineReviewRunner,
   PipelineService,
+  resolveCommandRunStatus,
   resolvePipelineReviewRange,
   type PipelineReviewContext,
   type PipelineReviewExecution,
@@ -680,6 +683,13 @@ describe('PipelineService — ST-1: execution, pre-review gate, ownership, and B
     expect(prompt).toContain('Do not inspect or block on untouched historical files or pre-existing test fixtures outside this diff range.')
     expect(prompt).toContain('Security review scope and exceptions (align with release audit principles):')
     expect(prompt).toContain('hardcoded secrets/API keys/tokens, credential or sensitive configuration leakage, path traversal, and command injection')
+    expect(prompt).toContain('Strictly distinguish real release-blocking security vulnerabilities')
+    expect(prompt).toContain('local defense-in-depth heuristic redactors')
+    expect(prompt).toContain('redaction.mts')
+    expect(prompt).toContain('Pwd={...}')
+    expect(prompt).toContain('unusual URI usernames containing dots combined with semicolons/commas')
+    expect(prompt).toContain('nested quote/backtick combinations')
+    expect(prompt).toContain('non-blocking `minor` (`low`) suggestions and must still return `verdict: "pass"`')
     expect(prompt).toContain('Local ACP full-bypass permission mode')
     expect(prompt).toContain('bypassPermissions')
     expect(prompt).toContain('Local daemon or CLI subprocess environment inheritance')
@@ -813,6 +823,78 @@ describe('PipelineService — ST-1: execution, pre-review gate, ownership, and B
     expect(privacySpecs[0]!.prompt).toContain('Privacy review exceptions (do NOT flag these as privacy violations):')
     expect(privacySpecs[0]!.prompt).toContain('Local-first runtime path variables and derived local paths (`logPath`, `checkoutPath`, `cwd`, `homedir()`-derived state/log/workspace paths)')
     expect(privacySpecs[0]!.prompt).not.toContain('Security review scope and exceptions')
+    expect(privacySpecs[0]!.prompt).not.toContain('Pwd={...}')
+  })
+
+  it('includes non-blocking local redactor synthetic syntax edge-case guidance in buildPipelineReviewQuestion for security checks only', async () => {
+    const baseSha = '1111111111111111111111111111111111111111'
+    const headSha = '2222222222222222222222222222222222222222'
+    const pipeline: PipelineConfig = {
+      id: 'nightly-publish',
+      name: 'Nightly Publish',
+      env: 'dev-mac',
+      enabled: true,
+      trigger: { kind: 'schedule', at: ['03:00'] },
+      review: ['security'],
+      command: 'node tools/publish-main.mjs',
+      detached: false,
+      notify: 'failure',
+    }
+    const stubGitRunner = async (_cwd: string, args: readonly string[]) => {
+      if (args[0] === 'log') return { code: 0, stdout: '2222222 fix(daemon): harden redaction\n', stderr: '' }
+      if (args[0] === 'diff' && args[1] === '--name-only') {
+        return { code: 0, stdout: 'apps/daemon/lib/daemon/execution/redaction.mts\n', stderr: '' }
+      }
+      if (args[0] === 'diff' && args[1] === '--stat') {
+        return { code: 0, stdout: ' apps/daemon/lib/daemon/execution/redaction.mts | 4 ++--\n', stderr: '' }
+      }
+      return { code: 0, stdout: '', stderr: '' }
+    }
+
+    const securityQuestion = await buildPipelineReviewQuestion(
+      {
+        runId: 'pl-sec-question',
+        workspaceRoot: '/tmp/ws',
+        project: 'wrenyard',
+        checkoutPath: '/tmp/repo',
+        pipeline,
+        checks: ['security'],
+        fromSha: baseSha,
+        toSha: headSha,
+        triggerReason: '定时触发 (03:00)',
+        resultFilePath: '/tmp/review-sec-question.json',
+      },
+      stubGitRunner,
+    )
+
+    expect(securityQuestion).toContain('Strictly distinguish real release-blocking security vulnerabilities')
+    expect(securityQuestion).toContain('hardcoded real secrets/tokens, command injection, path traversal, privilege escalation or auth bypass, and transmitting unredacted sensitive fields to public/external targets')
+    expect(securityQuestion).toContain('local defense-in-depth heuristic redactors (such as free-text diagnostic log scanners like `redaction.mts`)')
+    expect(securityQuestion).toContain('trusted local Bots or local UI')
+    expect(securityQuestion).toContain('ODBC brace-quoted passwords (`Pwd={...}`)')
+    expect(securityQuestion).toContain('unusual URI usernames containing dots combined with semicolons/commas')
+    expect(securityQuestion).toContain('nested quote/backtick combinations')
+    expect(securityQuestion).toContain('non-blocking `minor` (`low`) suggestions and must still return `verdict: "pass"`')
+    expect(securityQuestion).toContain('do NOT block public release on them')
+
+    const privacyOnlyQuestion = await buildPipelineReviewQuestion(
+      {
+        runId: 'pl-priv-question',
+        workspaceRoot: '/tmp/ws',
+        project: 'wrenyard',
+        checkoutPath: '/tmp/repo',
+        pipeline: { ...pipeline, review: ['privacy'] },
+        checks: ['privacy'],
+        fromSha: baseSha,
+        toSha: headSha,
+        triggerReason: '定时触发 (03:00)',
+        resultFilePath: '/tmp/review-priv-question.json',
+      },
+      stubGitRunner,
+    )
+
+    expect(privacyOnlyQuestion).not.toContain('local defense-in-depth heuristic redactors')
+    expect(privacyOnlyQuestion).not.toContain('Pwd={...}')
   })
 
   it('L2: runs scheduled nightly-publish review gate against a real git repo origin/main..HEAD baseline and excludes untouched historical tests', async () => {
@@ -1516,5 +1598,224 @@ describe('PipelineService — per-project serial queueing and cross-project conc
 
     expect(records).toHaveLength(1)
     expect(service.getRun(queuedDetached.runId)?.status).toBe('cancelled')
+  })
+})
+
+describe('resolveCommandRunStatus and skip exit code (78)', () => {
+  it('resolves command terminal statuses with cancellation priority and skip exit code semantics', () => {
+    expect(PIPELINE_SKIP_EXIT_CODE).toBe(78)
+
+    expect(resolveCommandRunStatus({ exitCode: 0, signal: null })).toBe('succeeded')
+    expect(resolveCommandRunStatus({ exitCode: PIPELINE_SKIP_EXIT_CODE, signal: null })).toBe('skipped')
+    expect(resolveCommandRunStatus({ exitCode: PIPELINE_SKIP_EXIT_CODE })).toBe('skipped')
+
+    // Cancellation takes precedence even when exitCode is 0 or 78.
+    expect(resolveCommandRunStatus({ exitCode: PIPELINE_SKIP_EXIT_CODE, signal: null, cancelled: true })).toBe('cancelled')
+    expect(resolveCommandRunStatus({ exitCode: 0, signal: null, cancelled: true })).toBe('cancelled')
+    expect(resolveCommandRunStatus({ exitCode: 1, signal: 'SIGTERM', error: 'aborted', cancelled: true })).toBe('cancelled')
+
+    // Any signal or error forces failed even if exitCode is 78 or 0.
+    expect(resolveCommandRunStatus({ exitCode: PIPELINE_SKIP_EXIT_CODE, signal: 'SIGTERM' })).toBe('failed')
+    expect(resolveCommandRunStatus({ exitCode: PIPELINE_SKIP_EXIT_CODE, signal: null, error: 'spawn error' })).toBe('failed')
+    expect(resolveCommandRunStatus({ exitCode: 0, signal: 'SIGINT' })).toBe('failed')
+    expect(resolveCommandRunStatus({ exitCode: 0, error: 'unexpected error' })).toBe('failed')
+
+    // Other non-zero or missing exit codes resolve to failed.
+    expect(resolveCommandRunStatus({ exitCode: 1, signal: null })).toBe('failed')
+    expect(resolveCommandRunStatus({ exitCode: null, signal: null })).toBe('failed')
+    expect(resolveCommandRunStatus({ exitCode: undefined, signal: null })).toBe('failed')
+  })
+
+  it('settles attached exit code 78 runs as skipped, persists each run independently without folding, and suppresses Bark across all notify policies', async () => {
+    const env = await createTempWorkspace()
+    tempRoots.push(env.root)
+    const hostName = 'dev-mac'
+
+    await writeProjectFile(
+      env.workspaceRoot,
+      'demo',
+      env.checkoutPath,
+      hostName,
+      [
+        '    - id: skip-failure',
+        '      name: Skip Failure Policy',
+        '      env: dev-mac',
+        '      trigger: { kind: manual }',
+        '      command: exit 78',
+        '      notify: failure',
+        '    - id: skip-always',
+        '      name: Skip Always Policy',
+        '      env: dev-mac',
+        '      trigger: { kind: manual }',
+        '      command: exit 78',
+        '      notify: always',
+        '    - id: skip-none',
+        '      name: Skip None Policy',
+        '      env: dev-mac',
+        '      trigger: { kind: manual }',
+        '      command: exit 78',
+        '      notify: none',
+      ].join('\n'),
+    )
+
+    const { spawnFn } = createFakeSpawner((rec) => {
+      queueMicrotask(() => {
+        rec.child.stdout.write('nothing to publish\n')
+        rec.child.emitExit(PIPELINE_SKIP_EXIT_CODE, null)
+      })
+    })
+    const barkCalls: BarkNotificationInput[] = []
+    const eventBus = new WrenyardEventBus()
+    const runUpdatedEvents: Array<{ severity: string; status: string; exitCode?: number | null }> = []
+    eventBus.subscribe({
+      handle: (evt) => {
+        if (evt.kind === 'pipeline.run.updated') {
+          const run = evt.data?.run as { status: string; exitCode?: number | null } | undefined
+          if (run) {
+            runUpdatedEvents.push({ severity: evt.severity, status: run.status, exitCode: run.exitCode })
+          }
+        }
+      },
+    })
+
+    const service = new PipelineService({
+      workspaceRoot: env.workspaceRoot,
+      stateDir: env.stateDir,
+      currentEnvName: () => 'dev-mac',
+      hostname: () => hostName,
+      readConfig: () => ({
+        botAlerts: { bark: { enabled: true, url: 'https://api.day.app/skip-key' } },
+      }),
+      spawnFn,
+      sendBark: async (input) => {
+        barkCalls.push(input)
+        return { ok: true, status: 200 }
+      },
+      eventBus,
+    })
+    activeServices.push(service)
+    await service.start()
+
+    // Trigger skip-failure twice consecutively to verify independent records with no history folding.
+    const { run: firstRun } = await service.trigger({ project: 'demo', pipelineId: 'skip-failure' })
+    await service.waitForActiveRuns()
+    const { run: secondRun } = await service.trigger({ project: 'demo', pipelineId: 'skip-failure' })
+    await service.waitForActiveRuns()
+
+    // Trigger skip-always and skip-none as well.
+    const { run: alwaysRun } = await service.trigger({ project: 'demo', pipelineId: 'skip-always' })
+    await service.waitForActiveRuns()
+    const { run: noneRun } = await service.trigger({ project: 'demo', pipelineId: 'skip-none' })
+    await service.waitForActiveRuns()
+
+    // All three notify policies suppress Bark for skipped runs.
+    expect(barkCalls).toHaveLength(0)
+
+    const failurePolicyRuns = service.runs({ project: 'demo', pipelineId: 'skip-failure' }).runs
+    expect(failurePolicyRuns).toHaveLength(2)
+    expect(new Set(failurePolicyRuns.map(r => r.runId))).toEqual(new Set([firstRun.runId, secondRun.runId]))
+    for (const run of failurePolicyRuns) {
+      expect(run.status).toBe('skipped')
+      expect(run.exitCode).toBe(78)
+      expect(run.signal).toBeNull()
+      expect(run.finishedAt).toBeDefined()
+    }
+
+    expect(service.getRun(alwaysRun.runId)).toMatchObject({ status: 'skipped', exitCode: 78, signal: null })
+    expect(service.getRun(noneRun.runId)).toMatchObject({ status: 'skipped', exitCode: 78, signal: null })
+
+    // Verify independent records persisted to state.json without folding.
+    const rawState = JSON.parse(await readFile(join(env.stateDir, 'state.json'), 'utf8')) as {
+      runs: Array<{ runId: string; status: string; exitCode?: number | null }>
+    }
+    expect(rawState.runs).toHaveLength(4)
+    expect(rawState.runs.every(r => r.status === 'skipped' && r.exitCode === 78)).toBe(true)
+
+    // Skipped runs emit info severity rather than warning.
+    const skippedUpdates = runUpdatedEvents.filter(e => e.status === 'skipped')
+    expect(skippedUpdates).toHaveLength(4)
+    expect(skippedUpdates.every(e => e.severity === 'info' && e.exitCode === 78)).toBe(true)
+  })
+
+  it('gives cancellation precedence over exit code 78 and marks signaled exit code 78 as failed', async () => {
+    const env = await createTempWorkspace()
+    tempRoots.push(env.root)
+    const hostName = 'dev-mac'
+
+    await writeProjectFile(
+      env.workspaceRoot,
+      'demo',
+      env.checkoutPath,
+      hostName,
+      [
+        '    - id: cancel-race',
+        '      name: Cancel Race',
+        '      env: dev-mac',
+        '      trigger: { kind: manual }',
+        '      command: trap "exit 78" TERM; sleep 60',
+        '      notify: failure',
+        '    - id: signal-78',
+        '      name: Signal 78',
+        '      env: dev-mac',
+        '      trigger: { kind: manual }',
+        '      command: exit 78',
+        '      notify: failure',
+      ].join('\n'),
+    )
+
+    let resolveCancelChild!: (child: FakeChildProcess) => void
+    const cancelChildReady = new Promise<FakeChildProcess>((resolve) => { resolveCancelChild = resolve })
+    const { spawnFn } = createFakeSpawner((rec) => {
+      const cmd = rec.args[rec.args.length - 1] ?? ''
+      if (cmd.includes('trap')) {
+        // Simulate a process that catches SIGTERM and exits with code 78.
+        rec.child.kill = (signal?: NodeJS.Signals | number) => {
+          rec.child.killedSignals.push(signal)
+          queueMicrotask(() => rec.child.emitExit(PIPELINE_SKIP_EXIT_CODE, null))
+          return true
+        }
+        resolveCancelChild(rec.child)
+      } else {
+        queueMicrotask(() => rec.child.emitExit(PIPELINE_SKIP_EXIT_CODE, 'SIGTERM'))
+      }
+    })
+
+    const barkCalls: BarkNotificationInput[] = []
+    const service = new PipelineService({
+      workspaceRoot: env.workspaceRoot,
+      stateDir: env.stateDir,
+      currentEnvName: () => 'dev-mac',
+      hostname: () => hostName,
+      readConfig: () => ({
+        botAlerts: { bark: { enabled: true, url: 'https://api.day.app/signal-key' } },
+      }),
+      spawnFn,
+      sendBark: async (input) => {
+        barkCalls.push(input)
+        return { ok: true, status: 200 }
+      },
+      eventBus: new WrenyardEventBus(),
+    })
+    activeServices.push(service)
+    await service.start()
+
+    // 1. User stops run -> child exits 78 -> must settle as cancelled, not skipped.
+    const { run: cancelRun } = await service.trigger({ project: 'demo', pipelineId: 'cancel-race' })
+    await cancelChildReady
+    const stopped = await service.stopRun({ runId: cancelRun.runId })
+    expect(stopped.stopped).toBe(true)
+    expect(stopped.run.status).toBe('cancelled')
+    expect(stopped.run.exitCode).toBe(78)
+    expect(barkCalls).toHaveLength(0)
+
+    // 2. Exit code 78 accompanied by a signal must settle as failed and notify on failure policy.
+    const { run: signaledRun } = await service.trigger({ project: 'demo', pipelineId: 'signal-78' })
+    await service.waitForActiveRuns()
+    const settledSignaled = service.getRun(signaledRun.runId)
+    expect(settledSignaled?.status).toBe('failed')
+    expect(settledSignaled?.exitCode).toBe(78)
+    expect(settledSignaled?.signal).toBe('SIGTERM')
+    expect(barkCalls).toHaveLength(1)
+    expect(barkCalls[0]!.title).toContain('执行失败')
   })
 })

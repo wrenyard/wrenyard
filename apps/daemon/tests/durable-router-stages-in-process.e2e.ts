@@ -245,7 +245,16 @@ describe.skipIf(process.platform === 'win32')('Durable Router review, instructio
     expect(head()).toBe(before)
     expect(lines('git-entered')).toEqual(['run'])
     writeFileSync(fixture('git-release'), '')
-    await expect.poll(async () => (await view(key)).status, poll).toBe('done')
+    await expect.poll(async () => {
+      const current = await view(key)
+      if (current.status === 'done') return current.status
+      // Transient worktree_busy (e.g. a concurrent Git process during parallel runs) schedules a 5s retry backoff
+      // that exceeds the default 5s poll window and needs another tick once elapsed because intervalMs is disabled.
+      const record = await todo(key)
+      const retryAt = record.infra_retry?.retry_at ?? record.delivery_intent?.probe_retry_at
+      if (retryAt !== undefined && Date.now() >= retryAt) await tick()
+      return (await view(key)).status
+    }, { ...poll, timeout: 15_000 }).toBe('done')
     await assertDelivered(key, before, worktree)
   }, 30_000)
 

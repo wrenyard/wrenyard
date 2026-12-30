@@ -245,19 +245,24 @@ function WorkbenchContent({ api, ticket, generation, target, children }: Omit<Pr
     ...ticketMentions(message.text),
   ]).filter(item => item !== key))].sort();
   const syncTasks = useTicketSummaries(api.ticket, generation, { keys: referencedKeys }, referencedKeys.length > 0);
-  const discussion = showDiscussion && <TicketThread ticket={ticket} sessions={sessions} messages={messages} syncTasks={syncTasks.data} attachments={ticket.attachments} generation={generation}
+  const revealCi = (ciTarget: CiReveal) => { if (!wide) setCurrent('verification'); setReveal({ ...ciTarget }); };
+  const revealSession = (sessionId: string) => {
+    if (!sessions.some(session => session.sessionId === sessionId)) void list.refetch();
+    if (!wide) setCurrent('sessions');
+    setSessionReveal(previous => ({ sessionId, nonce: (previous?.nonce ?? 0) + 1 }));
+  };
+  const liveSessionId = stage?.inspect?.kind === 'session' ? stage.inspect.sessionId : undefined;
+  const liveSession = liveSessionId ? list.data?.find(item => item.sessionId === liveSessionId) : undefined;
+  const livePlan = liveSession?.plan ?? stage?.plan;
+  const discussion = showDiscussion && <TicketThread ticket={ticket} messages={messages} syncTasks={syncTasks.data} attachments={ticket.attachments} generation={generation}
     activity={activity} pending={chatLive && chat.isPending} error={chatLive && chat.isError ? requestFailure(chat.error, '读取讨论串失败：') : undefined} offline={offline}
     hasMore={discussionHasMore} totalCount={discussionTotalCount} olderPending={olderPending} olderError={olderError} onLoadOlder={loadOlder}
     renderTicketThumbnail={(ticketKey, meta) => <TicketEvidenceThumbnail api={api.ticket} generation={generation} ticket={{ key: ticketKey, meta }} />}
     renderEvidenceThumbnail={(card, cardMeta) => <EvidenceCardThumbnail api={api.ticket} generation={generation} card={card} meta={cardMeta} />}
-    onRevealCi={target => { if (!wide) setCurrent('verification'); setReveal({ ...target }); }}
-    onRevealSession={sessionId => {
-      if (!sessions.some(session => session.sessionId === sessionId)) void list.refetch();
-      if (!wide) setCurrent('sessions');
-      setSessionReveal(previous => ({ sessionId, nonce: (previous?.nonce ?? 0) + 1 }));
-    }} onCardAction={act} />;
+    onRevealCi={revealCi} onRevealSession={revealSession} onCardAction={act} />;
   const composer = showDiscussion &&
-    <TicketThreadComposer activity={activity} botStage={stage?.kind === 'ticket_bot'} disabled={!!offline}
+    <TicketThreadComposer activity={activity} liveStage={stage} pause={ticket.upstream_paused} livePlan={livePlan}
+      ciItems={ticket.ci?.items} onRevealCi={revealCi} onRevealSession={revealSession} disabled={!!offline}
       initialDraft={view.draft} onDraft={draft => { view.draft = draft; }} send={async (message, files) => {
       const uploads = await uploadTicketFiles(api.ticket, files);
       try {

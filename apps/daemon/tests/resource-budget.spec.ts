@@ -1,10 +1,13 @@
+import { EventEmitter } from 'node:events'
+import type { ChildProcess } from 'node:child_process'
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir, type CpuInfo } from 'node:os'
 import { join } from 'node:path'
+import { PassThrough } from 'node:stream'
 import { describe, expect, it, vi } from 'vitest'
 import { ResourceBudgetManager, type Lease } from '../lib/core/resources/budget-manager.mts'
 import { classifyBashCommand } from '../lib/core/resources/managed-bash/gateway.mts'
-import { initialMachine, parseLinuxMemory, parseMacSwap, SystemResourceSampler, type ResourceSample, type ResourceSensors } from '../lib/core/resources/sampler.mts'
+import { initialMachine, parseLinuxMemory, parseMacSwap, parseWindowsResourceLine, SystemResourceSampler, WINDOWS_RESOURCE_PROBE_TIMEOUT_MS, WindowsResourceProbe, type ResourceSample, type ResourceSensors } from '../lib/core/resources/sampler.mts'
 import { fixedMachine } from './resource-fixtures.ts'
 
 function cpu(user: number, idle: number): CpuInfo[] {
@@ -436,6 +439,125 @@ describe('resource sampling and budget leases', () => {
       expect(budget.admission()).toMatchObject({ open: false, zone: 'brake', reason: 'memory' })
       expect(budget.snapshot().remaining.memMB).toBeLessThan(0)
     } finally { budget.close() }
+  })
+
+  it('reuses a single resident hidden Windows PowerShell probe and combines swap and process queries', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'windows-probe-'))
+    let at = 0
+    let idle = 0
+    const responses = [
+      '409600 307200\t0 0 0 1024 0;101 101 1 20480 0;202 202 101 10240 0',
+      '409600 204800\t101 101 1 24576 0',
+      '\t101 101 1 16384 0',
+    ]
+    function makeProbe(respond = true) {
+      const child = Object.assign(new EventEmitter(), {
+        stdin: new PassThrough(), stdout: new PassThrough(), stderr: null,
+        exitCode: null as number | null, signalCode: null, kill: vi.fn(() => true),
+      })
+      child.stdin.setEncoding('utf8')
+      if (respond) {
+        child.stdin.on('data', () => {
+          const next = responses.shift() ?? '\t'
+          child.stdout.write(`${next}\r\n`)
+        })
+      }
+      child.stdin.once('finish', () => child.emit('close', 0, null))
+      return child
+    }
+    const probes = [makeProbe(), makeProbe()]
+    const spawnProbe = vi.fn(() => probes.shift() as unknown as ChildProcess)
+    const sampler = new SystemResourceSampler(root, {
+      platform: 'win32', now: () => at, cpu: () => cpu(idle / 4, idle), load: () => 0,
+      memory: () => ({ total: 16 * 1024 ** 3, free: 12 * 1024 ** 3 }),
+      statfs: async () => ({ bavail: 30 * 1024 ** 2, bsize: 4096 }),
+      command: vi.fn(async () => { throw new Error('Should not cold-start per-sample commands when resident probe is active') }),
+      readFile: async () => { throw new Error('No /proc on Windows') },
+      spawn: spawnProbe,
+    })
+    const budget = new ResourceBudgetManager(sampler)
+    try {
+      at = 5_000
+      idle += 80
+      const first = await sampler.sample()
+      expect(first.machine).toMatchObject({ swapUsedMB: 100, stale: false })
+      expect(first.processes).toEqual([
+        { pid: 101, pgid: 101, ppid: 1, memMB: 20, cores: 0 },
+        { pid: 202, pgid: 202, ppid: 101, memMB: 10, cores: 0 },
+      ])
+
+      at += 60_000
+      idle += 80
+      const second = await sampler.sample()
+      expect(second.machine).toMatchObject({ swapUsedMB: 200, swapSlopeMBPerMin: 100, stale: false })
+      expect(second.processes).toEqual([{ pid: 101, pgid: 101, ppid: 1, memMB: 24, cores: 0 }])
+      expect(spawnProbe).toHaveBeenCalledTimes(1)
+      expect(spawnProbe).toHaveBeenCalledWith('powershell.exe',
+        expect.arrayContaining(['-NoLogo', '-NoProfile', '-NonInteractive', '-Command', expect.any(String)]),
+        expect.objectContaining({ detached: false, windowsHide: true, stdio: ['pipe', 'pipe', 'ignore'] }))
+
+      // Unexpected exit rebuilds the resident probe cleanly on the next sample.
+      const firstChild = spawnProbe.mock.results[0]!.value as unknown as ReturnType<typeof makeProbe>
+      firstChild.emit('close', 1, null)
+      at += 5_000
+      idle += 80
+      const third = await sampler.sample()
+      expect(third.machine).toMatchObject({ swapUsedMB: null, stale: false })
+      expect(third.processes).toEqual([{ pid: 101, pgid: 101, ppid: 1, memMB: 16, cores: 0 }])
+      expect(spawnProbe).toHaveBeenCalledTimes(2)
+    } finally {
+      await budget.close()
+      await rm(root, { recursive: true, force: true })
+    }
+  })
+
+  it('kills and rebuilds a timed-out Windows resource probe and merges fallback commands into one query', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    try {
+      const wedged = Object.assign(new EventEmitter(), {
+        stdin: new PassThrough(), stdout: new PassThrough(), stderr: null,
+        exitCode: null as number | null, signalCode: null, kill: vi.fn(() => true),
+      })
+      const healthy = Object.assign(new EventEmitter(), {
+        stdin: new PassThrough(), stdout: new PassThrough(), stderr: null,
+        exitCode: null as number | null, signalCode: null, kill: vi.fn(() => true),
+      })
+      healthy.stdin.on('data', () => healthy.stdout.write('2048 1024\t42 42 1 4096 0\n'))
+      healthy.stdin.once('finish', () => healthy.emit('close', 0, null))
+      const children = [wedged, healthy]
+      const spawnProbe = vi.fn(() => children.shift() as unknown as ChildProcess)
+      const probe = new WindowsResourceProbe(spawnProbe)
+
+      const pending = probe.sample()
+      const timedOut = pending.catch(error => error)
+      await vi.advanceTimersByTimeAsync(WINDOWS_RESOURCE_PROBE_TIMEOUT_MS)
+      expect(await timedOut).toBeInstanceOf(Error)
+      expect(wedged.kill).toHaveBeenCalledWith('SIGKILL')
+      await expect(probe.sample()).resolves.toEqual({
+        swapUsedMB: 1,
+        processes: [{ pid: 42, pgid: 42, ppid: 1, memMB: 4, cores: 0 }],
+      })
+      expect(spawnProbe).toHaveBeenCalledTimes(2)
+      await probe.close()
+
+      expect(parseWindowsResourceLine('\t55 55 1 2048 0')).toEqual({
+        processes: [{ pid: 55, pgid: 55, ppid: 1, memMB: 2, cores: 0 }],
+      })
+
+      const command = vi.fn(async () => '\t55 55 1 2048 0\r\n')
+      const customSampler = new SystemResourceSampler('/state', {
+        platform: 'win32', now: () => 5_000, cpu: () => cpu(20, 80), load: () => 0,
+        memory: () => ({ total: 16 * 1024 ** 3, free: 12 * 1024 ** 3 }),
+        statfs: async () => ({ bavail: 30 * 1024 ** 2, bsize: 4096 }),
+        command, readFile: async () => '',
+      })
+      const result = await customSampler.sample()
+      expect(command).toHaveBeenCalledTimes(1)
+      expect(result.processes).toEqual([{ pid: 55, pgid: 55, ppid: 1, memMB: 2, cores: 0 }])
+      expect(result.machine.swapUsedMB).toBeNull()
+    } finally {
+      vi.useRealTimers()
+    }
   })
 
   it('ignores legacy calibration and never charges a historical peak to a new command', async () => {

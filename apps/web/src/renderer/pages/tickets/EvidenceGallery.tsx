@@ -9,6 +9,7 @@ import { openLightbox, useLightboxItem } from '../../components/lightbox-store';
 import { ShareMediaButton } from '../../components/share-media-button';
 import { cardSurfaces } from '../../lib/card-surfaces';
 import { useShellLayout } from '../../lib/layout';
+import { canShareMedia } from '../../lib/share-media';
 import { ticketPreviewUrl, webEvidenceUrl, type EvidenceTicket, type TicketArtifact } from '../../../ticket-evidence';
 import type { WorkspaceBridge, WorkspaceResult } from '../../../workspace-bridge';
 import { DEVICE_OFFLINE_NOTICE, isNodeOffline } from '../../lib/offline-owner';
@@ -195,7 +196,7 @@ function GalleryMediaCard({ item, itemKey, mode, inset, onMeasure }: {
   const capturedAt = item.capturedAt?.trim() || undefined;
   const resolution = width != null && width > 0 && height != null && height > 0 ? `${width} × ${height}` : undefined;
   const captionTitle = [item.label, resolution, capturedAt && `采集时间 ${capturedAt}`].filter(Boolean).join(' · ');
-  const canSave = Boolean(source && !cardError);
+  const canShareVideo = Boolean(isVideo && source && !cardError && canShareMedia('video'));
 
   return <figure
     ref={viewportRef}
@@ -257,14 +258,14 @@ function GalleryMediaCard({ item, itemKey, mode, inset, onMeasure }: {
       title={captionTitle}
       className={cn(
         'flex shrink-0 items-center justify-between gap-2 border-t border-border/60 bg-surface-canvas text-[11px] leading-4 text-muted-foreground',
-        canSave ? 'py-1 pr-1.5 pl-3' : 'px-3 py-1.5',
+        canShareVideo ? 'py-1 pr-1.5 pl-3' : 'px-3 py-1.5',
       )}
     >
       <span className="min-w-0 flex-1 truncate font-medium text-foreground">{item.label}</span>
-      {(resolution || canSave) && (
+      {(resolution || canShareVideo) && (
         <span className="flex shrink-0 items-center gap-1">
           {resolution && <span className="shrink-0 font-mono text-[11px] tabular-nums text-muted-foreground">{resolution}</span>}
-          {canSave && source && (
+          {canShareVideo && source && (
             <ShareMediaButton
               key={source}
               src={source}

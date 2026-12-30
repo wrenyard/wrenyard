@@ -2,7 +2,7 @@ import { useEffect, useState } from 'react';
 import { useQuery } from '@tanstack/react-query';
 import type { ExternalUpdateStatus, UpdateStatusResult } from '@wrenyard/protocol/daemon';
 import { cn } from 'cn';
-import { StatusDot, StatusLabel } from '../components/status-label';
+import { StatusDotSlot, StatusLabel } from '../components/status-label';
 import { Button } from '../components/ui/button';
 import { shell } from '../lib/desktop';
 import { formatRelativeUpdated } from '../lib/format';
@@ -35,10 +35,8 @@ function UpdateProgress({ status, router }: { status: ExternalUpdateStatus; rout
       {steps.map((label, index) => <li key={label} aria-current={current === index ? 'step' : undefined}
         className={cn('relative flex min-w-0 flex-col items-center gap-2 text-center text-[11px]',
           current === index ? 'font-semibold text-foreground' : 'text-muted-foreground')}>
-        {index > 0 && <span aria-hidden="true" className={cn('absolute right-1/2 top-1.5 h-px w-full', index <= current ? 'bg-primary/45' : 'bg-border')} />}
-        <span className="z-10 grid size-3 place-items-center bg-popover">
-          <StatusDot tone={index < current ? 'success' : index === current && failed ? 'danger' : 'idle'} />
-        </span>
+        {index > 0 && <span aria-hidden="true" className={cn('absolute right-1/2 top-2 h-px w-full', index <= current ? 'bg-primary/45' : 'bg-border')} />}
+        <StatusDotSlot className="z-10 bg-popover" tone={index < current ? 'success' : index === current && failed ? 'danger' : 'idle'} />
         {label}
       </li>)}
     </ol>

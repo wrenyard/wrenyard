@@ -1,6 +1,7 @@
 import { randomBytes, randomUUID } from 'node:crypto'
 import { EventEmitter } from 'node:events'
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { open, readFile, stat } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { PassThrough } from 'node:stream'
@@ -18,6 +19,7 @@ import type {
 } from '@wrenyard/protocol/pipeline'
 import { registerDaemonMeshCalls } from '../lib/daemon/daemon.mts'
 import { PIPELINE_MESH_METHODS, type PipelineMesh } from '../lib/daemon/services/pipelines/mesh.mts'
+import { PIPELINE_LOG_TRUNCATION_MARKER } from '../lib/daemon/services/pipelines/store.mts'
 import type { PipelineSpawnFn } from '../lib/daemon/services/pipelines/runner.mts'
 import { PipelineService } from '../lib/daemon/services/pipelines/service.mts'
 import { WrenyardEventBus } from '../lib/events/event-bus.mts'
@@ -109,6 +111,7 @@ async function createDualNodeFixture(options?: {
   autoCompleteLocal?: boolean
   autoCompleteRemote?: boolean
   withMesh?: boolean
+  remoteMaxLogBytes?: number
   remoteWaitBudgetMs?: number
   remoteCallTimeoutMs?: number
   remoteCacheTtlMs?: number
@@ -190,6 +193,7 @@ async function createDualNodeFixture(options?: {
     hostname: () => remoteEnv,
     eventBus: new WrenyardEventBus(),
     broadcastThrottleMs: 10,
+    ...(options?.remoteMaxLogBytes !== undefined ? { maxLogBytes: options.remoteMaxLogBytes } : {}),
     spawnFn: createFakeSpawn((cmd, child) => {
       remoteSpawnQueue.push({ cmd, child })
       if (options?.autoCompleteRemote ?? true) {
@@ -877,5 +881,446 @@ describe('ST-2: pipeline.list returns all disabled multi-project pipelines witho
     const runs = await router.invoke('pipeline.runs', { limit: 20 }) as PipelineRunsResult
     expect(runs.runs).toEqual([])
     expect(spawnSpy).not.toHaveBeenCalled()
+  })
+
+  it('redacts full lines before pagination on remote Mesh-forwarded pipeline.logs reads', async () => {
+    const fx = await createDualNodeFixture({ autoCompleteRemote: false })
+    cleanups.push(fx.cleanup)
+
+    const bearerBody = ['RemoteBearerVal', '1234567890abcdef'].join('_')
+    const ghpBody = ['RemoteGhpVal', 'abcdef1234567890'].join('')
+    const authBody = ['RemoteAuthVal', 'fedcba0987654321'].join('_')
+    const ghpToken = ['ghp', ghpBody].join('_')
+
+    const rawOutput = [
+      `remote1 Bearer ${bearerBody}`,
+      `remote2 ${ghpToken}`,
+      `remote3 Authorization: Bearer ${authBody}`,
+    ].join('\n') + '\n'
+
+    const triggered = await fx.router.invoke('pipeline.trigger', {
+      project: 'demo',
+      pipelineId: 'gpu-train',
+      reason: 'remote-redaction-test',
+    }) as PipelineTriggerResult
+
+    await vi.waitFor(() => expect(fx.remoteSpawnQueue.length).toBe(1))
+    const remoteChild = fx.remoteSpawnQueue[0]!.child
+    remoteChild.emitStdout(rawOutput)
+    remoteChild.finish(0)
+    await fx.remoteService.waitForActiveRuns()
+
+    const sensitiveFragments = [
+      bearerBody,
+      bearerBody.slice(0, 10),
+      bearerBody.slice(-10),
+      ghpBody,
+      ghpBody.slice(0, 10),
+      ghpBody.slice(-10),
+      authBody,
+      authBody.slice(0, 10),
+      authBody.slice(-10),
+    ]
+
+    const rawBuf = Buffer.from(rawOutput, 'utf8')
+    const bypassOffsets = [
+      rawBuf.indexOf('Bearer ') + 'Bearer '.length,
+      rawBuf.indexOf('ghp_') + 'ghp_'.length,
+      rawBuf.indexOf('Authorization: Bearer ') + 'Authorization: Bearer '.length,
+      0,
+    ]
+
+    for (const offset of bypassOffsets) {
+      // Test both explicit project+pipelineId forwarding and runId-only Mesh lookup.
+      for (const lookup of [
+        { runId: triggered.run.runId, project: 'demo', pipelineId: 'gpu-train' },
+        { runId: triggered.run.runId },
+      ]) {
+        const page = await fx.router.invoke('pipeline.logs', {
+          ...lookup,
+          offset,
+          limit: 14,
+        }) as PipelineLogsResult
+        for (const fragment of sensitiveFragments) {
+          expect(page.content).not.toContain(fragment)
+        }
+      }
+    }
+
+    // Tail mode with small limit cutting into the final Authorization line must also never leak.
+    const tailSlice = await fx.router.invoke('pipeline.logs', {
+      runId: triggered.run.runId,
+      project: 'demo',
+      pipelineId: 'gpu-train',
+      tailLines: 1,
+      limit: 16,
+    }) as PipelineLogsResult
+    expect(Buffer.byteLength(tailSlice.content, 'utf8')).toBeLessThanOrEqual(16)
+    expect(tailSlice.nextOffset - tailSlice.offset).toBe(Buffer.byteLength(tailSlice.content, 'utf8'))
+    expect(tailSlice.eof).toBe(true)
+    for (const fragment of sensitiveFragments) {
+      expect(tailSlice.content).not.toContain(fragment)
+    }
+
+    // Sequential remote pagination reconstructs the complete redacted log with accurate cursors.
+    let offset = 0
+    let reconstructed = ''
+    let pages = 0
+    while (true) {
+      const page = await fx.router.invoke('pipeline.logs', {
+        runId: triggered.run.runId,
+        project: 'demo',
+        pipelineId: 'gpu-train',
+        offset,
+        limit: 18,
+      }) as PipelineLogsResult
+      expect(page.offset).toBe(offset)
+      expect(page.truncated).toBe(false)
+      reconstructed += page.content
+      offset = page.nextOffset
+      pages++
+      if (page.eof) break
+      if (pages > 20) throw new Error('remote pagination did not terminate')
+    }
+    expect(pages).toBeGreaterThan(2)
+    expect(reconstructed).toBe(
+      'remote1 Bearer [REDACTED]\nremote2 [REDACTED]\nremote3 Authorization: [REDACTED]\n',
+    )
+  })
+
+  it('withholds active incomplete lines and preserves UTF-8 byte limits over Mesh pipeline.logs', async () => {
+    const fx = await createDualNodeFixture({ autoCompleteRemote: false })
+    cleanups.push(fx.cleanup)
+
+    const triggered = await fx.router.invoke('pipeline.trigger', {
+      project: 'demo',
+      pipelineId: 'gpu-train',
+      reason: 'remote-active-partial-and-utf8',
+    }) as PipelineTriggerResult
+
+    await vi.waitFor(() => expect(fx.remoteSpawnQueue.length).toBe(1))
+    const remoteChild = fx.remoteSpawnQueue[0]!.child
+
+    const ghpHalf1 = ['ghp', 'MeshHalf0123'].join('_')
+    const ghpHalf2 = ['456789abcdef0123'].join('')
+    const bearerHalf1 = ['Bearer ', 'MeshHalfTok1'].join('')
+    const bearerHalf2 = ['234567890abcdef1'].join('')
+
+    // 1. Remote active run emits a complete UTF-8 line and pauses mid-credential without newline.
+    remoteChild.emitStdout(`中ok\n${ghpHalf1}`)
+    await vi.waitFor(async () => {
+      const probe = await fx.router.invoke('pipeline.logs', {
+        runId: triggered.run.runId,
+        project: 'demo',
+        pipelineId: 'gpu-train',
+        offset: 0,
+        limit: 64,
+      }) as PipelineLogsResult
+      expect(probe.content).toBe('中ok\n')
+    })
+
+    // Small limit=1 on leading multi-byte character over Mesh must advance cleanly without U+FFFD corruption.
+    const smallUtf8Page = await fx.router.invoke('pipeline.logs', {
+      runId: triggered.run.runId,
+      project: 'demo',
+      pipelineId: 'gpu-train',
+      offset: 0,
+      limit: 1,
+    }) as PipelineLogsResult
+    expect(smallUtf8Page.content).toBe('中')
+    expect(smallUtf8Page.content).not.toContain('\uFFFD')
+    expect(smallUtf8Page.offset).toBe(0)
+    expect(smallUtf8Page.nextOffset).toBe(Buffer.byteLength('中', 'utf8'))
+    expect(smallUtf8Page.eof).toBe(false)
+
+    // Both explicit and runId-only Mesh lookups must withhold the incomplete ghp_ line.
+    const activeComplete = await fx.router.invoke('pipeline.logs', {
+      runId: triggered.run.runId,
+      offset: 0,
+      limit: 64,
+    }) as PipelineLogsResult
+    expect(activeComplete.content).toBe('中ok\n')
+    expect(activeComplete.offset).toBe(0)
+    expect(activeComplete.nextOffset).toBe(Buffer.byteLength('中ok\n', 'utf8'))
+    expect(activeComplete.eof).toBe(false)
+
+    for (const lookup of [
+      { runId: triggered.run.runId, project: 'demo', pipelineId: 'gpu-train' },
+      { runId: triggered.run.runId },
+    ]) {
+      for (const offset of [0, activeComplete.nextOffset, activeComplete.nextOffset + 4]) {
+        const probe = await fx.router.invoke('pipeline.logs', {
+          ...lookup,
+          offset,
+          limit: 32,
+        }) as PipelineLogsResult
+        expect(probe.content).not.toContain('ghp')
+        expect(probe.content).not.toContain('MeshHalf')
+        expect(probe.eof).toBe(false)
+      }
+      const tailProbe = await fx.router.invoke('pipeline.logs', {
+        ...lookup,
+        tailLines: 1,
+        limit: 32,
+      }) as PipelineLogsResult
+      expect(tailProbe.content).toBe('中ok\n')
+      expect(tailProbe.nextOffset).toBe(activeComplete.nextOffset)
+      expect(tailProbe.eof).toBe(false)
+    }
+
+    // 2. Complete the ghp_ line with newline and pause on an unterminated Bearer prefix.
+    remoteChild.emitStdout(`${ghpHalf2}\n${bearerHalf1}`)
+    await vi.waitFor(async () => {
+      const next = await fx.router.invoke('pipeline.logs', {
+        runId: triggered.run.runId,
+        project: 'demo',
+        pipelineId: 'gpu-train',
+        offset: activeComplete.nextOffset,
+        limit: 64,
+      }) as PipelineLogsResult
+      expect(next.content).toBe('[REDACTED]\n')
+    })
+
+    const afterGhp = await fx.router.invoke('pipeline.logs', {
+      runId: triggered.run.runId,
+      offset: activeComplete.nextOffset,
+      limit: 64,
+    }) as PipelineLogsResult
+    expect(afterGhp.offset).toBe(activeComplete.nextOffset)
+    expect(afterGhp.content).toBe('[REDACTED]\n')
+    expect(afterGhp.nextOffset).toBeGreaterThanOrEqual(activeComplete.nextOffset)
+    expect(afterGhp.eof).toBe(false)
+    expect(afterGhp.content).not.toContain('Bearer')
+    expect(afterGhp.content).not.toContain('MeshHalfTok')
+
+    // 3. Complete the Bearer token without newline and exit the remote process.
+    remoteChild.emitStdout(bearerHalf2)
+    remoteChild.finish(0)
+    await fx.remoteService.waitForActiveRuns()
+
+    const afterExit = await fx.router.invoke('pipeline.logs', {
+      runId: triggered.run.runId,
+      project: 'demo',
+      pipelineId: 'gpu-train',
+      offset: afterGhp.nextOffset,
+      limit: 64,
+    }) as PipelineLogsResult
+    expect(afterExit.offset).toBe(afterGhp.nextOffset)
+    expect(afterExit.content).toBe('Bearer [REDACTED]')
+    expect(afterExit.nextOffset).toBeGreaterThanOrEqual(afterGhp.nextOffset)
+    expect(afterExit.nextOffset - afterExit.offset).toBe(Buffer.byteLength(afterExit.content, 'utf8'))
+    expect(afterExit.eof).toBe(true)
+
+    // 4. Sequential Mesh pagination with limit=1 and limit=4 reconstructs exact redacted log.
+    for (const limit of [1, 4]) {
+      let offset = 0
+      let reconstructed = ''
+      let pages = 0
+      while (true) {
+        const page = await fx.router.invoke('pipeline.logs', {
+          runId: triggered.run.runId,
+          project: 'demo',
+          pipelineId: 'gpu-train',
+          offset,
+          limit,
+        }) as PipelineLogsResult
+        const bytes = Buffer.byteLength(page.content, 'utf8')
+        const singleCodepoint = Array.from(page.content).length === 1
+        if (limit >= 4 || !singleCodepoint) {
+          expect(bytes).toBeLessThanOrEqual(limit)
+        } else {
+          expect(bytes).toBeLessThanOrEqual(4)
+        }
+        expect(page.content).not.toContain('\uFFFD')
+        expect(page.offset).toBe(offset)
+        expect(page.nextOffset - page.offset).toBe(bytes)
+        expect(page.nextOffset).toBeGreaterThan(offset)
+        expect(page.truncated).toBe(false)
+        reconstructed += page.content
+        offset = page.nextOffset
+        pages++
+        if (page.eof) break
+        if (pages > 60) throw new Error(`Mesh UTF-8 pagination did not terminate for limit=${limit}`)
+      }
+      expect(reconstructed).toBe('中ok\n[REDACTED]\nBearer [REDACTED]')
+    }
+  })
+
+  it('never leaks truncated partial credential lines before the size-cap marker over Mesh pipeline.logs', async () => {
+    const prefixLine = 'remote-complete-line\n'
+    const partialGhpFragment = ['ghp', 'MeshCap1234'].join('_')
+    const fullGhpRest = '567890abcdef12345\n'
+    const remoteMaxLogBytes = Buffer.byteLength(prefixLine + partialGhpFragment, 'utf8')
+
+    const fx = await createDualNodeFixture({
+      autoCompleteRemote: false,
+      remoteMaxLogBytes,
+    })
+    cleanups.push(fx.cleanup)
+
+    const triggered = await fx.router.invoke('pipeline.trigger', {
+      project: 'demo',
+      pipelineId: 'gpu-train',
+      reason: 'remote-cap-truncation-test',
+    }) as PipelineTriggerResult
+
+    await vi.waitFor(() => expect(fx.remoteSpawnQueue.length).toBe(1))
+    const remoteChild = fx.remoteSpawnQueue[0]!.child
+    remoteChild.emitStdout(`${prefixLine}${partialGhpFragment}${fullGhpRest}`)
+    remoteChild.finish(0)
+    await fx.remoteService.waitForActiveRuns()
+
+    // Both explicit project+pipelineId and runId-only Mesh lookups must never leak the truncated line.
+    for (const lookup of [
+      { runId: triggered.run.runId, project: 'demo', pipelineId: 'gpu-train' },
+      { runId: triggered.run.runId },
+    ]) {
+      for (const offset of [0, prefixLine.length, prefixLine.length + 4]) {
+        const page = await fx.router.invoke('pipeline.logs', {
+          ...lookup,
+          offset,
+          limit: 64,
+        }) as PipelineLogsResult
+        expect(page.truncated).toBe(true)
+        expect(page.content).not.toContain('ghp_')
+        expect(page.content).not.toContain('MeshCap')
+      }
+      const tail = await fx.router.invoke('pipeline.logs', {
+        ...lookup,
+        tailLines: 2,
+        limit: 256,
+      }) as PipelineLogsResult
+      expect(tail.truncated).toBe(true)
+      expect(tail.content).not.toContain('ghp_')
+      expect(tail.content).not.toContain('MeshCap')
+    }
+
+    // Sequential remote pagination reconstructs only the complete line and the truncation marker.
+    let offset = 0
+    let reconstructed = ''
+    let pages = 0
+    while (true) {
+      const page = await fx.router.invoke('pipeline.logs', {
+        runId: triggered.run.runId,
+        project: 'demo',
+        pipelineId: 'gpu-train',
+        offset,
+        limit: 32,
+      }) as PipelineLogsResult
+      expect(page.offset).toBe(offset)
+      expect(page.nextOffset - page.offset).toBe(Buffer.byteLength(page.content, 'utf8'))
+      expect(page.truncated).toBe(true)
+      reconstructed += page.content
+      offset = page.nextOffset
+      pages++
+      if (page.eof) break
+      if (pages > 20) throw new Error('Mesh truncated pagination did not terminate')
+    }
+    expect(reconstructed).toBe(`${prefixLine}${PIPELINE_LOG_TRUNCATION_MARKER}`)
+  })
+
+  it('locks remote Mesh pipeline.logs reads to initial file size when truncation hits between marker detection and streaming read', async () => {
+    const markerLen = Buffer.byteLength(PIPELINE_LOG_TRUNCATION_MARKER, 'utf8')
+    const prefixLine = 'remote-complete-before-cap-'.repeat(4) + '\n'
+    const prefixBytes = Buffer.byteLength(prefixLine, 'utf8')
+    expect(prefixBytes).toBeGreaterThan(markerLen)
+
+    const partialGhpFragment = ['ghp', 'MeshRace123'].join('_')
+    const fullGhpRest = '4567890abcdef12345\n'
+    const remoteMaxLogBytes = prefixBytes + Buffer.byteLength(partialGhpFragment, 'utf8')
+
+    const fx = await createDualNodeFixture({
+      autoCompleteRemote: false,
+      remoteMaxLogBytes,
+    })
+    cleanups.push(fx.cleanup)
+
+    const triggered = await fx.router.invoke('pipeline.trigger', {
+      project: 'demo',
+      pipelineId: 'gpu-train',
+      reason: 'remote-cap-race-test',
+    }) as PipelineTriggerResult
+
+    await vi.waitFor(() => expect(fx.remoteSpawnQueue.length).toBe(1))
+    const remoteChild = fx.remoteSpawnQueue[0]!.child
+    const remoteLogPath = join(fx.root, 'state-remote', 'runs', `${triggered.run.runId}.log`)
+
+    remoteChild.emitStdout(prefixLine)
+    await vi.waitFor(async () => {
+      const info = await stat(remoteLogPath).catch(() => undefined)
+      expect(info?.size).toBe(prefixBytes)
+    })
+
+    const probeHandle = await open(remoteLogPath, 'r')
+    const fileHandleProto = Object.getPrototypeOf(probeHandle) as {
+      read: (
+        buffer: Buffer,
+        offset: number,
+        length: number,
+        position: number | null,
+      ) => Promise<{ bytesRead: number; buffer: Buffer }>
+    }
+    await probeHandle.close()
+
+    const originalRead = fileHandleProto.read
+    let markerChecked = false
+    let raceInjected = false
+    const readSpy = vi.spyOn(fileHandleProto, 'read').mockImplementation(async function (
+      this: unknown,
+      buffer: Buffer,
+      offset: number,
+      length: number,
+      position: number | null,
+    ) {
+      if (!markerChecked && position === prefixBytes - markerLen && length === markerLen) {
+        const res = await originalRead.call(this, buffer, offset, length, position)
+        markerChecked = true
+        return res
+      }
+      if (markerChecked && !raceInjected && position === 0) {
+        raceInjected = true
+        remoteChild.emitStdout(`${partialGhpFragment}${fullGhpRest}`)
+        await vi.waitFor(async () => {
+          const info = await stat(remoteLogPath)
+          expect(info.size).toBe(remoteMaxLogBytes + markerLen)
+        })
+      }
+      return originalRead.call(this, buffer, offset, length, position)
+    })
+
+    try {
+      const racedMeshPage = await fx.router.invoke('pipeline.logs', {
+        runId: triggered.run.runId,
+        project: 'demo',
+        pipelineId: 'gpu-train',
+        offset: 0,
+        limit: 512,
+      }) as PipelineLogsResult
+      expect(markerChecked).toBe(true)
+      expect(raceInjected).toBe(true)
+      expect(racedMeshPage.content).toBe(prefixLine)
+      expect(racedMeshPage.nextOffset).toBe(prefixBytes)
+      expect(racedMeshPage.content).not.toContain('ghp_')
+      expect(racedMeshPage.content).not.toContain('MeshRace')
+    } finally {
+      readSpy.mockRestore()
+    }
+
+    const rawRemoteDisk = await readFile(remoteLogPath, 'utf8')
+    expect(rawRemoteDisk).toContain(partialGhpFragment)
+    expect(rawRemoteDisk).toContain(PIPELINE_LOG_TRUNCATION_MARKER)
+
+    remoteChild.finish(0)
+    await fx.remoteService.waitForActiveRuns()
+
+    const afterMeshPage = await fx.router.invoke('pipeline.logs', {
+      runId: triggered.run.runId,
+      offset: 0,
+      limit: 512,
+    }) as PipelineLogsResult
+    expect(afterMeshPage.truncated).toBe(true)
+    expect(afterMeshPage.content).toBe(`${prefixLine}${PIPELINE_LOG_TRUNCATION_MARKER}`)
+    expect(afterMeshPage.content).not.toContain('ghp_')
+    expect(afterMeshPage.content).not.toContain('MeshRace')
   })
 })

@@ -977,6 +977,7 @@ async function createWrenyardDaemonResources(
     channelBridge.wakeOwner = botAgents.wakeOwner
     channelBridge.wakeEnrichment = botAgents.wakeEnrichment
     channelBridge.wakeStoryAcVerification = botAgents.wakeStoryAcVerification
+    channelBridge.wakePipelineFixCompleted = botAgents.wakePipelineFixCompleted
     channelBridge.botRunnable = id => botAgents.runnable(id)
     const stopWatchingProjects = watchProjectDefinitions(workspaceRoot, reconcileProjectChannels,
       error => writeDaemonLog('warn', 'project channel refresh failed', error))

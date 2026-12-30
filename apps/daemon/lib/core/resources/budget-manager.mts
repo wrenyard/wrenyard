@@ -180,13 +180,14 @@ export class ResourceBudgetManager {
     return this.sample()
   }
 
-  admission(reservation?: Lease): AdmissionView {
+  admission(reservation?: Lease, options?: { ignoreEventLoopDelay?: boolean }): AdmissionView {
     const { limit, zone, reason, changedAt } = this.controller
     this.expireEventLoop(performance.now())
     // The first Worker must still qualify for idle admission when it rechecks its own reservation.
     const reserved = reservation && this.leases['pi-worker'].get(reservation.id)?.lease === reservation
     const idle = this.activePi === (reserved ? 1 : 0) && this.leases.bash.size === 0
-    return { open: !this.closed && zone !== 'brake' && (idle || !this.eventLoop.deferred), limit, zone, ...(reason && { reason }), changedAt }
+    const allowEventLoopDelay = Boolean(reserved && options?.ignoreEventLoopDelay)
+    return { open: !this.closed && zone !== 'brake' && (idle || allowEventLoopDelay || !this.eventLoop.deferred), limit, zone, ...(reason && { reason }), changedAt }
   }
 
   availableWorkerSlots(running = this.activePi): number {
@@ -386,8 +387,9 @@ export class ResourceBudgetManager {
 
   private weight(pool: PoolName): Weight { return pool === 'bash' ? emptyWeight() : PI_WEIGHT }
 
-  private diskBrakeAllows(owner: LeaseOwner): boolean {
-    if (this.controller.zone !== 'brake' || this.controller.reason !== 'disk' || this.eventLoop.deferred) return false
+  private diskBrakeAllows(owner: LeaseOwner, options?: { ignoreEventLoopDelay?: boolean }): boolean {
+    if (this.controller.zone !== 'brake' || this.controller.reason !== 'disk') return false
+    if (this.eventLoop.deferred && !options?.ignoreEventLoopDelay) return false
     if (owner.class === 'worker' && owner.flow === 'intake') return false
     if ((owner.class === 'worker' || owner.class === 'router') && !owner.ticketKey && !owner.todoId && owner.flow !== 'exit') return false
     return true
@@ -411,15 +413,15 @@ export class ResourceBudgetManager {
     return this.activePi === (reserved ? 1 : 0)
   }
 
-  private canStartReserved(lease: Lease): boolean {
-    const { open, limit } = this.admission(lease)
+  private canStartReserved(lease: Lease, options?: { ignoreEventLoopDelay?: boolean }): boolean {
+    const { open, limit } = this.admission(lease, options)
     if (this.computeBrake) return this.canUseBrakeSlot(lease.pool, lease.owner, true)
     if (lease.pool === 'bash' && lease.owner.flow === 'exit') return true
-    return open && (lease.pool === 'bash' || this.activePi <= limit) || this.diskBrakeAllows(lease.owner)
+    return open && (lease.pool === 'bash' || this.activePi <= limit) || this.diskBrakeAllows(lease.owner, options)
   }
 
-  canStartWorker(lease?: Lease): boolean {
-    return lease?.active ? this.canStartReserved(lease) : this.availableWorkerSlots() > 0
+  canStartWorker(lease?: Lease, options?: { ignoreEventLoopDelay?: boolean }): boolean {
+    return lease?.active ? this.canStartReserved(lease, options) : this.availableWorkerSlots() > 0
   }
 
   private canGrant(pool: PoolName, owner: LeaseOwner, bashClass: BashRequestClass = 'regular'): boolean {
@@ -564,6 +566,7 @@ export class ResourceBudgetManager {
       }
       for (const entry of this.leases[pool].values()) this.release(entry)
     }
-    return this.storageWrite
+    const samplerClose = Promise.resolve(this.sampler.close?.()).catch(() => {})
+    return Promise.all([this.storageWrite, samplerClose]).then(() => {})
   }
 }

@@ -10,7 +10,7 @@ import { ClientIcon } from '../../components/ClientIcon';
 import { StatusLabel } from '../../components/status-label';
 import { Button } from '../../components/ui/button';
 import { useShellLayout } from '../../lib/layout';
-import { useFormattedModelParts } from '../../lib/model-display';
+import { compactModelLabel, useFormattedModelParts } from '../../lib/model-display';
 import { requestFailure } from '../../lib/offline-owner';
 import { extractLatestPlanSteps, ticketSessionStatuses } from '@wrenyard/protocol/common';
 import { manualPromptQuery, sessionTitle } from './session-title';
@@ -142,8 +142,8 @@ function Transcript(target: TranscriptTarget) {
           {modelParts && (
             <span className="hidden min-w-0 shrink items-center min-[360px]:inline-flex">
               <span aria-hidden="true" className="shrink-0 whitespace-pre"> · </span>
-              <ClientIcon client={modelParts.clientId} size={14} className="mr-1 shrink-0" />
-              <span className="min-w-0 truncate">{modelParts.label}</span>
+              <ClientIcon client={modelParts.clientId} label={modelParts.clientIcon !== 'unknown' ? modelParts.client : undefined} size={14} className="mr-1 shrink-0" />
+              <span className="min-w-0 truncate">{compactModelLabel(modelParts)}</span>
             </span>
           )}
         </p>

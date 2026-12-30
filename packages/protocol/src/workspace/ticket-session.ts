@@ -69,8 +69,12 @@ export interface TicketSessionSummary extends TicketSessionRef {
   readonly round?: number
   /** Number of assistant tool calls across all runs. */
   readonly toolCalls?: number
-  /** Time from creation to completion, failure or interruption. */
+  /** Active runtime accumulated across runs once ended, excluding idle gaps between runs. */
   readonly elapsedMs?: number
+  /** Active runtime accumulated by earlier runs before the currently running run. */
+  readonly priorElapsedMs?: number
+  /** Start timestamp of the currently running run when it differs from `createdAt`. */
+  readonly activeStartedAt?: string
   /** Latest normalized step progress summary extracted from session events. */
   readonly plan?: SessionPlanSummary
 }

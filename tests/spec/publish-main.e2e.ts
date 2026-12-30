@@ -183,8 +183,8 @@ it('allows RFC 2606 .invalid test fixtures in spec files while blocking them in 
   repo.git('commit', '-m', 'chore: add non-test invalid domain email')
 
   await expect(publishMain(['--dry-run', '--skip-audit', '--base', repo.base, '--source', 'HEAD'], repo))
-    .rejects.toThrow(/Non-noreply email in release/)
-  expect(repo.notify).toHaveBeenCalledExactlyOnceWith('Sensitive file and privacy check — Non-noreply email in release')
+    .rejects.toThrow('Non-noreply email in release: tools/runtime.mjs')
+  expect(repo.notify).toHaveBeenCalledExactlyOnceWith('Sensitive file and privacy check — Non-noreply email in release: tools/runtime.mjs')
 })
 
 it('inherits native repository user.name and user.email without overriding or falling back when unset', async () => {

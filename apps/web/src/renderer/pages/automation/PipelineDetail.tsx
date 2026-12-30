@@ -16,7 +16,6 @@ import { cn } from 'cn';
 import type { PipelineListResult, PipelineRunSummary, PipelineSummary } from '@wrenyard/protocol/pipeline';
 import type { WorkspaceBridge } from '../../../workspace-bridge';
 import { CopyButton } from '@/renderer/components/copy-button';
-import { StatusDot, StatusLabel } from '@/renderer/components/status-label';
 import { Badge } from '@/renderer/components/ui/badge';
 import { Button } from '@/renderer/components/ui/button';
 import { Switch } from '@/renderer/components/ui/switch';
@@ -31,6 +30,7 @@ import {
 } from '@/renderer/lib/format';
 import { DEVICE_OFFLINE_NOTICE, requestFailure } from '@/renderer/lib/offline-owner';
 import { PipelineLogViewer } from './PipelineLogViewer';
+import { PipelineStatusIcon, PipelineStatusLabel } from './PipelineStatusIcon';
 import {
   formatNotifyPolicy,
   formatProjectLabel,
@@ -44,7 +44,6 @@ import {
   isRunActive,
   pipelineItemKey,
   pipelineStateLabel,
-  pipelineStateTone,
   pipelineVisualState,
 } from './model';
 import { pipelineListKey, pipelineRunsKey, pipelineRunsQuery } from './queries';
@@ -239,10 +238,11 @@ export function PipelineDetail({
 
         <div className="min-w-0 flex-1">
           <div className="flex flex-wrap items-center gap-2">
-            <StatusDot
-              tone={pipelineStateTone(visualState)}
-              aria-label={pipelineStateLabel(visualState)}
-              data-pipeline-status={visualState}
+            <PipelineStatusIcon
+              state={visualState}
+              label={pipelineStateLabel(visualState)}
+              size={18}
+              className="size-5"
             />
             <h2 className="truncate text-base font-semibold text-foreground" title={pipeline.config.name}>
               {pipeline.config.name}
@@ -427,7 +427,7 @@ export function PipelineDetail({
                   const shaRange = formatShaRange(run);
                   const reviewStatus = run.review ? formatReviewStatus(run.review.status) : undefined;
                   return (
-                    <li key={run.runId} data-run-item={run.runId}>
+                    <li key={run.runId} data-run-item={run.runId} data-run-status={run.status}>
                       <button
                         type="button"
                         aria-expanded={expanded}
@@ -439,7 +439,7 @@ export function PipelineDetail({
                           ? <ChevronDown className="size-4 shrink-0 text-muted-foreground" aria-hidden="true" />
                           : <ChevronRight className="size-4 shrink-0 text-muted-foreground" aria-hidden="true" />}
 
-                        <StatusLabel tone={status.tone} label={status.label} className="w-18 shrink-0" />
+                        <PipelineStatusLabel state={run.status} label={status.label} className="w-20 shrink-0" />
 
                         <div className="min-w-0 flex-1">
                           <div className="flex flex-wrap items-center gap-1.5">
@@ -458,7 +458,7 @@ export function PipelineDetail({
                                 {reviewStatus.label}
                               </span>
                             )}
-                            {run.exitCode !== undefined && run.exitCode !== null && run.exitCode !== 0 && (
+                            {run.status !== 'skipped' && run.exitCode !== undefined && run.exitCode !== null && run.exitCode !== 0 && (
                               <Badge variant="outline" className="border-destructive/30 px-1.5 py-0 font-mono text-[10px] text-destructive">
                                 exit {run.exitCode}
                               </Badge>

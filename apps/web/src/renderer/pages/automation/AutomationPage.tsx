@@ -4,7 +4,6 @@ import { cn } from 'cn';
 import type { PipelineSummary } from '@wrenyard/protocol/pipeline';
 import type { WorkspaceBridge } from '../../../workspace-bridge';
 import { PageHeader, PageTitle } from '@/renderer/components/page';
-import { StatusDot } from '@/renderer/components/status-label';
 import { Badge } from '@/renderer/components/ui/badge';
 import { Button } from '@/renderer/components/ui/button';
 import { shell } from '@/renderer/lib/desktop';
@@ -12,6 +11,7 @@ import { useShellLayout } from '@/renderer/lib/layout';
 import { NO_DEVICES, type Devices } from '@/renderer/lib/offline-owner';
 import { useDevices } from '@/renderer/lib/queries';
 import { PipelineDetail } from './PipelineDetail';
+import { PipelineStatusIcon } from './PipelineStatusIcon';
 import {
   formatProjectLabel,
   formatTriggerShort,
@@ -21,7 +21,6 @@ import {
   isPipelineRunning,
   pipelineItemKey,
   pipelineStateLabel,
-  pipelineStateTone,
   pipelineVisualState,
   type PipelineFilter,
 } from './model';
@@ -243,11 +242,9 @@ export function AutomationPage({
                           )}
                         >
                           <div className="flex min-w-0 items-center gap-2">
-                            <StatusDot
-                              tone={pipelineStateTone(state)}
-                              aria-label={pipelineStateLabel(state)}
-                              data-pipeline-status={state}
-                              className={cn(state === 'running' && 'animate-pulse')}
+                            <PipelineStatusIcon
+                              state={state}
+                              label={pipelineStateLabel(state)}
                             />
                             <span
                               className={cn(
@@ -262,7 +259,7 @@ export function AutomationPage({
                               <span className="shrink-0 text-[10px] text-muted-foreground">停用</span>
                             )}
                           </div>
-                          <div className="flex min-w-0 flex-wrap items-center gap-1.5 pl-3.5">
+                          <div className="flex min-w-0 flex-wrap items-center gap-1.5 pl-6">
                             <Badge
                               variant="secondary"
                               data-pipeline-trigger=""

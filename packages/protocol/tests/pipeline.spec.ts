@@ -1,10 +1,12 @@
 import { describe, expect, it } from 'vitest'
-import type { ProtocolMethods } from '../src/index.ts'
+import { PIPELINE_SKIP_EXIT_CODE as ROOT_PIPELINE_SKIP_EXIT_CODE, type ProtocolMethods } from '../src/index.ts'
 import {
   isValidLocalBranchName,
+  parsePipelineKey,
   PIPELINE_NOTIFY_POLICIES,
   PIPELINE_REVIEW_KINDS,
   PIPELINE_RUN_STATUSES,
+  PIPELINE_SKIP_EXIT_CODE,
   PIPELINE_SSE_EVENT_KINDS,
   PIPELINE_TRIGGER_TYPES,
   pipelineBranchChangeTriggerSchema,
@@ -74,6 +76,8 @@ describe('@wrenyard/protocol/pipeline', () => {
     expect(PIPELINE_NOTIFY_POLICIES).toEqual(['failure', 'always', 'none'])
     expect(PIPELINE_RUN_STATUSES).toContain('skipped')
     expect(PIPELINE_RUN_STATUSES).toContain('blocked')
+    expect(PIPELINE_SKIP_EXIT_CODE).toBe(78)
+    expect(ROOT_PIPELINE_SKIP_EXIT_CODE).toBe(78)
     expect(PIPELINE_SSE_EVENT_KINDS).toEqual(['pipeline.run.updated', 'pipeline.log.chunk'])
 
     const schemas = [
@@ -135,5 +139,15 @@ describe('@wrenyard/protocol/pipeline', () => {
       'pipeline.toggle',
     ]
     expect(methodNames).toHaveLength(6)
+  })
+
+  it('parses valid <project>:<pipelineId> keys and rejects malformed values', () => {
+    expect(parsePipelineKey('suite:nightly')).toEqual({ project: 'suite', pipelineId: 'nightly' })
+    expect(parsePipelineKey('suite/portal:portal-ci')).toEqual({ project: 'suite/portal', pipelineId: 'portal-ci' })
+    expect(parsePipelineKey('  suite/a/b:build_1  ')).toEqual({ project: 'suite/a/b', pipelineId: 'build_1' })
+
+    for (const invalid of ['', 'missing-colon', ':id', 'proj:', 'a:b:c', 'a b:ci', 'proj:id with space', '../evil:ci', 'proj/:ci', '/proj:ci']) {
+      expect(parsePipelineKey(invalid)).toBeNull()
+    }
   })
 })

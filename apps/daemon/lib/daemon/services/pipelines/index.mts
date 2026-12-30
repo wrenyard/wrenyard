@@ -30,6 +30,7 @@ export {
 
 export {
   createDetachedMonitor,
+  DETACHED_RESULT_GRACE_MS,
   DETACHED_RUNNER_SCRIPT,
   isProcessAlive,
   launchAttachedCommand,
@@ -54,6 +55,9 @@ export {
   PIPELINE_FAILURE_LOG_TAIL_LINES,
   PIPELINE_FAILURE_LOG_TAIL_MAX_CHARS,
   PipelineService,
+  resolveCommandRunStatus,
+  type CommandRunStatusInput,
+  type CommandTerminalRunStatus,
   type PipelineFailureEscalation,
   type PipelineFailureEscalationHandler,
   type PipelineServiceLog,

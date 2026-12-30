@@ -97,8 +97,8 @@ describe('nightly security gates', () => {
     expect(() => auditRelease(() => ({ status: 0, stdout: output }), '.', 'patch')).not.toThrow()
   })
 
-  it.each(['.env', 'config/.env.local', 'tls/client.PEM', 'id.key'])('blocks sensitive path %s', file => {
-    expect(() => inspectDiff([file], '')).toThrow(/Sensitive file/)
+  it.each(['.env', 'config/.env.local', 'tls/client.PEM', 'id.key'])('blocks sensitive path %s with its relative path', file => {
+    expect(() => inspectDiff([file], '')).toThrow(`Sensitive file in release: ${file}`)
   })
 
   it.each([
@@ -108,6 +108,51 @@ describe('nightly security gates', () => {
   ] as const)('checks only new lines for %s', (line, reason) => {
     expect(() => inspectDiff([], `-${line}`)).not.toThrow()
     expect(() => inspectDiff([], `+${line}`)).toThrow(reason)
+  })
+
+  it('includes only the repo-relative file path without echoing matched secrets, usernames, or emails', () => {
+    const token = ['ghp', 'a'.repeat(36)].join('_')
+    const unixPath = ['', 'home', 'private-owner', 'config'].join('/')
+    const windowsPath = ['C:', 'Users', 'private-owner', 'pi.exe'].join('\\')
+    const email = ['private-owner', 'company.com'].join('@')
+
+    const cases: ReadonlyArray<readonly [string, string, string, string]> = [
+      ['apps/cli/src/auth.ts', `const token = "${token}"`, 'Secret in release: apps/cli/src/auth.ts', token],
+      ['apps/cli/tests/daemon-service.spec.ts', `const dir = "${unixPath}"`, 'Personal path in release: apps/cli/tests/daemon-service.spec.ts', 'private-owner'],
+      ['apps/cli/tests/daemon-service.spec.ts', `const bin = "${windowsPath}"`, 'Personal path in release: apps/cli/tests/daemon-service.spec.ts', 'private-owner'],
+      ['tools/runtime.mjs', `const addr = "${email}"`, 'Non-noreply email in release: tools/runtime.mjs', email],
+    ]
+
+    for (const [file, line, expectedMessage, leakedValue] of cases) {
+      const patch = `diff --git a/${file} b/${file}\n--- a/${file}\n+++ b/${file}\n@@ -0,0 +1 @@\n+${line}\n`
+      let caught: Error | undefined
+      try {
+        inspectDiff([file], patch)
+      } catch (error) {
+        caught = error as Error
+      }
+      expect(caught?.message).toBe(expectedMessage)
+      expect(caught?.message).not.toContain(leakedValue)
+    }
+  })
+
+  it('extracts repo-relative paths with spaces and git-quoted UTF-8 segments, and allows neutral Windows paths', () => {
+    const unixPath = ['', 'home', 'fixture-user', 'config'].join('/')
+    const spacedFile = 'dir with space/b/file.ts'
+    expect(() => inspectDiff(
+      [spacedFile],
+      `diff --git a/${spacedFile} b/${spacedFile}\n+${unixPath}\n`,
+    )).toThrow(`Personal path in release: ${spacedFile}`)
+
+    const quotedPatch = `diff --git "a/dir/\\346\\265\\213\\350\\257\\225.ts" "b/dir/\\346\\265\\213\\350\\257\\225.ts"\n+${unixPath}\n`
+    expect(() => inspectDiff(['dir/测试.ts'], quotedPatch)).toThrow('Personal path in release: dir/测试.ts')
+
+    const neutralPatch = [
+      'diff --git a/apps/cli/tests/daemon-service.spec.ts b/apps/cli/tests/daemon-service.spec.ts',
+      '+      env: { WRENYARD_PI_BIN: \'C:\\\\Tools\\\\测试\\\\pi.exe\' },',
+      '+    expect(launcher).toContain(\'env("WRENYARD_PI_BIN") = "C:\\\\\\\\Tools\\\\\\\\\\\\u6d4b\\\\u8bd5\\\\\\\\pi.exe";\')',
+    ].join('\n')
+    expect(() => inspectDiff(['apps/cli/tests/daemon-service.spec.ts'], neutralPatch)).not.toThrow()
   })
 
   it.each([
@@ -129,7 +174,7 @@ describe('nightly security gates', () => {
     ['apps/daemon/tests/fixture.ts', `const addr = "${['user', 'example.invalid.org'].join('@')}"`],
   ] as const)('still blocks non-noreply or non-RFC2606 emails in %s', (file, line) => {
     const patch = `diff --git a/${file} b/${file}\n+${line}\n`
-    expect(() => inspectDiff([file], patch)).toThrow(/Non-noreply email in release/)
+    expect(() => inspectDiff([file], patch)).toThrow(`Non-noreply email in release: ${file}`)
   })
 
   it('retains the file list and relevant additions when the diff exceeds the budget', () => {

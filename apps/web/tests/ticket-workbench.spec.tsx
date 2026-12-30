@@ -86,7 +86,7 @@ describe('Ticket workbench', () => {
     const property = (html: string, name: string) => html.match(new RegExp(`<span data-property="${name}".*?(?=<button|<time|<span data-property)`, 's'))?.[0] ?? '';
     const reviewing = await workbench(key);
     expect(property(reviewing, 'status')).toContain('进行中');
-    expect(property(reviewing, 'live')).toMatch(/lucide-circle-dot.*正在评审/s);
+    expect(property(reviewing, 'live')).toMatch(/data-status-icon="reviewing".*验收中/s);
 
     const story = await api.ticket.create({ title: 'Export scope', type: 'story' });
     await api.ticket.transition({ key: story.key, to: 'in_progress' });
@@ -108,7 +108,7 @@ describe('Ticket workbench', () => {
         <TicketSubtitle ticket={stalled} api={api} generation={generation} /></QueryClientProvider>));
       expect(win.document.querySelector('[data-property="status"]')?.textContent).toBe('进行中');
       const capsule = win.document.querySelector('button [data-property="live"]')!;
-      expect(capsule.textContent).toBe('等待处理');
+      expect(capsule.textContent).toBe('停滞待查');
       await React.act(async () => (capsule.closest('button') as unknown as HTMLButtonElement).click());
       expect(getSidePanelState()).toMatchObject({ view: 'thread', channelPanel: { ...topic, generation } });
     } finally {

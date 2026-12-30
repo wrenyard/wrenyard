@@ -21,6 +21,9 @@ const TOOL_GROUPS = {
     'edit', 'write', 'workspace_vcs_status', 'workspace_vcs_diff', 'workspace_vcs_commit',
     'workspace_vcs_push', 'workspace_vcs_pull',
   ] },
+  pipeline: { description: 'Inspect authorized project automation pipelines, read redacted run logs, and trigger reruns.', tools: [
+    'pipeline_list', 'pipeline_logs', 'pipeline_run',
+  ] },
   agent: { permission: 'agent', description: AGENT_GUIDANCE, tools: ['agent'] },
   memory: { description: 'Read and update your memories and identity.', tools: ['memory'] },
   routine: { description: 'Manage scheduled routines and send final alerts with notify_user when messaging is enabled.', tools: ['routine', 'notify_user'] },

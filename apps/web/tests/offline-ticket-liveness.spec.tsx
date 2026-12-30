@@ -235,9 +235,9 @@ it('shows the last synced state of a ticket of an offline device in place of its
     // Nothing was asked from the offline device.
     expect(net.calls.length).toBe(before);
     await deviceB(true);
-    await settle(() => expect(queueStatus(rowOf('Export the caption'))).toBe('正在编码'));
+    await settle(() => expect(queueStatus(rowOf('Export the caption'))).toBe('编码中'));
     expect(badges(rowOf('Export the caption'))).toHaveLength(0);
-    expect(subtitle('Export the caption').textContent).toBe('DEM-7B正在编码');
+    expect(subtitle('Export the caption').textContent).toBe('DEM-7B');
     expect(storyRow()).toBe(storyBefore);
     await act(() => root.render(null));
     await deviceB(false);
@@ -253,12 +253,12 @@ it('ST-6 keeps an idle ticket of an offline device in progress and shows the dev
   const group = () => rowOf('Verify the caption').closest('ul')!.getAttribute('aria-label');
   await page([idle]);
   await settle(() => expect(group()).toBe('需要关注'));
-  expect(queueStatus(rowOf('Verify the caption'))).toBe('等待处理');
+  expect(queueStatus(rowOf('Verify the caption'))).toBe('停滞待查');
   await deviceB(false);
   await settle(() => expect(group()).toBe('工作中'));
   expect(queueStatus(rowOf('Verify the caption'))).toBe('工作中');
   expect(subtitle('Verify the caption').textContent).toBe(`DEM-8${OFFLINE_LABEL}`);
-  expect(host.textContent).not.toContain('等待处理');
+  expect(host.textContent).not.toContain('停滞待查');
 });
 
 it('ST-6 drops the progress signal from the summaries of a device that went offline', async () => {
@@ -296,7 +296,7 @@ it('keeps the running indicator until the first probe round settles, so a device
   const probing = await setup(false, true);
   await mount(<Queue tickets={[...rows(), story()]} />);
   const running = () => rowOf('Export the caption');
-  await settle(() => expect(queueStatus(running())).toBe('正在编码'));
+  await settle(() => expect(queueStatus(running())).toBe('编码中'));
   expect(running().textContent).not.toContain('离线');
   await probing.answer();
   await settle(() => expect(running().textContent).toContain(OFFLINE_LABEL));
@@ -312,7 +312,7 @@ it('shows a ticket of a device that is no longer listed as offline once the firs
   await mount(<Queue tickets={[gone, plan]} />);
   const running = () => rowOf('Worked on elsewhere');
   // Before the first round settles nothing is judged offline: the ticket still shows the running state it was synced with.
-  await settle(() => expect(queueStatus(running())).toBe('正在编码'));
+  await settle(() => expect(queueStatus(running())).toBe('编码中'));
   expect(running().textContent).not.toContain('离线');
   await probing.answer();
   await settle(() => expect(running().textContent).toContain('node-gone 离线 · 上次同步 30 分钟前'));
@@ -334,7 +334,7 @@ it('judges no device offline while the Web sees no device at all', async () => {
   await mount(<Queue tickets={rows()} />);
   const running = () => rowOf('Export the caption');
   await blind.answer();
-  await settle(() => expect(queueStatus(running())).toBe('正在编码'));
+  await settle(() => expect(queueStatus(running())).toBe('编码中'));
   expect(transport.nodes()).toEqual([]);
   expect(running().textContent).not.toContain('离线');
 });

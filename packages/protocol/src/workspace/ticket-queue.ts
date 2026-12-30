@@ -48,6 +48,9 @@ export function ticketQueueRow(ticket: TicketSummary & QueueActivity): TicketQue
     ...(completed_at && { completed_at }),
     ...(ticket.blocked_by.length > 0 && { blockedBy: ticket.blocked_by }),
     ...(status === 'blocked' && blockedReason && { blockedReason: blockedReason.slice(0, 240) }),
+    ...(status === 'blocked' && ticket.blocked_kind && { blocked_kind: ticket.blocked_kind }),
+    ...(status === 'blocked' && ticket.blocked_severity && { blocked_severity: ticket.blocked_severity }),
+    ...(status === 'blocked' && ticket.auto_resume && { auto_resume: ticket.auto_resume }),
     ...(status === 'cancelled' && ticket.cancelled_reason && { cancelledReason: ticket.cancelled_reason.slice(0, 240) }),
   }
 }

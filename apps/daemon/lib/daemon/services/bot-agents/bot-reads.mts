@@ -35,6 +35,7 @@ export const readOptions: Partial<Record<WrenyardMethod, Args>> = {
   'ticket.chat.list': { limit: { ...page.limit, maximum: 50 } }, 'ticket.diff': page, 'ticket.attachments.list': {},
   'ticket.changes': { ...page, section: { type: 'string', enum: ['files', 'commits', 'uncommittedFiles'] } },
   'project.list': page, 'project.describe': {}, 'project.status': {}, 'project.diff': {}, 'project.worktree.list': {},
+  'pipeline.list': {}, 'pipeline.logs': {},
   'workspace.vcs.status': {}, 'workspace.vcs.diff': {},
 }
 
@@ -155,7 +156,7 @@ function ticketDetail(ticket: TicketResults['ticket.get'], include: unknown) {
   const core = { ...Object.fromEntries(fields.map(name => [name, ticket[name]])),
     ac_summary: acceptanceSummary(story_fields?.acceptance_criteria ?? ticket.ac),
     ci: ci && { passed: ci.passed, total: ci.total }, review_summary: meta?.review_summary, last_failure: meta?.last_failure,
-    escalation: meta?.escalation, integration_failure: meta?.integration_failure, commit: meta?.commit,
+    escalation: meta?.escalation, integration_failure: meta?.integration_failure, pipeline_failure: meta?.pipeline_failure, commit: meta?.commit,
     description: story_fields || epic_fields ? undefined : ticket.description,
     children: ticket.children.map(({ key, type, title, status, story_ac_ids }) => ({ key, type, title, status, story_ac_ids })),
     comment_count: ticket.comments.length, comments: ticket.comments.slice(-3).map(({ id, author, body, created_at }) => ({ id, author, body, created_at })) }

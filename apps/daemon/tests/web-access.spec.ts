@@ -1,5 +1,6 @@
-import { copyFileSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
-import { createServer, get } from 'node:http'
+import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { createHash } from 'node:crypto'
+import { createServer, request as httpRequest } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { exportJWK, generateKeyPair, SignJWT } from 'jose'
@@ -11,6 +12,8 @@ import { channelAttachmentUrl } from '@wrenyard/protocol/channel'
 import { renderTerminalPng } from '../lib/core/router/acceptance.mts'
 import { ChannelStore } from '../lib/daemon/services/channel-store.mts'
 import { startWebServer } from '../lib/server/web-server.mts'
+import { recordTestDelivery, reviewClipPath } from '../../../tests/spec/_web-daemon.ts'
+import { TicketBoard } from '../lib/core/ticket/store.mts'
 
 async function verify_PUSH_1d() {
   const root = mkdtempSync(join(tmpdir(), 'access-spec-'))
@@ -33,13 +36,62 @@ async function verify_PUSH_1d() {
   vi.stubEnv('WRENYARD_WEB_DIR', root)
   const channels = new ChannelStore({ workspaceRoot: root, stateRoot: root })
   const { id: channelId } = await channels.createChannel({ name: 'design', ownerBotId: 'owner' })
-  const { token } = await channels.stageAttachment({ channelId, name: 'layout.png', data: (await renderTerminalPng(['Layout'])).toString('base64') })
+  const pngBytes = await renderTerminalPng(['Layout'])
+  const { token } = await channels.stageAttachment({ channelId, name: 'layout.png', data: pngBytes.toString('base64') })
   const message = await channels.postMessage({ channelId, authorId: 'user', authorKind: 'user', uploads: [token] })
   const mediaPath = channelAttachmentUrl(channelId, message.id, message.attachments![0].sha256)
-  const server = await startWebServer({ web, workspace: () => root, channels: () => channels, ipcPath: join(root, 'unused.sock'), warn: () => {}, nodeId: '4a3b2c1d-0e9f-4a8b-8c7d-6e5f4a3b2c1d' })
-  const status = (headers: Record<string, string>, path = '/api/push/vapid-public-key') => new Promise<number | undefined>((resolve, reject) => {
-    get(`${server.status.url}${path}`, { headers }, res => { res.resume(); resolve(res.statusCode) }).on('error', reject)
+
+  // Also prepare verified ticket video evidence so both /api/evidence/ and /n/<nodeId>/api/evidence/ are exercised.
+  const ticket = await TicketBoard.run(root, false, board => {
+    const created = board.create({ title: 'Native download', status: 'todo' })
+    board.move(created.key, 'in_progress', 'local')
+    return created.key
   })
+  const evidenceDir = join(root, 'evidence', ticket)
+  mkdirSync(evidenceDir, { recursive: true })
+  const videoPath = join(evidenceDir, 'capture-demo.webm')
+  copyFileSync(reviewClipPath(), videoPath)
+  const videoSha = createHash('sha256').update(readFileSync(videoPath)).digest('hex')
+  await recordTestDelivery(root, ticket, [videoPath])
+  const evidencePath = `/api/evidence/${ticket}/${videoSha}`
+  const forwardedPaths: string[] = []
+  const peerNodeId = '7b6c5d4e-1a2b-4c3d-8e9f-0a1b2c3d4e5f'
+
+  const server = await startWebServer({
+    web,
+    workspace: () => root,
+    channels: () => channels,
+    ipcPath: join(root, 'unused.sock'),
+    warn: () => {},
+    nodeId: '4a3b2c1d-0e9f-4a8b-8c7d-6e5f4a3b2c1d',
+    mesh: {
+      health: () => ({ self: '4a3b2c1d-0e9f-4a8b-8c7d-6e5f4a3b2c1d', nodes: [] }),
+      lan: {
+        start: async () => {},
+        subscribe: () => {},
+        forward: (_req, res, _nodeId, path, answerHeaders) => {
+          forwardedPaths.push(path)
+          res.writeHead(200, {
+            ...answerHeaders,
+            'Content-Type': 'video/webm',
+            'Content-Disposition': 'inline; filename="capture-demo.webm"; filename*=UTF-8\'\'capture-demo.webm',
+          })
+          res.end()
+          return true
+        },
+      },
+    },
+  })
+  const send = (headers: Record<string, string>, path = '/api/push/vapid-public-key', method = 'GET') =>
+    new Promise<{ status: number | undefined; headers: Record<string, string | string[] | undefined> }>((resolve, reject) => {
+      const req = httpRequest(`${server.status.url}${path}`, { method, headers }, res => {
+        res.resume()
+        resolve({ status: res.statusCode, headers: res.headers })
+      })
+      req.on('error', reject)
+      req.end()
+    })
+  const status = async (headers: Record<string, string>, path = '/api/push/vapid-public-key', method = 'GET') => (await send(headers, path, method)).status
   const sign = (iss: string, audience: string, expiry: string, signer = privateKey) => new SignJWT({}).setProtectedHeader({ alg: 'RS256', kid: jwk.kid })
     .setIssuer(iss).setAudience(audience).setExpirationTime(expiry).sign(signer)
   try {
@@ -53,6 +105,41 @@ async function verify_PUSH_1d() {
     expect(await status({ host, origin }, mediaPath)).toBe(401)
     expect(await status(headers, mediaPath)).toBe(200)
     expect(await status({ ...headers, 'sec-fetch-site': 'cross-site' }, mediaPath)).toBe(403)
+    expect(await status({ host, 'cf-access-jwt-assertion': jwt, 'sec-fetch-site': 'cross-site' }, evidencePath)).toBe(403)
+
+    // Direct loopback read-only media downloads (no Origin, sec-fetch-site: cross-site) succeed with original inline filename.
+    for (const target of [
+      { path: evidencePath, filename: 'capture-demo.webm' },
+      { path: mediaPath, filename: 'layout.png' },
+      { path: `/n/${peerNodeId}${evidencePath}`, filename: 'capture-demo.webm' },
+      { path: `/n/${peerNodeId}${mediaPath}`, filename: 'capture-demo.webm' },
+    ]) {
+      for (const method of ['GET', 'HEAD'] as const) {
+        const res = await send({ 'sec-fetch-site': 'cross-site' }, target.path, method)
+        expect(res.status).toBe(200)
+        expect(res.headers['content-disposition']).toBe(`inline; filename="${target.filename}"; filename*=UTF-8''${target.filename}`)
+      }
+    }
+    expect(forwardedPaths).toEqual([evidencePath, evidencePath, mediaPath, mediaPath])
+
+    // Allowed CORS origin receives content-disposition in Access-Control-Expose-Headers.
+    const corsMedia = await send({ origin, 'sec-fetch-site': 'cross-site' }, evidencePath)
+    expect(corsMedia.status).toBe(200)
+    expect(corsMedia.headers['access-control-expose-headers']).toContain('content-disposition')
+    expect(corsMedia.headers['content-disposition']).toBe('inline; filename="capture-demo.webm"; filename*=UTF-8\'\'capture-demo.webm')
+
+    // Illegal Origin, forwarded loopback, write methods, non-media APIs, and traversal attempts still return 403.
+    expect(await status({ origin: 'https://other.example.org', 'sec-fetch-site': 'cross-site' }, evidencePath)).toBe(403)
+    expect(await status({ origin: 'https://other.example.org', 'sec-fetch-site': 'cross-site' }, mediaPath)).toBe(403)
+    expect(await status({ origin: 'https://other.example.org', 'sec-fetch-site': 'cross-site' }, `/n/${peerNodeId}${evidencePath}`)).toBe(403)
+    expect(await status({ 'cf-ray': 'tunnel', 'sec-fetch-site': 'cross-site' }, evidencePath)).toBe(403)
+    expect(await status({ 'x-forwarded-for': '203.0.113.1', 'sec-fetch-site': 'cross-site' }, evidencePath)).toBe(403)
+    expect(await status({ 'sec-fetch-site': 'cross-site' }, evidencePath, 'POST')).toBe(403)
+    expect(await status({ 'sec-fetch-site': 'cross-site' }, '/api/health')).toBe(403)
+    expect(await status({ 'sec-fetch-site': 'cross-site' }, '/api/push/vapid-public-key')).toBe(403)
+    expect(await status({ 'sec-fetch-site': 'cross-site' }, `/n/${peerNodeId}/api/health`)).toBe(403)
+    expect(await status({ 'sec-fetch-site': 'cross-site' }, `/n/${peerNodeId}/api/evidence/../../api/health`)).toBe(403)
+
     const navigation = { host, 'sec-fetch-site': 'cross-site', 'sec-fetch-mode': 'navigate', 'sec-fetch-dest': 'document' }
     expect(await status(navigation, '/manifest.webmanifest')).toBe(401)
     expect(await status({ ...navigation, 'cf-access-jwt-assertion': jwt }, '/manifest.webmanifest')).toBe(200)

@@ -1,6 +1,6 @@
 import { canPlanTicket, isAwaitingDecision, TICKET_STATUS_LABELS } from '@wrenyard/protocol/common';
 import { hasInboxDecision, needsReview, type ChannelDecision } from '@wrenyard/protocol/channel';
-import { ticketIdleDeadline, ticketPhase, ticketQueueRow, type TicketQueueRow, type TicketWaitingDetail, type UpstreamPause } from '@wrenyard/protocol/workspace';
+import { ticketIdleDeadline, ticketPhase, ticketQueueRow, type TicketAutoResume, type TicketLiveStage, type TicketQueueRow, type TicketSeverity, type TicketWaitingDetail, type UpstreamPause } from '@wrenyard/protocol/workspace';
 import type { WorkspaceResult } from '../../../workspace-bridge';
 import { NO_DEVICES, offlineOwner, type Devices, type OfflineOwner } from '../../lib/offline-owner';
 import { PRIORITY_RANK } from './PriorityIcon';
@@ -82,15 +82,80 @@ function formatDiskSpaceGb(bytes: number) {
 
 export function diskWaitDetail(detail: TicketWaitingDetail | undefined) {
   if (!detail || !Number.isFinite(detail.availableBytes) || !Number.isFinite(detail.requiredBytes)) return undefined;
-  return `可用 ${formatDiskSpaceGb(detail.availableBytes)} / 需预留 ${formatDiskSpaceGb(detail.requiredBytes)}`;
+  return `剩余 ${formatDiskSpaceGb(detail.availableBytes)} / 需 ${formatDiskSpaceGb(detail.requiredBytes)}`;
 }
 
-export const pauseLabel = '任务暂停 · 等待上游恢复';
+export const pauseLabel = '模型暂不可用';
 
-export function pauseDetail(pause: UpstreamPause) {
-  const reason = pause.pause_kind === 'upstream_quota' ? '模型额度耗尽或限流' : '上游服务暂不可用';
-  const status = pause.pause_detail.startsWith('HTTP ') ? ` (${pause.pause_detail})` : '';
-  return `${reason}${status} · ${new Date(pause.resume_after).toLocaleString('zh-CN', { hour12: false })} 自动重试`;
+export type PauseCause = 'quota' | 'unavailable' | 'capacity';
+
+export function pauseCause(pause: UpstreamPause | undefined): PauseCause {
+  if (!pause) return 'capacity';
+  return pause.pause_kind === 'upstream_quota' ? 'quota' : 'unavailable';
+}
+
+export function pauseReasonLabel(pause: Pick<UpstreamPause, 'pause_kind'>) {
+  return pause.pause_kind === 'upstream_quota' ? '模型限流' : '模型暂不可用';
+}
+
+export function pauseHttpStatus(pause: Pick<UpstreamPause, 'pause_detail'>): string | undefined {
+  const detail = pause.pause_detail.trim();
+  return detail.startsWith('HTTP ') ? detail : undefined;
+}
+
+function pad2(value: number) {
+  return value.toString().padStart(2, '0');
+}
+
+export function pauseDetail(pause: UpstreamPause, now?: number) {
+  const reason = pauseReasonLabel(pause);
+  const http = pauseHttpStatus(pause);
+  const head = http ? `${reason} (${http})` : reason;
+  const resumeMs = Date.parse(pause.resume_after);
+  if (now !== undefined) {
+    if (Number.isFinite(resumeMs) && resumeMs > now) {
+      const minutes = Math.ceil((resumeMs - now) / 60_000);
+      return `${head} · ${minutes} 分钟后重试`;
+    }
+    return head;
+  }
+  if (Number.isFinite(resumeMs)) {
+    const at = new Date(resumeMs);
+    return `${head} · ${pad2(at.getHours())}:${pad2(at.getMinutes())} 重试`;
+  }
+  return head;
+}
+
+export function autoResumeDetail(autoResume: TicketAutoResume | null | undefined): string | undefined {
+  if (!autoResume || autoResume.kind !== 'checkout_ready') return undefined;
+  const files = autoResume.paths.length > 0
+    ? `（${autoResume.paths.slice(0, 3).join('、')}${autoResume.paths.length > 3 ? ` 等 ${autoResume.paths.length} 个文件` : ''}）`
+    : '';
+  return `清理 ${autoResume.branch} 重叠改动${files}后自动继续`;
+}
+
+const LEGACY_STAGE_JARGON = /基础设施退避等待|基础设施退避|看板锁被占用|等待重查\s*Git|等待排载|服务热切恢复|board_locked|ENOSPC|checkout_not_ready/i;
+
+/** Produces human-friendly label and detail for a ticket's live stage, removing legacy backend jargon. */
+export function formatLiveStage(stage: Pick<TicketLiveStage, 'kind' | 'phase' | 'label' | 'detail' | 'retry_at'>, pause?: UpstreamPause) {
+  const isWaiting = stage.kind === 'waiting_backoff' || stage.phase === 'waiting';
+  if (isWaiting) {
+    if (pause) {
+      return { label: pauseReasonLabel(pause), detail: pauseHttpStatus(pause) };
+    }
+    const cleanLabel = !stage.label || LEGACY_STAGE_JARGON.test(stage.label) || stage.label.includes('限流等待')
+      ? (stage.retry_at ? '等待继续' : '等待设备计算资源')
+      : stage.label;
+    const rawDetail = stage.detail?.trim();
+    const cleanDetail = rawDetail && rawDetail !== cleanLabel && !LEGACY_STAGE_JARGON.test(rawDetail) && !rawDetail.includes('限流等待')
+      ? rawDetail
+      : undefined;
+    return { label: cleanLabel, detail: cleanDetail };
+  }
+  const cleanLabel = LEGACY_STAGE_JARGON.test(stage.label) ? '正在准备环境' : stage.label;
+  const rawDetail = stage.detail?.trim();
+  const cleanDetail = rawDetail && rawDetail !== cleanLabel && !LEGACY_STAGE_JARGON.test(rawDetail) ? rawDetail : undefined;
+  return { label: cleanLabel, detail: cleanDetail };
 }
 
 type TicketWork = Pick<BoardTicket, 'sessions' | 'status' | 'meta'> | Pick<TicketQueueRow, 'activeSessions' | 'automation'>;
@@ -156,44 +221,121 @@ export function workPrerequisites(ticket: WorkTicket) {
   return ('activeSessions' in ticket ? ticket.blockedBy : ticket.blocked_by) ?? [];
 }
 
+export type WorkStatus =
+  | 'decision'
+  | 'blocked'
+  | 'stalled'
+  | 'cooking'
+  | 'reviewing'
+  | 'merging'
+  | 'working'
+  | 'queued'
+  | 'done'
+  | 'cancelled'
+  | { kind: 'dirty_target'; branch?: string; paths?: readonly string[]; reason?: string }
+  | { kind: 'conflict'; reason?: string }
+  | { kind: 'disk_space'; detail?: TicketWaitingDetail; reason?: string }
+  | { kind: 'agent_unavailable'; reason?: string }
+  | { kind: 'blocked_warning'; reason?: string }
+  | { kind: 'worktree_damaged'; reason?: string }
+  | { kind: 'system_error'; reason?: string }
+  | { kind: 'gate_failed'; reason?: string }
+  | { kind: 'paused'; cause: PauseCause; resumeAt?: string; pause?: UpstreamPause }
+  | { kind: 'waiting'; blockers: string[] };
+
+/** Derives the attention severity (`warning` or `error`) from a resolved work status, or undefined when normal. */
+export function workSeverity(status: WorkStatus | 'backlog'): TicketSeverity | undefined {
+  if (typeof status === 'string') {
+    if (status === 'decision' || status === 'stalled') return 'warning';
+    if (status === 'blocked') return 'error';
+    return undefined;
+  }
+  switch (status.kind) {
+    case 'dirty_target':
+    case 'conflict':
+    case 'disk_space':
+    case 'agent_unavailable':
+    case 'blocked_warning':
+      return 'warning';
+    case 'worktree_damaged':
+    case 'system_error':
+    case 'gate_failed':
+      return 'error';
+    default:
+      return undefined;
+  }
+}
+
+function blockedWorkStatus(row: TicketQueueRow): WorkStatus {
+  const reason = row.blockedReason || undefined;
+  switch (row.blocked_kind) {
+    case 'dirty_target':
+      return { kind: 'dirty_target', branch: row.auto_resume?.branch, paths: row.auto_resume?.paths, reason };
+    case 'conflict':
+      return { kind: 'conflict', reason };
+    case 'disk_space':
+      return { kind: 'disk_space', detail: row.waitingDetail, reason };
+    case 'agent_unavailable':
+      return { kind: 'agent_unavailable', reason };
+    case 'worktree_damaged':
+      return { kind: 'worktree_damaged', reason };
+    case 'system_error':
+      return { kind: 'system_error', reason };
+    case 'gate_failed':
+      return { kind: 'gate_failed', reason };
+    default:
+      if (row.mergeConflict) return { kind: 'conflict', reason };
+      if (row.blocked_severity === 'warning') return { kind: 'blocked_warning', reason };
+      return 'blocked';
+  }
+}
+
 /** What a row reports about its current work without the run state, which devices on older versions and planning tickets do not have. */
-function reportedActivity(row: TicketQueueRow) {
-  if (row.activeStage === 'preflight') return 'coding';
-  if (row.activeStage === 'waiting_backoff') return { kind: 'paused' as const, resumeAt: undefined };
-  if (row.activeKind === 'bot') return 'bot_working';
-  if (row.activeKind === 'ci') return 'verifying';
-  if (row.activeKind === 'preparing' || row.activeKind === 'system_wait') return 'delivering';
-  if (row.activeKind === 'agent' || row.activeSessions) return canPlanTicket(row.type) ? 'bot_working' : 'coding';
+function reportedActivity(row: TicketQueueRow): WorkStatus | undefined {
+  if (row.activeStage === 'preflight') return 'cooking';
+  if (row.activeStage === 'waiting_backoff') {
+    return { kind: 'paused', cause: pauseCause(row.upstream_paused), resumeAt: row.upstream_paused?.resume_after, pause: row.upstream_paused };
+  }
+  if (row.activeKind === 'bot') return 'reviewing';
+  if (row.activeKind === 'ci') return 'merging';
+  if (row.activeKind === 'preparing' || row.activeKind === 'system_wait') return 'merging';
+  if (row.activeKind === 'agent' || row.activeSessions) return canPlanTicket(row.type) ? 'reviewing' : 'cooking';
 }
 
 /**
  * The one status every surface shows for a ticket at `now`. An `offline` device cannot report progress.
  * `inLine` is a queued ticket whose open question has its own row.
  */
-export function workStatus(item: WorkTicket | ChannelDecision, now: number, offline = false, byKey?: ReadonlyMap<string, Pick<WorkTicket, 'status'>>, inLine = false) {
+export function workStatus(item: WorkTicket | ChannelDecision, now: number, offline = false, byKey?: ReadonlyMap<string, Pick<WorkTicket, 'status'>>, inLine = false): WorkStatus {
   if ('card' in item) return 'decision';
   if (item.status === 'done' || item.status === 'cancelled') return item.status;
   if (!inLine && isWorkDecision(item)) return 'decision';
-  if (item.status === 'blocked') return 'blocked';
+  if (item.status === 'blocked') return blockedWorkStatus(queueRow(item));
   const blockers = workPrerequisites(item).filter(key => {
     const prerequisite = byKey?.get(key);
     return prerequisite && !isArchived(prerequisite);
   });
-  if (blockers.length) return { kind: 'waiting' as const, blockers };
+  if (blockers.length) return { kind: 'waiting', blockers };
   if (!offline && item.status === 'todo' && item.waitingReason === 'disk_space') {
-    return { kind: 'waiting_disk' as const, detail: item.waitingDetail };
+    return { kind: 'disk_space', detail: item.waitingDetail };
   }
   if (!offline && item.status !== 'todo') {
     const row = queueRow(item);
     const phase = ticketPhase({ ...row, decision: undefined }, now);
-    if (phase === 'error') return row.mergeConflict ? 'conflict' : 'failed';
+    if (phase === 'warning') return row.mergeConflict ? { kind: 'conflict' } : { kind: 'blocked_warning' };
+    if (phase === 'error') return { kind: 'gate_failed' };
     if (phase === 'stalled_idle') return 'stalled';
-    if (phase === 'paused_recoverable' || (!phase || phase === 'advancing') && item.upstream_paused) {
+    if (phase === 'waiting' || (!phase || phase === 'advancing') && item.upstream_paused) {
       // A cooldown reports its end as the start of the idle time.
-      return { kind: 'paused' as const, resumeAt: item.upstream_paused?.resume_after ?? row.run_state?.idle_since };
+      return {
+        kind: 'paused',
+        cause: pauseCause(item.upstream_paused),
+        resumeAt: item.upstream_paused?.resume_after ?? row.run_state?.idle_since,
+        pause: item.upstream_paused,
+      };
     }
     if (phase && phase !== 'advancing' && phase !== 'decision') return phase;
-    const activity = !row.run_state && reportedActivity(row);
+    const activity = !row.run_state ? reportedActivity(row) : undefined;
     if (activity) return activity;
   }
   if (item.status === 'in_progress') return 'working';
@@ -201,8 +343,8 @@ export function workStatus(item: WorkTicket | ChannelDecision, now: number, offl
 }
 
 /** Nothing works on the ticket any more, with or without a recorded failure. */
-export function isStalled(status: ReturnType<typeof workStatus>) {
-  return status === 'failed' || status === 'conflict' || status === 'stalled';
+export function isStalled(status: WorkStatus) {
+  return status === 'stalled' || (typeof status === 'object' && (status.kind === 'conflict' || status.kind === 'gate_failed'));
 }
 
 export function workDecisionKey(decision: ChannelDecision) {
@@ -211,10 +353,10 @@ export function workDecisionKey(decision: ChannelDecision) {
 
 export type WorkItem<T extends WorkTicket = WorkTicket> =
   /** `stalled` marks a ticket in progress that nothing works on any more. */
-  | { ticket: T; stalled?: true; waitingSince: string }
+  | { ticket: T; stalled?: true; severity: TicketSeverity; waitingSince: string }
   /** The open question of a ticket that itself stays in the queue. */
-  | { question: T; waitingSince: string }
-  | { decision: ChannelDecision; waitingSince: string };
+  | { question: T; severity: TicketSeverity; waitingSince: string }
+  | { decision: ChannelDecision; severity: TicketSeverity; waitingSince: string };
 const compareKey = new Intl.Collator(undefined, { numeric: true, sensitivity: 'base' }).compare;
 
 const RECENT_COMPLETION_HOURS = 24;
@@ -225,6 +367,8 @@ export function idleDeadlines(tickets: readonly WorkTicket[]): number[] {
   return tickets.flatMap(ticket => ticketIdleDeadline(ticket) ?? []);
 }
 
+const severityRank: Record<TicketSeverity, number> = { error: 0, warning: 1 };
+
 /** The queue groups in display order. An execution ticket is in one group at most. Cancelled tickets and completions outside the recent window are history for search and the projects page. */
 export function groupWork<T extends WorkTicket>(tickets: readonly T[], decisions: readonly ChannelDecision[] = [], devices: Devices = NO_DEVICES,
   decisionDates: ReadonlyMap<string, string> = new Map(), now = Date.now()) {
@@ -232,6 +376,7 @@ export function groupWork<T extends WorkTicket>(tickets: readonly T[], decisions
   const working: T[] = [];
   const queued: T[] = [];
   const completed: T[] = [];
+  const byKey = new Map(tickets.map(ticket => [ticket.key, ticket]));
   for (const ticket of tickets) {
     const execution = !canPlanTicket(ticket.type);
     if (isArchived(ticket)) {
@@ -242,29 +387,51 @@ export function groupWork<T extends WorkTicket>(tickets: readonly T[], decisions
     const row = queueRow(ticket);
     const waitingSince = row.attentionSince ?? ticket.updated_at;
     if (!execution) {
-      if (isWorkDecision(ticket)) attention.push({ ticket, waitingSince });
+      if (isWorkDecision(ticket)) attention.push({ ticket, severity: 'warning', waitingSince });
       continue;
     }
-    if (ticket.status === 'todo' || ticket.status === 'backlog') {
-      if (isWorkDecision(ticket)) attention.push({ question: ticket, waitingSince });
-      if (ticket.status === 'todo') queued.push(ticket);
+    const offline = Boolean(offlineOwner(ticket, devices));
+    if (ticket.status === 'backlog') {
+      if (isWorkDecision(ticket)) attention.push({ question: ticket, severity: 'warning', waitingSince });
+      continue;
+    }
+    if (ticket.status === 'todo') {
+      const lineStatus = workStatus(ticket, now, offline, byKey, true);
+      if (typeof lineStatus === 'object' && lineStatus.kind === 'disk_space') {
+        attention.push({ ticket, severity: 'warning', waitingSince });
+        continue;
+      }
+      if (isWorkDecision(ticket)) attention.push({ question: ticket, severity: 'warning', waitingSince });
+      queued.push(ticket);
       continue;
     }
     // Only the device of a ticket can tell that it is idle, and only while it is online.
-    const status = workStatus(ticket, now, Boolean(offlineOwner(ticket, devices)));
-    if (status === 'decision' || status === 'blocked') attention.push({ ticket, waitingSince });
-    else if (isStalled(status)) attention.push({ ticket, stalled: true, waitingSince: row.run_state?.idle_since ?? waitingSince });
-    else working.push(ticket);
+    const status = workStatus(ticket, now, offline, byKey);
+    const severity = workSeverity(status);
+    if (severity) {
+      const stalled = ticket.status === 'in_progress' && isStalled(status);
+      attention.push({
+        ticket,
+        ...(stalled && { stalled: true }),
+        severity,
+        waitingSince: stalled ? (row.run_state?.idle_since ?? waitingSince) : waitingSince,
+      });
+    } else if (typeof status === 'object' && status.kind === 'paused') {
+      queued.push(ticket);
+    } else {
+      working.push(ticket);
+    }
   }
   for (const decision of decisions) {
     if (decision.card.resolvedOptionId === undefined) {
-      attention.push({ decision, waitingSince: decisionDates.get(workDecisionKey(decision)) ?? '' });
+      attention.push({ decision, severity: 'warning', waitingSince: decisionDates.get(workDecisionKey(decision)) ?? '' });
     }
   }
-  attention.sort((a, b) => a.waitingSince.localeCompare(b.waitingSince));
+  attention.sort((a, b) => severityRank[a.severity] - severityRank[b.severity] || a.waitingSince.localeCompare(b.waitingSince));
   const ranks = new Map(working.map(ticket => [ticket.key, ticketLiveness(ticket, devices).agents.length ? 0 : 1]));
   working.sort((a, b) => ranks.get(a.key)! - ranks.get(b.key)! || compareKey(a.key, b.key));
-  queued.sort((a, b) => PRIORITY_RANK[a.priority] - PRIORITY_RANK[b.priority] || compareKey(a.key, b.key));
+  queued.sort((a, b) => (a.status === 'in_progress' ? 0 : 1) - (b.status === 'in_progress' ? 0 : 1) ||
+    PRIORITY_RANK[a.priority] - PRIORITY_RANK[b.priority] || compareKey(a.key, b.key));
   const completionTime = (ticket: T) => ticket.completed_at ?? ticket.updated_at;
   completed.sort((a, b) => completionTime(b).localeCompare(completionTime(a)) || compareKey(a.key, b.key));
   return { attention, working, queued, completed };

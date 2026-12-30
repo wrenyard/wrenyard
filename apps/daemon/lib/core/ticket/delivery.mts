@@ -10,7 +10,6 @@ import { reviewIntentHash } from './intent-tree.mts'
 import { portableTicketText } from './portable-text.mts'
 import { TicketError, type AcceptanceArtifactMeta, type DeliveryInput, type DeliveryResult, type IntegrationFailure, type TicketHistoryEntry, type TicketView } from './types.mts'
 import type { TicketEventBus } from './event-bus.mts'
-import { diagnosticFingerprint, probeBaseline } from '../router/baseline-ci.mts'
 import { CiExecution, ciCommandKey, deliveryChecks, readCiLogTail } from '../router/ci.mts'
 import { acceptanceBusy, CI_COMMAND_TIMEOUT_MS, runSpecTests, type SpecResult } from '../router/acceptance.mts'
 import { classifyTransientGateRun, DEFAULT_TRANSIENT_RETRY_BACKOFF_MS, doneBlockersSignature, evaluateTransientRetryWait, planTransientGateRetry, sameTransientGateTuple } from '../router/gate-retry.mts'
@@ -18,14 +17,14 @@ import type { Lease, ResourceBudgetManager } from '../resources/budget-manager.m
 import { ownsAttempt, sameExecution } from '../router/progression.mts'
 import { nextRouterRetry } from '../router/router-failure.mts'
 import { GitProcessUnavailable, reserveWorktree, RouterStateStore } from '../router/state-store.mts'
-import { infrastructureFault } from '../router/infrastructure-retry.mts'
+import { infrastructureFault, INTERNAL_RETRY_DELAYS_MS } from '../router/infrastructure-retry.mts'
 import { invalidEvidence, verifyAcceptanceArtifact } from '../router/acceptance-artifact.mts'
 import { ensureEvidenceDirectoryAsync } from '../router/worker-context.mts'
 import type { ProjectManager } from '../project/manager.mts'
 import { assertCommitHygiene, commitHygiene } from '../project/commit-hygiene.mts'
 import { GitCommandError } from '../project/git-failure.mts'
 import { MissingTargetBranch, requireLocalBranchAsync } from '../project/local-branch.mts'
-import { assertCandidate, cleanupWorktree, deliveryHead, inspectPatchPrivacy, managedBranch, openIntegration, preflightWorktree, RebaseConflict, worktreeHead } from '../project/worktree-driver.mts'
+import { assertCandidate, CheckoutNotReadyError, cleanupWorktree, commitDistance, deliveryHead, inspectPatchPrivacy, managedBranch, openIntegration, preflightWorktree, RebaseConflict, worktreeHead } from '../project/worktree-driver.mts'
 import type { DeliveryIntent } from '../router/types.mts'
 import { isStageInterrupted, stageInterrupted } from '../../daemon/services/ticket-stage.mts'
 import { publishGitBranchUpdated } from '../../events/event-bus.mts'
@@ -126,9 +125,9 @@ export class TicketDelivery {
     const operation = options.operation ?? { stage: 'preflight' }
     const { key, project, type } = await TicketBoard.readLatest(this.workspace, board => board.view(inputKey))
     if (canPlanTicket(type)) throw new TicketError('invalid_transition', 'Delivery requires a Task, Bug or Subtask.')
-    using activity = this.state.enterStage(key, 'waiting_lock', '等待交付锁', project ?? undefined)
+    using activity = this.state.enterStage(key, 'waiting_lock', '等待交付通道', project ?? undefined, 'merging')
     const lock = await this.state.acquireDeliveryLock(project ?? '', options.signal)
-    activity.move('preflight', '正在预检交付', project ?? undefined)
+    activity.move('preflight', '正在预检交付', project ?? undefined, 'merging')
     let gitFailure: GitCommandError | undefined
     let deliveryTicket: TicketView | undefined
     let recoverMissingTarget: (() => Promise<void>) | undefined
@@ -164,7 +163,7 @@ export class TicketDelivery {
       if (options.recoverOnly && intent) input = intent.input
       if (ticket.meta?.pending_cleanup) {
         operation.stage = 'cleanup'
-        activity.move('cleanup', '正在清理工作树', target?.branch)
+        activity.move('cleanup', '正在清理工作树', target?.branch, 'merging')
         const delivered = await this.finishCleanup(ticket, readDelivery, verifyEvidence, options)
         if (intent) await writeIntent()
         return delivered
@@ -335,7 +334,7 @@ export class TicketDelivery {
         // managed worktree must be back at the candidate even if a CI command left files behind.
         // An unrestorable worktree is an explicit failure, not another deferred round.
         if (!await integration.restore(intent.candidate, intent.branch, !!intent.ci, intent.rebased ?? null)) {
-          throw new TicketError('checkout_not_ready', 'Could not restore the delivery candidate after the target branch advanced.')
+          throw new TicketError('worktree_damaged', 'Could not restore the delivery candidate after the target branch advanced.')
         }
         // A Router todo can be restarted without its old intent. A direct delivery has no other
         // durable request, so retain the manual intent (including its input) for the next tick.
@@ -371,7 +370,7 @@ export class TicketDelivery {
             ...rules, privateRoots: this.projects.privateWorktreeRoots(),
           }))
           operation.stage = 'delivery_rebase'
-          activity.move('rebase', '正在变基', integration.targetBranch)
+          activity.move('rebase', '正在同步目标分支到工作树', integration.targetBranch, 'merging')
           intent = { key: `deliver:${key}:${head}`, candidate: head, target_branch: integration.targetBranch,
             target_before: before, base: before, step: 'rebasing', review_hash: reviewHash,
             worktree_id: id, branch, input }
@@ -386,7 +385,7 @@ export class TicketDelivery {
         const needsCi = intent?.step === 'rebased' || intent?.step === 'verified' && !intent.ci && !alreadyApplied && (tests.length > 0 || commands.length > 0)
         if (!input.ignore_checks && needsCi) {
           operation.stage = tests.length ? 'spec_tests' : 'project_ci'
-          activity.move('acceptance', '正在核对门禁结果', intent.target_branch)
+          activity.move(tests.length ? 'spec_tests' : 'project_ci', '正在运行交付校验', intent.target_branch, 'merging')
           const atTarget = `${intent.target_branch}@${(intent.base ?? intent.target_before).slice(0, 7)}`
           let ciOutputs: ReadonlyMap<string, string> | undefined
           if (!intent.ci) {
@@ -437,7 +436,7 @@ export class TicketDelivery {
               })
               if (decision.action === 'retry') {
                 if (!await integration.restore(intent.candidate, intent.branch, true)) {
-                  throw new TicketError('checkout_not_ready', 'Could not restore the delivery candidate.')
+                  throw new TicketError('worktree_damaged', 'Could not restore the delivery candidate.')
                 }
                 await this.state.updateTodo(todo, record => {
                   delete record.delivery_intent
@@ -461,21 +460,9 @@ export class TicketDelivery {
             if (failed.source === 'ticket' && commit === head) throw new SpecGateError(specs)
             const exit = failed.status === 'timeout' ? 'timeout' : failed.exit
             const detail = exit === 'timeout' ? '超时' : exit === undefined ? '执行失败' : `退出 ${exit}`
-            const targetHead = intent.base ?? intent.target_before
-            const output = ciOutputs?.get(failed.log_uri) ?? await readCiLogTail(key, failed.log_uri)
-            const fingerprint = diagnosticFingerprint(output?.replaceAll(worktree, '.'))
-            const configured = commands.find(item => portableTicketText(item.command) === failed.command)
-            let baseline
-            if (project && configured && failed.source === 'project' && fingerprint && typeof exit === 'number' && exit > 0) {
-              const index = run.items.filter(item => item.source === 'project').indexOf(failed)
-              activity.move('project_ci', '正在复查基线 CI', atTarget)
-              baseline = await withCiLease(acquire => probeBaseline(project, targetHead, configured.command, exit, fingerprint,
-                { workspace: this.workspace, signal: options.signal, ref: `${key}:baseline:${targetHead}`, todoId: id ?? undefined, key, item: failed, index, target: atTarget }, acquire()))
-            }
-            await verifyTarget()
             throw new IntegrationGateError({ code: 'integration_ci_failed', target: atTarget, command: failed.command,
-              ...(baseline && { baseline }), exit, log_uri: failed.log_uri, at: new Date(this.now()).toISOString() },
-            `合入 ${intent.target_branch} 前 CI 未通过：\`${failed.command}\` ${detail}。${baseline ? '目标分支基线复现了同一错误，等待项目负责人裁决。' : ''}`)
+              exit, log_uri: failed.log_uri, at: new Date(this.now()).toISOString() },
+            `合入 ${intent.target_branch} 前 CI 未通过：\`${failed.command}\` ${detail}。`)
           }
           if (todo) {
             const tuple = {
@@ -491,7 +478,7 @@ export class TicketDelivery {
           await writeIntent(intent)
         }
         operation.stage = alreadyApplied ? 'delivery_receipt' : 'merge_ff'
-        activity.move('merge', alreadyApplied ? '正在确认合入结果' : '正在合入', target?.branch)
+        activity.move('merge', alreadyApplied ? '正在确认合入结果' : '正在合入', target?.branch, 'merging')
         options.signal?.throwIfAborted()
         await verifyTarget()
         const verified = await verifyEvidence(ticket)
@@ -537,10 +524,17 @@ export class TicketDelivery {
       } catch (error) {
         options.signal?.throwIfAborted()
         if (error instanceof GitProcessUnavailable && intent) {
-          await writeIntent({ ...intent, probe_retry_at: this.now() + this.transientRetryBackoffMs })
+          const used = intent.probe_retry_attempts ?? 0
+          const delay = INTERNAL_RETRY_DELAYS_MS[used]
+          if (delay !== undefined) {
+            await writeIntent({ ...intent, probe_retry_attempts: used + 1, probe_retry_at: this.now() + delay })
+          } else {
+            const { probe_retry_at: _, ...rest } = intent
+            await writeIntent({ ...rest, probe_retry_attempts: used })
+          }
         }
         if (error instanceof GitCommandError) gitFailure = error
-        if (isStageInterrupted(error) || error instanceof MissingTargetBranch || error instanceof TicketError && ['delivery_deferred', 'acceptance_busy', 'board_locked'].includes(error.code)) throw error
+        if (isStageInterrupted(error) || error instanceof MissingTargetBranch || error instanceof CheckoutNotReadyError || error instanceof TicketError && ['delivery_deferred', 'acceptance_busy', 'board_locked'].includes(error.code)) throw error
         // Preserve the last durable checkpoint, including a verified rebase awaiting fast-forward.
         if (todo && infrastructureFault(error)) throw error
         if (intent && integration) {
@@ -550,21 +544,36 @@ export class TicketDelivery {
           }
           if (error instanceof SpecGateError) {
             if (!await integration.restore(intent.candidate, intent.branch, !!todo, intent.rebased ?? null)) {
-              throw new TicketError('checkout_not_ready', 'Could not restore the delivery candidate.')
+              throw new TicketError('worktree_damaged', 'Could not restore the delivery candidate.')
             }
             await writeIntent()
             throw error
           }
           if (error instanceof IntegrationGateError || error instanceof RebaseConflict) {
             const paths = error instanceof RebaseConflict ? error.conflicts : []
+            const targetSha = intent.base ?? intent.target_before
             const failure = error instanceof IntegrationGateError ? error : new IntegrationGateError({ code: 'integration_conflict',
-              target: `${intent.target_branch}@${(intent.base ?? intent.target_before).slice(0, 7)}`, conflicts: paths.map(path => portableTicketText(path)), at: new Date(this.now()).toISOString() },
+              target: `${intent.target_branch}@${targetSha.slice(0, 7)}`, conflicts: paths.map(path => portableTicketText(path)), at: new Date(this.now()).toISOString() },
             `合入 ${intent.target_branch} 时变基冲突：${paths.length > 1 ? `\`${paths[0]}\` 等 ${paths.length} 个文件` : `\`${paths[0]}\``}。`)
             if (!await integration.restore(intent.candidate, intent.branch, error instanceof IntegrationGateError, intent.rebased ?? null)) {
-              throw new TicketError('checkout_not_ready', 'Could not restore the delivery candidate.')
+              throw new TicketError('worktree_damaged', 'Could not restore the delivery candidate.')
             }
+            const conflictMemory = error instanceof RebaseConflict && todo ? {
+              head: intent.candidate,
+              target: targetSha,
+              branch: intent.target_branch,
+              behind: Math.max(1, await commitDistance(worktree, intent.candidate, targetSha)),
+              ahead: await commitDistance(worktree, targetSha, intent.candidate),
+              conflicts: [...new Set(paths)].sort(),
+            } : undefined
             // A conflict while replaying a Router candidate goes through the Worker's rebase failure path.
-            if (error instanceof RebaseConflict && todo?.delivery_intent && options.allowActiveDelivery) throw error
+            if (error instanceof RebaseConflict && todo?.delivery_intent && options.allowActiveDelivery) {
+              if (conflictMemory) {
+                todo.last_rebase_conflict = conflictMemory
+                await this.state.updateTodo(todo, record => { record.last_rebase_conflict = conflictMemory })
+              }
+              throw error
+            }
             const { waiting, blockerSignature } = await this.mutateBoard(board => {
               checkSnapshot(board.view(key))
               const waiting = board.recordIntegrationFailure(key, failure.failure, failure.message, input.actor)
@@ -576,6 +585,7 @@ export class TicketDelivery {
             if (todo) {
               await this.state.updateTodo(todo, record => {
                 delete record.delivery_intent
+                if (conflictMemory) record.last_rebase_conflict = conflictMemory
                 if (failure.failure.code === 'integration_ci_failed') {
                   if (blockerSignature) record.unblocked_reverify = blockerSignature
                   else delete record.unblocked_reverify
@@ -596,7 +606,7 @@ export class TicketDelivery {
       }
       operation.stage = 'cleanup'
       if (outcome.meta?.pending_cleanup) {
-        activity.move('cleanup', '正在清理工作树', target?.branch)
+        activity.move('cleanup', '正在清理工作树', target?.branch, 'merging')
         options.signal?.throwIfAborted()
         outcome = await this.finishCleanup(outcome, readDelivery, verifyEvidence, options, verifiedEvidence)
       }

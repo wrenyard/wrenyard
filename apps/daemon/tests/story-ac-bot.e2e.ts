@@ -114,6 +114,7 @@ async function callTool(spec: AgentRunSpec, name: string, args: object) {
 it('ST-3 wakes the root project Bot to mark the linked criterion with preloaded ticket tools', async () => {
   const story = createStory()
   const task = createTask(story.key, ['ac1'])
+  createTask(story.key, ['ac2'])
   respond = async spec => {
     // No load_tools call: the read and write groups are already active.
     expect(await callTool(spec, 'ticket_show', { key: task.key })).toMatchObject({ key: task.key, status: 'done', story_ac_ids: ['ac1'] })
@@ -162,8 +163,9 @@ it('ST-3 wakes once per completion, also after a restart, and again after rework
   expect(launches.filter(spec => spec.meta.owner?.kind === 'ticket-bot' && spec.env?.WRENYARD_TICKET_KEY !== task.key)).toEqual([])
 })
 
-it('ST-3 does not wake for unlinked, abandoned, unbound or already closed work', async () => {
+it('ST-3 does not wake for unlinked work with open siblings, abandoned, unbound or already closed work', async () => {
   const story = createStory()
+  createTask(story.key)
   await complete(createTask(story.key).key)
   const abandoned = createTask(story.key, ['ac1'])
   await rpc.invoke('ticket.close', { key: abandoned.key, resolution: 'duplicate', reason: '重复工作' })

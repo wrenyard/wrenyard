@@ -22,7 +22,7 @@ const flag = { type: 'boolean' } as const
 const common = { workspace: text, config: text, json: flag, help: { ...flag, short: 'h' } } as const
 const acceptanceFlags = { 'acceptance-mode': text, 'acceptance-cmd': text, 'expect-output': many }
 const structuredFlags = { background: text, goals: text, 'in-scope': text, 'out-of-scope': text, milestones: text, 'user-value': text, ac: many, notes: text }
-const editable = { ...acceptanceFlags, ...structuredFlags, type: text, env: text, 'deliver-to': text, supersedes: text, title: text, 'human-input': text, description: text, 'description-file': text, attach: many, priority: text, assignee: text, parent: text, 'spec-tests-file': text }
+const editable = { ...acceptanceFlags, ...structuredFlags, type: text, env: text, 'deliver-to': text, supersedes: text, title: text, 'human-input': text, description: text, 'description-file': text, attach: many, priority: text, assignee: text, parent: text, 'spec-tests-file': text, 'story-ac-id': many }
 const dependencies = { blocks: many, 'blocked-by': many }
 const filters = { status: many, type: many, priority: many, project: text, 'include-archived': flag, label: many, parent: text, assignee: text, search: text }
 const movement = { resolution: text, reason: text, actor: text }
@@ -66,7 +66,7 @@ function commandHelp(command: Command): string {
   if (command !== 'create' && command !== 'update') return help
   const lifecycle = command === 'create' ? '\n\nTask, Bug and Subtask start in todo. Story and Epic start in backlog (未启动); only a person or the root project channel Bot moves them to done or cancelled.' : '\n\n进行中或已关闭的 Story 只读锁定，仅未启动状态可编辑。需要调整需求请新建 Story 并使用 --supersedes 取代旧 Story。'
   const target = 'Use --deliver-to <branch> to integrate into an existing local branch. Set a non-default branch on the execution device with the project checkout. The branch is locked once work starts or a worktree is bound.'
-  const ac = 'Use --ac "<title>[::<description>]" for Task, Bug and Subtask AC items, or --ac "<given>::<when>::<then>" for Story structured AC. Repeat the flag for multiple items; update replaces the whole list. Execution AC declarations lock once the candidate is under review.'
+  const ac = 'Use --ac "<title>[::<description>]" for Task, Bug and Subtask AC items, or --ac "<given>::<when>::<then>" for Story structured AC. Repeat the flag for multiple items; update replaces the whole list. Execution AC declarations lock once the candidate is under review. Use --story-ac-id <ac-id> (repeatable) on execution tickets under a structured Story to link them to specific Story AC items.'
   const supersedes = 'Use --supersedes <KEY|none> to replace a Story. Saving this relation cancels the unfinished old Story and its todo execution tickets.'
   const reset = command === 'update' ? ' Use --deliver-to default to reset the target.' : ''
   const device = 'Execution tickets require a device. Use --env <name> to assign one. New execution tickets default to the local device.'
@@ -172,6 +172,9 @@ function acceptance(flags: { 'acceptance-mode'?: string; 'acceptance-cmd'?: stri
 function csv(values?: string[]): string[] | undefined {
   return values?.flatMap(value => value.split(',').map(part => required(part, 'list item')))
 }
+function storyAcIds(values?: string[]): string[] | undefined {
+  return values?.flatMap(value => value.split(',').map(part => required(part, '--story-ac-id')))
+}
 function acItems(values?: string[]): TicketACInput[] | undefined {
   return values?.map(value => {
     const split = value.indexOf('::')
@@ -252,7 +255,7 @@ async function dispatch(command: Command, args: string[]): Promise<void> {
         human_input: v['human-input'], enrich: v.enrich === true ? true : undefined, ...structured,
         env: v.env, deliver_to: v['deliver-to'], supersedes: supersedesKey(v.supersedes, true) as string | undefined,
         acceptance: acceptance(v), reporter: v.reporter, assignee: v.assignee, parent: v.parent === undefined ? undefined : normalizeKey(v.parent),
-        blocks: v.blocks, blocked_by: v['blocked-by'], labels: csv(v.label), spec_paths: v.spec, spec_tests: additions(v['spec-tests-file'], v['spec-test']), ac: isStoryAcContext(v, type) ? undefined : acItems(v.ac),
+        blocks: v.blocks, blocked_by: v['blocked-by'], labels: csv(v.label), spec_paths: v.spec, spec_tests: additions(v['spec-tests-file'], v['spec-test']), ac: isStoryAcContext(v, type) ? undefined : acItems(v.ac), story_ac_ids: storyAcIds(v['story-ac-id']),
         sourceChannelId: v['source-channel'], sourceThreadId: v['source-thread'], uploads: await uploadAttachments(v, v.attach),
       })
     }
@@ -323,6 +326,7 @@ async function dispatch(command: Command, args: string[]): Promise<void> {
         acceptance: acceptance(v), addLabels: csv(v['add-label']), removeLabels: csv(v['remove-label']), addPaths: v['add-spec'], removePaths: v['remove-spec'],
         specs: { replace: v['replace-spec-tests'], add: additions(v['spec-tests-file'], v['add-spec-test']), changes, remove: v['remove-spec-test'] },
         ac: isStoryAcContext(v, targetType) ? undefined : acItems(v.ac),
+        story_ac_ids: storyAcIds(v['story-ac-id']),
         actor: v.actor, uploads: await uploadAttachments(v, v.attach) })
     }
     case 'attachments': {

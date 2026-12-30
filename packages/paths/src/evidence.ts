@@ -54,10 +54,18 @@ export function evidenceMime(path: string, kind: string) {
 }
 
 type VerifiedMedia = { path: string; isCurrent(): boolean } & (
-  | { mime: string; digest: string; bytes?: number; downloadName?: string }
+  | { mime: string; digest: string; bytes?: number; downloadName?: string; inlineName?: string }
   // A linked prototype is a live workspace file, without a stored content digest.
   | { mime: 'text/html'; digest: null; bytes: number; downloadName: string }
 );
+
+function contentDisposition(disposition: 'attachment' | 'inline', rawName: string) {
+  const sanitized = rawName.replace(/[/\\\p{Cc}]/gu, '_').trim();
+  if (!sanitized) return disposition;
+  const ascii = sanitized.replace(/[^\x20-\x7e]/g, '_').replace(/["\\]/g, '_');
+  const encoded = encodeURIComponent(sanitized).replace(/['()*]/g, char => `%${char.charCodeAt(0).toString(16).toUpperCase()}`);
+  return `${disposition}; filename="${ascii}"; filename*=UTF-8''${encoded}`;
+}
 
 // Chromium requests single byte ranges when probing metadata and seeking.
 function byteRange(header: string, size: number) {
@@ -115,10 +123,13 @@ export function createVerifiedEvidenceHandler(resolveMedia: (url: string) => Pro
       const size = preview?.length ?? Number(info.size);
       const headers = new Headers({ 'Content-Type': preview ? 'image/webp' : media.mime, 'Accept-Ranges': 'bytes', 'Cache-Control': 'no-store',
         'Content-Security-Policy': "sandbox; default-src 'none'", 'X-Content-Type-Options': 'nosniff' });
-      if (media.mime === 'text/html') headers.set('Content-Disposition', 'attachment');
       if (media.downloadName) {
-        const name = encodeURIComponent(media.downloadName).replace(/['()*]/g, char => `%${char.charCodeAt(0).toString(16)}`);
-        headers.set('Content-Disposition', `attachment; filename*=UTF-8''${name}`);
+        headers.set('Content-Disposition', contentDisposition('attachment', media.downloadName));
+      } else if (media.mime === 'text/html') {
+        const htmlName = 'inlineName' in media ? media.inlineName : undefined;
+        headers.set('Content-Disposition', htmlName ? contentDisposition('attachment', htmlName) : 'attachment');
+      } else if ('inlineName' in media && media.inlineName) {
+        headers.set('Content-Disposition', contentDisposition('inline', media.inlineName));
       }
       const requested = request.method === 'GET' ? request.headers.get('range') : null;
       const range = requested === null ? undefined : byteRange(requested, size);

@@ -33,13 +33,20 @@ export function useActivityReadState(items: readonly ActivityItem[]) {
     if (unreadIds.has(id)) commit({ lastReadAt: ALL_UNREAD.lastReadAt, readIds: [id] });
   }
 
+  function markTicketRead(ticketKey: string) {
+    const ids = items
+      .filter(item => item.kind !== 'review' && item.ticketKey === ticketKey && unreadIds.has(item.id))
+      .map(item => item.id);
+    if (ids.length) commit({ lastReadAt: ALL_UNREAD.lastReadAt, readIds: ids });
+  }
+
   function markAllRead() {
     const latest = items.reduce((at, item) => Math.max(at, Date.parse(item.at)), Date.parse(savedReadState()?.lastReadAt ?? ALL_UNREAD.lastReadAt));
     // Acknowledged review items stay read after the chronological cutoff advances.
     commit({ lastReadAt: new Date(latest).toISOString(), readIds: state.readIds.filter(id => id.split(':', 2)[1] === 'review') });
   }
 
-  return { unreadIds, markRead, markAllRead };
+  return { unreadIds, markRead, markTicketRead, markAllRead };
 }
 
 function visibleActivity({ items }: TicketActivityResult): TicketActivityResult {

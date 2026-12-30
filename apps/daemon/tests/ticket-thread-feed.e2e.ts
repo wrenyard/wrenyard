@@ -267,7 +267,7 @@ describe('ticket thread feed', () => {
     const sessionId = `router-${todo}-1`
     expect(messages).toMatchObject([
       { id: 'before' },
-      { event: { kind: 'round', session: { sessionId, title: '执行员', status: 'running' } } },
+      { event: { kind: 'round', session: { sessionId, title: '执行员', status: 'interrupted' } } },
       { id: 'after', sessions: [{ sessionId, title: '执行员返工', status: 'running' }] },
     ])
     expect(messages[0].sessions).toBeUndefined()
@@ -312,26 +312,152 @@ describe('ticket thread feed', () => {
     expect(await call('ticket.session.events', { key, sessionId: `${sessionId}-r3` })).toEqual(transcript)
   })
 
-  // Source: resumed Worker sessions show one elapsed time in the discussion and the sessions tab.
-  it('measures a running resumed Worker from the logical session start on every link', async () => {
-    const { key } = await call('ticket.create', { title: 'Long running caption', project: 'sample' })
+  it('freezes earlier rounds and times each rework continuation from its own start without counting idle wait', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] })
+    const t0 = Date.parse('2026-12-28T03:28:00.000Z')
+    const round1Duration = (37 * 60 + 7) * 1000
+    const t1 = t0 + round1Duration // 37m 7s
+    const t2 = t1 + (4 * 60 + 42) * 60_000 + 53_000 // ~4h 43m idle gap
+    const rework1RunningNow = t2 + 60_000 // 1m into rework 1
+    const t3 = t2 + 10 * 60_000 // 10m rework 1 total
+    const t4 = t3 + 3 * 3600_000 // 3h idle gap
+    const rework2RunningNow = t4 + 2 * 60_000 // 2m into rework 2
+
+    vi.setSystemTime(t0)
+    const { key } = await call('ticket.create', { title: 'Multi-round rework timing', project: 'sample' })
     await claim(key)
     const sessionId = `router-${todo}-1`
-    const started = Date.now() - 90 * 60_000
-    const continuation = { runId: `${sessionId}-r1`, createdAt: new Date(Date.now() - 12 * 60_000).toISOString(), origin: { by: 'ticket-bot' as const, turns: ['recorded'] } }
-    TicketBoard.run(workspace, false, board => board.addSession(key, { sessionId, kind: 'router-worker', model: 'fixture/worker' }, 'router'))
+    TicketBoard.run(workspace, false, board => board.addSession(key, {
+      sessionId, kind: 'router-worker', model: 'fixture/worker-v1', origin: { by: 'router' },
+    }, 'router'))
+
+    vi.setSystemTime(t1)
+    TicketBoard.run(workspace, false, board => board.updateSession(key, {
+      sessionId, status: 'completed', model: 'fixture/worker-v1',
+    }, 'router'))
+
+    vi.setSystemTime(t2)
+    const rework1 = { runId: `${sessionId}-r1`, createdAt: new Date(t2).toISOString(), origin: { by: 'ticket-bot' as const, turns: ['turn-rework-1'] } }
+    TicketBoard.run(workspace, false, board => board.updateSession(key, {
+      sessionId, status: 'running', model: 'fixture/worker-v2', continuation: rework1,
+    }, 'router'))
+    await journal(key, [{ id: 'turn-rework-1-reply', role: 'assistant', text: '请按评审意见返工。', createdAt: rework1.createdAt }])
+
+    // 1 minute into rework 1: round 1 stays frozen at completed + 37m 7s; rework 1 ticks from t2 (1m).
+    vi.setSystemTime(rework1RunningNow)
+    const linksDuringRework1 = (await thread(key)).flatMap(message => message.event?.kind === 'round' ? [message.event.session] : message.sessions ?? [])
+    expect(linksDuringRework1).toEqual([
+      { sessionId, title: '执行员', status: 'completed', model: 'fixture/worker-v1', createdAt: new Date(t0).toISOString(), elapsedMs: round1Duration },
+      { sessionId, title: '执行员返工', status: 'running', model: 'fixture/worker-v2', createdAt: new Date(t2).toISOString(), elapsedMs: 60_000 },
+    ])
+    const summaryDuringRework1 = await call('ticket.session.list', { key })
+    expect(summaryDuringRework1).toMatchObject([{
+      sessionId,
+      status: 'running',
+      initialStatus: 'completed',
+      initialUpdatedAt: new Date(t1).toISOString(),
+      initialModel: 'fixture/worker-v1',
+      activeStartedAt: new Date(t2).toISOString(),
+      priorElapsedMs: round1Duration,
+    }])
+    expect(summaryDuringRework1[0]).not.toHaveProperty('elapsedMs')
+
+    // Complete rework 1 at t3, wait 3h, start rework 2 at t4.
+    vi.setSystemTime(t3)
+    TicketBoard.run(workspace, false, board => board.updateSession(key, {
+      sessionId, status: 'completed', model: 'fixture/worker-v2',
+    }, 'router'))
+    // Idempotent update must not shift frozen completion timestamps.
+    vi.setSystemTime(t3 + 30_000)
+    TicketBoard.run(workspace, false, board => board.updateSession(key, {
+      sessionId, status: 'completed', model: 'fixture/worker-v2',
+    }, 'router'))
+
+    vi.setSystemTime(t4)
+    const rework2 = { runId: `${sessionId}-r2`, createdAt: new Date(t4).toISOString(), origin: { by: 'ticket-bot' as const, turns: ['turn-rework-2'] } }
+    TicketBoard.run(workspace, false, board => board.updateSession(key, {
+      sessionId, status: 'running', model: 'fixture/worker-v2', continuation: rework2,
+    }, 'router'))
+    await journal(key, [{ id: 'turn-rework-2-reply', role: 'assistant', text: '再补充一处边界处理。', createdAt: rework2.createdAt }])
+
+    vi.setSystemTime(rework2RunningNow)
+    const linksDuringRework2 = (await thread(key)).flatMap(message => message.event?.kind === 'round' ? [message.event.session] : message.sessions ?? [])
+    expect(linksDuringRework2).toEqual([
+      { sessionId, title: '执行员', status: 'completed', model: 'fixture/worker-v1', createdAt: new Date(t0).toISOString(), elapsedMs: round1Duration },
+      { sessionId, title: '执行员返工', status: 'completed', model: 'fixture/worker-v2', createdAt: new Date(t2).toISOString(), elapsedMs: 10 * 60_000 },
+      { sessionId, title: '执行员返工', status: 'running', model: 'fixture/worker-v2', createdAt: new Date(t4).toISOString(), elapsedMs: 2 * 60_000 },
+    ])
+    const summaryDuringRework2 = await call('ticket.session.list', { key })
+    expect(summaryDuringRework2).toMatchObject([{
+      sessionId,
+      status: 'running',
+      activeStartedAt: new Date(t4).toISOString(),
+      priorElapsedMs: round1Duration + 10 * 60_000,
+    }])
+  })
+
+  it('keeps legacy multi-round sessions without frozen fields from reverting round 1 to running or inflating elapsed time', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] })
+    const t0 = Date.parse('2026-12-28T03:28:00.000Z')
+    const t1 = t0 + (37 * 60 + 7) * 1000
+    const t2 = t0 + (5 * 60 + 20) * 60_000
+    const now = t2 + 60_000
+    vi.setSystemTime(now)
+
+    const { key } = await call('ticket.create', { title: 'Legacy continuation record', project: 'sample' })
+    await claim(key)
+    const sessionId = `router-${todo}-1`
+    TicketBoard.run(workspace, false, board => board.addSession(key, {
+      sessionId, kind: 'router-worker', model: 'fixture/worker', origin: { by: 'router' },
+    }, 'router'))
+
+    // Simulate a legacy board JSON written before per-round status/updatedAt fields existed.
     const boardFile = join(workspace, 'tickets', `${key}.json`)
-    const board = JSON.parse(await readFile(boardFile, 'utf8'))
-    board.sessions[0].createdAt = new Date(started).toISOString()
-    await writeFile(boardFile, JSON.stringify(board))
-    TicketBoard.run(workspace, false, board => board.updateSession(key, { sessionId, continuation }, 'router'))
-    await journal(key, [{ id: 'recorded-reply', role: 'assistant', text: '我让 Worker 继续修复。', createdAt: continuation.createdAt }])
-    const links = (await thread(key)).flatMap(message => message.event?.kind === 'round' ? [message.event.session] : message.sessions ?? [])
-    expect(links).toHaveLength(2)
-    for (const link of links) {
-      expect(link.createdAt).toBe(new Date(started).toISOString())
-      expect(link.elapsedMs).toBeGreaterThanOrEqual(90 * 60_000)
-    }
+    const stored = JSON.parse(await readFile(boardFile, 'utf8'))
+    stored.sessions = [{
+      sessionId,
+      kind: 'router-worker',
+      model: 'fixture/worker',
+      status: 'running',
+      origin: { by: 'router' },
+      createdAt: new Date(t0).toISOString(),
+      updatedAt: new Date(t2).toISOString(),
+      continuations: [{ runId: `${sessionId}-r1`, createdAt: new Date(t2).toISOString(), origin: { by: 'ticket-bot', turns: ['legacy-turn'] } }],
+    }]
+    await writeFile(boardFile, JSON.stringify(stored))
+    await TicketBoard.invalidateSnapshot(workspace)
+    await journal(key, [{ id: 'legacy-turn-reply', role: 'assistant', text: '继续修复。', createdAt: new Date(t2).toISOString() }])
+
+    // Without run result files on disk: round 1 stays completed (no bogus 5h elapsed); rework ticks at 1m from t2.
+    const linksWithoutFiles = (await thread(key)).flatMap(message => message.event?.kind === 'round' ? [message.event.session] : message.sessions ?? [])
+    expect(linksWithoutFiles).toEqual([
+      { sessionId, title: '执行员', status: 'completed', model: 'fixture/worker', createdAt: new Date(t0).toISOString() },
+      { sessionId, title: '执行员返工', status: 'running', model: 'fixture/worker', createdAt: new Date(t2).toISOString(), elapsedMs: 60_000 },
+    ])
+    const summaryWithoutFiles = await call('ticket.session.list', { key })
+    expect(summaryWithoutFiles).toMatchObject([{ sessionId, status: 'running', activeStartedAt: new Date(t2).toISOString() }])
+    expect(summaryWithoutFiles[0]).not.toHaveProperty('priorElapsedMs')
+
+    // With run 0 result_file on disk: both thread and session summary recover round 1's exact 37m 7s duration.
+    const run0Result = workerFiles(key, todo, 1, 0).result_file
+    await mkdir(join(run0Result, '..'), { recursive: true })
+    await writeFile(run0Result, JSON.stringify({
+      run_id: sessionId,
+      started_at: new Date(t0).toISOString(),
+      finished_at: new Date(t1).toISOString(),
+      exit_code: 0,
+    }))
+    const linksWithFiles = (await thread(key)).flatMap(message => message.event?.kind === 'round' ? [message.event.session] : message.sessions ?? [])
+    expect(linksWithFiles).toEqual([
+      { sessionId, title: '执行员', status: 'completed', model: 'fixture/worker', createdAt: new Date(t0).toISOString(), elapsedMs: t1 - t0 },
+      { sessionId, title: '执行员返工', status: 'running', model: 'fixture/worker', createdAt: new Date(t2).toISOString(), elapsedMs: 60_000 },
+    ])
+    expect(await call('ticket.session.list', { key })).toMatchObject([{
+      sessionId,
+      status: 'running',
+      activeStartedAt: new Date(t2).toISOString(),
+      priorElapsedMs: t1 - t0,
+    }])
   })
 
   // Source: unified durable session view spec, section 2.2.
@@ -380,6 +506,25 @@ describe('ticket thread feed', () => {
     expect(taskFeed.map(message => message.event?.kind)).toEqual(['status', 'worktree'])
     expect(taskFeed[1]).toMatchObject({ authorKind: 'system', text: '工作树已回收，未合入的分支 `wrenyard/1a2b3c4d` 保留',
       event: { kind: 'worktree', action: 'removed', branch: 'wrenyard/1a2b3c4d', kept: true } })
+  })
+
+  it('keeps transition system lines concise without duplicating rework comment prose', async () => {
+    const task = await call('ticket.create', { title: 'Keep status lines concise', project: 'sample' })
+    await claim(task.key)
+    const brief = '请按评论要求移除重复说明文本，并把状态条移到输入框上方。'
+    TicketBoard.run(workspace, false, board => {
+      board.queueRework(task.key, brief, 'bot:sample-bot')
+      board.comment(task.key, '已按照评论要求安排返工。', 'bot:sample-bot')
+    })
+    const feed = await thread(task.key)
+    const transitions = feed.filter(message => message.event?.kind === 'status')
+    expect(transitions.map(message => message.text)).toEqual(['状态：待处理 → 进行中', '状态：进行中 → 待处理'])
+    expect(transitions[1].event).toEqual({ kind: 'status', from: 'in_progress', to: 'todo' })
+    const comments = feed.filter(message => message.id.startsWith('comment:'))
+    expect(comments).toMatchObject([
+      { authorId: '#sample', text: brief },
+      { authorId: '#sample', text: '已按照评论要求安排返工。' },
+    ])
   })
 })
 

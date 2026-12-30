@@ -1,5 +1,5 @@
 import { expect, it } from 'vitest'
-import { ticketIdleDeadline, ticketPhase, ticketQueueRow, type TicketPhase, type TicketQueueRow } from '../src/workspace/index.ts'
+import { normalizeRunPhase, ticketIdleDeadline, ticketPhase, ticketQueueRow, ticketSeverity, type TicketPhase, type TicketQueueRow } from '../src/workspace/index.ts'
 
 // Source: unified ticket status and work queue spec, section 4.
 const now = Date.parse('2026-12-23T10:00:00Z')
@@ -9,20 +9,25 @@ type Row = Parameters<typeof ticketPhase>[0]
 
 it.each<[string, Partial<TicketQueueRow>, TicketPhase | undefined]>([
   ['an open question comes before everything else', { status: 'blocked', decision, gateFailed: true, run_state: { idle_since: ago(600) } }, 'decision'],
-  ['an open question comes before running work', { decision, run_state: { phase: 'coding' } }, 'decision'],
-  ['blocked comes before running work', { status: 'blocked', run_state: { phase: 'coding' } }, 'error'],
-  ['coding', { run_state: { phase: 'coding' } }, 'coding'],
-  ['verifying', { run_state: { phase: 'verifying' } }, 'verifying'],
-  ['delivering', { run_state: { phase: 'delivering' } }, 'delivering'],
+  ['an open question comes before running work', { decision, run_state: { phase: 'cooking' } }, 'decision'],
+  ['blocked error comes before running work', { status: 'blocked', run_state: { phase: 'cooking' } }, 'error'],
+  ['blocked warning (dirty target)', { status: 'blocked', blocked_kind: 'dirty_target', blocked_severity: 'warning', run_state: { phase: 'merging' } }, 'warning'],
+  ['blocked warning (disk space)', { status: 'blocked', blocked_kind: 'disk_space' }, 'warning'],
+  ['blocked warning (agent unavailable)', { status: 'blocked', blocked_kind: 'agent_unavailable' }, 'warning'],
+  ['blocked error (worktree damaged)', { status: 'blocked', blocked_kind: 'worktree_damaged' }, 'error'],
+  ['blocked error (system error)', { status: 'blocked', blocked_kind: 'system_error' }, 'error'],
+  ['cooking', { run_state: { phase: 'cooking' } }, 'cooking'],
   ['reviewing', { run_state: { phase: 'reviewing' } }, 'reviewing'],
-  ['a Bot that handles a failure', { gateFailed: true, run_state: { phase: 'bot_working' } }, 'bot_working'],
-  ['a cooldown that ends later', { run_state: { phase: 'paused_recoverable', idle_since: ago(-300) } }, 'paused_recoverable'],
-  ['a cooldown that ended 59 seconds ago', { run_state: { phase: 'paused_recoverable', idle_since: ago(59) } }, 'paused_recoverable'],
-  ['a cooldown that ended 61 seconds ago', { run_state: { phase: 'paused_recoverable', idle_since: ago(61) } }, 'stalled_idle'],
-  ['a cutover pause or resource queue without an end', { run_state: { phase: 'paused_recoverable' } }, 'paused_recoverable'],
+  ['merging', { run_state: { phase: 'merging' } }, 'merging'],
+  ['a Bot that handles a failure', { gateFailed: true, run_state: { phase: 'reviewing' } }, 'reviewing'],
+  ['a cooldown that ends later', { run_state: { phase: 'waiting', idle_since: ago(-300) } }, 'waiting'],
+  ['a cooldown that ended 59 seconds ago', { run_state: { phase: 'waiting', idle_since: ago(59) } }, 'waiting'],
+  ['a cooldown that ended 61 seconds ago', { run_state: { phase: 'waiting', idle_since: ago(61) } }, 'stalled_idle'],
+  ['a cutover pause or resource queue without an end', { run_state: { phase: 'waiting' } }, 'waiting'],
   ['idle for 59 seconds', { gateFailed: true, run_state: { idle_since: ago(59) } }, 'advancing'],
   ['idle for exactly 60 seconds', { run_state: { idle_since: ago(60) } }, 'advancing'],
   ['idle for 61 seconds with a failure', { gateFailed: true, run_state: { idle_since: ago(61) } }, 'error'],
+  ['idle for 61 seconds with a merge conflict', { gateFailed: true, mergeConflict: true, run_state: { idle_since: ago(61) } }, 'warning'],
   ['idle for 61 seconds without a failure', { run_state: { idle_since: ago(61) } }, 'stalled_idle'],
   ['no signal from the owning device', {}, 'advancing'],
   ['queued', { status: 'todo', decision, run_state: { idle_since: ago(600) } }, undefined],
@@ -32,9 +37,31 @@ it.each<[string, Partial<TicketQueueRow>, TicketPhase | undefined]>([
   expect(ticketPhase({ type: 'task', status: 'in_progress', ...fields } as Row, now)).toBe(phase)
 })
 
+it('ST-1 derives warning and error severity across statuses', () => {
+  expect(ticketSeverity({ type: 'task', status: 'in_progress', decision } as Row, now)).toBe('warning')
+  expect(ticketSeverity({ type: 'task', status: 'todo', waitingReason: 'disk_space' } as Row, now)).toBe('warning')
+  expect(ticketSeverity({ type: 'task', status: 'todo' } as Row, now)).toBeUndefined()
+  expect(ticketSeverity({ type: 'task', status: 'blocked', blocked_kind: 'dirty_target' } as Row, now)).toBe('warning')
+  expect(ticketSeverity({ type: 'task', status: 'blocked', blocked_kind: 'disk_space' } as Row, now)).toBe('warning')
+  expect(ticketSeverity({ type: 'task', status: 'blocked', blocked_kind: 'agent_unavailable' } as Row, now)).toBe('warning')
+  expect(ticketSeverity({ type: 'task', status: 'blocked', blocked_kind: 'worktree_damaged' } as Row, now)).toBe('error')
+  expect(ticketSeverity({ type: 'task', status: 'blocked', blocked_kind: 'system_error' } as Row, now)).toBe('error')
+  expect(ticketSeverity({ type: 'task', status: 'in_progress', run_state: { phase: 'waiting', idle_since: ago(-300) } } as Row, now)).toBeUndefined()
+  expect(ticketSeverity({ type: 'task', status: 'in_progress', run_state: { idle_since: ago(61) } } as Row, now)).toBe('warning')
+  expect(ticketSeverity({ type: 'task', status: 'in_progress', gateFailed: true, run_state: { idle_since: ago(61) } } as Row, now)).toBe('error')
+})
+
+it('ST-1 normalizes legacy run phases onto the 4 canonical phases', () => {
+  expect(normalizeRunPhase('coding')).toBe('cooking')
+  expect(normalizeRunPhase('verifying')).toBe('reviewing')
+  expect(normalizeRunPhase('bot_working')).toBe('reviewing')
+  expect(normalizeRunPhase('delivering')).toBe('merging')
+  expect(normalizeRunPhase('paused_recoverable')).toBe('waiting')
+})
+
 it('ST-1 reports the moment at which an idle ticket stalls', () => {
   expect(ticketIdleDeadline({ status: 'in_progress', run_state: { idle_since: ago(0) } })).toBe(now + 60_000)
-  expect(ticketIdleDeadline({ status: 'in_progress', run_state: { phase: 'coding' } })).toBeUndefined()
+  expect(ticketIdleDeadline({ status: 'in_progress', run_state: { phase: 'cooking' } })).toBeUndefined()
   expect(ticketIdleDeadline({ status: 'todo', run_state: { idle_since: ago(0) } })).toBeUndefined()
 })
 
@@ -43,4 +70,21 @@ it.each([['rebase_conflict', true], ['integration_conflict', true], ['failed_spe
   const row = ticketQueueRow(ticket as unknown as Parameters<typeof ticketQueueRow>[0])
   expect(row.gateFailed).toBe(true)
   expect(row.mergeConflict).toBe(mergeConflict)
+})
+
+it('projects structured blocked fields onto queue rows', () => {
+  const ticket = {
+    key: 'DEMO-2',
+    type: 'task',
+    status: 'blocked',
+    blocked_by: [],
+    blocked_reason: '主目录冲突 · develop 改动重叠（Foo.cpp）',
+    blocked_kind: 'dirty_target',
+    blocked_severity: 'warning',
+    auto_resume: { kind: 'checkout_ready', branch: 'develop', paths: ['Foo.cpp'] },
+  }
+  const row = ticketQueueRow(ticket as unknown as Parameters<typeof ticketQueueRow>[0])
+  expect(row.blocked_kind).toBe('dirty_target')
+  expect(row.blocked_severity).toBe('warning')
+  expect(row.auto_resume).toEqual({ kind: 'checkout_ready', branch: 'develop', paths: ['Foo.cpp'] })
 })

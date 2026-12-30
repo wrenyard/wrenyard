@@ -1,4 +1,5 @@
-import { TICKET_PRIORITIES, type DeliveryInput as DeliveryRequest, type Ticket, type TicketPriority, type TicketSessionRef, type TicketView } from '@wrenyard/protocol/workspace'
+import { isEndedTicketSessionStatus } from '@wrenyard/protocol/common'
+import { TICKET_PRIORITIES, type DeliveryInput as DeliveryRequest, type Ticket, type TicketPriority, type TicketSessionContinuation, type TicketSessionRef, type TicketView } from '@wrenyard/protocol/workspace'
 
 /** Set only by the daemon, never accepted as a ticket.deliver parameter. */
 export type DeliveryInput = DeliveryRequest & { authorizedProject?: string }
@@ -7,17 +8,18 @@ export { isTicketReviewFocusSelection, normalizeTicketReviewFocus, TICKET_AC_STA
   ticketReviewFocusLabel, ticketReviewFocusList,
   type TicketAcDecision, type TicketACInput, type TicketACItem, type TicketAcStatus, type TicketReviewFocus, type TicketReviewFocusSelection, type TicketStatus, type TicketType } from '@wrenyard/protocol/common'
 export { TICKET_PRIORITIES, TICKET_RESOLUTIONS, SPEC_TEST_STATUSES, TICKET_SESSION_KINDS, TICKET_ENRICHMENT_STATUSES,
-  TICKET_SESSION_STATUSES, EXTERNAL_SESSION_ROLES, REOPEN_TARGETS, SYNC_WORK_TYPES, ACCEPTANCE_MODES, TICKET_WAITING_REASONS } from '@wrenyard/protocol/workspace'
+  TICKET_SESSION_STATUSES, EXTERNAL_SESSION_ROLES, REOPEN_TARGETS, SYNC_WORK_TYPES, ACCEPTANCE_MODES, TICKET_WAITING_REASONS,
+  TICKET_BLOCKED_KINDS, TICKET_BLOCKED_SEVERITY, TICKET_SEVERITIES } from '@wrenyard/protocol/workspace'
 export type {
   AcceptanceArtifactMeta, CiItem, CiPhase, CreateInput, DeliveryResult, EscalationInput, EpicFields,
   ExternalSessionRole, IntegrationFailure, IntentChangeProposal, IntentChanges,
   PendingDeliveryCleanup, ProposalSpec, ReopenTarget, ReworkVerification, SpecEdits, SpecInput,
   SpecSummary, SpecTestItem, SpecTestStatus, StorySyncState, SyncIssue, SyncThread, SyncWorkInput, Ticket,
-  TicketAcceptanceSpec, TicketCiResult, TicketCiRun, TicketCiView, TicketComment, TicketDeliveryMeta,
+  TicketAcceptanceSpec, TicketAutoResume, TicketBlockedKind, TicketCiResult, TicketCiRun, TicketCiView, TicketComment, TicketDeliveryMeta,
   TicketEnrichment, TicketEnrichmentStatus,
   TicketEscalation, TicketFailure, TicketFile, TicketFilter, TicketHistoryEntry,
-  TicketLinks, TicketPriority, TicketResolution, TicketReviewOption,
-  TicketReviewSummary, TicketSessionContinuation, TicketSessionInput, TicketSessionKind, TicketSessionOrigin, TicketSessionRef, TicketSessionStatus, TicketSummary,
+  TicketLinks, TicketPipelineFailureLink, TicketPriority, TicketResolution, TicketReviewOption,
+  TicketReviewSummary, TicketRunPhase, TicketSessionContinuation, TicketSessionInput, TicketSessionKind, TicketSessionOrigin, TicketSessionRef, TicketSessionStatus, TicketSeverity, TicketSummary,
   TicketSyncRound, TicketView, TicketWaitingDetail, TicketWaitingReason, UpdateInput, StoryAcceptanceCriterion, StoryFields,
 } from '@wrenyard/protocol/workspace'
 
@@ -82,11 +84,26 @@ export function mergeTicketSessions(sessions: readonly TicketSessionRef[]): Tick
     if (group.length === 1) return first
     const base = group.find(ref => ref.sessionId === sessionId) ?? first
     const latest = group.reduce((newest, ref) => newest.updatedAt <= ref.updatedAt ? ref : newest)
-    const continuations = group.flatMap(ref => ref === base ? [] : [{ runId: ref.sessionId, createdAt: ref.createdAt,
-      ...(ref.origin?.by === 'ticket-bot' && { origin: ref.origin }) }])
+    const continuations: TicketSessionContinuation[] = group.flatMap(ref => ref === base ? [] : [{
+      runId: ref.sessionId,
+      createdAt: ref.createdAt,
+      updatedAt: ref.updatedAt,
+      status: ref.status,
+      model: ref.model,
+      ...(ref.origin?.by === 'ticket-bot' && { origin: ref.origin }),
+    }])
     for (const ref of group) continuations.push(...ref.continuations ?? [])
-    return { ...base, model: latest.model, status: latest.status, updatedAt: latest.updatedAt,
-      piSessionId: latest.piSessionId ?? base.piSessionId, ...(continuations.length && { continuations }) }
+    return {
+      ...base,
+      model: latest.model,
+      status: latest.status,
+      updatedAt: latest.updatedAt,
+      initialStatus: base.initialStatus ?? (isEndedTicketSessionStatus(base.status) ? base.status : 'interrupted'),
+      initialUpdatedAt: base.initialUpdatedAt ?? base.updatedAt,
+      initialModel: base.initialModel ?? base.model,
+      piSessionId: latest.piSessionId ?? base.piSessionId,
+      ...(continuations.length && { continuations }),
+    }
   })
 }
 

@@ -198,16 +198,16 @@ export class RouterStateStore {
   private readonly stageEnds = new Map<string, number>()
 
   /** Scope a transient stage to the operation, including early returns and aborts. */
-  enterStage(key: string, kind: TicketLiveStage['kind'], label: string, detail?: string) {
+  enterStage(key: string, kind: TicketLiveStage['kind'], label: string, detail?: string, phase?: TicketLiveStage['phase']) {
     const active = this.stages.get(key) ?? new Set<TicketLiveStage>()
     this.stages.set(key, active)
-    const stage: TicketLiveStage = { kind, label, detail, started_at: new Date().toISOString(), inspect: { kind: 'discussion' } }
+    const stage: TicketLiveStage = { kind, ...(phase && { phase }), label, detail, started_at: new Date().toISOString(), inspect: { kind: 'discussion' } }
     active.add(stage)
     const notify = () => { this.runtimeChanged(); void publishTicketBoardChanged(this.workspace, key) }
     notify()
     return {
-      move(kind: TicketLiveStage['kind'], label: string, detail?: string) {
-        Object.assign(stage, { kind, label, detail, started_at: new Date().toISOString() })
+      move(kind: TicketLiveStage['kind'], label: string, detail?: string, nextPhase?: TicketLiveStage['phase']) {
+        Object.assign(stage, { kind, ...(nextPhase && { phase: nextPhase }), label, detail, started_at: new Date().toISOString() })
         notify()
       },
       [Symbol.dispose]: () => {

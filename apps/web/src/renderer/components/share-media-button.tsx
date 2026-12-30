@@ -10,7 +10,7 @@ export interface ShareMediaButtonProps {
   name: string;
   mediaType?: 'image' | 'video';
   credentials?: RequestCredentials;
-  /** Appends a subject to the accessible label (e.g. "保存 · clip.mp4") for disambiguation inside galleries. */
+  /** Appends a subject to the accessible label (e.g. "下载 · clip.mp4") for disambiguation inside galleries. */
   subject?: string;
   size?: 'icon-xs' | 'icon-sm' | 'icon';
   className?: string;
@@ -36,7 +36,7 @@ export function ShareMediaButton({
   const prepared = useRef<File>(undefined);
   const request = useRef<AbortController>(undefined);
   const nativeShare = canShareMedia(mediaType);
-  const actionLabel = nativeShare ? '分享' : '保存';
+  const actionLabel = nativeShare ? '分享' : '下载';
   const ariaLabel = subject ? `${actionLabel} · ${subject}` : actionLabel;
 
   useEffect(() => () => {

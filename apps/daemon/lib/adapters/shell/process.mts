@@ -14,9 +14,11 @@ export function spawnShellProcess(
   args: string[],
   options: SpawnOptions = {},
 ): ChildProcess {
+  const win32 = process.platform === 'win32'
   return spawn(command, args, {
     ...options,
-    windowsHide: options.windowsHide ?? (process.platform === 'win32' ? true : undefined),
+    ...(win32 ? { detached: false } : {}),
+    windowsHide: options.windowsHide ?? (win32 ? true : undefined),
   })
 }
 
@@ -54,7 +56,7 @@ process.stdin.on('data', chunk => { input += chunk })
 process.stdin.on('end', () => {
   if (!input || stopping) { finished = true; disconnectWhenDone(); return }
   const [file, args, options, nodeOptions] = JSON.parse(input)
-  child = spawn(file, args, { ...options, env: { ...process.env, ...nodeOptions }, stdio: ['ignore', 'inherit', 'inherit'], windowsHide: true })
+  child = spawn(file, args, { ...options, env: { ...process.env, ...nodeOptions }, detached: false, stdio: ['ignore', 'inherit', 'inherit'], windowsHide: true })
   child.once('error', error => { console.error(error.message); process.exitCode = 1 })
   child.once('close', code => {
     process.exitCode = code ?? 1
@@ -91,7 +93,7 @@ function waitForGate(child: ChildProcess): Promise<Error | undefined> {
 
 export async function spawnWindowsGated(file: string, args: string[], options: SpawnOptions,
   { work, beforeFallback }: { work?: ProcessWork; beforeFallback?: () => void } = {}) {
-  const { argv0, windowsVerbatimArguments, stdio, ...launcher } = options
+  const { argv0, windowsVerbatimArguments, stdio, detached: _detached, ...launcher } = options
   const env = { ...launcher.env ?? process.env }
   const nodeOptions: NodeJS.ProcessEnv = {}
   for (const key of Object.keys(env)) {
@@ -106,7 +108,7 @@ export async function spawnWindowsGated(file: string, args: string[], options: S
   const childStdio: StdioOptions = ['pipe', stdout, stderr, 'ipc']
   // The resident daemon is Node, but the offline worker can be the SEA CLI.
   const node = isSea() ? bundledNodePath(bundledSuiteRoot) : process.execPath
-  const child = spawnShellProcess(node, ['-e', WINDOWS_GATE], { ...launcher, env, stdio: childStdio })
+  const child = spawnShellProcess(node, ['-e', WINDOWS_GATE], { ...launcher, env, detached: false, windowsHide: true, stdio: childStdio })
   const failure = await waitForGate(child)
   if (!failure) {
     return { child, gated: true, release: () => {
@@ -124,7 +126,7 @@ export async function spawnWindowsGated(file: string, args: string[], options: S
   child.stdin?.destroy()
   if (child.pid && !childHasExited(child)) child.kill('SIGKILL')
   beforeFallback?.()
-  const direct = spawnShellProcess(file, args, { ...options, stdio: ['ignore', stdout, stderr] })
+  const direct = spawnShellProcess(file, args, { ...options, detached: false, windowsHide: true, stdio: ['ignore', stdout, stderr] })
   return { child: direct, gated: false, release: () => {} }
 }
 

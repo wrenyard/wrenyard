@@ -1,5 +1,6 @@
 import { canRequestHumanDecision, isRequestedTicketReview } from '@wrenyard/protocol/channel'
-import { canPlanTicket, isAwaitingDecision, isUnpassedAc } from '@wrenyard/protocol/common'
+import { canPlanTicket, isAwaitingDecision } from '@wrenyard/protocol/common'
+import { parsePipelineKey } from '@wrenyard/protocol/pipeline'
 import { resolveHostVisibleProjects } from '../../core/project/visibility.mts'
 import { isTicketNotificationVisible } from '../../core/ticket/visibility.mts'
 import type { ChannelCardActionParams, ChannelCardActionResult, ChannelRecord } from '@wrenyard/protocol/channel'
@@ -10,7 +11,7 @@ import type { TicketParams } from '../../protocol/methods/ticket.mts'
 import { TicketBoard } from '../../core/ticket/store.mts'
 import { TicketError, type SyncThread, type TicketSummary, type TicketView } from '../../core/ticket/types.mts'
 import { channelImageContext } from './bot-agents/channel-evidence.mts'
-import { CHANNEL_MESSAGE_TEXT_MAX_LENGTH, ChannelStore, ChannelStoreError } from './channel-store.mts'
+import { ChannelStore, ChannelStoreError } from './channel-store.mts'
 
 type TicketReplyReceiver = (key: string, id: string, text: string, attachments: string[], author: string, createdAt: string) => void | Promise<void>
 
@@ -22,10 +23,11 @@ export class ChannelTicketBridge {
   reopen?: (params: TicketParams['ticket.reopen']) => TicketView | Promise<TicketView>
   wakeEscalation?: BotAgentKernel['wakeEscalation']
 
-  /** Wakes the owner in the discussion containing a durable channel message. */
+  /** Wakes the project channel owner silently to handle a ticket comment. */
   wakeOwner?: BotAgentKernel['wakeOwner']
   wakeEnrichment?: BotAgentKernel['wakeEnrichment']
   wakeStoryAcVerification?: BotAgentKernel['wakeStoryAcVerification']
+  wakePipelineFixCompleted?: BotAgentKernel['wakePipelineFixCompleted']
   /** Whether a bot is registered, enabled and runnable on this device. */
   botRunnable?: (botId: string) => boolean
 
@@ -57,25 +59,19 @@ export class ChannelTicketBridge {
     }
   }
 
-  /** Delivers a saved comment to the root project owner without affecting the write. */
+  /** Delivers a saved comment silently to the root project owner without affecting the write. */
   async dispatchComment(event: TicketCommentEvent): Promise<boolean> {
     const { ticket, commentId, body } = event
     if (!isTicketNotificationVisible(ticket, resolveHostVisibleProjects(this.workspace), this.channels.envName())) return false
     try {
       const channel = await this.syncChannel(ticket.project)
       const key = `ticket.comment:${ticket.key}:${commentId}`
-      const threads = [ticket.meta?.escalation?.threadRootId,
-        ticket.sync_thread?.channel_id === channel.id ? ticket.sync_thread.thread_root_id : undefined]
-      const preview = Array.from(body.trim()).slice(0, 80).join('') || '附图'
-      const text = `评论 · ${ticket.key}「${ticket.title}」：${preview}，已交给频道 #${channel.name} 的负责人处理。`
-      const message = await this.channels.postSystemNotice(channel.id, text.slice(0, CHANNEL_MESSAGE_TEXT_MAX_LENGTH), threads, key)
-      if (!message) return true
       const prompt = [
         `用户在 ${ticket.key}「${ticket.title}」下发表评论 ${commentId}：${body || '附图'}`,
-        '请阅读该评论与单据现状后处置。未关闭执行单用 ticket_rework 提交具体返工要求 text，已关闭执行单用 ticket_reopen 重开并填写 reason，保留原 description。',
-        '用 ticket_comment 在单据讨论里回答用户的问题或补充说明，用一句话说清结果。需要人拍板时，用 message 附带 decision 卡片（带上 ticketKey）向用户提问。',
+        '请阅读该评论与单据现状后在后台静默处置。未关闭执行单用 ticket_rework 提交具体返工要求 text，已关闭执行单用 ticket_reopen 重开并填写 reason，保留原 description。',
+        '本次处置在后台静默执行，不会自动发到项目频道。请用 ticket_comment 在单据讨论里回答用户的问题、补充说明或写清处置结果，不要用 message 向频道回显常规评论处理结果；仅在需要人类拍板时，用 message 附带 decision 卡片（带上 ticketKey）向用户提问。',
       ].join('\n')
-      if (!await this.wakeOwner?.(channel, message, prompt, { key, event })) {
+      if (!await this.wakeOwner?.(channel, prompt, { key, event })) {
         throw new TicketError('bot_unavailable', `频道 #${channel.name} 的负责人未能接收评论。`)
       }
       return true
@@ -91,36 +87,68 @@ export class ChannelTicketBridge {
     return !!channel && !!await this.channels.pendingDecision(channel, key)
   }
 
-  /** Settle eligible Stories before asking the owner to check any remaining linked criteria. */
+  /** Settle eligible Stories before asking the owner to check any remaining linked or unbound criteria. */
   async verifyStoryAc(task: TicketView): Promise<boolean> {
     if (task.status !== 'done' || !task.parent) return false
     try {
-      const story = await TicketBoard.mutateAsync(this.workspace, async board => {
+      const outcome = await TicketBoard.mutateAsync(this.workspace, async board => {
         const key = board.parentStory(task.key)
         if (!key) return
-        await board.autoCloseStories(key, this.hasPendingDecision)
-        return board.view(key)
+        const closed = await board.autoCloseStories(key, this.hasPendingDecision)
+        let trigger = task
+        let story = board.view(key)
+        if (closed.length) {
+          const highestClosed = closed.at(-1)!
+          const ancestorKey = board.parentStory(highestClosed)
+          if (ancestorKey) {
+            trigger = board.view(highestClosed)
+            story = board.view(ancestorKey)
+          }
+        }
+        const criteria = board.verifiableStoryAc(story.key, trigger)
+        return { shouldFlush: closed.length > 0 || story.status === 'done', story, trigger, criteria }
       }, this.events)
-      if (story?.status === 'done') await this.flush()
-      if (!story?.project || story.status !== 'in_progress' || !story.story_fields || canPlanTicket(task.type) || task.resolution !== 'done') return false
-      const storyTasks = story.story_tasks ?? []
-      const criteria = story.story_fields.acceptance_criteria
-        .filter(item => {
-          if (!isUnpassedAc(item) || !task.story_ac_ids?.includes(item.id)) return false
-          const linked = storyTasks.filter(child => child.story_ac_ids?.includes(item.id) && child.status !== 'cancelled')
-          return linked.length > 0 && linked.every(child => child.status === 'done')
-        })
-        .map(item => item.id)
-      if (!criteria.length) return false
-      const completion = task.history.findLast(entry => entry.action === 'transition' && entry.to_status === 'done' && entry.resolution === 'done')
+      if (outcome?.shouldFlush) await this.flush()
+      if (!outcome?.story.project || !outcome.criteria.length) return false
+      const { story, trigger, criteria } = outcome
+      const completion = trigger.history.findLast(entry => entry.action === 'transition' && entry.to_status === 'done' && entry.resolution === 'done')
       if (!completion) return false
       const channel = await this.projectChannel(story.project)
       if (!channel) return false
-      return await this.wakeStoryAcVerification?.(channel, { storyKey: story.key, taskKey: task.key, completionId: completion.id, criteria,
+      return await this.wakeStoryAcVerification?.(channel, { storyKey: story.key, taskKey: trigger.key, completionId: completion.id, criteria,
         threadRootId: await this.storyThread(channel, story) }) ?? false
     } catch (error) {
       const reason = error instanceof Error ? error.message : String(error)
       this.onError(new Error(`Could not hand off the acceptance check of ${task.key} to the project owner: ${reason}`, { cause: error }))
+      return false
+    }
+  }
+
+  /** Wakes the root project Owner Bot once when a fix ticket linked to a failed pipeline completes (`done`). */
+  async notifyPipelineFixCompleted(ticket: TicketView): Promise<boolean> {
+    if (ticket.status !== 'done' || ticket.resolution !== 'done') return false
+    const link = ticket.meta?.pipeline_failure
+    if (!link?.pipelineKey || !link?.runId) return false
+    const parsed = parsePipelineKey(link.pipelineKey)
+    if (!parsed) return false
+    const targetProject = ticket.project ?? parsed.project
+    try {
+      const channel = await this.projectChannel(targetProject)
+      if (!channel) return false
+      return await this.wakePipelineFixCompleted?.(channel, {
+        ticketKey: ticket.key,
+        ticketTitle: ticket.title,
+        project: targetProject,
+        pipelineKey: `${parsed.project}:${parsed.pipelineId}`,
+        pipelineProject: parsed.project,
+        pipelineId: parsed.pipelineId,
+        failedRunId: link.runId,
+        ...(ticket.meta?.commit !== undefined ? { commit: ticket.meta.commit } : {}),
+        ...(ticket.meta?.merged_branch !== undefined ? { mergedBranch: ticket.meta.merged_branch } : {}),
+      }) ?? false
+    } catch (error) {
+      const reason = error instanceof Error ? error.message : String(error)
+      this.onError(new Error(`Could not hand off pipeline fix completion of ${ticket.key} to the project owner: ${reason}`, { cause: error }))
       return false
     }
   }

@@ -138,6 +138,20 @@ function findOfflineRemoteEnvs(
   return offline.sort()
 }
 
+function extractAllowedProjects(context: unknown): ((project: string) => boolean) | undefined {
+  const candidate = (context as { allowedProjects?: unknown } | undefined)?.allowedProjects
+  return typeof candidate === 'function' ? candidate as (project: string) => boolean : undefined
+}
+
+function assertPipelineProjectAllowed(allowedProjects: ((project: string) => boolean) | undefined, project: string): void {
+  if (allowedProjects && !allowedProjects(project)) {
+    throw new ProtocolError(
+      { code: INVALID_PARAMS.code, message: `Project '${project}' is outside this Bot's authorized project scope.` },
+      { code: 'forbidden_project', project },
+    )
+  }
+}
+
 /**
  * Register the 6 `pipeline.*` RPC handlers (`pipeline.list`, `pipeline.runs`,
  * `pipeline.logs`, `pipeline.trigger`, `pipeline.stop`, `pipeline.toggle`) on the
@@ -261,7 +275,9 @@ export function registerPipelineHandlers(router: RpcRouter, options: PipelineRpc
     entry.fetchedAt = undefined
   }
 
-  router.register('pipeline.list', async (params: PipelineListParams): Promise<PipelineListResult> => {
+  router.register('pipeline.list', async (params: PipelineListParams, _message, context): Promise<PipelineListResult> => {
+    const allowedProjects = extractAllowedProjects(context)
+    if (params.project !== undefined) assertPipelineProjectAllowed(allowedProjects, params.project)
     const currentEnv = pipelines.getCurrentEnvName()
     const includeDisabled = params.includeDisabled ?? true
     const localSnapshot = pipelines.list({
@@ -348,7 +364,7 @@ export function registerPipelineHandlers(router: RpcRouter, options: PipelineRpc
     }
 
     const merged = [...byKey.values()]
-      .filter(summary => includeDisabled || summary.enabled)
+      .filter(summary => (includeDisabled || summary.enabled) && (!allowedProjects || allowedProjects(summary.project)))
       .sort((a, b) => a.project.localeCompare(b.project) || a.config.id.localeCompare(b.config.id))
 
     return { pipelines: merged }
@@ -443,7 +459,9 @@ export function registerPipelineHandlers(router: RpcRouter, options: PipelineRpc
     }
   })
 
-  router.register('pipeline.logs', async (params: PipelineLogsParams): Promise<PipelineLogsResult> => {
+  router.register('pipeline.logs', async (params: PipelineLogsParams, _message, context): Promise<PipelineLogsResult> => {
+    const allowedProjects = extractAllowedProjects(context)
+    if (params.project !== undefined) assertPipelineProjectAllowed(allowedProjects, params.project)
     if (params.project !== undefined && params.pipelineId !== undefined) {
       const def = pipelines.getPipelineDefinition(params.project, params.pipelineId)
       if (def) {
@@ -481,6 +499,7 @@ export function registerPipelineHandlers(router: RpcRouter, options: PipelineRpc
 
     const localRun = pipelines.getRun(params.runId)
     if (localRun) {
+      assertPipelineProjectAllowed(allowedProjects, localRun.project)
       if (params.project !== undefined && localRun.project !== params.project) {
         throw new ProtocolError(
           { code: INVALID_PARAMS.code, message: `运行记录 "${params.runId}" 不属于项目 "${params.project}"` },
@@ -498,6 +517,13 @@ export function registerPipelineHandlers(router: RpcRouter, options: PipelineRpc
       } catch (error) {
         throw normalizeLocalError(error)
       }
+    }
+
+    if (allowedProjects && params.project === undefined) {
+      throw new ProtocolError(
+        { code: INVALID_PARAMS.code, message: `未找到流水线运行记录 "${params.runId}"` },
+        { code: 'run_not_found' },
+      )
     }
 
     const onlinePeers = mesh ? listMeshPeers(mesh).filter(peer => peer.online) : []
@@ -550,7 +576,9 @@ export function registerPipelineHandlers(router: RpcRouter, options: PipelineRpc
     )
   })
 
-  router.register('pipeline.trigger', async (params: PipelineTriggerParams): Promise<PipelineTriggerResult> => {
+  router.register('pipeline.trigger', async (params: PipelineTriggerParams, _message, context): Promise<PipelineTriggerResult> => {
+    const allowedProjects = extractAllowedProjects(context)
+    assertPipelineProjectAllowed(allowedProjects, params.project)
     const def = pipelines.getPipelineDefinition(params.project, params.pipelineId)
     if (!def) {
       throw new ProtocolError(

@@ -58,6 +58,11 @@ export function transition(ticket: Ticket, to: TicketStatus, lookup: (key: strin
   ticket.status = to
   ticket.resolution = to === 'done' ? resolution ?? 'done' : to === 'cancelled' ? (resolution === 'duplicate' ? 'duplicate' : 'wontfix') : null
   ticket.blocked_reason = to === 'blocked' ? reason ?? null : null
+  if (to !== 'blocked') {
+    delete ticket.blocked_kind
+    delete ticket.blocked_severity
+    delete ticket.auto_resume
+  }
 }
 
 /** Closed execution tickets start a new dispatch. Only Epics can resume planning. */
@@ -77,4 +82,7 @@ export function reopen(ticket: Ticket, to: ReopenTarget): void {
   ticket.resolution = null
   if (ticket.cancelled_reason !== undefined) ticket.cancelled_reason = null
   ticket.blocked_reason = null
+  delete ticket.blocked_kind
+  delete ticket.blocked_severity
+  delete ticket.auto_resume
 }

@@ -1,6 +1,6 @@
 import { PLAN_STEP_STATUSES, READ_SCOPES, RETIRED_TICKET_TARGETS, TICKET_AC_DECISIONS, TICKET_CREATION_STATUSES, TICKET_REVIEW_FOCUSES } from '@wrenyard/protocol/common'
 import { ACTIVITY_READ_IDS_LIMIT } from '@wrenyard/protocol/daemon'
-import { CHANGE_FILE_STATUSES, TICKET_CHANGE_NOTICES, TICKET_CHANGE_SOURCES, TICKET_DIFF_OMISSIONS, TICKET_DIFF_PATHS_LIMIT, TICKET_DIFF_SCOPES, TICKET_ACTIVE_KINDS, TICKET_LIVE_STAGE_KINDS, TICKET_RUN_PHASES, TICKET_SYSTEM_STAGES, TICKET_WAITING_REASONS } from '@wrenyard/protocol/workspace'
+import { CHANGE_FILE_STATUSES, TICKET_BLOCKED_KINDS, TICKET_CHANGE_NOTICES, TICKET_CHANGE_SOURCES, TICKET_DIFF_OMISSIONS, TICKET_DIFF_PATHS_LIMIT, TICKET_DIFF_SCOPES, TICKET_ACTIVE_KINDS, TICKET_LIVE_STAGE_KINDS, TICKET_RUN_PHASES, TICKET_SEVERITIES, TICKET_SYSTEM_STAGES, TICKET_WAITING_REASONS } from '@wrenyard/protocol/workspace'
 import type { TicketMethod } from '@wrenyard/protocol/workspace'
 import { ADMISSION_ZONES, PRESSURE_REASONS } from '../../core/resources/admission-controller.mts'
 import { ACCEPTANCE_MODES, REOPEN_TARGETS, SPEC_TEST_STATUSES, SYNC_WORK_TYPES, TICKET_PRIORITIES,
@@ -26,6 +26,10 @@ const upload = { name: { ...text, maxLength: 1024 }, data: string }
 const options = { type: enumeration(TICKET_TYPES), priority: enumeration(TICKET_PRIORITIES), status: enumeration(TICKET_STATUSES) }
 const acceptance = object({ mode: enumeration(ACCEPTANCE_MODES), command: string, expect_output: strings })
 const externalSource = object({ platform: text, submitter: text }, ['platform', 'submitter'])
+const pipelineFailure = object({
+  pipelineKey: { ...text, description: 'Failed pipeline key in "<project>:<pipelineId>" format.' },
+  runId: { ...text, description: 'Failed pipeline run ID linked to this fix ticket.' },
+}, ['pipelineKey', 'runId'])
 const definition = { id: text, feature: text, rule: text, rule_description: string, example: text, kind: enumeration(['example', 'property']), command: string, spec_path: string }
 const specs = array(object({ ...definition, status: enumeration(SPEC_TEST_STATUSES), evidence: string }, ['feature', 'rule', 'example', 'kind', 'status']))
 const ac = array(object({ title: { ...text, maxLength: 40 }, description: { type: 'string', maxLength: 200 }, story_ac_id: text }, ['title']))
@@ -55,7 +59,7 @@ function linkMethod(parent: JsonSchema) {
 const count = { type: 'integer', minimum: 0 }
 const planStep = object({ title: string, status: enumeration(PLAN_STEP_STATUSES) }, ['title', 'status'])
 const planSummary = object({ completed: count, total: positive, current: string, steps: array(planStep) }, ['completed', 'total'])
-const liveStage = object({ kind: enumeration(TICKET_LIVE_STAGE_KINDS), label: text, detail: string, plan: planSummary, started_at: timestamp,
+const liveStage = object({ kind: enumeration(TICKET_LIVE_STAGE_KINDS), phase: enumeration(TICKET_RUN_PHASES), label: text, detail: string, plan: planSummary, started_at: timestamp,
   retry_at: timestamp, attempts: count, inspect: { anyOf: [object({ kind: { const: 'session' }, sessionId: text }, ['kind', 'sessionId']),
     object({ kind: { const: 'ci' }, index: count, log_uri: text }, ['kind', 'index']), object({ kind: { const: 'discussion' } }, ['kind'])] },
 }, ['kind', 'label'])
@@ -63,12 +67,15 @@ const runState = object({ phase: enumeration(TICKET_RUN_PHASES), idle_since: tim
   topic: object({ channelId: text, threadRootId: text }, ['channelId', 'threadRootId']) })
 const waitingReason = enumeration(TICKET_WAITING_REASONS)
 const waitingDetail = object({ availableBytes: count, requiredBytes: count }, ['availableBytes', 'requiredBytes'])
+const blockedKind = enumeration(TICKET_BLOCKED_KINDS)
+const blockedSeverity = enumeration(TICKET_SEVERITIES)
+const autoResume = object({ kind: { const: 'checkout_ready' }, branch: text, paths: array(string) }, ['kind', 'branch', 'paths'])
 const listFilter = { type: array(options.type), priority: array(options.priority), status: array(enumeration([...TICKET_STATUSES, 'in_review'])), project: nullable,
   includeArchived: bool, labels: strings, parent: nullable, assignee: nullable, search: string, ...scope }
 const queueRow = object({ key: text, title: text, project: nullable, parent: nullable, ...options, env: string, updated_at: timestamp, labels: strings,
   syncState: enumeration(['syncing', 'failed', 'timed_out']), inboxVisible: { const: false }, activeSessions: count,
   activeKind: enumeration(TICKET_ACTIVE_KINDS), activeStage: enumeration(TICKET_SYSTEM_STAGES), run_state: runState,
-  waitingReason, waitingDetail,
+  waitingReason, waitingDetail, blocked_kind: blockedKind, blocked_severity: blockedSeverity, auto_resume: autoResume,
   automation: { const: true }, gateFailed: { const: true }, mergeConflict: { const: true }, reviewNeeded: { const: true }, blockedReason: string, cancelledReason: string,
   upstream_paused: object({ reason: { const: 'upstream_paused' }, pause_kind: enumeration(['upstream_quota', 'upstream_unavailable']),
     pause_detail: string, paused_at: timestamp, resume_after: timestamp, count }, ['reason', 'pause_kind', 'pause_detail', 'paused_at', 'resume_after', 'count']),
@@ -131,9 +138,9 @@ export const ticketMethods = {
     fingerprint: string, omittedFiles: count, files: array(object({ ...changeFile.properties, patch: string, omitted: enumeration(TICKET_DIFF_OMISSIONS) }, changeFile.required)),
   }, ['fingerprint', 'files', 'omittedFiles'])),
   'ticket.attachment.upload': method(upload, ['name', 'data'], object({ id: text, token: text }, ['id', 'token'])),
-  'ticket.create': method({ ...options, ...links, ...uploadRefs, actor: text, title: text, description: string, human_input: { ...text, description: 'The person’s own plain-text words, stored verbatim and shown before AI-supplied detail.' }, epic_fields: epicFields, story_fields: storyFields, supersedes: text, enrich: bool, env: nullableString, deliver_to: nullable, acceptance, project: nullable, prefix: text, reporter: text, assignee: text, labels: strings, spec_paths: strings, spec_tests: specs, ac, story_ac_ids: strings, sourceChannelId: text, sourceThreadId: text, external_source: externalSource }, []),
+  'ticket.create': method({ ...options, ...links, ...uploadRefs, actor: text, title: text, description: string, human_input: { ...text, description: 'The person’s own plain-text words, stored verbatim and shown before AI-supplied detail.' }, epic_fields: epicFields, story_fields: storyFields, supersedes: text, enrich: bool, env: nullableString, deliver_to: nullable, acceptance, project: nullable, prefix: text, reporter: text, assignee: text, labels: strings, spec_paths: strings, spec_tests: specs, ac, story_ac_ids: strings, sourceChannelId: text, sourceThreadId: text, external_source: externalSource, pipeline_failure: pipelineFailure }, []),
   'ticket.update': method({ ...uploadRefs, key: text, actor: text, title: text, description: string, human_input: { ...text, description: 'The person’s own plain-text words. Only a person may replace words the ticket already holds.' }, epic_fields: epicFields, story_fields: storyFieldsPatch, supersedes: nullable, enrichment_done: bool, env: nullableString, deliver_to: nullable, acceptance, type: options.type, priority: options.priority, assignee: nullable, parent: links.parent, worktree_id: nullable, labels: strings, addLabels: strings, removeLabels: strings, addPaths: strings, removePaths: strings,
-    specs: specEdits, ac: acUpdate }, ['key']),
+    specs: specEdits, ac: acUpdate, story_ac_ids: strings }, ['key']),
   'ticket.activity': method({ since: timestamp, limit: positive }, [], object({
     items: array({ anyOf: [
       object({ id: text, kind: enumeration(['review', 'done']), ticketKey: text,

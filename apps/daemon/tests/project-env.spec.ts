@@ -11,7 +11,6 @@ import { mergeEnv, projectCommandEnv, projectEnv } from '../lib/core/project/env
 import { discoverProjects, invalidateProjectCache } from '../lib/core/project/loader.mts'
 import { ProjectManager } from '../lib/core/project/manager.mts'
 import { captureAcceptance, runSpecTests } from '../lib/core/router/acceptance.mts'
-import { diagnosticFingerprint, probeBaseline } from '../lib/core/router/baseline-ci.mts'
 import { CiExecution } from '../lib/core/router/ci.mts'
 import { workerFiles } from '../lib/core/router/state-store.mts'
 import type { RuntimeTodoRecord } from '../lib/core/router/types.mts'
@@ -108,11 +107,11 @@ it('ignores reserved names and invalid entries without dropping the project or l
   expect(String(log.mock.lastCall)).not.toContain('secret')
 })
 
-it('gives spec tests, project CI, acceptance and the baseline control the project variables of their own worktree', async () => {
+it('gives spec tests, project CI and acceptance the project variables of their own worktree', async () => {
   vi.stubEnv('HARBOR_MODE', 'daemon')
   vi.stubEnv('WRENYARD_EVIDENCE_DIR', 'inherited')
   register({ HARBOR_ROOT: '${worktree}' }, { HARBOR_MODE: 'api' })
-  const calls = commands(command => command === 'baseline' ? { code: 1, output: 'Error: broken\n' } : { code: 0 })
+  const calls = commands(() => ({ code: 0 }))
   const { key } = createTicket()
   const todoId = '0a1b2c3d'
   const worktreeId = '0a1b2c3e'
@@ -127,20 +126,13 @@ it('gives spec tests, project CI, acceptance and the baseline control the projec
   await ci.execute({ source: 'project', command: 'ci' }, 1000)
   await captureAcceptance({ ticket: { ...ticket, acceptance: { mode: 'cli-render', command: 'git log', expect_output: [] } },
     todoId, worktree, attempt: 1, round: 0, run })
-  const commit = 'b'.repeat(40)
-  const fingerprint = diagnosticFingerprint('Error: broken')!
-  expect(await probeBaseline('harbor/api', commit, 'baseline', 1, fingerprint,
-    { ...run, key: ticket.key, item: { source: 'project', command: 'baseline' }, index: 0, target: 'main' })).toEqual({ commit, fingerprint })
 
-  expect(calls.map(call => call.command)).toEqual(['spec', 'ci', 'git log', 'baseline'])
+  expect(calls.map(call => call.command)).toEqual(['spec', 'ci', 'git log'])
   for (const { cwd, env } of calls) expect(env).toMatchObject({ HARBOR_ROOT: cwd, HARBOR_MODE: 'api', PATH: process.env.PATH })
-  expect(calls.slice(0, 3).map(call => call.cwd)).toEqual([worktree, worktree, worktree])
+  expect(calls.map(call => call.cwd)).toEqual([worktree, worktree, worktree])
   for (const { env } of calls) expect(env).toMatchObject({ TMPDIR: temp, TEMP: temp, TMP: temp })
   expect(calls[2]!.env).toMatchObject({ WRENYARD_WORKTREE_DIR: worktree,
     WRENYARD_EVIDENCE_DIR: join(root, 'state', 'evidence', ticket.key, todoId, 'current') })
-  const control = vi.mocked(runGit).mock.calls.find(([, args]) => args[1] === 'add')![1][3]
-  expect(calls[3]!.cwd).toBe(control)
-  expect([worktree, checkout]).not.toContain(control)
 })
 
 it('launches Router Workers and ticket coding sessions with the project variables below the system ones', async () => {

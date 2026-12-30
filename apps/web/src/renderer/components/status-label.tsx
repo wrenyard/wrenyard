@@ -21,8 +21,17 @@ export function StatusDot({ tone, className, 'aria-label': label, ...props }: Co
   </span>;
 }
 
+/** Fixed-width centered slot for `StatusDot` in vertical lists, menus and grouped chips so checkmarks and dots align. */
+export function StatusDotSlot({ tone, className, dotClassName, ...props }: ComponentProps<'span'> & {
+  tone: StatusTone; dotClassName?: string;
+}) {
+  return <span data-status-dot-slot="" className={cn('inline-flex h-4 w-4 shrink-0 items-center justify-center', className)}>
+    <StatusDot {...props} tone={tone} className={dotClassName} />
+  </span>;
+}
+
 export function StatusLabel({ tone, label, className }: { tone: StatusTone; label: ReactNode; className?: string }) {
   return <span className={cn('inline-flex items-center gap-1.5 text-[11px] font-medium text-muted-foreground', className)}>
-    <StatusDot tone={tone} />{label}
+    <StatusDotSlot tone={tone} />{label}
   </span>;
 }

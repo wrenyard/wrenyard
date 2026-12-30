@@ -200,7 +200,10 @@ it('opens details on selection and reconciles only changed summaries across the 
       board.update(seed.working.key, { title: 'Updated once', description: long }, 'local');
       board.update(seed.working.key, { title: 'Working after update' }, 'local');
     });
-    await until(() => expect(group('工作中').textContent).toContain('Working after update'));
+    await until(() => {
+      expect(group('工作中').textContent).toContain('Working after update');
+      expect(client.isFetching({ queryKey: ticketSummaryKey(generation) })).toBe(0);
+    });
     const batch = summaries().slice(beforeChange);
     expect(batch.map(call => call.node).sort()).toEqual(['alpha', 'beta']);
     expect(batch.find(call => call.node === 'alpha')?.result).toEqual({ revision: batch.find(call => call.node === 'alpha')?.params.revision });

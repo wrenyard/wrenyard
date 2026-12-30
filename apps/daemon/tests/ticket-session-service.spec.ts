@@ -741,4 +741,56 @@ describe('Ticket working sessions', () => {
       ],
     }))
   })
+
+  it('reports activeStartedAt and priorElapsedMs on ticket.session.list for running rework continuations without idle wait', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] })
+    const t0 = Date.parse('2026-12-28T03:28:00.000Z')
+    const round1Ms = (37 * 60 + 7) * 1000
+    const t1 = t0 + round1Ms
+    const t2 = t0 + (5 * 60 + 20) * 60_000
+    const t3 = t2 + 10 * 60_000
+    vi.setSystemTime(t0)
+
+    const { key, sessionId, path } = await workerLog()
+    writeFileSync(path, jsonl([
+      canonical({ type: 'run.started', runId: sessionId, attempt: 0, ts: t0, driver: 'acp' }),
+      canonical({ type: 'tool.started', runId: sessionId, attempt: 0, ts: t0 + 1000, toolCallId: 'c1', toolName: 'read' }),
+      canonical({ type: 'run.ended', runId: sessionId, attempt: 0, ts: t1, status: 'completed' }),
+    ]))
+
+    vi.setSystemTime(t1)
+    await TicketBoard.mutateAsync(workspace, board => board.updateSession(key, { sessionId, status: 'completed', model: 'fake/worker' }, 'router'))
+
+    vi.setSystemTime(t2)
+    await TicketBoard.mutateAsync(workspace, board => board.updateSession(key, {
+      sessionId,
+      status: 'running',
+      model: 'fake/worker',
+      continuation: { runId: `${sessionId}-r1`, createdAt: new Date(t2).toISOString(), origin: { by: 'ticket-bot', turns: ['turn-1'] } },
+    }, 'router'))
+
+    vi.setSystemTime(t2 + 60_000)
+    const runningList = await list(key)
+    expect(runningList).toMatchObject([{
+      sessionId,
+      status: 'running',
+      round: 1,
+      toolCalls: 1,
+      activeStartedAt: new Date(t2).toISOString(),
+      priorElapsedMs: round1Ms,
+    }])
+    expect(runningList[0]).not.toHaveProperty('elapsedMs')
+
+    vi.setSystemTime(t3)
+    await TicketBoard.mutateAsync(workspace, board => board.updateSession(key, { sessionId, status: 'completed', model: 'fake/worker' }, 'router'))
+    const endedList = await list(key)
+    expect(endedList).toMatchObject([{
+      sessionId,
+      status: 'completed',
+      round: 1,
+      elapsedMs: round1Ms + 10 * 60_000,
+    }])
+    expect(endedList[0]).not.toHaveProperty('activeStartedAt')
+    expect(endedList[0]).not.toHaveProperty('priorElapsedMs')
+  })
 })

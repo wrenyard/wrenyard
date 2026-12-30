@@ -12,7 +12,7 @@ import { ClientIcon } from '../../components/ClientIcon';
 import { TicketTypeIcon } from '../../components/TicketTypeIcon';
 import type { ChannelPanelTarget } from '../../lib/side-panel';
 import type { BoardTicket } from '../board/model';
-import { useFormattedModelParts } from '../../lib/model-display';
+import { compactModelLabel, useFormattedModelParts } from '../../lib/model-display';
 import { actorRoleLabel } from '../../lib/role-labels';
 import { DEVICE_OFFLINE_NOTICE, requestFailure } from '../../lib/offline-owner';
 
@@ -87,7 +87,7 @@ function LiveRunCard({ card }: { card: LiveRunCardPayload }) {
   const tone = card.status === 'running' ? 'running' : card.status === 'failed' ? 'danger' : 'success';
   const modelParts = useFormattedModelParts(card.model);
   return <CardBody card={card} title={card.summary} status={{ label: statusLabel(card.status), tone }}
-    detail={<>{actorRoleLabel(card.actor)}{modelParts && <> · <ClientIcon client={modelParts.clientId} size={13} className="mr-1 inline-block align-[-0.18em]" />{modelParts.label}</>}{card.fallbackUsed && '（回退模型）'}
+    detail={<>{actorRoleLabel(card.actor)}{modelParts && <> · <span title={modelParts.label}><ClientIcon client={modelParts.clientId} label={modelParts.clientIcon !== 'unknown' ? modelParts.client : undefined} size={13} className="mr-1 inline-block align-[-0.18em]" />{compactModelLabel(modelParts)}</span></>}{card.fallbackUsed && '（回退模型）'}
       {card.elapsedMs !== undefined && <> · <span className="font-mono tabular-nums">{ticketElapsedLabel(card.elapsedMs)}</span></>}</>} />;
 }
 function DecisionCard({ card }: { card: DecisionCardPayload }) {

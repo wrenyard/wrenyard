@@ -6,7 +6,7 @@ import { hostname, tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import * as acceptance from '../lib/core/router/acceptance.mts'
-import { CiExecution, observeBaselineCi } from '../lib/core/router/ci.mts'
+import { CiExecution } from '../lib/core/router/ci.mts'
 import { ticketLiveStage } from '../lib/core/router/live-stage.mts'
 import * as registry from '../lib/daemon/execution/run-registry.mts'
 import { TicketBoard } from '../lib/core/ticket/store.mts'
@@ -25,16 +25,25 @@ import { fixedBudget } from './resource-fixtures.ts'
 
 // macOS can batch directory events for seconds. Watch the existing files via
 // kqueue too, so both listeners are attached before the update and deletion.
+let ticketWatchListener: WatchListener<string> | undefined
+let suppressRealTicketWatch = false
 vi.mock('node:fs', async importOriginal => {
   const fs = await importOriginal<typeof import('node:fs')>()
-  if (process.platform !== 'darwin') return fs
+  const { EventEmitter } = await import('node:events')
   return { ...fs, watch(path: string, options: WatchOptionsWithStringEncoding, listener: WatchListener<string>) {
+    if (path === join(workspace, 'tickets') && suppressRealTicketWatch) {
+      ticketWatchListener = listener
+      return Object.assign(new EventEmitter(), { close() {} })
+    }
     const directory = fs.watch(path, options, listener)
     if (path !== join(workspace, 'tickets')) return directory
-    for (const name of fs.readdirSync(path)) {
-      if (!name.endsWith('.json')) continue
-      const file = fs.watch(join(path, name), options, listener)
-      directory.once('close', () => file.close())
+    ticketWatchListener = listener
+    if (process.platform === 'darwin') {
+      for (const name of fs.readdirSync(path)) {
+        if (!name.endsWith('.json')) continue
+        const file = fs.watch(join(path, name), options, listener)
+        directory.once('close', () => file.close())
+      }
     }
     return directory
   } }
@@ -67,6 +76,8 @@ beforeEach(async () => {
 })
 
 afterEach(async () => {
+  ticketWatchListener = undefined
+  suppressRealTicketWatch = false
   await service.stop()
   await rm(workspace, { recursive: true, force: true })
   vi.restoreAllMocks()
@@ -221,9 +232,17 @@ it('projects the current lease, scoped stages and retry deadlines without changi
   expect(await summary()).toMatchObject({ activeKind: 'ci' })
   owner.mockResolvedValue(false)
   expect((await get()).live_stage?.kind).toBe('acceptance')
-  await state.updateTodo(id, todo => { todo.infra_retry = { since: now, retry_at: now + 60_000, attempts: 2, code: 'EBUSY', detail: 'Busy' } })
-  expect((await get()).live_stage).toMatchObject({ kind: 'waiting_backoff', attempts: 2, retry_at: new Date(now + 60_000).toISOString() })
-  expect(await summary()).toMatchObject({ activeKind: 'system_wait', activeStage: 'waiting_backoff' })
+  await state.updateTodo(id, todo => { todo.infra_retry = { since: now, retry_at: now + 15_000, attempts: 2, code: 'EBUSY', detail: 'Busy' } })
+  expect((await get()).live_stage?.kind).not.toBe('waiting_backoff')
+  expect((await get()).live_stage?.label).not.toContain('基础设施退避')
+  expect((await get()).run_state?.phase).toBe('cooking')
+  const resume_after = new Date(now + 60_000).toISOString()
+  await state.updateTodo(id, todo => {
+    delete todo.infra_retry
+    todo.paused = { reason: 'upstream_paused', phase: 'worker', pause_kind: 'upstream_quota', pause_detail: 'HTTP 429', paused_at: started_at, resume_after, count: 2, forced: false, elapsed_ms: 0 }
+  })
+  expect((await get()).live_stage).toMatchObject({ kind: 'waiting_backoff', phase: 'waiting', attempts: 2, retry_at: resume_after })
+  expect(await summary()).toMatchObject({ activeKind: 'system_wait', activeStage: 'waiting_backoff', run_state: { phase: 'waiting' } })
   await state.updateTodo(id, todo => { todo.attempt++ })
   expect((await get()).live_stage?.kind).not.toBe('waiting_backoff')
   expect(await summary()).toMatchObject({ activeKind: 'preparing', activeStage: 'preflight' })
@@ -267,14 +286,16 @@ it('maps project CI after ticket commands and bounds the live page to recent out
   await mkdir(dir, { recursive: true })
   await writeFile(join(dir, 'demo.wyproj'), JSON.stringify({ name: 'demo', description: 'CI fixture',
     hosts: { [hostname()]: workspace }, git: { default_branch: 'main' }, delivery: { checks: [{ command }] } }))
-  const { key } = await call('ticket.create', { title: 'Check baseline', project: 'demo', spec_tests: [
+  const ticket = await call('ticket.create', { title: 'Check project CI', project: 'demo', spec_tests: [
     { feature: 'Export', rule: 'Totals', example: 'Check sums', command: 'pnpm test', kind: 'example', status: 'pending' },
   ] })
+  const { key } = ticket
+  vi.spyOn(registry, 'processIdentity').mockResolvedValue({ pid: process.pid, started_at: '' })
+  const ci = new CiExecution(ticket, '1234abcd', 'integration', 'a'.repeat(40), workspace, { workspace, ref: key }, () => {}, 'main')
   let uri = ''
-  {
-    using live = observeBaselineCi(workspace, key, { command, source: 'project' }, 0, 'main')
-    live.output('out', 'a'.repeat(300_000))
-    live.output('err', 'last line')
+  vi.spyOn(acceptance, 'runCommand').mockImplementation(async (_path, _cmd, _expect, _env, _timeout, _lease, _run, output) => {
+    output!('out', 'a'.repeat(300_000))
+    output!('err', 'last line')
     const detail = await call('ticket.get', { key })
     expect(detail.live_stage).toMatchObject({ kind: 'project_ci', detail: command, inspect: { kind: 'ci', index: 1 } })
     expect((await call('ticket.summaries', {})).rows).toMatchObject([{ key, activeKind: 'ci' }])
@@ -282,7 +303,9 @@ it('maps project CI after ticket commands and bounds the live page to recent out
     const page = await call('ticket.ci.log', { key, uri })
     expect(Buffer.byteLength(JSON.stringify(page))).toBeLessThan(256 * 1024)
     expect(page.chunks.at(-1)).toMatchObject({ s: 'err', d: 'last line' })
-  }
+    return { passed: true, exit: '0', output: 'last line', outputLength: 9, matched: true }
+  })
+  expect((await ci.execute({ source: 'project', command }, 1000)).passed).toBe(true)
   expect((await call('ticket.get', { key })).live_stage).toBeUndefined()
   await expect(call('ticket.ci.log', { key, uri })).rejects.toMatchObject({ data: { code: 'invalid_ci_log' } })
 })
@@ -305,4 +328,140 @@ it('reports the last entry into done as the completion time of a summary row', a
   await call('ticket.transition', { key: done.key, to: 'in_progress' })
   TicketBoard.run(workspace, false, board => recordMerge(board, done.key))
   expect(await row(done.key)).toMatchObject({ completed_at: '2026-06-01T10:00:00.000Z' })
+})
+
+it('emits one board change per actual file update across split filesystem event batches', async () => {
+  const first = await call('ticket.create', { title: 'First ticket' })
+  const second = await call('ticket.create', { title: 'Second ticket' })
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+  const events: (string | undefined)[] = []
+  const stop = TicketBoard.watch(workspace, key => events.push(key), error => errors.push(error))
+  try {
+    expect(ticketWatchListener).toBeDefined()
+    TicketBoard.run(workspace, false, board => {
+      board.update(first.key, { title: 'First updated' }, 'local')
+    })
+    ticketWatchListener!('rename', `${first.key}.json`)
+    await vi.advanceTimersByTimeAsync(100)
+    await vi.waitFor(() => expect(events).toEqual([first.key]))
+
+    // A delayed duplicate batch for the same write must not emit another change.
+    ticketWatchListener!('rename', `${first.key}.json`)
+    ticketWatchListener!('rename', '.lock')
+    await vi.advanceTimersByTimeAsync(100)
+    await TicketBoard.readLatest(workspace, () => {})
+
+    // A subsequent real change is still detected and emitted once.
+    TicketBoard.run(workspace, false, board => {
+      board.update(second.key, { title: 'Second updated' }, 'local')
+    })
+    ticketWatchListener!('rename', `${second.key}.json`)
+    await vi.advanceTimersByTimeAsync(100)
+    await vi.waitFor(() => expect(events).toEqual([first.key, second.key]))
+  } finally {
+    stop()
+  }
+})
+
+it('re-schedules deferred flushes even after emitting an earlier diff while a second write holds the board lock', async () => {
+  const first = await call('ticket.create', { title: 'First ticket' })
+  const second = await call('ticket.create', { title: 'Second ticket' })
+  suppressRealTicketWatch = true
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+  const events: (string | undefined)[] = []
+  const stop = TicketBoard.watch(workspace, key => events.push(key), error => errors.push(error))
+  let releaseSecond: (() => void) | undefined
+  let secondWrite: Promise<void> | undefined
+  try {
+    expect(ticketWatchListener).toBeDefined()
+    TicketBoard.run(workspace, false, board => {
+      board.update(first.key, { title: 'First committed' }, 'local')
+    })
+    let secondLocked!: () => void
+    const lockHeld = new Promise<void>(resolve => { secondLocked = resolve })
+    const lockGate = new Promise<void>(resolve => { releaseSecond = resolve })
+    secondWrite = TicketBoard.mutateAsync(workspace, async board => {
+      board.update(second.key, { title: 'Second under lock' }, 'local')
+      secondLocked()
+      await lockGate
+    })
+    await lockHeld
+
+    // Both ticket events are consumed while the write lock for the second ticket is still held.
+    ticketWatchListener!('rename', `${first.key}.json`)
+    ticketWatchListener!('rename', `${second.key}.json`)
+    await vi.advanceTimersByTimeAsync(100)
+    await vi.waitFor(() => {
+      expect(events).toEqual([first.key])
+      expect(vi.getTimerCount()).toBe(1)
+    })
+
+    // After the lock releases with only a lock event (no new ticket json event), the second change must still emit once.
+    releaseSecond!()
+    await secondWrite
+    secondWrite = undefined
+    ticketWatchListener!('rename', '.lock')
+    await vi.advanceTimersByTimeAsync(100)
+    await vi.waitFor(() => expect(events).toEqual([first.key, second.key]))
+    expect(vi.getTimerCount()).toBe(0)
+  } finally {
+    releaseSecond?.()
+    await secondWrite?.catch(() => {})
+    stop()
+  }
+})
+
+it('does not establish the initial watch baseline from a deferred snapshot when observed is unset', async () => {
+  const first = await call('ticket.create', { title: 'Initial first' })
+  const second = await call('ticket.create', { title: 'Initial second' })
+  await TicketBoard.invalidateSnapshot(workspace)
+  suppressRealTicketWatch = true
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+  const events: (string | undefined)[] = []
+  const stop = TicketBoard.watch(workspace, key => events.push(key), error => errors.push(error))
+  let releaseLock: (() => void) | undefined
+  let holdLock: Promise<void> | undefined
+  try {
+    expect(ticketWatchListener).toBeDefined()
+    // Commit a change while observed is still unset, populating the board snapshot with the committed state.
+    TicketBoard.run(workspace, false, board => {
+      board.update(first.key, { title: 'Committed before first flush' }, 'local')
+    })
+    let lockAcquired!: () => void
+    const lockHeld = new Promise<void>(resolve => { lockAcquired = resolve })
+    const lockGate = new Promise<void>(resolve => { releaseLock = resolve })
+    holdLock = TicketBoard.mutateAsync(workspace, async () => {
+      lockAcquired()
+      await lockGate
+    })
+    await lockHeld
+
+    // The first flush sees a deferred snapshot that already includes the committed ticket.
+    ticketWatchListener!('rename', `${first.key}.json`)
+    await vi.advanceTimersByTimeAsync(100)
+    await vi.waitFor(() => expect(vi.getTimerCount()).toBe(1))
+    expect(events).toEqual([])
+
+    // Once the lock releases and a stable read succeeds, the committed change is notified once.
+    releaseLock!()
+    await holdLock
+    holdLock = undefined
+    await vi.advanceTimersByTimeAsync(100)
+    await vi.waitFor(() => expect(events).toEqual([first.key]))
+    expect(vi.getTimerCount()).toBe(0)
+
+    // The stable read established the baseline: a stale duplicate event for the first ticket does not re-emit.
+    TicketBoard.run(workspace, false, board => {
+      board.update(second.key, { title: 'Second updated after baseline' }, 'local')
+    })
+    ticketWatchListener!('rename', `${first.key}.json`)
+    ticketWatchListener!('rename', `${second.key}.json`)
+    await vi.advanceTimersByTimeAsync(100)
+    await vi.waitFor(() => expect(events).toEqual([first.key, second.key]))
+    expect(vi.getTimerCount()).toBe(0)
+  } finally {
+    releaseLock?.()
+    await holdLock?.catch(() => {})
+    stop()
+  }
 })

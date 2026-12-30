@@ -222,6 +222,7 @@ describe('Story and Epic planning lifecycle', () => {
     ]);
     expect(noEpic.getAttribute('aria-expanded')).toBe('true');
     expect(noEpic.textContent).toContain('2');
+    expect([...noEpic.lastElementChild!.classList]).toEqual(expect.arrayContaining(['shrink-0', 'text-xs', 'font-normal', 'tabular-nums', 'text-muted-foreground/70']));
     expect(noEpic.classList).toContain('font-semibold');
     expect(noEpic.querySelector('svg.lucide-inbox')).toBeTruthy();
     expect(noEpic.querySelector('span.truncate')?.classList).toContain('text-sm');

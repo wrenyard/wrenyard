@@ -1,7 +1,8 @@
 import { randomBytes, randomUUID } from 'node:crypto'
 import { isRequestedTicketReview, projectBotId, rootProjectOf } from '@wrenyard/protocol/channel'
+import { parsePipelineKey } from '@wrenyard/protocol/pipeline'
 import type { PlannerState, SyncTaskLists } from '@wrenyard/protocol/workspace'
-import { acceptsVerdict, canPlanTicket, currentTicket, currentTicketStatus, isAwaitingDecision, isNonLocalBranch, isReviewMedia, isUnpassedAc, shownTransition, TICKET_AC_DECISIONS, ticketStatusDestinations, verifiedTicketArtifacts, type TicketAcDecision, type TicketAcStatus, type TicketDeliveryTarget } from '@wrenyard/protocol/common'
+import { acceptsVerdict, canPlanTicket, currentTicket, currentTicketStatus, isAwaitingDecision, isEndedTicketSessionStatus, isNonLocalBranch, isReviewMedia, isUnpassedAc, shownTransition, TICKET_AC_DECISIONS, ticketStatusDestinations, verifiedTicketArtifacts, type TicketAcDecision, type TicketAcStatus, type TicketDeliveryTarget } from '@wrenyard/protocol/common'
 import { assertWorktreeAvailable, RouterStateStore } from '../router/state-store.mts'
 import { resolveEnvName } from '../../config/env-name.mts'
 import { orderSyncWork } from './sync-plan.mts'
@@ -40,11 +41,11 @@ import { ancestors, executionUnitOf, guardIntent, isAuthorizedBot, isBotDelivery
 import { entersReview, exceptionalClose, initialStatus, reopen, transition } from './state-machine.mts'
 import type { CommitMessageRules } from '../project/commit-hygiene.mts'
 import {
-  type EscalationInput, type IntegrationFailure, type TicketCiRun, type TicketFailure, type TicketReviewSummary,
-  ACCEPTANCE_MODES, DEFAULT_TICKET_PREFIX, SPEC_TEST_STATUSES, TICKET_ENRICHMENT_STATUSES, TICKET_PRIORITIES, TICKET_SESSION_KINDS, TICKET_SESSION_STATUSES, TICKET_STATUSES, TICKET_TYPES, TicketError, isTicketReviewFocusSelection, logicalSessionId, mergeTicketSessions, normalizeTicketReviewFocus,
+  type EscalationInput, type IntegrationFailure, type TicketAutoResume, type TicketBlockedKind, type TicketCiRun, type TicketFailure, type TicketReviewSummary, type TicketSeverity,
+  ACCEPTANCE_MODES, DEFAULT_TICKET_PREFIX, SPEC_TEST_STATUSES, TICKET_BLOCKED_SEVERITY, TICKET_ENRICHMENT_STATUSES, TICKET_PRIORITIES, TICKET_SESSION_KINDS, TICKET_SESSION_STATUSES, TICKET_STATUSES, TICKET_TYPES, TicketError, isTicketReviewFocusSelection, logicalSessionId, mergeTicketSessions, normalizeTicketReviewFocus,
   type AcceptanceArtifactMeta, type CreateInput, type DeliveryInput, type DeliveryResult, type PendingDeliveryCleanup, type ReopenTarget,
-  type SpecTestItem, type StoryWorkContext, type Ticket, type TicketAcceptanceSpec, type TicketDeliveryMeta, type TicketEnrichment, type TicketFilter, type TicketHistoryEntry, type TicketLinks, type TicketResolution,
-  type TicketSessionInput, type TicketSessionRef, type TicketStatus, type TicketSummary, type TicketType, type TicketView, type UpdateInput, type ReworkVerification, type StoryFields, type TicketACItem,
+  type SpecTestItem, type StoryWorkContext, type Ticket, type TicketAcceptanceSpec, type TicketDeliveryMeta, type TicketEnrichment, type TicketFilter, type TicketHistoryEntry, type TicketLinks, type TicketPipelineFailureLink, type TicketResolution,
+  type TicketSessionContinuation, type TicketSessionInput, type TicketSessionRef, type TicketStatus, type TicketSummary, type TicketType, type TicketView, type UpdateInput, type ReworkVerification, type StoryFields, type TicketACItem,
 } from './types.mts'
 
 const WORKTREE_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/
@@ -111,8 +112,15 @@ function validSession(ref: TicketSessionRef | null): boolean {
     (ref.focus === undefined || (ref.kind === 'reviewer' && isTicketReviewFocusSelection(ref.focus))) &&
     (ref.origin === undefined || ref.origin?.by === 'router' || ref.origin?.by === 'user' || (ref.origin?.by === 'bot' && typeof ref.origin.id === 'string') || validBotOrigin(ref.origin)) &&
     (ref.legacyStart === undefined || ref.legacyStart === true) &&
+    (ref.initialStatus === undefined || TICKET_SESSION_STATUSES.includes(ref.initialStatus)) &&
+    (ref.initialUpdatedAt === undefined || typeof ref.initialUpdatedAt === 'string') &&
+    (ref.initialModel === undefined || typeof ref.initialModel === 'string') &&
     (ref.continuations === undefined || Array.isArray(ref.continuations) && ref.continuations.every(run =>
-      run && typeof run.runId === 'string' && typeof run.createdAt === 'string' && (run.origin === undefined || validBotOrigin(run.origin))))
+      run && typeof run.runId === 'string' && typeof run.createdAt === 'string' &&
+      (run.updatedAt === undefined || typeof run.updatedAt === 'string') &&
+      (run.status === undefined || TICKET_SESSION_STATUSES.includes(run.status)) &&
+      (run.model === undefined || typeof run.model === 'string') &&
+      (run.origin === undefined || validBotOrigin(run.origin))))
 }
 
 function stripLegacySpecTimeouts(items: unknown): void {
@@ -336,13 +344,27 @@ async function snapshotUnderLock(dir: string, root: string): Promise<BoardSnapsh
   return { files, projects }
 }
 
-async function refreshSnapshot(dir: string, root: string): Promise<BoardSnapshot> {
+function diffSnapshotFiles(previous: SnapshotFiles, next: SnapshotFiles): string[] {
+  const changed: string[] = []
+  for (const [name, entry] of next) {
+    if (previous.get(name)?.identity !== entry.identity) changed.push(name.slice(0, -5))
+  }
+  for (const name of previous.keys()) {
+    if (!next.has(name)) changed.push(name.slice(0, -5))
+  }
+  return changed
+}
+
+async function refreshSnapshot(dir: string, root: string, onDeferred?: () => void): Promise<BoardSnapshot> {
   for (;;) {
     const identity = await fileIdentityAsync(dir)
     const [writer, pending, updating] = await Promise.all([boardWriter(dir), boardTransactionPending(dir), gitOperationInProgressAsync(root)])
     const previous = snapshots.get(dir)
     if (writer) {
-      if (previous) return previous
+      if (previous) {
+        onDeferred?.()
+        return previous
+      }
       // A cold reader can scan atomic ticket replacements. A partial transaction
       // or checkout needs to finish before the first snapshot is safe to use.
       const unknownPeer = writer.operation === 'unknown' && writer.pid !== process.pid
@@ -356,7 +378,10 @@ async function refreshSnapshot(dir: string, root: string): Promise<BoardSnapshot
       await release()
       continue
     } else if (updating) {
-      if (previous) return previous
+      if (previous) {
+        onDeferred?.()
+        return previous
+      }
       throw workspaceUpdating()
     }
     const unchanged = async () => {
@@ -384,7 +409,10 @@ async function refreshSnapshot(dir: string, root: string): Promise<BoardSnapshot
       if (await unchanged() && !(error instanceof TicketError && error.code === 'board_locked')) throw error
     }
     const committed = snapshots.get(dir)
-    if (committed) return committed
+    if (committed) {
+      onDeferred?.()
+      return committed
+    }
     await yieldToEventLoop()
   }
 }
@@ -434,6 +462,15 @@ function parseExternalSource(value: NonNullable<CreateInput['external_source']>)
   if (!platform || /[\r\n\0]/.test(platform)) throw new TicketError('invalid_argument', 'Supply a valid external platform name.')
   if (!submitter || /[\r\n\0]/.test(submitter)) throw new TicketError('invalid_argument', 'Supply a valid external submitter display name.')
   return { platform, submitter }
+}
+
+function parsePipelineFailure(value: NonNullable<CreateInput['pipeline_failure']>): TicketPipelineFailureLink {
+  const pipelineKey = typeof value?.pipelineKey === 'string' ? value.pipelineKey.trim() : ''
+  const runId = typeof value?.runId === 'string' ? value.runId.trim() : ''
+  const parsed = parsePipelineKey(pipelineKey)
+  if (!parsed) throw new TicketError('invalid_argument', 'pipeline_failure.pipelineKey must use "<project>:<pipelineId>" format.')
+  if (!runId || /[\r\n\0]/.test(runId)) throw new TicketError('invalid_argument', 'Supply a valid pipeline_failure.runId.')
+  return { pipelineKey: `${parsed.project}:${parsed.pipelineId}`, runId }
 }
 
 function sessionFields(input: TicketSessionInput) {
@@ -626,7 +663,7 @@ export class TicketBoard {
     if (!ticket) return null
     if (digest.startsWith('spec:')) return { specPaths: [...ticket.spec_paths] }
     const attachment = ticket.attachments?.find(entry => entry.sha256 === digest)
-    if (attachment) return { attachment: { path: attachment.path, mime: attachment.mime } }
+    if (attachment) return { attachment: { path: attachment.path, mime: attachment.mime, name: attachment.name } }
     for (const comment of ticket.comments) {
       const artifact = comment.evidence?.find(entry => entry.sha256 === digest && entry.uri.startsWith(`state://evidence/${key}/`))
       if (artifact) return { artifact: { uri: artifact.uri, kind: artifact.kind } }
@@ -668,25 +705,55 @@ export class TicketBoard {
     const keys = new Set<string | undefined>()
     let refreshing = false
     let stopped = false
+    let observed: SnapshotFiles | undefined
+    try {
+      if (existsSync(dir)) observed = snapshots.get(realpathSync.native(dir))?.files
+    } catch { /* Directory may have been removed before the watcher attached. */ }
     const stop = () => { stopped = true; clearTimeout(timer); watcher?.close() }
-    const flush = async () => {
-      refreshing = true
-      const pending = [...keys]
-      keys.clear()
-      try {
-        await TicketBoard.readLatest(root, () => {})
-        if (!stopped) for (const key of pending) changed?.(key)
-      } catch (error) {
-        for (const key of pending) keys.add(key)
-        if (!(error instanceof TicketError && error.code === 'board_locked')) onError?.(error)
-      } finally { refreshing = false }
-    }
     const schedule = () => {
+      if (stopped) return
       clearTimeout(timer)
       timer = setTimeout(() => {
         if (refreshing) schedule()
         else if (!stopped && keys.size) void flush()
       }, 100).unref()
+    }
+    const flush = async () => {
+      refreshing = true
+      const pending = [...keys]
+      keys.clear()
+      let deferred = false
+      try {
+        const canonical = await TicketBoard.canonicalDir(dir)
+        const snapshot = canonical ? await refreshSnapshot(canonical, root, () => { deferred = true }) : undefined
+        const nextFiles: SnapshotFiles = snapshot?.files ?? new Map()
+        if (stopped) return
+        if (observed === undefined) {
+          if (deferred) {
+            for (const key of pending) keys.add(key)
+            schedule()
+          } else {
+            observed = nextFiles
+            for (const key of pending) changed?.(key)
+          }
+          return
+        }
+        // OS watchers can split one atomic write across multiple event batches.
+        // Emit only keys whose file identity or presence changed since the last observed snapshot.
+        const diff = observed === nextFiles ? [] : diffSnapshotFiles(observed, nextFiles)
+        if (diff.length) {
+          observed = nextFiles
+          for (const key of diff) changed?.(key)
+        }
+        if (deferred && !stopped) {
+          for (const key of pending) keys.add(key)
+          schedule()
+        }
+      } catch (error) {
+        for (const key of pending) keys.add(key)
+        if (error instanceof TicketError && error.code === 'board_locked') schedule()
+        else onError?.(error)
+      } finally { refreshing = false }
     }
     try {
       watcher = watch(dir, { persistent: false }, (_event, name) => {
@@ -1369,13 +1436,13 @@ export class TicketBoard {
     return this.view(key)
   }
 
-  private normalizeStoryAcIds(type: TicketType, parent: string | null, requested: unknown, ac: readonly { story_ac_id?: unknown }[]): string[] | undefined {
+  private normalizeStoryAcIds(type: TicketType, parent: string | null, requested: unknown, ac: readonly { story_ac_id?: unknown }[], key = '__new-ticket'): string[] | undefined {
     const requestedIds = Array.isArray(requested) ? requested.filter((id): id is string => typeof id === 'string' && !!id.trim()).map(id => id.trim()) : []
     const acIds = ac.flatMap(item => typeof item.story_ac_id === 'string' && item.story_ac_id.trim() ? [item.story_ac_id.trim()] : [])
     const ids = [...new Set([...requestedIds, ...acIds])]
     if (!ids.length) return undefined
     if (!['task', 'bug', 'subtask'].includes(type)) throw new TicketError('invalid_argument', '只有执行单可以关联验收标准。')
-    const synthetic = { key: '__new-ticket', type, parent } as Ticket
+    const synthetic = { key, type, parent } as Ticket
     const storyKey = storyOf(synthetic, this.tickets)
     const story = storyKey ? this.tickets.get(storyKey) : undefined
     if (!story?.story_fields) throw new TicketError('invalid_argument', '只有挂在结构化 Story 下的执行单才能关联验收标准。')
@@ -1447,9 +1514,14 @@ export class TicketBoard {
     if (!criterion) throw new TicketError('unknown_story_ac', `${story.key} 没有验收标准 ${id}。`)
     if (status === 'passed') {
       const tasks = this.storyTasks(story.key).filter(task => task.story_ac_ids?.includes(id) && !isCancelledTicket(task))
-      if (!tasks.length) throw new TicketError('story_ac_unmet', `${id} 没有关联的有效任务。`)
-      const open = tasks.filter(task => task.status !== 'done')
-      if (open.length) throw new TicketError('story_ac_unmet', `${id} 还有未完成的关联任务：${open.map(task => task.key).join('、')}。`)
+      if (tasks.length) {
+        const open = tasks.filter(task => task.status !== 'done')
+        if (open.length) throw new TicketError('story_ac_unmet', `${id} 还有未完成的关联任务：${open.map(task => task.key).join('、')}。`)
+      } else {
+        const { open, hasDone } = this.descendantState(story.key)
+        if (open.length) throw new TicketError('story_ac_unmet', `${id} 还有未完成的子项：${open.join('、')}。`)
+        if (!hasDone) throw new TicketError('story_ac_unmet', `${id} 没有关联的有效任务。`)
+      }
     }
     criterion.status = status
     criterion.note = portableTicketText(note.trim())
@@ -1499,6 +1571,7 @@ export class TicketBoard {
     }
     const key = this.allocateKey(project, input.prefix)
     const externalSource = input.external_source === undefined ? undefined : parseExternalSource(input.external_source)
+    const pipelineFailure = input.pipeline_failure === undefined ? undefined : parsePipelineFailure(input.pipeline_failure)
     let supersedes: string | undefined
     if (input.supersedes !== undefined) {
       if (type !== 'story') throw new TicketError('invalid_argument', '只有 Story 可以设置取代关系。')
@@ -1523,7 +1596,13 @@ export class TicketBoard {
       spec_paths: revisedList([], input.spec_paths), spec_tests: editSpecs([], { add: input.spec_tests }, this.now),
       ac, ...(storyAcIds === undefined ? {} : { story_ac_ids: storyAcIds }),
       acceptance: input.acceptance ? acceptanceSpec(input.acceptance) : null, sessions: [],
-      meta: enrichment ? { ...emptyMeta(), enrichment } : null,
+      meta: enrichment || pipelineFailure
+        ? {
+            ...emptyMeta(),
+            ...(enrichment ? { enrichment } : {}),
+            ...(pipelineFailure ? { pipeline_failure: pipelineFailure } : {}),
+          }
+        : null,
       ...(input.sourceChannelId === undefined ? {} : { sourceChannelId: bridgeId(input.sourceChannelId, 'source channel') }),
       ...(input.sourceThreadId === undefined ? {} : { sourceThreadId: bridgeId(input.sourceThreadId, 'source thread') }),
       ...(externalSource === undefined ? {} : { external_source: externalSource }),
@@ -1546,8 +1625,8 @@ export class TicketBoard {
     const type = input.type ?? ticket.type
     const storyDefinitionChanged = input.title !== undefined || input.description !== undefined || input.human_input !== undefined ||
       input.type !== undefined || input.parent !== undefined || input.acceptance !== undefined || input.ac !== undefined ||
-      input.epic_fields !== undefined || input.story_fields !== undefined || input.supersedes !== undefined || input.priority !== undefined ||
-      input.assignee !== undefined || input.labels !== undefined || input.addLabels?.length || input.removeLabels?.length ||
+      input.story_ac_ids !== undefined || input.epic_fields !== undefined || input.story_fields !== undefined || input.supersedes !== undefined ||
+      input.priority !== undefined || input.assignee !== undefined || input.labels !== undefined || input.addLabels?.length || input.removeLabels?.length ||
       input.addPaths?.length || input.removePaths?.length || input.specs?.replace || input.specs?.add?.length || input.specs?.remove?.length ||
       input.env !== undefined || input.deliver_to !== undefined || input.worktree_id !== undefined || uploads?.length
     if (ticket.type === 'story' && ticket.status !== 'backlog' && storyDefinitionChanged) {
@@ -1561,7 +1640,7 @@ export class TicketBoard {
       ? undefined : this.validateSupersedes({ key: ticket.key, type, project: ticket.project }, input.supersedes).key
     // Test results (status and evidence) are execution data. The definitions are intent: an authorized Bot may edit
     // the title, structured fields and spec definitions of a Story, and everything else belongs to a person.
-    if ([input.description, input.human_input, input.type, input.parent, input.acceptance, input.ac, input.epic_fields, input.supersedes].some(field => field !== undefined) ||
+    if ([input.description, input.human_input, input.type, input.parent, input.acceptance, input.ac, input.story_ac_ids, input.epic_fields, input.supersedes].some(field => field !== undefined) ||
       input.addPaths?.length || input.removePaths?.length) {
       guardIntent(ticket, actor, this.isRegisteredBot)
     } else if (input.title !== undefined || input.story_fields !== undefined ||
@@ -1608,7 +1687,9 @@ export class TicketBoard {
     if (input.ac !== undefined && (reviewing || ticket.history.some(entersReview))) {
       throw new TicketError('ac_locked', 'AC declarations cannot be replaced after the ticket enters review.')
     }
-    if (input.ac !== undefined) ticketACItems(input.ac, type, this.now)
+    const nextAc = input.ac !== undefined ? ticketACItems(input.ac, type, this.now) : planning ? [] : ticket.ac ?? []
+    const storyAcIds = input.story_ac_ids === undefined ? undefined
+      : this.normalizeStoryAcIds(type, parent, input.story_ac_ids, nextAc, ticket.key)
     // A person's own words belong to that person: an agent may record words a ticket has none of, but never rewrite them.
     const humanInput = input.human_input === undefined ? undefined : checkHumanInput(input.human_input)
     if (humanInput !== undefined && ticket.human_input !== undefined && humanInput !== ticket.human_input &&
@@ -1694,8 +1775,20 @@ export class TicketBoard {
     if (input.worktree_id !== undefined) this.bindWorktree(ticket, input.worktree_id?.trim() ?? null, actor)
     change('labels', currentTicketLabels(revisedList(input.labels ?? ticket.labels, input.addLabels, input.removeLabels)))
     change('spec_paths', revisedList(ticket.spec_paths, input.addPaths, input.removePaths))
-    if (input.ac !== undefined) change('ac', ticketACItems(input.ac, type, this.now))
+    if (input.ac !== undefined) change('ac', nextAc)
     else if (planning && ticket.ac?.length) change('ac', [])
+    if (input.story_ac_ids !== undefined) {
+      if (storyAcIds !== undefined) change('story_ac_ids', storyAcIds)
+      else if (ticket.story_ac_ids !== undefined) {
+        const from = ticket.story_ac_ids
+        delete ticket.story_ac_ids
+        this.record(ticket, actor, { action: 'updated', field: 'story_ac_ids', from, summary: 'Updated story_ac_ids' })
+      }
+    } else if (planning && ticket.story_ac_ids !== undefined) {
+      const from = ticket.story_ac_ids
+      delete ticket.story_ac_ids
+      this.record(ticket, actor, { action: 'updated', field: 'story_ac_ids', from, summary: 'Cleared story_ac_ids' })
+    }
     if (input.specs) {
       const before = ticket.spec_tests
       ticket.spec_tests = editSpecs(before, input.specs, this.now)
@@ -1848,21 +1941,51 @@ export class TicketBoard {
     return this.descendantState(key).open
   }
 
-  async autoCloseStories(key: string, pendingDecision?: (project: string | null, key: string) => Promise<boolean>): Promise<void> {
+  /** Unpassed Story ACs ready for verification after `trigger` reaches done. */
+  verifiableStoryAc(storyKey: string, trigger: Pick<Ticket, 'type' | 'status' | 'resolution' | 'story_ac_ids'>): string[] {
+    const story = this.tickets.get(storyKey)
+    if (story?.type !== 'story' || story.status !== 'in_progress' || !story.story_fields) return []
+    if (trigger.type === 'epic' || trigger.status !== 'done' || trigger.resolution !== 'done') return []
+    const tasks = this.storyTasks(story.key)
+    let allChildrenDone: boolean | undefined
+    const hasAllChildrenDone = () => {
+      if (allChildrenDone === undefined) {
+        const { open, hasDone } = this.descendantState(story.key)
+        allChildrenDone = !open.length && hasDone
+      }
+      return allChildrenDone
+    }
+    return story.story_fields.acceptance_criteria
+      .filter(item => {
+        if (!isUnpassedAc(item)) return false
+        const linked = tasks.filter(child => child.story_ac_ids?.includes(item.id) && !isCancelledTicket(child))
+        if (linked.length) {
+          return !canPlanTicket(trigger.type) && Boolean(trigger.story_ac_ids?.includes(item.id)) &&
+            linked.every(child => child.status === 'done')
+        }
+        return hasAllChildrenDone()
+      })
+      .map(item => item.id)
+  }
+
+  async autoCloseStories(key: string, pendingDecision?: (project: string | null, key: string) => Promise<boolean>): Promise<string[]> {
+    const closed: string[] = []
     let story = this.tickets.get(key)
     while (story?.type === 'story' && story.status === 'in_progress') {
       const criteria = story.story_fields?.acceptance_criteria ?? []
-      if (story.sync_round || criteria.some(isUnpassedAc)) return
+      if (story.sync_round || criteria.some(isUnpassedAc)) return closed
       if (story.blocked_by.some(id => {
         const status = this.tickets.get(id)?.status
         return status !== 'done' && status !== 'cancelled'
-      })) return
+      })) return closed
       const { open, hasDone } = this.descendantState(story.key)
-      if (open.length || !hasDone || await pendingDecision?.(story.project, story.key)) return
+      if (open.length || !hasDone || await pendingDecision?.(story.project, story.key)) return closed
       const reason = criteria.length ? '全部子单已完成且 AC 核验通过，自动关闭' : '全部子单已完成，自动关闭'
       this.moveTicket(this.get(story.key), 'done', 'system', reason, 'done', false, undefined, 'auto-close')
+      closed.push(story.key)
       story = story.parent ? this.tickets.get(story.parent) : undefined
     }
+    return closed
   }
 
   completeBranch(key: string, actor: string, reason?: string): TicketView {
@@ -1957,6 +2080,11 @@ export class TicketBoard {
     if (ticket.meta && ['done', 'cancelled', 'blocked', 'todo', 'backlog'].includes(to)) {
       delete ticket.meta.review_required
     }
+    if (to === 'blocked') {
+      delete ticket.blocked_kind
+      delete ticket.blocked_severity
+      delete ticket.auto_resume
+    }
     if (ticket.meta && from === 'blocked') {
       delete ticket.meta.escalation
       if (operation !== 'resume-integration') {
@@ -2012,6 +2140,7 @@ export class TicketBoard {
       branch: previous?.branch ?? input.branch, attempts: (previous?.attempts ?? 0) + 1,
       ...(previous?.worker_rounds && { worker_rounds: previous.worker_rounds }),
       ...(previous?.enrichment && { enrichment: previous.enrichment }),
+      ...(previous?.pipeline_failure && { pipeline_failure: previous.pipeline_failure }),
     }
     this.pruneACEvidence(ticket)
     return this.move(key, 'in_progress', 'router')
@@ -2140,23 +2269,92 @@ export class TicketBoard {
     }
     const { continuation, origin } = input
     const turns = current.origin?.by === 'ticket-bot' ? current.origin.turns : []
-    const recorded = continuation && current.continuations?.some(run => run.runId === continuation.runId ||
-      run.origin?.turns.some(turn => continuation.origin?.turns.includes(turn)))
+    const existingContinuations = current.continuations ?? []
+    const matchedIndex = continuation
+      ? existingContinuations.findIndex(run => run.runId === continuation.runId ||
+        run.origin?.turns.some(turn => continuation.origin?.turns.includes(turn)))
+      : -1
+    const addingContinuation = Boolean(continuation && matchedIndex === -1)
     const piId = piSessionId ?? active.piSessionId
+    const nextStatus = input.status ?? active.status
+    const nextModel = model ?? active.model
+    // A new update wins over a legacy per-run record even when both writes occur in the same millisecond.
+    const latest = Date.parse(active.updatedAt)
+    const updatedAt = records.length > 1 && latest >= Date.parse(this.now) ? new Date(latest + 1).toISOString() : this.now
+
+    let initialStatus = current.initialStatus
+    let initialUpdatedAt = current.initialUpdatedAt
+    let initialModel = current.initialModel
+    let nextContinuations: TicketSessionContinuation[] | undefined = current.continuations
+
+    if (addingContinuation && continuation) {
+      if (existingContinuations.length === 0) {
+        // Freeze the initial run's terminal state and end timestamp before the first continuation starts.
+        initialStatus ??= isEndedTicketSessionStatus(active.status) ? active.status : 'interrupted'
+        initialUpdatedAt ??= active.updatedAt
+        initialModel ??= active.model
+      }
+      const priorContinuations = existingContinuations.map((run, index) => {
+        if (index !== existingContinuations.length - 1) {
+          return run.status && !isEndedTicketSessionStatus(run.status)
+            ? { ...run, status: 'interrupted' as const }
+            : run
+        }
+        // Freeze the immediately preceding continuation before starting the next one.
+        const frozenStatus = run.status && isEndedTicketSessionStatus(run.status)
+          ? run.status
+          : isEndedTicketSessionStatus(active.status) ? active.status : 'interrupted'
+        return {
+          ...run,
+          status: frozenStatus,
+          updatedAt: run.updatedAt ?? active.updatedAt,
+          model: run.model ?? active.model,
+        }
+      })
+      const appended: TicketSessionContinuation = {
+        ...continuation,
+        status: continuation.status ?? nextStatus,
+        updatedAt: continuation.updatedAt ?? updatedAt,
+        model: continuation.model ?? nextModel,
+      }
+      nextContinuations = [...priorContinuations, appended]
+    } else if (existingContinuations.length > 0) {
+      const targetIndex = matchedIndex >= 0
+        ? matchedIndex
+        : sessionId !== id
+          ? existingContinuations.findIndex(run => run.runId === sessionId)
+          : existingContinuations.length - 1
+      const resolvedIndex = targetIndex >= 0 ? targetIndex : existingContinuations.length - 1
+      const target = existingContinuations[resolvedIndex]!
+      const targetStatus = input.status ?? target.status ?? active.status
+      const targetModel = model ?? target.model ?? active.model
+      const targetChanged = targetStatus !== target.status || targetModel !== target.model || !target.updatedAt
+      if (targetChanged) {
+        nextContinuations = existingContinuations.map((run, index) => index === resolvedIndex
+          ? { ...run, status: targetStatus, model: targetModel, updatedAt }
+          : run)
+      }
+    }
+
     const base = { ...current }
     if (input.status) delete base.interrupt_reason
     if ('restart_count' in input) delete base.restart_count
-    const next: TicketSessionRef = { ...base, ...(input.planner && { planner: input.planner }), ...(piId ? { piSessionId: piId } : {}), model: model ?? active.model, status: input.status ?? active.status,
+    const next: TicketSessionRef = {
+      ...base,
+      ...(input.planner && { planner: input.planner }),
+      ...(piId ? { piSessionId: piId } : {}),
+      model: nextModel,
+      status: nextStatus,
       ...(input.status === 'interrupted' && input.interrupt_reason && { interrupt_reason: input.interrupt_reason }),
       ...(input.restart_count !== undefined && { restart_count: input.restart_count }),
       ...(origin?.by === 'ticket-bot' && { origin: { by: 'ticket-bot', turns: [...new Set([...turns, ...origin.turns])] } }),
       ...(origin?.by === 'ticket-bot' && !current.origin && current.kind !== 'manual' && { legacyStart: true }),
-      ...(continuation && !recorded && { continuations: [...current.continuations ?? [], continuation] }),
+      ...(initialStatus && { initialStatus }),
+      ...(initialUpdatedAt && { initialUpdatedAt }),
+      ...(initialModel && { initialModel }),
+      ...(nextContinuations && { continuations: nextContinuations }),
     }
     if (JSON.stringify(next) === JSON.stringify(current) && next.status === active.status && next.model === active.model) return this.view(key)
-    // A new update wins over a legacy per-run record even when both writes occur in the same millisecond.
-    const latest = Date.parse(active.updatedAt)
-    const updatedAt = records.length > 1 && latest >= Date.parse(this.now) ? new Date(latest + 1).toISOString() : this.now
     ticket.sessions = sessions.map(ref => ref === current ? { ...next, updatedAt } : ref)
     this.record(ticket, actor, { action: 'session_updated', field: 'sessions', from: active.status, to: next.status, summary: `Updated session ${sessionId}` })
     return this.view(key)
@@ -2222,6 +2420,16 @@ export class TicketBoard {
       this.moveTicket(ticket, 'in_progress', 'router', reason, undefined, false, undefined, 'resume-integration')
     }
     this.addComment(ticket, reason, 'router', [])
+    return this.view(key)
+  }
+
+  /** Resumes a ticket previously blocked with a `checkout_ready` auto-resume trigger. Never touches manual blocks. */
+  resumeAutoResumed(key: string, reason: string): TicketView {
+    const ticket = this.get(key)
+    if (ticket.status !== 'blocked' || ticket.auto_resume?.kind !== 'checkout_ready') {
+      return this.view(key)
+    }
+    this.moveTicket(ticket, 'in_progress', 'router', reason, undefined, false, undefined, 'resume-integration')
     return this.view(key)
   }
 
@@ -2357,13 +2565,40 @@ export class TicketBoard {
     return this.queueEscalation(ticket, input)
   }
 
-  environmentBlocked(key: string, summary: string): TicketView {
+  blockWithKind(key: string, input: { kind: TicketBlockedKind; severity?: TicketSeverity; reason: string; autoResume?: TicketAutoResume }): TicketView {
     const ticket = this.get(key)
+    const reason = portableTicketText(input.reason)
+    const severity = input.severity ?? TICKET_BLOCKED_SEVERITY[input.kind]
+    if (ticket.meta?.pending_cleanup) {
+      this.recordDeliveryFailure(key, reason)
+    } else if (ticket.status !== 'blocked') {
+      this.moveTicket(ticket, 'blocked', 'router', reason)
+    } else {
+      ticket.blocked_reason = reason
+      this.writes[`${ticket.key}.json`] = ticket
+    }
+    ticket.blocked_kind = input.kind
+    ticket.blocked_severity = severity
+    if (input.autoResume) ticket.auto_resume = { ...input.autoResume, paths: [...input.autoResume.paths] }
+    else delete ticket.auto_resume
+    this.writes[`${ticket.key}.json`] = ticket
+    return this.view(key)
+  }
+
+  environmentBlocked(key: string, summary: string, options?: { kind?: TicketBlockedKind; severity?: TicketSeverity; autoResume?: TicketAutoResume }): TicketView {
+    const ticket = this.get(key)
+    const kind = options?.kind ?? 'system_error'
+    const severity = options?.severity ?? TICKET_BLOCKED_SEVERITY[kind]
     // An applied delivery must finish its receipt even if cleanup needs operator help.
     if (ticket.meta?.pending_cleanup) {
       if (ticket.meta.escalation?.reason === '环境阻塞' && ticket.meta.escalation.summary === portableTicketText(summary)) return this.view(key)
       this.recordDeliveryFailure(key, summary)
     } else this.moveTicket(ticket, 'blocked', 'router', summary)
+    ticket.blocked_kind = kind
+    ticket.blocked_severity = severity
+    if (options?.autoResume) ticket.auto_resume = { ...options.autoResume, paths: [...options.autoResume.paths] }
+    else delete ticket.auto_resume
+    this.writes[`${ticket.key}.json`] = ticket
     return this.queueEscalation(ticket, { reason: '环境阻塞', summary }, 'router')
   }
 

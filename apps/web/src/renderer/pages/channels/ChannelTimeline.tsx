@@ -124,16 +124,16 @@ export function CopyMessage({ text }: { text: string }) {
   }}>{copied ? <Check className="size-3.5 text-success" aria-hidden="true" /> : <Copy className="size-3.5" aria-hidden="true" />}</button>;
 }
 
-export function TimelineDivider({ children, label }: { children: ReactNode; label?: string }) {
-  return <li role={label ? 'separator' : undefined} aria-label={label} className="flex items-center gap-2 px-4 pt-4 pb-1 sm:gap-3 sm:px-5">
+export function TimelineDivider({ children, label, className }: { children: ReactNode; label?: string; className?: string }) {
+  return <li role={label ? 'separator' : undefined} aria-label={label} className={cn('flex items-center gap-2 px-4 pt-4 pb-1 sm:gap-3 sm:px-5', className)}>
     <span className="h-px flex-1 bg-border/60" aria-hidden="true" />
     {children}
     <span className="h-px flex-1 bg-border/60" aria-hidden="true" />
   </li>;
 }
 
-export function DayDivider({ label }: { label: string }) {
-  return <TimelineDivider label={label}>
+export function DayDivider({ label, className }: { label: string; className?: string }) {
+  return <TimelineDivider label={label} className={className}>
     <span className="rounded-md border border-border/70 bg-surface-canvas px-3 py-0.5 text-[11px] font-medium text-muted-foreground">{label}</span>
   </TimelineDivider>;
 }

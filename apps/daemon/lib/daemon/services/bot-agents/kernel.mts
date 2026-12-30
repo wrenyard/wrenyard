@@ -39,7 +39,14 @@ import { publishTicketBoardChanged, publishWrenyardEvent } from '../../../events
 import { pendingEnrichment, type EnrichmentRequest } from '../../../core/ticket/enrichment.mts'
 import { enrichmentPrompt, enrichmentTools } from './ticket-enrichment.mts'
 import { PLANNING_OWNER_POLICY, storyAcPrompt, storyAcWakeKey, type StoryAcVerification } from './story-verification.mts'
-import { pipelineFailurePrompt, pipelineFailureWakeKey, type PipelineFailureEscalation } from './pipeline-failure.mts'
+import {
+  pipelineFailurePrompt,
+  pipelineFailureWakeKey,
+  pipelineFixCompletedPrompt,
+  pipelineFixCompletedWakeKey,
+  type PipelineFailureEscalation,
+  type PipelineFixCompleted,
+} from './pipeline-failure.mts'
 import type { TicketView } from '../../../core/ticket/types.mts'
 import { ownerAlive, runFileName } from '../../execution/index.mts'
 import type { AgentEvent } from '../../execution/contract.mts'
@@ -316,6 +323,9 @@ const REPORT_DISPOSITION = 'Handle every private ticket Bot report. If you start
 /** How the project Bot rules on automated test failures escalated from tickets. */
 const TEST_FAILURE_RULING_POLICY = 'Every automated check listed on a ticket (project CI checks in automation.ci / delivery.checks and spec_tests) is a mandatory obligation; never dismiss a failing test as unrelated or bypass checks casually. When receiving a test-failure report or escalation, rule directly along two explicit paths when the evidence is clear: (1) if a check command is written incorrectly or out of scope for the ticket, directly update the ticket’s spec_tests with ticket_spec; (2) if the failure is a genuine main-branch baseline defect outside the ticket’s scope, create a blocking Bug ticket via ticket_create (type: "bug", blocks: ["<KEY>"]) to fix the main branch first rather than asking the Worker to blindly edit unrelated code. If the failure belongs to the ticket’s own scope, send it back with ticket_rework.'
 
+/** Routine automation pipeline health maintenance and closed-loop rerun policy for project Owner Bots. */
+export const PIPELINE_MAINTENANCE_POLICY = 'Maintaining the health of authorized project automation pipelines (CI, scheduled builds, and scheduled releases) is part of your routine project maintenance responsibility. Use the pipeline tool group (pipeline_list, pipeline_logs, pipeline_run) to inspect pipeline status, read redacted failure logs, and trigger reruns within your authorized project scope. When an automated pipeline fails due to an issue within your code, test, or gate authority, autonomously investigate the root cause, avoid duplicate open tickets, file a Bug ticket via ticket_create with pipeline_failure ({ pipelineKey, runId }) linked, and upon receiving [pipeline.fix_completed] after the fix merges to done, check current status with pipeline_list and autonomously call pipeline_run to verify the fix end-to-end. Enforce a single fix-and-rerun cycle per root cause: if a rerun fails again for the same root cause, or if a failure falls outside your authority (credentials/secrets, external service or network outages, host environment configuration, or product/policy trade-offs), do not keep filing tickets or rerunning in a loop — send a standard decision card via message for human judgment.'
+
 export interface KernelConnectors {
   start(): Promise<void>
   summariesForBot(botId: string): AgentConnectorSummary[]
@@ -404,13 +414,15 @@ export interface BotAgentKernel {
   wakeExternal(request: ExternalWakeRequest): Promise<boolean>
   hasBot(id: string): boolean
   wakeEscalation(channel: ChannelRecord, event: ReturnType<typeof escalationEvent>): Promise<boolean>
-  /** Wake a channel owner once per message, in that message's thread. False when the owner cannot run. */
-  wakeOwner(channel: ChannelRecord, message: ChannelMessage, text: string, comment: { key: string; event: TicketCommentEvent }): Promise<boolean>
+  /** Wake a channel owner silently once per ticket comment. False when the owner cannot run. */
+  wakeOwner(channel: ChannelRecord, text: string, comment: { key: string; event: TicketCommentEvent }): Promise<boolean>
   wakeEnrichment(channel: ChannelRecord, request: EnrichmentRequest): Promise<boolean>
   /** Wake a channel owner once per completion to check the linked Story criteria. False when the owner cannot run. */
   wakeStoryAcVerification(channel: ChannelRecord, request: StoryAcVerification): Promise<boolean>
   /** Wake the root project channel's Owner Bot once per failed pipeline runId. False when unroutable or unavailable. */
   wakePipelineFailure(payload: PipelineFailureEscalation): Promise<boolean>
+  /** Wake the root project channel's Owner Bot once when a fix ticket linked to a failed pipeline merges to done. */
+  wakePipelineFixCompleted(channel: ChannelRecord, payload: PipelineFixCompleted): Promise<boolean>
   /** Whether a bot is registered, enabled and loadable. */
   runnable(id: string): boolean
   /** Create the default device bot of a root project when no bot with that id exists in either root. */
@@ -480,6 +492,7 @@ function botSystemPrompt(entry: BotAgentEntry, all: Iterable<BotAgentEntry>, pro
       ACCEPTANCE_STANDARD,
       'When planning Story work or ruling on ticket reports, prioritize completing the declared requirements and passing the acceptance criteria with the smallest change that satisfies them. Accept a verified delivery that meets those criteria without a material defect. Keep minor suggestions and out-of-scope improvements out of active tickets. Omit them or file them as separate follow-up work without delaying delivery.',
       TEST_FAILURE_RULING_POLICY,
+      PIPELINE_MAINTENANCE_POLICY,
       ...(messageEnabled ? [REPORT_DISPOSITION] : []),
     ] : []),
     `For ticket writing, follow the template in the ticket_create tool description (workspace document ${TICKET_AUTHORING_PATH}).`,
@@ -801,11 +814,12 @@ function readWake(value: unknown): Wake | undefined {
   if (isPlainObject(value.report)) {
     try { report = parseMessageReport(value.report) } catch { /* a report that no longer parses is dropped, not the wake */ }
   }
-  // Resume old ticket reports, escalations and automatic Story AC checks privately, even if they once targeted a public thread.
+  // Resume old ticket reports, escalations, automatic Story AC checks and ticket comments privately, even if they once targeted a public thread.
   const legacyEscalation = source === 'ticket-trigger' && text.startsWith('[ticket.escalated] ') && channel?.threadRootId
   const escalationId = typeof value.escalationId === 'string' ? value.escalationId : legacyEscalation
   const legacyReport = source === 'message-trigger' && Array.isArray(value.ticketKeys) && value.ticketKeys.length > 0
   const legacyStoryAcVerify = source === 'ticket-trigger' && text.startsWith('[story.ac_verify] ')
+  const legacyTicketComment = source === 'ticket-trigger' && channel?.messageId?.startsWith('ticket.comment:') === true
   const origin = readOrigin(value.origin)
   const replyCards = external ? restoreReplyCards(value.replyCards) : undefined
   const messageCards = (source === 'message-trigger' || source === 'bot-message') ? restoreReplyCards(value.messageCards) : undefined
@@ -843,7 +857,7 @@ function readWake(value: unknown): Wake | undefined {
     ...(Array.isArray(value.privateMessageIds) && value.privateMessageIds.every(id => typeof id === 'string') && { privateMessageIds: value.privateMessageIds }),
     ...(external && { replyAttachments: restoreChannelAttachments(value.replyAttachments) }),
     ...(replyCards?.length && { replyCards }),
-    ...(channel && !escalationId && !legacyReport && !legacyStoryAcVerify && { channel }),
+    ...(channel && !escalationId && !legacyReport && !legacyStoryAcVerify && !legacyTicketComment && { channel }),
     alert,
     ...(routineId !== undefined ? { routineId } : {}),
     ...(typeof value.routineRunId === 'string' && value.routineRunId ? { routineRunId: value.routineRunId } : {}),
@@ -2575,7 +2589,10 @@ export function createBotAgentKernel(options: CreateBotAgentKernelOptions): BotA
       preloaded.push('ticket_read', 'ticket_write', 'history')
     }
     if (wake.source === 'ticket-trigger' && currentText.startsWith('[pipeline.failed]')) {
-      preloaded.push('docs_read', 'agent')
+      preloaded.push('docs_read', 'agent', 'pipeline')
+    }
+    if (wake.source === 'ticket-trigger' && currentText.startsWith('[pipeline.fix_completed]')) {
+      preloaded.push('pipeline')
     }
     const loading = createToolLoading({
       tools, preloaded, restored: wake.loadedToolGroups ?? [], currentPermissions: ctx.currentPermissions,
@@ -3832,18 +3849,47 @@ export function createBotAgentKernel(options: CreateBotAgentKernelOptions): BotA
       return true
     },
 
-    async wakeOwner(channel, message, text, comment) {
+    async wakePipelineFixCompleted(channel, payload) {
+      channel = await options.channels.getChannel(channel.id)
+      const rootProject = channel.rootProject
+      const owner = channel.ownerBotId
+      if (!rootProject || channel.external || projectBotRoots.get(owner) !== rootProject) return false
+      if (stopped || !isRunnable(entries.get(owner))) return false
+      const scope = await botProjectScope(owner)
+      if (!projectAllowed(scope, payload.project) || !projectAllowed(scope, payload.pipelineProject)) return false
+      const bot = ensureBotState(owner)
+      const keys = [pipelineFixCompletedWakeKey(payload)]
+      if (!hasWakeKey(bot, keys)) {
+        enqueue(owner, {
+          source: 'ticket-trigger',
+          channel: { channelId: channel.id },
+          ticketKeys: [payload.ticketKey],
+          text: pipelineFixCompletedPrompt(payload, rootProject),
+        })
+        markWakeKeys(bot, keys)
+        await persist()
+        dispatchWake(owner)
+      }
+      return true
+    },
+
+    async wakeOwner(channel, text, comment) {
+      channel = await options.channels.getChannel(channel.id)
       const owner = channel.ownerBotId
       const entry = entries.get(owner)
+      if (!channel.rootProject || projectBotRoots.get(owner) !== channel.rootProject) return false
       if (stopped || !isRunnable(entry)) return false
       const bot = ensureBotState(owner)
       const keys = [comment.key]
       if (!hasWakeKey(bot, keys)) {
-        const instructions = (entry?.config?.triggers ?? [])
+        const instructions = (entry.config?.triggers ?? [])
           .filter(trigger => trigger.channelId === channel.id && matchesTrigger(trigger, comment.event))
           .map(trigger => triggerPrompt(trigger, comment.event))
-        enqueue(owner, { source: 'ticket-trigger', channel: { channelId: channel.id, threadRootId: message.threadRootId ?? message.id, messageId: message.id },
-          ticketKeys: [comment.event.ticket.key], text: [text, ...instructions].join('\n') })
+        enqueue(owner, {
+          source: 'ticket-trigger',
+          ticketKeys: [comment.event.ticket.key],
+          text: [text, ...instructions].join('\n'),
+        })
         markWakeKeys(bot, keys)
       }
       await persist()
