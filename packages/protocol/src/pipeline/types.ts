@@ -20,6 +20,18 @@ export const PIPELINE_RUN_STATUSES = [
   'cancelled',
   'skipped',
 ] as const
+export const PIPELINE_RUN_PHASES = [
+  'project_queue',
+  'waiting_worktree',
+  'preparing',
+  'releasing',
+] as const
+export const PIPELINE_COMMAND_STATUSES = [
+  'succeeded',
+  'failed',
+  'cancelled',
+  'skipped',
+] as const
 export const PIPELINE_TRIGGER_SOURCES = [
   'router',
   'watch',
@@ -53,12 +65,17 @@ export type PipelineRewritePolicy = typeof PIPELINE_REWRITE_POLICIES[number]
 export type PipelineReviewKind = typeof PIPELINE_REVIEW_KINDS[number]
 export type PipelineNotifyPolicy = typeof PIPELINE_NOTIFY_POLICIES[number]
 export type PipelineRunStatus = typeof PIPELINE_RUN_STATUSES[number]
+export type PipelineRunPhase = typeof PIPELINE_RUN_PHASES[number]
+export type PipelineCommandStatus = typeof PIPELINE_COMMAND_STATUSES[number]
 export type PipelineTriggerSource = typeof PIPELINE_TRIGGER_SOURCES[number]
 export type PipelineBranchChangeKind = typeof PIPELINE_BRANCH_CHANGE_KINDS[number]
 export type PipelineReviewStatus = typeof PIPELINE_REVIEW_STATUSES[number]
 export type PipelineReviewSeverity = typeof PIPELINE_REVIEW_SEVERITIES[number]
 export type PipelineLogStream = typeof PIPELINE_LOG_STREAMS[number]
 export type PipelineSseEventKind = typeof PIPELINE_SSE_EVENT_KINDS[number]
+
+const BARE_COMMIT_SHA_RE = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/iu
+const RESERVED_CHECKOUT_BRANCH_PREFIX = 'wrenyard/'
 
 /**
  * Pure check for a valid local Git branch name (matching `git check-ref-format --branch`
@@ -73,7 +90,27 @@ export function isValidLocalBranchName(branch: string): boolean {
   return branch.split('/').every(part => part.length > 0 && !part.startsWith('.') && !part.endsWith('.lock'))
 }
 
+/** True when a string looks like a bare 40- or 64-hex Git commit SHA rather than a local branch name. */
+export function isBareCommitSha(value: string): boolean {
+  return BARE_COMMIT_SHA_RE.test(value)
+}
+
+/** True when a string is a valid local branch short name for `checkout.ref` (rejecting bare SHAs). */
+export function isValidPipelineCheckoutRef(ref: string): boolean {
+  return isValidLocalBranchName(ref) && !isBareCommitSha(ref)
+}
+
+/** True when a string is a valid external local branch name for `checkout.branch` (rejecting `wrenyard/`). */
+export function isValidPipelineCheckoutBranch(branch: string): boolean {
+  return isValidPipelineCheckoutRef(branch) && !branch.startsWith(RESERVED_CHECKOUT_BRANCH_PREFIX)
+}
+
 // ─── Declarative Pipeline Config ───────────────────────────────────────
+
+export type PipelineCheckoutConfig =
+  | true
+  | { ref: string }
+  | { branch: string }
 
 export interface PipelineBranchChangeTrigger {
   kind: 'branch_change'
@@ -115,6 +152,8 @@ export interface PipelineConfig {
   review: PipelineReviewKind[]
   /** Shell command to execute in the project checkout. */
   command: string
+  /** Optional isolated Git worktree checkout configuration (`true`, `{ ref }`, or `{ branch }`). */
+  checkout?: PipelineCheckoutConfig
   /** Whether the command runs detached from the daemon lifecycle (default `false`). */
   detached: boolean
   /** Notification policy (`failure`, `always`, or `none`; default `failure`). */
@@ -154,6 +193,8 @@ export interface PipelineRunSummary {
   pipelineName: string
   env: string
   status: PipelineRunStatus
+  /** Fine-grained execution sub-phase while active (preserves `PipelineRunStatus`). */
+  phase?: PipelineRunPhase
   triggerType: PipelineTriggerType
   triggerSource: PipelineTriggerSource
   triggerReason: string
@@ -161,10 +202,22 @@ export interface PipelineRunSummary {
   fromSha?: string
   toSha?: string
   branchChangeKind?: PipelineBranchChangeKind
+  /** Assigned isolated worktree ID when `checkout` is enabled. */
+  worktreeId?: string
+  /** Checked-out local branch inside the isolated worktree. */
+  checkoutBranch?: string
+  /** Base local branch ref used to generate an ephemeral checkout branch. */
+  checkoutRef?: string
+  /** Exact commit SHA verified for the isolated worktree checkout. */
+  checkoutSha?: string
   detached: boolean
   pid?: number
   exitCode?: number | null
   signal?: string | null
+  /** Terminal outcome of the command itself, recorded separately from `cleanupError`. */
+  commandStatus?: PipelineCommandStatus
+  /** Post-command worktree/process cleanup or quarantine error, recorded separately from `commandStatus`. */
+  cleanupError?: string
   review?: PipelineReviewVerdict
   createdAt: string
   startedAt?: string
@@ -308,6 +361,55 @@ export type PipelineSseEvent = PipelineRunUpdatedEvent | PipelineLogChunkEvent
 const nonEmptyStringSchema = { type: 'string', minLength: 1 } as const
 const shaSchema = { type: 'string', pattern: '^[0-9a-fA-F]{7,64}$' } as const
 
+const invalidLocalBranchPatterns = [
+  { pattern: '^(?:origin/|refs/|HEAD$|@$|-)' },
+  { pattern: '^(?:[0-9a-fA-F]{40}|[0-9a-fA-F]{64})$' },
+  { pattern: '[\\u0000-\\u0020\\u007f~^:?*\\[\\\\]' },
+  { pattern: '\\.\\.|@\\{|//|^/|/$|\\.$|\\.lock(?:/|$)|/\\.' },
+  { pattern: '^\\.' },
+] as const
+
+const checkoutRefNameSchema = {
+  type: 'string',
+  minLength: 1,
+  not: {
+    anyOf: [...invalidLocalBranchPatterns],
+  },
+} as const
+
+const checkoutBranchNameSchema = {
+  type: 'string',
+  minLength: 1,
+  not: {
+    anyOf: [
+      ...invalidLocalBranchPatterns,
+      { pattern: '^wrenyard/' },
+    ],
+  },
+} as const
+
+export const pipelineCheckoutSchema = {
+  oneOf: [
+    { const: true },
+    {
+      type: 'object',
+      required: ['ref'],
+      additionalProperties: false,
+      properties: {
+        ref: checkoutRefNameSchema,
+      },
+    },
+    {
+      type: 'object',
+      required: ['branch'],
+      additionalProperties: false,
+      properties: {
+        branch: checkoutBranchNameSchema,
+      },
+    },
+  ],
+} as const satisfies JsonSchema
+
 export const pipelineBranchChangeTriggerSchema = {
   type: 'object',
   required: ['kind', 'branch', 'on_rewrite'],
@@ -356,6 +458,12 @@ export const pipelineConfigSchema = {
   type: 'object',
   required: ['id', 'name', 'env', 'enabled', 'trigger', 'review', 'command', 'detached', 'notify'],
   additionalProperties: false,
+  not: {
+    required: ['checkout'],
+    properties: {
+      detached: { const: true },
+    },
+  },
   properties: {
     id: nonEmptyStringSchema,
     name: nonEmptyStringSchema,
@@ -368,6 +476,7 @@ export const pipelineConfigSchema = {
       uniqueItems: true,
     },
     command: nonEmptyStringSchema,
+    checkout: pipelineCheckoutSchema,
     detached: { type: 'boolean' },
     notify: { type: 'string', enum: PIPELINE_NOTIFY_POLICIES },
     escalate_on_failure: { type: 'boolean' },
@@ -431,6 +540,7 @@ export const pipelineRunSummarySchema = {
     pipelineName: nonEmptyStringSchema,
     env: nonEmptyStringSchema,
     status: { type: 'string', enum: PIPELINE_RUN_STATUSES },
+    phase: { type: 'string', enum: PIPELINE_RUN_PHASES },
     triggerType: { type: 'string', enum: PIPELINE_TRIGGER_TYPES },
     triggerSource: { type: 'string', enum: PIPELINE_TRIGGER_SOURCES },
     triggerReason: nonEmptyStringSchema,
@@ -438,10 +548,16 @@ export const pipelineRunSummarySchema = {
     fromSha: shaSchema,
     toSha: shaSchema,
     branchChangeKind: { type: 'string', enum: PIPELINE_BRANCH_CHANGE_KINDS },
+    worktreeId: nonEmptyStringSchema,
+    checkoutBranch: nonEmptyStringSchema,
+    checkoutRef: nonEmptyStringSchema,
+    checkoutSha: shaSchema,
     detached: { type: 'boolean' },
     pid: { type: 'integer', minimum: 1 },
     exitCode: { type: ['integer', 'null'] },
     signal: { type: ['string', 'null'] },
+    commandStatus: { type: 'string', enum: PIPELINE_COMMAND_STATUSES },
+    cleanupError: { type: 'string' },
     review: pipelineReviewVerdictSchema,
     createdAt: nonEmptyStringSchema,
     startedAt: nonEmptyStringSchema,

@@ -435,7 +435,7 @@ describe('PipelineService — ST-2: streaming logs, 20MB cap, 200ms throttle, 7-
     await new Promise(resolve => setTimeout(resolve, 30))
 
     expect(records).toHaveLength(1)
-    expect(records[0]!.options.detached).toBe(true)
+    expect(records[0]!.options.detached).toBe(process.platform !== 'win32')
     expect(records[0]!.options.windowsHide).toBe(true)
     expect(String(records[0]!.args[1])).toContain('detached: false')
     expect(String(records[0]!.args[1])).toContain('windowsHide: true')

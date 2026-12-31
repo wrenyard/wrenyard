@@ -60,7 +60,7 @@ beforeEach(async () => {
   workspace = join(root, 'workspace')
   checkout = join(root, 'checkout')
   state = join(root, 'state')
-  await mkdir(checkout)
+  await mkdir(join(checkout, '.git'), { recursive: true })
   await mkdir(join(state, 'worktrees', WORKTREE_METADATA_DIR), { recursive: true })
   registerProject(workspace, project, checkout, { git: {} })
   registerProject(workspace, 'group', checkout, { git: undefined })
@@ -400,7 +400,15 @@ function mockCreationGit(options: { fail?: 'add' | 'submodule'; beforeAdd?: () =
       case 'rev-parse --path-format=absolute --git-common-dir':
         return success(`${join(checkout, '.git')}\n`)
       case 'rev-parse --verify HEAD':
+      case 'rev-parse HEAD':
         return success(`${head}\n`)
+      case 'for-each-ref --format=%(refname)%00%(objectname)%00%(worktreepath)%00 refs/heads/main':
+        return branches.has('main') ? success(`refs/heads/main\0${head}\0${checkout}\0`) : success()
+      case `for-each-ref --format=%(refname)%00%(objectname)%00%(worktreepath)%00 refs/heads/${newBranch}`: {
+        if (!branches.has(newBranch)) return success()
+        const wt = [...registrations].find(([, name]) => name === newBranch)?.[0] ?? ''
+        return success(`refs/heads/${newBranch}\0${head}\0${wt}\0`)
+      }
       case `rev-parse --verify refs/heads/${newBranch}`:
         return branches.has(newBranch) ? success(`${head}\n`) : failure
       case 'worktree list --porcelain -z':
@@ -408,6 +416,7 @@ function mockCreationGit(options: { fail?: 'add' | 'submodule'; beforeAdd?: () =
           const ref = name === null ? 'detached' : `branch refs/heads/${name}`
           return `worktree ${path}\0HEAD ${head}\0${ref}\0\0`
         }).join(''))
+      case `worktree add --no-checkout -b ${newBranch} ${newPath} ${head}`:
       case `worktree add --no-checkout -b ${newBranch} ${newPath}`:
         expect(cwd).toBe(checkout)
         await options.beforeAdd?.()
@@ -433,6 +442,7 @@ function mockCreationGit(options: { fail?: 'add' | 'submodule'; beforeAdd?: () =
         return success()
       case 'worktree prune --expire now':
         return success()
+      case `update-ref -d refs/heads/${newBranch} ${head}`:
       case `branch -D ${newBranch}`:
         expect(cwd).toBe(checkout)
         expect(registrations.has(newPath)).toBe(false)
@@ -458,7 +468,7 @@ function mockCreationGit(options: { fail?: 'add' | 'submodule'; beforeAdd?: () =
 }
 
 it.each([
-  { fail: 'add', message: 'post-checkout hook failed' },
+  { fail: 'add', message: 'Git worktree add failed' },
   { fail: 'submodule', message: 'Could not initialize the worktree submodules.' },
 ] as const)('rolls back only the new worktree after a $fail failure', async ({ fail, message }) => {
   const before = await existingFiles()
@@ -468,12 +478,12 @@ it.each([
   if (fail === 'submodule') await expect(attempt).rejects.toMatchObject({ data: { code: 'submodule_init_failed' } })
 
   const changes = git.mock.calls.map(([, args]) => args).filter(args =>
-    args[0] === 'worktree' && args[1] !== 'list' || args[0] === 'branch' && args[1] === '-D')
+    args[0] === 'worktree' && args[1] !== 'list' || args[0] === 'update-ref' && args[1] === '-d')
   expect(changes).toEqual([
-    ['worktree', 'add', '--no-checkout', '-b', branch(newId), treePath(newId)],
+    ['worktree', 'add', '--no-checkout', '-b', branch(newId), treePath(newId), 'a'.repeat(40)],
     ['worktree', 'remove', '--force', treePath(newId)],
     ['worktree', 'prune', '--expire', 'now'],
-    ['branch', '-D', branch(newId)],
+    ['update-ref', '-d', `refs/heads/${branch(newId)}`, 'a'.repeat(40)],
   ])
   expect(registrations).toEqual(existingRegistrations())
   expect(branches).toEqual(existingBranches())
@@ -506,7 +516,13 @@ it('rejects a second create of the same ID while the first is waiting in Git', a
   expect(git.mock.calls.filter(([, args]) => args[0] === 'worktree' && args[1] === 'add')).toHaveLength(1)
   expect(registrations).toEqual(existingRegistrations().set(treePath(newId), branch(newId)))
   expect(branches).toEqual(existingBranches().add(branch(newId)))
-  expect(JSON.parse(await readFile(metadataPath(newId), 'utf-8'))).toEqual({ id: newId, project, path: treePath(newId) })
+  expect(JSON.parse(await readFile(metadataPath(newId), 'utf-8'))).toMatchObject({
+    id: newId,
+    project,
+    path: treePath(newId),
+    owner: { kind: 'cli' },
+    lease: { owner: { kind: 'cli' }, branch: branch(newId), branch_ownership: 'cli_managed' },
+  })
   expect(await existingFiles()).toEqual(before)
 })
 
@@ -563,5 +579,11 @@ it('completes lightweight project requests while cache copying is paused and the
   await expect(creating).resolves.toMatchObject({ worktree_id: newId, branch: branch(newId), cow: true, prewarmed: ['node_modules'] })
   expect(copyTree).toHaveBeenCalledExactlyOnceWith(source, destination, expect.any(Function))
   expect(await readFile(join(destination, 'cache.txt'), 'utf-8')).toBe('cached data\n')
-  expect(JSON.parse(await readFile(metadataPath(newId), 'utf-8'))).toEqual({ id: newId, project, path: treePath(newId) })
+  expect(JSON.parse(await readFile(metadataPath(newId), 'utf-8'))).toMatchObject({
+    id: newId,
+    project,
+    path: treePath(newId),
+    owner: { kind: 'cli' },
+    lease: { owner: { kind: 'cli' }, branch: branch(newId), branch_ownership: 'cli_managed' },
+  })
 })

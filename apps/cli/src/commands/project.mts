@@ -1,5 +1,6 @@
 
 import { parseArgs } from 'node:util'
+import { isValidLocalBranchName } from '@wrenyard/protocol/pipeline'
 import { handleProjectAdd, PROJECT_ADD_USAGE } from './project-add.mts'
 import { requireNoPositionals, requireSinglePositional } from '../helpers.mts'
 import {
@@ -305,14 +306,19 @@ export async function handleProjectWorktreeList(args: string[]): Promise<number>
 }
 
 export async function handleProjectWorktreeCreate(args: string[]): Promise<number> {
-  const usage = 'Usage: wrenyard project worktree create <project> [worktree_id] [--config path] [--json]'
+  const usage = 'Usage: wrenyard project worktree create <project> [worktree_id] [--ref <localBranch> | --branch <localBranch>] [--config path] [--json]'
   if (isHelpRequest(args)) {
     console.log(usage)
     return 0
   }
   const { values, positionals } = parseArgs({
     args,
-    options: { config: { type: 'string' }, json: { type: 'boolean' } },
+    options: {
+      config: { type: 'string' },
+      json: { type: 'boolean' },
+      ref: { type: 'string' },
+      branch: { type: 'string' },
+    },
     allowPositionals: true,
     strict: true,
   })
@@ -320,11 +326,34 @@ export async function handleProjectWorktreeCreate(args: string[]): Promise<numbe
     console.error(usage)
     return 1
   }
+  if (values.ref !== undefined && values.branch !== undefined) {
+    console.error(`--ref and --branch are mutually exclusive.\n${usage}`)
+    return 1
+  }
+  if (values.ref !== undefined && (values.ref !== values.ref.trim() || !isValidLocalBranchName(values.ref))) {
+    console.error(`Invalid --ref branch '${values.ref}': expected a local branch short name.\n${usage}`)
+    return 1
+  }
+  if (values.branch !== undefined) {
+    if (values.branch !== values.branch.trim() || !isValidLocalBranchName(values.branch)) {
+      console.error(`Invalid --branch value '${values.branch}': expected a local branch short name.\n${usage}`)
+      return 1
+    }
+    if (values.branch.startsWith('wrenyard/')) {
+      console.error(`Invalid --branch value '${values.branch}': reserved 'wrenyard/' namespace is not allowed with --branch.\n${usage}`)
+      return 1
+    }
+  }
   const [project, worktreeId] = positionals
 
   const client = await connectConfiguredWrenyardClient(values.config)
   try {
-    writeServicePayload(servicePayload(await client.project.worktree.create({ project, worktree_id: worktreeId })))
+    writeServicePayload(servicePayload(await client.project.worktree.create({
+      project,
+      ...(worktreeId !== undefined ? { worktree_id: worktreeId } : {}),
+      ...(values.ref !== undefined ? { ref: values.ref } : {}),
+      ...(values.branch !== undefined ? { branch: values.branch } : {}),
+    })))
     return 0
   } finally {
     client.close()
@@ -332,21 +361,37 @@ export async function handleProjectWorktreeCreate(args: string[]): Promise<numbe
 }
 
 export async function handleProjectWorktreeRemove(args: string[]): Promise<number> {
+  const usage = 'Usage: wrenyard project worktree remove <worktree_id> [--project <project>] [--config path] [--json]'
   if (isHelpRequest(args)) {
-    console.log('Usage: wrenyard project worktree remove <worktree_id> [--config path] [--json]')
+    console.log(usage)
     return 0
   }
   const { values, positionals } = parseArgs({
     args,
-    options: { config: { type: 'string' }, json: { type: 'boolean' } },
+    options: {
+      config: { type: 'string' },
+      json: { type: 'boolean' },
+      project: { type: 'string' },
+    },
     allowPositionals: true,
     strict: true,
   })
-  const worktreeId = requireSinglePositional(positionals, 'wrenyard project worktree remove <worktree_id> [--config path] [--json]')
+  const worktreeId = requireSinglePositional(positionals, 'wrenyard project worktree remove <worktree_id> [--project <project>] [--config path] [--json]')
+  let project: string | undefined
+  if (values.project !== undefined) {
+    project = values.project.trim()
+    if (!project) {
+      console.error(`--project must be a non-empty string.\n${usage}`)
+      return 1
+    }
+  }
 
   const client = await connectConfiguredWrenyardClient(values.config)
   try {
-    const result = await client.project.worktree.remove({ worktree_id: worktreeId })
+    const result = await client.project.worktree.remove({
+      worktree_id: worktreeId,
+      ...(project !== undefined ? { project } : {}),
+    })
     writeServicePayload(servicePayload(result))
     return result.removed ? 0 : 1
   } finally {

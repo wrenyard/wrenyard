@@ -1,15 +1,27 @@
 import { describe, expect, it } from 'vitest'
-import { PIPELINE_SKIP_EXIT_CODE as ROOT_PIPELINE_SKIP_EXIT_CODE, type ProtocolMethods } from '../src/index.ts'
 import {
+  DAEMON_BLOCKING_PIPELINE_PHASES,
+  daemonBlockingPipelineRunSchema,
+  daemonStatusResultSchema,
+  PIPELINE_SKIP_EXIT_CODE as ROOT_PIPELINE_SKIP_EXIT_CODE,
+  type ProtocolMethods,
+} from '../src/index.ts'
+import {
+  isBareCommitSha,
   isValidLocalBranchName,
+  isValidPipelineCheckoutBranch,
+  isValidPipelineCheckoutRef,
   parsePipelineKey,
+  PIPELINE_COMMAND_STATUSES,
   PIPELINE_NOTIFY_POLICIES,
   PIPELINE_REVIEW_KINDS,
+  PIPELINE_RUN_PHASES,
   PIPELINE_RUN_STATUSES,
   PIPELINE_SKIP_EXIT_CODE,
   PIPELINE_SSE_EVENT_KINDS,
   PIPELINE_TRIGGER_TYPES,
   pipelineBranchChangeTriggerSchema,
+  pipelineCheckoutSchema,
   pipelineConfigSchema,
   pipelineListParamsSchema,
   pipelineListResultSchema,
@@ -149,5 +161,69 @@ describe('@wrenyard/protocol/pipeline', () => {
     for (const invalid of ['', 'missing-colon', ':id', 'proj:', 'a:b:c', 'a b:ci', 'proj:id with space', '../evil:ci', 'proj/:ci', '/proj:ci']) {
       expect(parsePipelineKey(invalid)).toBeNull()
     }
+  })
+
+  it('ST-1: exports checkout schema, detached exclusion, new run summary fields, and daemon.status blockers', () => {
+    expect(PIPELINE_RUN_STATUSES).toEqual([
+      'queued',
+      'reviewing',
+      'running',
+      'succeeded',
+      'failed',
+      'blocked',
+      'cancelled',
+      'skipped',
+    ])
+    expect(PIPELINE_RUN_PHASES).toEqual([
+      'project_queue',
+      'waiting_worktree',
+      'preparing',
+      'releasing',
+    ])
+    expect(DAEMON_BLOCKING_PIPELINE_PHASES).toEqual([
+      'project_queue',
+      'waiting_worktree',
+      'preparing',
+      'releasing',
+      'reviewing',
+      'running',
+    ])
+    expect(PIPELINE_COMMAND_STATUSES).toEqual(['succeeded', 'failed', 'cancelled', 'skipped'])
+
+    expect(isBareCommitSha('a'.repeat(40))).toBe(true)
+    expect(isBareCommitSha('b'.repeat(64))).toBe(true)
+    expect(isBareCommitSha('main')).toBe(false)
+    expect(isValidPipelineCheckoutRef('release/v1.2')).toBe(true)
+    expect(isValidPipelineCheckoutRef('origin/main')).toBe(false)
+    expect(isValidPipelineCheckoutRef('refs/heads/main')).toBe(false)
+    expect(isValidPipelineCheckoutRef('HEAD')).toBe(false)
+    expect(isValidPipelineCheckoutRef('a'.repeat(40))).toBe(false)
+    expect(isValidPipelineCheckoutBranch('release/v1.2')).toBe(true)
+    expect(isValidPipelineCheckoutBranch('wrenyard/ephemeral')).toBe(false)
+
+    expect(pipelineCheckoutSchema.oneOf).toHaveLength(3)
+    expect(pipelineConfigSchema.properties.checkout).toBe(pipelineCheckoutSchema)
+    expect(pipelineConfigSchema.not).toEqual({
+      required: ['checkout'],
+      properties: { detached: { const: true } },
+    })
+    expect(pipelineRunSummarySchema.properties.phase).toEqual({ type: 'string', enum: PIPELINE_RUN_PHASES })
+    expect(pipelineRunSummarySchema.properties.commandStatus).toEqual({ type: 'string', enum: PIPELINE_COMMAND_STATUSES })
+    for (const field of ['worktreeId', 'checkoutBranch', 'checkoutRef', 'checkoutSha', 'cleanupError'] as const) {
+      expect(pipelineRunSummarySchema.properties[field]).toBeDefined()
+    }
+    expect(daemonBlockingPipelineRunSchema.required).toEqual([
+      'runId',
+      'project',
+      'pipelineId',
+      'phase',
+      'durationMs',
+      'checkout',
+      'drainExempt',
+    ])
+    expect(daemonStatusResultSchema.properties.blockingPipelines).toEqual({
+      type: 'array',
+      items: daemonBlockingPipelineRunSchema,
+    })
   })
 })

@@ -16,7 +16,7 @@ import { copyText, shell } from '@/renderer/lib/desktop';
 import { formatElapsedMs } from '@/renderer/lib/format';
 import { DEVICE_OFFLINE_NOTICE, requestFailure } from '@/renderer/lib/offline-owner';
 import { listen } from '@/renderer/lib/window-events';
-import { formatReviewKinds, formatReviewStatus, isRunActive } from './model';
+import { formatCommandStatus, formatReviewKinds, formatReviewStatus, formatRunPhase, isRunActive } from './model';
 
 const LOG_PAGE_LIMIT = 65_536;
 
@@ -299,13 +299,73 @@ export function PipelineLogViewer({ run, api = shell, offline = false }: Pipelin
     );
   }, [fullText]);
 
+  const phaseLabel = formatRunPhase(run.phase);
+  const commandStatusLabel = formatCommandStatus(run.commandStatus);
+  const hasCheckoutMeta = Boolean(
+    run.worktreeId || run.checkoutBranch || run.checkoutRef || run.checkoutSha || phaseLabel || commandStatusLabel,
+  );
+
   return (
     <div data-pipeline-run-detail={run.runId} className="space-y-2.5 border-t border-border/60 bg-surface-container-low/40 px-3 py-3">
+      {hasCheckoutMeta && (
+        <dl
+          data-pipeline-run-checkout=""
+          className="flex flex-wrap items-center gap-x-4 gap-y-1.5 rounded-md border border-border/70 bg-surface-shell/60 px-3 py-2 text-[11px]"
+        >
+          {phaseLabel && (
+            <div className="flex items-center gap-1">
+              <dt className="text-muted-foreground">阶段:</dt>
+              <dd className="font-medium text-foreground">{phaseLabel}</dd>
+            </div>
+          )}
+          {run.worktreeId && (
+            <div className="flex items-center gap-1">
+              <dt className="text-muted-foreground">Worktree:</dt>
+              <dd className="font-mono text-foreground">{run.worktreeId}</dd>
+            </div>
+          )}
+          {run.checkoutBranch && (
+            <div className="flex items-center gap-1">
+              <dt className="text-muted-foreground">签出分支:</dt>
+              <dd className="font-mono text-foreground">{run.checkoutBranch}</dd>
+            </div>
+          )}
+          {run.checkoutRef && (
+            <div className="flex items-center gap-1">
+              <dt className="text-muted-foreground">基准 Ref:</dt>
+              <dd className="font-mono text-foreground">{run.checkoutRef}</dd>
+            </div>
+          )}
+          {run.checkoutSha && (
+            <div className="flex items-center gap-1">
+              <dt className="text-muted-foreground">签出 SHA:</dt>
+              <dd className="font-mono text-foreground">{run.checkoutSha.slice(0, 12)}</dd>
+            </div>
+          )}
+          {commandStatusLabel && (
+            <div className="flex items-center gap-1">
+              <dt className="text-muted-foreground">命令结果:</dt>
+              <dd className="font-medium text-foreground">{commandStatusLabel}</dd>
+            </div>
+          )}
+        </dl>
+      )}
+
       {review && <ReviewVerdictCard verdict={review} />}
 
       {run.error && (
         <div role="alert" className="rounded-md border border-destructive/30 bg-destructive/10 px-3 py-2 text-xs text-destructive">
           {run.error}
+        </div>
+      )}
+
+      {run.cleanupError && (
+        <div
+          role="alert"
+          data-pipeline-cleanup-error=""
+          className="rounded-md border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-xs text-amber-700 dark:text-amber-300"
+        >
+          工作区清理异常：{run.cleanupError}
         </div>
       )}
 

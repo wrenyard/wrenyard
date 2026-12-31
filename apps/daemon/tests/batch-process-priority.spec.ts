@@ -95,19 +95,32 @@ describe('the CI startup gate', () => {
   })
 
   // Run the launcher in process so a missing executable cannot look like Robocopy exit 1.
-  it('reports exit 127 when the Windows launcher cannot spawn its payload', () => {
+  it('reports exit 127 when the Windows launcher cannot spawn its payload and avoids inherited stdio', () => {
     waitingShell([], 0, false)
     spawnWindowsBatch('robocopy', [], { detached: true }, 'copy')
     const [, script] = vi.mocked(spawn).mock.calls[0]![1]
-    expect(vi.mocked(spawn).mock.calls[0]![2]).toMatchObject({ detached: false, windowsHide: true })
+    expect(vi.mocked(spawn).mock.calls[0]![2]).toMatchObject({ detached: false, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe', 'ipc'] })
     const launcher = Object.assign(new EventEmitter(), { send: vi.fn(), stderr: { write: vi.fn() }, exitCode: 0 })
     const { child } = waitingShell([], 0, false)
     const modules = { 'node:child_process': { spawn }, 'node:os': { constants, getPriority, setPriority }, 'node:fs': {} }
     runInNewContext(script, { process: launcher, require: (name: keyof typeof modules) => modules[name] })
     launcher.emit('message', { file: 'robocopy', args: [] })
-    expect(vi.mocked(spawn).mock.calls[1]![2]).toMatchObject({ detached: false, windowsHide: true })
+    expect(vi.mocked(spawn).mock.calls[1]![2]).toMatchObject({ detached: false, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] })
     child.emit('error', new Error('spawn ENOENT'))
     expect(launcher.exitCode).toBe(127)
+
+    // Ignored stdio and piped stdin must also stay free of inherited descriptors so libuv keeps CREATE_NO_WINDOW.
+    const ignoreLauncher = Object.assign(new EventEmitter(), { send: vi.fn(), stderr: { write: vi.fn() }, exitCode: 0 })
+    waitingShell([], 0, false)
+    runInNewContext(script, { process: ignoreLauncher, require: (name: keyof typeof modules) => modules[name] })
+    ignoreLauncher.emit('message', { file: 'robocopy', args: [], inheritStdin: false, pipeStdout: false, pipeStderr: false })
+    expect(vi.mocked(spawn).mock.calls[2]![2]).toMatchObject({ detached: false, windowsHide: true, stdio: ['ignore', 'ignore', 'ignore'] })
+
+    const stdinLauncher = Object.assign(new EventEmitter(), { send: vi.fn(), stderr: { write: vi.fn() }, exitCode: 0 })
+    waitingShell([], 0, false)
+    runInNewContext(script, { process: stdinLauncher, require: (name: keyof typeof modules) => modules[name] })
+    stdinLauncher.emit('message', { file: 'git', args: ['apply'], inheritStdin: true, pipeStdout: true, pipeStderr: true })
+    expect(vi.mocked(spawn).mock.calls[3]![2]).toMatchObject({ detached: false, windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] })
   })
 
   it('keeps detached: false and windowsHide: true for Windows execBatchFile and fallback spawns', async () => {

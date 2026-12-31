@@ -8,9 +8,9 @@ export class MissingTargetBranch extends TicketError {
   }
 }
 
-export async function localBranchAsync(checkout: string, branch: string, signal?: AbortSignal) {
+export async function localBranchAsync(checkout: string, branch: string, signal?: AbortSignal, gitBin?: string) {
   const ref = `refs/heads/${branch}`
-  const result = await runGit(checkout, ['for-each-ref', '--format=%(refname)%00%(objectname)%00%(worktreepath)%00', ref], { signal })
+  const result = await runGit(checkout, ['for-each-ref', '--format=%(refname)%00%(objectname)%00%(worktreepath)%00', ref], { signal, ...(gitBin ? { gitBin } : {}) })
   signal?.throwIfAborted()
   return parseBranch(ref, result)
 }

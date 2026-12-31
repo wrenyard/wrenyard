@@ -56,9 +56,35 @@ process.stdin.on('data', chunk => { input += chunk })
 process.stdin.on('end', () => {
   if (!input || stopping) { finished = true; disconnectWhenDone(); return }
   const [file, args, options, nodeOptions] = JSON.parse(input)
-  child = spawn(file, args, { ...options, env: { ...process.env, ...nodeOptions }, detached: false, stdio: ['ignore', 'inherit', 'inherit'], windowsHide: true })
-  child.once('error', error => { console.error(error.message); process.exitCode = 1 })
+  process.stdout.on('error', () => {})
+  process.stderr.on('error', () => {})
+  // Avoid inherited stdio descriptors so libuv keeps CREATE_NO_WINDOW on the Windows workload.
+  child = spawn(file, args, { ...options, env: { ...process.env, ...nodeOptions }, detached: false, stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true })
+  child.stdout?.on('error', () => {})
+  child.stderr?.on('error', () => {})
+  child.stdout?.pipe(process.stdout, { end: false })
+  child.stderr?.pipe(process.stderr, { end: false })
+  let drain
+  const armDrain = () => {
+    clearTimeout(drain)
+    drain = setTimeout(() => { child.stdout?.destroy(); child.stderr?.destroy() }, 1000)
+    drain.unref?.()
+  }
+  child.once('error', error => {
+    clearTimeout(drain)
+    console.error(error.message)
+    process.exitCode = 1
+    finished = true
+    disconnectWhenDone()
+  })
+  child.once('exit', () => {
+    armDrain()
+    child.stdout?.on('data', armDrain)
+    child.stderr?.on('data', armDrain)
+  })
   child.once('close', code => {
+    clearTimeout(drain)
+    if (finished) return
     process.exitCode = code ?? 1
     finished = true
     disconnectWhenDone()

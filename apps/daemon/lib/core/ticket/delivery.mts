@@ -94,10 +94,13 @@ export class TicketDelivery {
   constructor(private readonly workspace: string, private readonly projects: ProjectManager,
     private readonly state: RouterStateStore, private readonly events?: TicketEventBus, private readonly budget?: ResourceBudgetManager,
     private readonly gateFailed?: (ticket: TicketView) => void | Promise<void>,
-    clock: { now?: () => number; transientRetryBackoffMs?: number } = {}) {
+    clock: { now?: () => number; transientRetryBackoffMs?: number; onPoolSlotReleased?: (project: string, worktreeId: string) => Promise<unknown> | void } = {}) {
     this.now = () => clock.now?.() ?? Date.now()
     this.transientRetryBackoffMs = clock.transientRetryBackoffMs ?? DEFAULT_TRANSIENT_RETRY_BACKOFF_MS
+    this.onPoolSlotReleased = clock.onPoolSlotReleased
   }
+
+  private readonly onPoolSlotReleased?: (project: string, worktreeId: string) => Promise<unknown> | void
 
   get active() { return this.pending.size > 0 }
 
@@ -176,6 +179,10 @@ export class TicketDelivery {
         throw new TicketError('invalid_transition', 'Delivery requires an active execution ticket.')
       }
       if (!id || !project || !target) throw new TicketError('missing_worktree', 'Delivery requires the ticket’s bound worktree.')
+      const boundMeta = await this.projects.readWorktreeMetadataAsync(id)
+      if (boundMeta?.lease?.branch_ownership === 'external') {
+        throw new TicketError('external_branch_protected', `Worktree ${id} checks out external branch '${boundMeta.lease.branch}' and cannot be delivered or deleted automatically.`)
+      }
       if (todo) {
         if (!ownsAttempt(ticket, todo) || ticket.meta?.branch !== todo.branch) throw stageInterrupted()
         if (!input.actor && todo.infra_retry && this.now() < todo.infra_retry.retry_at) throw new TicketError('delivery_deferred', todo.infra_retry.detail)
@@ -662,11 +669,13 @@ export class TicketDelivery {
     const retained = await cleanupWorktree(this.projects, project, id, { branch: pending.branch,
       head: pending.head ?? pending.result.commit ?? undefined, mergedBranch: pending.result.mergedBranch })
     await this.state.clearWorktreePath(ticket.meta?.todo_id, id)
-    return this.mutateBoard(board => {
+    const completed = await this.mutateBoard(board => {
       const current = checkCleanup(board)
       if (retained && !pending.result.mergedBranch) board.recordRetainedBranch(ticket.key, retained)
       const evidence = verified !== undefined ? retainBoundEvidence(current, verified) : pending.result.evidence
       return board.completeDelivery(ticket.key, pending.completion, { ...pending.result, evidence })
     }, this.events, reservation.token)
+    await this.onPoolSlotReleased?.(project, id)
+    return completed
   }
 }

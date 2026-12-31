@@ -122,6 +122,7 @@ export type ProjectWorktreeListResult = WorktreeInfo[]
 export interface ProjectWorktreeCreateParams {
   project: string
   worktree_id?: string
+  ref?: string
   branch?: string
 }
 
@@ -130,6 +131,8 @@ export interface ProjectWorktreeCreateResult {
   worktree_id: string
   path: string
   branch: string
+  ref?: string
+  branch_ownership?: 'cli_managed' | 'external'
   cow: boolean
   lfs_cow: boolean
   prewarmed: string[]

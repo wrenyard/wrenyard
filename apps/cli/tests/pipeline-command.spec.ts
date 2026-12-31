@@ -238,6 +238,36 @@ describe('ST-2: wrenyard pipeline CLI commands', () => {
     expect(JSON.parse(String(out.mock.calls[1]?.[0]))).toEqual(toggleResult)
   })
 
+  it('remains compatible when pipelines declare checkout isolation fields in list and trigger payloads', async () => {
+    const checkoutList: PipelineListResult = {
+      pipelines: [
+        {
+          ...sampleListResult.pipelines[0]!,
+          config: {
+            ...sampleListResult.pipelines[0]!.config,
+            checkout: { ref: 'integration' },
+          },
+          lastRun: {
+            ...sampleListResult.pipelines[0]!.lastRun!,
+            worktreeId: 'a1b2c3d4',
+            checkoutBranch: 'wrenyard/a1b2c3d4',
+            checkoutRef: 'integration',
+            checkoutSha: 'a'.repeat(40),
+            commandStatus: 'succeeded',
+          },
+        },
+      ],
+    }
+    const list = vi.fn().mockResolvedValue(checkoutList)
+    mockPipelineClient({ list })
+    const out = vi.spyOn(console, 'log').mockImplementation(() => {})
+
+    expect(await runWrenyardCli(['pipeline', 'list', '--config', 'test.json'])).toBe(0)
+    expect(String(out.mock.calls[0]?.[0])).toContain('demo:build')
+    expect(await runWrenyardCli(['pipeline', 'list', '--config', 'test.json', '--json'])).toBe(0)
+    expect(JSON.parse(String(out.mock.calls[1]?.[0]))).toEqual(checkoutList)
+  })
+
   it.each([
     [['pipeline']],
     [['pipeline', 'unknown-sub']],

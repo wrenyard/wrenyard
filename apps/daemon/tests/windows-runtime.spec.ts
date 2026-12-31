@@ -10,8 +10,10 @@ import { resolveCommandShell } from '../lib/adapters/shell/shell.mts'
 import { spawnShellProcess, spawnWindowsGated } from '../lib/adapters/shell/process.mts'
 import { runLockedGit } from '../lib/core/project/worktree-driver.mts'
 import { runCommand } from '../lib/core/router/acceptance.mts'
+import { launchOfflineWorker } from '../lib/core/router/offline-worker.mts'
 import { AgentExecutor } from "../lib/daemon/execution/index.mts"
 import { closeWindowsProcessProbe, ownerAlive, processIdentity, PROBE_TIMEOUT_MS, RunRegistry } from '../lib/daemon/execution/run-registry.mts'
+import { launchDetachedCommand, type PipelineSpawnFn } from '../lib/daemon/services/pipelines/runner.mts'
 
 vi.mock('node:child_process', async importOriginal => ({
   ...await importOriginal<typeof import('node:child_process')>(),
@@ -314,14 +316,56 @@ it('preserves CREATE_NO_WINDOW by forcing detached: false and windowsHide: true 
     directChild.child.stdout.end()
     directChild.child.stderr.end()
 
-    // Gated Windows spawn strips detached: true for the gate launcher and keeps inner payload non-detached.
+    // Gated Windows spawn strips detached: true for the gate launcher and keeps inner payload non-detached with non-inherited stdio.
     childWithInheritedPipes()
     const gated = await spawnWindowsGated('git', ['fetch'], { cwd: root, detached: true, windowsHide: true })
     const [, gateArgs, gateOptions] = vi.mocked(spawn).mock.calls.at(-1)!
-    expect(gateOptions).toMatchObject({ cwd: root, detached: false, windowsHide: true })
+    expect(gateOptions).toMatchObject({ cwd: root, detached: false, windowsHide: true, stdio: ['pipe', 'pipe', 'pipe', 'ipc'] })
     expect(String(gateArgs?.[1])).toContain('detached: false')
     expect(String(gateArgs?.[1])).toContain('windowsHide: true')
+    expect(String(gateArgs?.[1])).toContain("stdio: ['ignore', 'pipe', 'pipe']")
+    expect(String(gateArgs?.[1])).not.toContain("'inherit'")
     gated.child.stdin?.end()
+
+    // Detached pipeline supervisor on Windows uses detached: false + unref so libuv passes CREATE_NO_WINDOW instead of DETACHED_PROCESS.
+    const detachedSpawn = vi.fn<PipelineSpawnFn>(() => Object.assign(new EventEmitter(), { pid: 5432, unref: vi.fn() }) as unknown as ReturnType<typeof spawn>)
+    await launchDetachedCommand({
+      runId: 'pl-win-no-window',
+      command: 'Engine\\Build\\BatchFiles\\RunUAT.bat',
+      cwd: root,
+      env: { ComSpec: cmd },
+      logPath: join(root, 'run.log'),
+      resultPath: join(root, 'run.result.json'),
+      spawnFn: detachedSpawn,
+    })
+    expect(detachedSpawn).toHaveBeenCalledExactlyOnceWith(process.execPath, ['-e', expect.any(String)],
+      expect.objectContaining({ cwd: root, detached: false, stdio: 'ignore', windowsHide: true }))
+    expect(String(detachedSpawn.mock.calls[0]?.[1]?.[1])).toContain('detached: false')
+    expect(String(detachedSpawn.mock.calls[0]?.[1]?.[1])).toContain("stdio: ['ignore', 'pipe', 'pipe']")
+    expect(String(detachedSpawn.mock.calls[0]?.[1]?.[1])).toContain('windowsHide: true')
+
+    // Offline router worker host on Windows uses detached: false + unref so libuv passes CREATE_NO_WINDOW instead of DETACHED_PROCESS.
+    vi.mocked(spawn).mockClear()
+    const offlineHost = Object.assign(new EventEmitter(), {
+      pid: 6543,
+      send: vi.fn((_payload, cb?: (err: Error | null) => void) => {
+        cb?.(null)
+        queueMicrotask(() => offlineHost.emit('message', { pid: 7654 }))
+      }),
+      disconnect: vi.fn(),
+      unref: vi.fn(),
+    })
+    vi.mocked(spawn).mockReturnValueOnce(offlineHost as unknown as ReturnType<typeof spawn>)
+    await expect(launchOfflineWorker({
+      modelChain: ['fixture/default'],
+      cwd: root,
+      prompt: 'Check offline worker flags',
+      meta: { runId: 'offline-flags', resultFilePath: join(root, 'offline.json') },
+    })).resolves.toEqual({ pid: 7654, hostPid: 6543 })
+    expect(spawn).toHaveBeenCalledExactlyOnceWith(process.execPath, expect.any(Array),
+      expect.objectContaining({ detached: false, windowsHide: true, stdio: ['ignore', 'ignore', 'ignore', 'ipc'] }))
+    expect(offlineHost.disconnect).toHaveBeenCalledOnce()
+    expect(offlineHost.unref).toHaveBeenCalledOnce()
 
     // Locked integration Git on Windows spawns its gate with detached: false and windowsHide: true.
     vi.mocked(spawn).mockClear()

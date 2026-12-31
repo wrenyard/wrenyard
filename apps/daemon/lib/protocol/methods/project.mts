@@ -286,9 +286,13 @@ export const projectWorktreeCreateParamsSchema = {
   properties: {
     project: { type: 'string', minLength: 1, description: 'Project to create the worktree for.' },
     worktree_id: { type: 'string', minLength: 1, description: 'Optional fixed worktree id; omitted ids are generated.' },
-    branch: { type: 'string', minLength: 1, description: 'Branch to check out; omitted uses a generated wrenyard/<id> branch.' },
+    ref: { type: 'string', minLength: 1, description: 'Existing local base branch to create a new wrenyard/<id> branch from; mutually exclusive with branch.' },
+    branch: { type: 'string', minLength: 1, description: 'Existing local branch to attach directly (or legacy managed wrenyard/... branch); mutually exclusive with ref.' },
   },
-  additionalProperties: true,
+  not: {
+    required: ['ref', 'branch'],
+  },
+  additionalProperties: false,
 } as const satisfies JsonSchema
 
 export const projectWorktreeCreateResultSchema = {
@@ -299,11 +303,13 @@ export const projectWorktreeCreateResultSchema = {
     worktree_id: { type: 'string', minLength: 1, description: 'Id of the created worktree.' },
     path: { type: 'string', minLength: 1, description: 'Absolute filesystem path of the created worktree.' },
     branch: { type: 'string', minLength: 1, description: 'Branch the created worktree is on.' },
+    ref: { type: 'string', minLength: 1, description: 'Local base branch used to create a generated wrenyard/<id> branch.' },
+    branch_ownership: { type: 'string', enum: ['cli_managed', 'external'], description: 'Ownership classification of the checked-out branch.' },
     cow: { type: 'boolean' },
     lfs_cow: { type: 'boolean' },
     prewarmed: { type: 'array', items: { type: 'string' } },
   },
-  additionalProperties: true,
+  additionalProperties: false,
 } as const satisfies JsonSchema
 
 export const projectWorktreeMergeParamsSchema = {
@@ -313,7 +319,7 @@ export const projectWorktreeMergeParamsSchema = {
     project: { type: 'string', minLength: 1, description: 'Project that owns the worktree to merge.' },
     worktree_id: { type: 'string', minLength: 1, description: 'Managed worktree to rebase, merge, and remove.' },
   },
-  additionalProperties: true,
+  additionalProperties: false,
 } as const satisfies JsonSchema
 
 export const projectWorktreeMergeResultSchema = {
@@ -345,7 +351,7 @@ export const projectWorktreeRebaseParamsSchema = {
     project: { type: 'string', minLength: 1, description: 'Project that owns the worktree to rebase.' },
     worktree_id: { type: 'string', minLength: 1, description: 'Managed worktree to rebase onto its target branch.' },
   },
-  additionalProperties: true,
+  additionalProperties: false,
 } as const satisfies JsonSchema
 
 export const projectWorktreeRebaseCommitSchema = {
@@ -396,7 +402,7 @@ export const projectWorktreeRemoveParamsSchema = {
     worktree_id: { type: 'string', minLength: 1, description: 'Managed worktree id to remove.' },
     project: { type: 'string', minLength: 1, description: 'Optional owning project to validate before removing.' },
   },
-  additionalProperties: true,
+  additionalProperties: false,
 } as const satisfies JsonSchema
 
 export const projectWorktreeRemoveResultSchema = {

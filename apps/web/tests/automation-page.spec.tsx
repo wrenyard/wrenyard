@@ -32,6 +32,7 @@ import {
   pipelineVisualState,
   type PipelineVisualState,
 } from '../src/renderer/pages/automation';
+import { formatRunPhase } from '../src/renderer/pages/automation/model';
 
 const copyTextMock = vi.hoisted(() => vi.fn(async () => {}));
 vi.mock('../src/renderer/lib/desktop', async original => ({
@@ -883,5 +884,126 @@ describe('Semantic pipeline status icons, 11-state derivation, and skipped run p
     const failedItem = host.querySelector<HTMLLIElement>('[data-run-item="run-fail-0"]')!;
     expect(failedItem.querySelector('[data-status-icon="failed"]')).not.toBeNull();
     expect(failedItem.textContent).toContain('exit 2');
+  });
+});
+
+describe('ST-7: PipelineDetail readonly checkout config and extended run summary fields', () => {
+  it('renders readonly checkout mode and phase/worktreeId/checkoutBranch/checkoutRef/checkoutSha/commandStatus/cleanupError without edit controls', async () => {
+    const shaFull = 'abcdef1234567890abcdef1234567890abcdef12';
+    const activeRun = makeRun({
+      runId: 'run-co-active',
+      project: 'demo',
+      pipelineId: 'isolated-ci',
+      env: 'mac-mini',
+      status: 'queued',
+      phase: 'waiting_worktree',
+      worktreeId: 'wt88aa11',
+      checkoutBranch: 'wrenyard/pipeline/run-co-active',
+      checkoutRef: 'main',
+      checkoutSha: shaFull,
+      finishedAt: undefined,
+      durationMs: undefined,
+      exitCode: undefined,
+    });
+    const completedWithCleanupErr = makeRun({
+      runId: 'run-co-warn',
+      project: 'demo',
+      pipelineId: 'isolated-ci',
+      env: 'mac-mini',
+      status: 'succeeded',
+      worktreeId: 'wt99bb22',
+      checkoutBranch: 'wrenyard/pipeline/run-co-warn',
+      checkoutRef: 'main',
+      checkoutSha: shaFull,
+      commandStatus: 'succeeded',
+      cleanupError: 'Managed temp path cleanup failed; slot quarantined.',
+      exitCode: 0,
+    });
+
+    const pipelines: PipelineSummary[] = [
+      makePipeline({
+        project: 'demo',
+        activeRunId: 'run-co-active',
+        config: {
+          id: 'isolated-ci',
+          name: 'Isolated CI',
+          env: 'mac-mini',
+          checkout: { ref: 'main' },
+          command: 'pnpm test',
+        },
+        lastRun: activeRun,
+      }),
+      makePipeline({
+        project: 'demo',
+        config: {
+          id: 'branch-ci',
+          name: 'Branch CI',
+          env: 'mac-mini',
+          checkout: { branch: 'release/v1' },
+          command: 'pnpm verify',
+        },
+      }),
+    ];
+
+    const { api, spies } = createMockApi();
+    spies.runs.mockImplementation(async params => {
+      if (params?.pipelineId === 'isolated-ci') {
+        return { runs: [activeRun, completedWithCleanupErr], hasMore: false };
+      }
+      return { runs: [], hasMore: false };
+    });
+
+    await renderAutomation({ layout: 'regular', pipelines, api });
+
+    await act(async () => {
+      host.querySelector<HTMLButtonElement>('[data-pipeline-row="demo:isolated-ci"]')!.click();
+    });
+
+    await vi.waitFor(() => {
+      expect(host.querySelector('[data-automation-detail="demo:isolated-ci"]')).not.toBeNull();
+      expect(host.querySelectorAll('[data-run-item]')).toHaveLength(2);
+    });
+
+    // Readonly config summary displays checkout mode and contains zero editable inputs.
+    const configSummary = host.querySelector<HTMLElement>('[data-automation-config-summary]')!;
+    expect(configSummary.querySelector('[data-pipeline-checkout-config]')?.textContent).toContain('ref main');
+    expect(configSummary.querySelectorAll('form, input, textarea, select')).toHaveLength(0);
+
+    // Active run row displays phase, worktreeId, checkoutBranch, checkoutRef, checkoutSha.
+    const activeRow = host.querySelector<HTMLLIElement>('[data-run-item="run-co-active"]')!;
+    expect(activeRow.querySelector('[data-run-phase="waiting_worktree"]')?.textContent).toContain('等待工作区');
+    expect(activeRow.querySelector('[data-run-worktree-id="wt88aa11"]')?.textContent).toContain('wt:wt88aa11');
+    expect(activeRow.querySelector('[data-run-checkout-branch="wrenyard/pipeline/run-co-active"]')).not.toBeNull();
+    expect(activeRow.querySelector('[data-run-checkout-ref="main"]')?.textContent).toContain('ref:main');
+    expect(activeRow.querySelector('[data-run-checkout-sha]')?.textContent).toContain('@abcdef1');
+
+    // Verify preparing and releasing phases format cleanly per §1.2 enum.
+    expect(formatRunPhase('project_queue')).toBe('项目队列等待');
+    expect(formatRunPhase('waiting_worktree')).toBe('等待工作区');
+    expect(formatRunPhase('preparing')).toBe('准备工作区');
+    expect(formatRunPhase('releasing')).toBe('释放工作区');
+
+    // Completed run with cleanupError displays commandStatus and cleanupError separately.
+    const warnRow = host.querySelector<HTMLLIElement>('[data-run-item="run-co-warn"]')!;
+    expect(warnRow.querySelector('[data-run-command-status="succeeded"]')?.textContent).toContain('命令成功');
+    expect(warnRow.querySelector('[data-run-cleanup-error]')?.textContent).toContain('清理异常');
+
+    // Expanding shows full readonly checkout metadata and separate cleanupError alert.
+    await act(async () => {
+      warnRow.querySelector<HTMLButtonElement>('[data-run-toggle="run-co-warn"]')!.click();
+    });
+    const detail = host.querySelector<HTMLElement>('[data-pipeline-run-detail="run-co-warn"]')!;
+    expect(detail.querySelector('[data-pipeline-run-checkout]')?.textContent).toContain('wt99bb22');
+    expect(detail.querySelector('[data-pipeline-run-checkout]')?.textContent).toContain('命令成功');
+    expect(detail.querySelector('[data-pipeline-cleanup-error]')?.textContent).toContain('slot quarantined');
+
+    // Switching to branch checkout pipeline displays branch mode.
+    await act(async () => {
+      host.querySelector<HTMLButtonElement>('[data-pipeline-row="demo:branch-ci"]')!.click();
+    });
+    await vi.waitFor(() => {
+      expect(host.querySelector('[data-automation-detail="demo:branch-ci"]')).not.toBeNull();
+    });
+    expect(host.querySelector('[data-pipeline-checkout-config]')?.textContent).toContain('分支 release/v1');
   });
 });

@@ -765,6 +765,45 @@ async function writeCacheFingerprints(path: string | undefined, records: Record<
   } finally { await rm(temporary, { force: true }) }
 }
 
+/**
+ * Verify that every direct entry and required directory present in `source`
+ * still exists (and matches type, plus file size/mtime for direct files) in
+ * `destination`. Target-only entries are ignored so slot-owned caches are
+ * never treated as mismatches or deleted.
+ */
+async function prewarmTargetMatchesSource(source: string, destination: string): Promise<boolean> {
+  try {
+    const checkDir = async (srcDir: string, dstDir: string, depth: number): Promise<boolean> => {
+      const dstInfo = await diskEntry(dstDir)
+      if (!dstInfo || !dstInfo.isDirectory()) return false
+      const entries = await readdir(srcDir, { withFileTypes: true })
+      for (const entry of entries) {
+        const srcChild = join(srcDir, entry.name)
+        const dstChild = join(dstDir, entry.name)
+        const dstChildInfo = await diskEntry(dstChild)
+        if (!dstChildInfo) return false
+        if (entry.isDirectory()) {
+          if (!dstChildInfo.isDirectory()) return false
+          // Recurse to verify required nested directories exist in the reused slot.
+          if (depth < 8 && !await checkDir(srcChild, dstChild, depth + 1)) return false
+        } else if (entry.isFile()) {
+          if (!dstChildInfo.isFile()) return false
+          if (depth === 0) {
+            const srcChildInfo = await lstat(srcChild)
+            if (srcChildInfo.size !== dstChildInfo.size || Math.abs(srcChildInfo.mtimeMs - dstChildInfo.mtimeMs) >= 1) {
+              return false
+            }
+          }
+        }
+      }
+      return true
+    }
+    return await checkDir(source, destination, 0)
+  } catch {
+    return false
+  }
+}
+
 /** Check whole-directory ignores before considering per-file Git filtering. */
 export async function prewarmCaches(runtime: CowRuntime, probe: CowProbe, target: CacheTarget): Promise<string[]> {
   const { checkout, worktreePath, prewarm } = target
@@ -789,7 +828,7 @@ export async function prewarmCaches(runtime: CowRuntime, probe: CowProbe, target
       present = !!entry
       if (!await sameVolume(probe, runtime.platform, source) || !await sameVolume(probe, runtime.platform, present ? destination : parent)) { skip('cross_volume'); continue }
       const fingerprint = target.reused && present ? await cacheSourceFingerprint(source) : undefined
-      if (fingerprint && fingerprints[rel] === fingerprint) {
+      if (fingerprint && fingerprints[rel] === fingerprint && await prewarmTargetMatchesSource(source, destination)) {
         runtime.log(`cache_prewarm_up_to_date(${rel}, fast_path)`)
         continue
       }

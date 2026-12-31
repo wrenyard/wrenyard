@@ -1,4 +1,5 @@
 import type { JsonSchema } from '../common/jsonrpc.ts'
+import { PIPELINE_RUN_PHASES } from '../pipeline/types.ts'
 import { ADMISSION_ZONES, PRESSURE_REASONS, type AdmissionStatus } from '../workspace/router-resources.ts'
 
 export interface DaemonShutdownParams {
@@ -70,11 +71,46 @@ export const workspaceSyncStatusSchema = {
   additionalProperties: false,
 } as const satisfies JsonSchema
 
+export const DAEMON_BLOCKING_PIPELINE_PHASES = [
+  ...PIPELINE_RUN_PHASES,
+  'reviewing',
+  'running',
+] as const
+
+export type DaemonBlockingPipelinePhase = typeof DAEMON_BLOCKING_PIPELINE_PHASES[number]
+
+export interface DaemonBlockingPipelineRun {
+  runId: string
+  project: string
+  pipelineId: string
+  phase: DaemonBlockingPipelinePhase
+  durationMs: number
+  checkout: boolean
+  drainExempt: boolean
+}
+
+export const daemonBlockingPipelineRunSchema = {
+  type: 'object',
+  required: ['runId', 'project', 'pipelineId', 'phase', 'durationMs', 'checkout', 'drainExempt'],
+  additionalProperties: false,
+  properties: {
+    runId: { type: 'string', minLength: 1 },
+    project: { type: 'string', minLength: 1 },
+    pipelineId: { type: 'string', minLength: 1 },
+    phase: { type: 'string', enum: DAEMON_BLOCKING_PIPELINE_PHASES },
+    durationMs: { type: 'integer', minimum: 0 },
+    checkout: { type: 'boolean' },
+    drainExempt: { type: 'boolean' },
+  },
+} as const satisfies JsonSchema
+
 export interface DaemonStatusResult {
   ok: true
   shutting_down: boolean
   idle: boolean
   activeExecutionCount: number
+  /** Active pipeline runs currently blocking graceful shutdown/restart drain. */
+  blockingPipelines?: DaemonBlockingPipelineRun[]
   web?: { enabled: boolean; port: number | null; url: string | null }
   workspaceRoot?: string
   workspaceConfigured?: boolean
@@ -102,6 +138,7 @@ export const daemonStatusResultSchema = {
     shutting_down: { type: 'boolean' },
     idle: { type: 'boolean' },
     activeExecutionCount: { type: 'integer', minimum: 0 },
+    blockingPipelines: { type: 'array', items: daemonBlockingPipelineRunSchema },
     workspaceRoot: { type: 'string' },
     workspaceConfigured: { type: 'boolean' },
     selfUpdate: {

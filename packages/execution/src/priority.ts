@@ -68,7 +68,7 @@ function niceCommand(file: string, args: readonly string[], work: ProcessWork): 
 const windowsLauncher = `
 const { spawn } = require('node:child_process')
 const { constants, getPriority, setPriority } = require('node:os')
-function launch({ file, args, argv0, windowsVerbatimArguments, inheritStdin = false }) {
+function launch({ file, args, argv0, windowsVerbatimArguments, inheritStdin = false, pipeStdout = true, pipeStderr = true }) {
   try {
     const target = constants.priority.PRIORITY_BELOW_NORMAL
     if (getPriority() < target) setPriority(0, target)
@@ -77,9 +77,56 @@ function launch({ file, args, argv0, windowsVerbatimArguments, inheritStdin = fa
     process.send({ priorityError: category })
   }
   if (process.connected) process.disconnect()
-  const child = spawn(file, args, { argv0, windowsVerbatimArguments, detached: false, windowsHide: true, stdio: [inheritStdin ? 0 : 'ignore', 1, 2] })
-  child.once('error', error => { process.stderr.write(error.message + '\\n'); process.exitCode = 127 })
-  child.once('exit', (code, signal) => { process.exitCode = code ?? 128 + (constants.signals[signal] || 0) })
+  process.stdout?.on?.('error', () => {})
+  process.stderr?.on?.('error', () => {})
+  // Avoid inherited stdio descriptors so libuv keeps CREATE_NO_WINDOW on the Windows workload.
+  const child = spawn(file, args, {
+    argv0,
+    windowsVerbatimArguments,
+    detached: false,
+    windowsHide: true,
+    stdio: [inheritStdin ? 'pipe' : 'ignore', pipeStdout ? 'pipe' : 'ignore', pipeStderr ? 'pipe' : 'ignore'],
+  })
+  if (inheritStdin && child.stdin && typeof process.stdin?.pipe === 'function') {
+    child.stdin.on('error', () => {})
+    process.stdin.on?.('error', () => {})
+    process.stdin.pipe(child.stdin)
+  }
+  if (pipeStdout && child.stdout && typeof process.stdout?.on === 'function') {
+    child.stdout.on('error', () => {})
+    child.stdout.pipe(process.stdout, { end: false })
+  }
+  if (pipeStderr && child.stderr && typeof process.stderr?.on === 'function') {
+    child.stderr.on('error', () => {})
+    child.stderr.pipe(process.stderr, { end: false })
+  }
+  let drain
+  const armDrain = () => {
+    if (typeof setTimeout !== 'function') return
+    clearTimeout(drain)
+    drain = setTimeout(() => { child.stdout?.destroy(); child.stderr?.destroy() }, 1000)
+    drain.unref?.()
+  }
+  const releaseStdin = () => {
+    if (inheritStdin && child.stdin && typeof process.stdin?.unpipe === 'function') {
+      process.stdin.unpipe(child.stdin)
+      process.stdin.destroy?.()
+    }
+  }
+  child.once('error', error => {
+    if (typeof clearTimeout === 'function') clearTimeout(drain)
+    releaseStdin()
+    process.stderr.write(error.message + '\\n')
+    process.exitCode = 127
+  })
+  child.once('exit', (code, signal) => {
+    process.exitCode = code ?? 128 + (constants.signals[signal] || 0)
+    releaseStdin()
+    armDrain()
+    child.stdout?.on('data', armDrain)
+    child.stderr?.on('data', armDrain)
+  })
+  child.once('close', () => { if (typeof clearTimeout === 'function') clearTimeout(drain) })
 }
 process.once('message', launch)
 process.once('disconnect', () => process.removeListener('message', launch))
@@ -98,8 +145,10 @@ function outputStdio(options: SpawnOptions, index: 1 | 2) {
 export function spawnWindowsBatch(file: string, args: readonly string[], options: SpawnOptions, work: ProcessWork): ChildProcess {
   const { argv0, windowsVerbatimArguments, detached: _detached, ...launcherOptions } = options
   const stdin = typeof options.stdio === 'string' ? options.stdio : options.stdio?.[0] ?? 'ignore'
+  const stdout = outputStdio(options, 1)
+  const stderr = outputStdio(options, 2)
   const child = spawn(launcherNode(), ['--eval', windowsLauncher], {
-    ...launcherOptions, detached: false, windowsHide: true, stdio: [stdin, outputStdio(options, 1), outputStdio(options, 2), 'ipc'],
+    ...launcherOptions, detached: false, windowsHide: true, stdio: [stdin, stdout, stderr, 'ipc'],
   })
   if (!child.pid) {
     // No launcher PID means the OS never created it and it could not have run the payload.
@@ -110,7 +159,17 @@ export function spawnWindowsBatch(file: string, args: readonly string[], options
     if (message.priorityError) priorityFailure(work, { code: message.priorityError })
   })
   windowsGates.set(child, () => {
-    if (child.connected) child.send({ file, args, argv0, windowsVerbatimArguments, inheritStdin: stdin !== 'ignore' }, () => {})
+    if (child.connected) {
+      child.send({
+        file,
+        args,
+        argv0,
+        windowsVerbatimArguments,
+        inheritStdin: stdin !== 'ignore',
+        pipeStdout: stdout !== 'ignore',
+        pipeStderr: stderr !== 'ignore',
+      }, () => {})
+    }
   })
   return child
 }

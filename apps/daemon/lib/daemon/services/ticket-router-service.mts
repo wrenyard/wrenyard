@@ -8,6 +8,7 @@ import { resolveRoleLaunchChain, resolveRoleLaunchModel } from '../../config/end
 import { resolveEnvName } from '../../config/env-name.mts'
 import type { WrenyardServiceConfig } from '../../config/types.mts'
 import { DEFAULT_PAUSE_GRACE_MS, TicketRouter } from '../../core/router/engine.mts'
+import type { WorktreeLeaseCoordinator } from '../../core/project/lease-coordinator.mts'
 import type { WorktreeDiskPreflightDeps } from '../../core/router/worktree-disk-preflight.mts'
 import { DEFAULT_PI_SESSION_TIMEOUT_MS } from '../../config/types.mts'
 import type { ResourceBudgetManager } from '../../core/resources/budget-manager.mts'
@@ -168,9 +169,11 @@ export class TicketRouterService {
     private readonly budget: ResourceBudgetManager, runtime?: AgentExecutor,
     readonly channelBridge?: ChannelTicketBridge, readonly events?: TicketEventBus, readonly isRegisteredBot?: (id: string) => boolean,
     log?: (level: 'info' | 'warn', message: string, meta?: unknown) => void,
-    diskPreflight?: WorktreeDiskPreflightDeps) {
+    diskPreflight?: WorktreeDiskPreflightDeps,
+    leaseCoordinator?: WorktreeLeaseCoordinator) {
     this.engine = new TicketRouter(workspace, budget, runtime, channelBridge && (() => channelBridge.flush()), events, log,
-      () => readConfig().router, () => resolveEnvName(readConfig()), diskPreflight ? { diskPreflight } : undefined)
+      () => readConfig().router, () => resolveEnvName(readConfig()),
+      (diskPreflight || leaseCoordinator) ? { ...(diskPreflight ? { diskPreflight } : {}), ...(leaseCoordinator ? { leaseCoordinator } : {}) } : undefined)
     this.workspaceSync = new WorkspaceSync(workspace, readConfig)
     this.activityRead = new ActivityReadStateStore({ stateRoot: resolveWrenyardStateRoot(), workspaceRoot: workspace })
     const readCache = new TicketReadCache()
@@ -438,6 +441,16 @@ export class TicketRouterService {
       }),
       'ticket.update': scopedResult(async (p, _signal, caller) => {
         const { actor = 'local', workspace: _workspace, uploads, ...args } = p
+        const requestedWorktreeId = args.worktree_id?.trim()
+        if (requestedWorktreeId) {
+          const wtMeta = await this.engine.projects.readWorktreeMetadataAsync(requestedWorktreeId)
+          if (wtMeta?.lease?.branch_ownership === 'external') {
+            throw new TicketError(
+              'external_branch_protected',
+              `Worktree ${requestedWorktreeId} checks out external branch '${wtMeta.lease.branch}' and cannot be bound to a ticket.`,
+            )
+          }
+        }
         const { before, ticket } = await this.uploads.use(uploads, files => board(b => ({ before: b.view(args.key), ticket: b.update(args.key, args, actor, caller?.enrichment, files) }), caller))
         // Work on the completed ticket has not started, so there is no active ticket conversation to notify yet.
         if (caller?.enrichment && (ticket.status === 'todo' || ticket.status === 'backlog')) return ticket

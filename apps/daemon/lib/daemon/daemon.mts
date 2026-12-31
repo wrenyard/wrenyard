@@ -9,6 +9,9 @@ import { SelfUpdate } from './services/self-update.mts'
 import { PREVIOUS_SUITE_VERSION_ENV, REJECTED_SUITE_VERSION_ENV, SELF_UPDATE_EXIT_CODE } from '../layout/managed-install.mts'
 import { bundledSuiteRoot, bundledSuiteVersion, runningFromBundle } from '../layout/suite-root.mts'
 import { ProjectManager } from '../core/project/manager.mts'
+import { WorktreeLeaseCoordinator } from '../core/project/lease-coordinator.mts'
+import { runRecoveryBarrier } from '../core/project/recovery-barrier.mts'
+import { WorktreeDiskPreflight } from '../core/router/worktree-disk-preflight.mts'
 import { ResourceBudgetManager } from '../core/resources/budget-manager.mts'
 import { SystemResourceSampler, type MachineResources, type ResourceSampler } from '../core/resources/sampler.mts'
 import { TicketBoard } from '../core/ticket/store.mts'
@@ -184,6 +187,26 @@ export function registerDaemonMeshCalls(
   if (pipelines) registerPipelineMeshCalls(calls, pipelines)
 }
 
+export const DAEMON_TICKET_MUTATION_METHODS = [
+  'channel.card.action', 'channel.attachment.upload', 'ticket.attachment.upload', 'ticket.create',
+  'ticket.syncPlanned', 'ticket.ac.mark', 'ticket.botReply', 'ticket.start', 'ticket.update',
+  'ticket.transition', 'ticket.reopen', 'ticket.deliver', 'ticket.rework', 'ticket.comment',
+  'ticket.links', 'ticket.close', 'ticket.chat.send', 'ticket.link', 'ticket.unlink', 'ticket.spec',
+  'ticket.session.add', 'ticket.session.update', 'ticket.session.start', 'ticket.session.send',
+  'router.tick', 'router.drain', 'router.resume',
+] as const
+
+export const DAEMON_WORKTREE_MUTATION_METHODS = [
+  'project.worktree.create', 'project.worktree.remove', 'project.worktree.merge', 'project.worktree.rebase',
+] as const
+
+export const DAEMON_BLOCKED_DURING_SHUTDOWN: ReadonlySet<string> = new Set([
+  ...DAEMON_TICKET_MUTATION_METHODS,
+  'storage.cleanup.preview', 'storage.cleanup.run',
+  ...DAEMON_WORKTREE_MUTATION_METHODS,
+  'session.send', 'event.list', 'workspace.sync', 'pipeline.trigger',
+])
+
 export interface DaemonAdmissionOptions {
   isShuttingDown: () => boolean
   isSwitching?: () => boolean
@@ -227,6 +250,7 @@ function minimumFreeDiskBytes(): number {
 /** The workspace-scoped services one root owns; replaced whole on a switch. */
 interface WorkspaceScopedResources {
   eventPolls: AbortController
+  leaseCoordinator: WorktreeLeaseCoordinator
   ticketRouter: TicketRouterService
   workspaceRoot: string
   workspaceDocService: WorkspaceDocService
@@ -483,6 +507,7 @@ export class WrenyardDaemon implements RunningWrenyardDaemon {
    * RPC, signals and the parent message all bind straight to it.
    */
   readonly requestShutdown = (reason: string, force = false): void => {
+    this.shutdownForce ||= force
     // Stop the scheduler first: no scheduled fire may start a new turn once a
     // shutdown is requested, and drain only waits for admitted work. This runs
     // even before resources exist, so a request during startup stops the
@@ -491,9 +516,9 @@ export class WrenyardDaemon implements RunningWrenyardDaemon {
     void this.resources?.runtime.piRuntime.shutdown().catch(error => writeDaemonLog('warn', 'pi runtime shutdown failed', error))
     void this.resources?.ticketRouter.stop().catch(error => writeDaemonLog('warn', 'ticket router shutdown failed', error))
     this.scheduler?.stop()
-    this.pipelines?.stopScheduling()
+    this.pipelines?.beginDrain(reason, this.shutdownForce)
+    this.resources?.ticketRouter.engine.leaseCoordinator.cancelAllWaiters('Daemon is shutting down.')
     void this.botAgents?.stop()
-    this.shutdownForce ||= force
     writeDaemonLog('info', `shutdown requested: reason=${JSON.stringify(reason)} force=${this.shutdownForce}`)
     this.shutdownRequestedFlag = true
     this.resolveShutdownRequested()
@@ -622,20 +647,63 @@ export class WrenyardDaemon implements RunningWrenyardDaemon {
 
   /**
    * Waits for admitted work to finish by polling isIdle() every 200ms until the
-   * daemon is idle, an explicit force skips the wait, or the drain exceeds
-   * SHUTDOWN_DRAIN_TIMEOUT_MS. On timeout the drain escalates to force so the
-   * caller cancels active work instead of waiting forever. Never closes the
-   * daemon. A force takes effect within one 200ms tick.
+   * daemon is idle, an explicit force skips the wait, or non-exempt work exceeds
+   * SHUTDOWN_DRAIN_TIMEOUT_MS. Already-spawned isolated-checkout CI pipelines are
+   * exempt from the 20s auto-kill limit on normal graceful restart and wait for
+   * natural completion unless explicitly forced (`--force` or a second signal).
    */
   async drain(): Promise<void> {
-    const deadline = Date.now() + SHUTDOWN_DRAIN_TIMEOUT_MS
-    while (!this.shutdownForce && this.resources && !this.isIdle()) {
-      if (Date.now() >= deadline) {
+    if (!this.resources) return
+    await drainShutdownWork({
+      timeoutMs: SHUTDOWN_DRAIN_TIMEOUT_MS,
+      pollMs: 200,
+      isForced: () => this.shutdownForce,
+      isIdle: () => !this.resources || this.isIdle(),
+      hasNonExemptWork: () => this.hasNonExemptWork(),
+      hasDrainExemptPipelines: () => this.resources?.pipelines.hasActiveDrainExemptRuns() === true,
+      cancelNonExemptWork: () => this.cancelNonExemptWork(),
+      onTimeoutEscalation: () => {
         writeDaemonLog('warn', `shutdown drain exceeded ${SHUTDOWN_DRAIN_TIMEOUT_MS}ms; cancelling active work`)
         this.shutdownForce = true
-        break
-      }
-      await sleep(200)
+      },
+      onExemptTimeoutNotice: () => {
+        const blockers = this.resources?.pipelines.blockingShutdownRuns() ?? []
+        writeDaemonLog('info', `shutdown drain exceeded ${SHUTDOWN_DRAIN_TIMEOUT_MS}ms; continuing to wait for spawned isolated-checkout pipelines`, {
+          blockingPipelines: blockers,
+        })
+      },
+    })
+  }
+
+  private hasNonExemptWork(): boolean {
+    const resources = this.resources
+    if (!resources) return false
+    return resources.session.hasRunningTurns()
+      || resources.ticketRouter.ticking
+      || resources.scheduler.ticking
+      || resources.pipelines.hasNonExemptActiveAttachedRuns()
+      || resources.rpcRouter.activeWorkRequestCount > 0
+      || resources.botAgents.busy
+      || resources.runtime.piRuntime.activeCount > 0
+  }
+
+  private async cancelNonExemptWork(): Promise<void> {
+    const resources = this.resources
+    if (!resources) return
+    try {
+      await resources.runtime.piRuntime.shutdown()
+    } catch (error) {
+      writeDaemonLog('warn', 'pi runtime non-exempt drain cancellation failed', error)
+    }
+    try {
+      await resources.session.close()
+    } catch (error) {
+      writeDaemonLog('warn', 'session non-exempt drain cancellation failed', error)
+    }
+    try {
+      await resources.pipelines.stopNonExemptRuns()
+    } catch (error) {
+      writeDaemonLog('warn', 'pipeline non-exempt drain cancellation failed', error)
     }
   }
 
@@ -870,6 +938,21 @@ async function createWrenyardDaemonResources(
     const channelStore: ChannelStore = new ChannelStore({ stateRoot: sessionStateRoot, workspaceRoot,
       envName: () => resolveEnvName(runtime.readConfig()),
       botName: id => botAgents.list().find(bot => bot.id === id)?.name })
+    let ticketRouterRef: TicketRouterService | undefined
+    const sharedProjectManager = new ProjectManager({
+      workspaceRoot,
+      readWorktreeConfig: () => runtime.readConfig().router,
+      isRetiring: id => ticketRouterRef?.engine.isRetiringSlot(id) ?? false,
+    })
+    const sharedDiskPreflight = new WorktreeDiskPreflight({ log: writeDaemonLog })
+    const leaseCoordinator = new WorktreeLeaseCoordinator({
+      manager: sharedProjectManager,
+      diskPreflight: sharedDiskPreflight,
+      readMinFreeDiskMb: () => runtime.readConfig().router?.minFreeDiskMb,
+      isDraining: () => options.isShuttingDown() || options.isSwitching?.() === true,
+      requireRecoveryBarrier: true,
+      log: writeDaemonLog,
+    })
     const pipelines = new PipelineService({
       workspaceRoot,
       stateDir: resolveWrenyardPipelinesDir(workspaceRoot),
@@ -877,6 +960,7 @@ async function createWrenyardDaemonResources(
       readConfig: runtime.readConfig,
       piRuntime: runtime.piRuntime,
       eventBus: getWrenyardEventBus(),
+      leaseCoordinator,
       canRun: () => !options.isShuttingDown() && options.isSwitching?.() !== true,
       // Late binding: botAgents is constructed right below and started before pipelines.start().
       onFailureEscalation: async (payload) => {
@@ -985,7 +1069,19 @@ async function createWrenyardDaemonResources(
       await stopWatchingProjects()
       throw error
     }
-    const ticketRouter = new TicketRouterService(workspaceRoot, runtime.readConfig, runtime.budget, runtime.piRuntime, channelBridge, ticketEvents, botAgents.hasBot, writeDaemonLog)
+    const ticketRouter = new TicketRouterService(
+      workspaceRoot,
+      runtime.readConfig,
+      runtime.budget,
+      runtime.piRuntime,
+      channelBridge,
+      ticketEvents,
+      botAgents.hasBot,
+      writeDaemonLog,
+      undefined,
+      leaseCoordinator,
+    )
+    ticketRouterRef = ticketRouter
     ticketRouter.botAlerts = botAgents.alerts
     ticketRouter.backgroundTasks = botAgents.backgroundTasks
     ticketRouter.channelActivity = botAgents.ticketActivity
@@ -1003,6 +1099,7 @@ async function createWrenyardDaemonResources(
     }
     return {
       eventPolls: new AbortController(),
+      leaseCoordinator,
       ticketRouter,
       workspaceRoot,
       workspaceDocService,
@@ -1033,6 +1130,7 @@ async function createWrenyardDaemonResources(
    */
   const registerWorkspaceRoutes = (bindings: WorkspaceScopedResources): void => {
     coreOptions.projectManager = bindings.ticketRouter.engine.projects
+    coreOptions.leaseCoordinator = bindings.leaseCoordinator
     coreOptions.onProjectsChanged = bindings.reconcileProjectChannels
     coreOptions.eventPollSignal = bindings.eventPolls.signal
     registerCoreHandlers(rpcRouter, coreOptions)
@@ -1057,6 +1155,18 @@ async function createWrenyardDaemonResources(
       await bindings.ticketRouter.engine.restoreResources()
     } catch (error) { writeDaemonLog('warn', 'resource slot restore failed', error) }
   }
+  const runWorkspaceRecoveryBarrier = async (bindings: WorkspaceScopedResources) => {
+    try {
+      await runRecoveryBarrier({
+        coordinator: bindings.leaseCoordinator,
+        pipelineStore: bindings.pipelines.store,
+        log: writeDaemonLog,
+      })
+    } catch (error) {
+      writeDaemonLog('warn', 'worktree recovery barrier failed', error)
+      bindings.leaseCoordinator.markRecoveryComplete()
+    }
+  }
   await runtime.piRuntime.recoverOrphans()
   let workspaceScoped: WorkspaceScopedResources
   try {
@@ -1066,6 +1176,8 @@ async function createWrenyardDaemonResources(
     throw error
   }
   await restoreResourceSlots(workspaceScoped)
+  // Unified Recovery Barrier completes before IPC, Router dispatch, or Pipeline triggers open.
+  await runWorkspaceRecoveryBarrier(workspaceScoped)
   // A previous daemon may have died with external Pi sessions still marked running; settle them from their results before anything lists them.
   await workspaceScoped.ticketSessions.reconcileAll()
   await runtime.piRuntime.startManagedBash()
@@ -1101,6 +1213,7 @@ async function createWrenyardDaemonResources(
     workspaceSwitch: options.workspaceSwitch,
     resourceSnapshot: () => runtime.budget.snapshot(),
     daemonActiveWork: () => ({ activeExecutionCount: runtime.piRuntime.activeCount }),
+    blockingPipelines: () => workspaceScoped.pipelines.blockingShutdownRuns(),
     lowDiskState: options.lowDiskState,
     workspaceDocService: workspaceScoped.workspaceDocService,
     gatewayConnection: async () => ({ models: (await runtime.directory.read()).models }),
@@ -1127,14 +1240,11 @@ async function createWrenyardDaemonResources(
   options.onBotAgents?.(workspaceScoped.botAgents)
 
   // During drain, preserve status/cancel/signals and the calls required by
-  // admitted work. New top-level dispatch and long polling cannot hold the
-  // daemon open or create more work after the shutdown request is accepted.
-  const ticketMutations = ['channel.card.action', 'channel.attachment.upload', 'ticket.attachment.upload', 'ticket.create', 'ticket.syncPlanned', 'ticket.ac.mark', 'ticket.botReply', 'ticket.start', 'ticket.update', 'ticket.transition', 'ticket.reopen', 'ticket.deliver', 'ticket.rework', 'ticket.comment', 'ticket.links', 'ticket.close', 'ticket.chat.send', 'ticket.link', 'ticket.unlink', 'ticket.spec', 'ticket.session.add', 'ticket.session.update', 'ticket.session.start', 'ticket.session.send', 'router.tick', 'router.drain', 'router.resume']
+  // admitted work. New top-level dispatch, worktree mutations, and long polling
+  // cannot hold the daemon open or mutate leases after the shutdown request is accepted.
+  const ticketMutations = DAEMON_TICKET_MUTATION_METHODS
   const databaseCleanupMethods = ['storage.cleanup.preview', 'storage.cleanup.run']
-  const blockedDuringShutdown = new Set([
-    ...ticketMutations, ...databaseCleanupMethods,
-    'session.send', 'event.list', 'workspace.sync', 'pipeline.trigger',
-  ])
+  const blockedDuringShutdown = DAEMON_BLOCKED_DURING_SHUTDOWN
   // The same rule while a workspace hot switch holds the gate: no new admitting
   // work and no new workspace-mutating request may start, so the state swap
   // cannot be raced by an operation that captured the previous root. The switch
@@ -1144,7 +1254,7 @@ async function createWrenyardDaemonResources(
     ...ticketMutations, ...databaseCleanupMethods, 'ticket.session.interrupt', 'event.list',
     'session.send', 'session.interrupt',
     'project.add', 'project.register', 'project.pull', 'project.push', 'project.commit',
-    'project.worktree.create', 'project.worktree.remove', 'project.worktree.merge', 'project.worktree.rebase',
+    ...DAEMON_WORKTREE_MUTATION_METHODS,
     'workspace.vcs.commit', 'workspace.vcs.push', 'workspace.vcs.pull', 'workspace.sync',
     'workspace.doc.create', 'workspace.doc.update', 'workspace.doc.edit', 'workspace.doc.delete',
     'routine.create', 'routine.update', 'routine.run', 'routine.delete',
@@ -1161,7 +1271,7 @@ async function createWrenyardDaemonResources(
     ...ticketMutations, 'storage.cleanup.preview', 'ticket.session.interrupt',
     'session.send', 'session.interrupt',
     'project.add', 'project.register', 'project.pull', 'project.push', 'project.commit',
-    'project.worktree.create', 'project.worktree.remove', 'project.worktree.merge', 'project.worktree.rebase',
+    ...DAEMON_WORKTREE_MUTATION_METHODS,
     'workspace.vcs.commit', 'workspace.vcs.push', 'workspace.vcs.pull', 'workspace.sync',
     'workspace.doc.create', 'workspace.doc.update', 'workspace.doc.edit', 'workspace.doc.delete',
     'routine.create', 'routine.update', 'routine.run', 'routine.delete',
@@ -1332,6 +1442,8 @@ async function createWrenyardDaemonResources(
     // disk), so the old and new writers never overlap.
     await teardownWorkspaceBindings(previous)
     await restoreResourceSlots(staged)
+    // Unified Recovery Barrier runs on workspace hot switch before Router dispatch and Pipeline triggers open.
+    await runWorkspaceRecoveryBarrier(staged)
     // Enable the staged workspace only now that the old writer is gone: load its
     // routines, start its bot agent kernel, then let the scheduler poll. A
     // routine that is already due fires on the scheduler's first tick and must
@@ -1477,6 +1589,7 @@ async function resolveWorkspaceSwitchTarget(requested: string): Promise<string> 
  * rather than thrown, because the switch has already published its new state.
  */
 async function teardownWorkspaceBindings(bindings: WorkspaceScopedResources): Promise<void> {
+  bindings.leaseCoordinator.cancelAllWaiters('Workspace is switching or shutting down.')
   await bindings.ticketRouter.stop()
   await bindings.stopWatchingProjects()
   try {
@@ -1727,10 +1840,60 @@ export { writeDaemonLog } from './daemon-log.mts'
 
 /**
  * Bound for the graceful drain on a requested shutdown. Once the drain
- * exceeds this, it escalates to the forced path: active work is cancelled
- * and teardown proceeds, so a single SIGTERM always leads to exit.
+ * exceeds this, non-exempt work escalates to the forced path while already-spawned
+ * isolated-checkout CI runs continue waiting for natural completion unless
+ * explicitly forced (`--force` or a second signal).
  */
-const SHUTDOWN_DRAIN_TIMEOUT_MS = 20_000
+export const SHUTDOWN_DRAIN_TIMEOUT_MS = 20_000
+
+export interface DrainShutdownWorkOptions {
+  timeoutMs?: number
+  pollMs?: number
+  isForced: () => boolean
+  isIdle: () => boolean
+  hasNonExemptWork: () => boolean
+  hasDrainExemptPipelines: () => boolean
+  cancelNonExemptWork?: () => Promise<void> | void
+  onTimeoutEscalation: () => void
+  onExemptTimeoutNotice?: (elapsedMs: number) => void
+  now?: () => number
+  wait?: (ms: number) => Promise<void>
+}
+
+export async function drainShutdownWork(options: DrainShutdownWorkOptions): Promise<{
+  forced: boolean
+  exemptWaited: boolean
+}> {
+  const timeoutMs = options.timeoutMs ?? SHUTDOWN_DRAIN_TIMEOUT_MS
+  const pollMs = options.pollMs ?? 200
+  const now = options.now ?? Date.now
+  const wait = options.wait ?? sleep
+  const startedAt = now()
+  const deadline = startedAt + timeoutMs
+  let nonExemptCancelledAtTimeout = false
+  let exemptWaited = false
+
+  while (!options.isForced() && !options.isIdle()) {
+    if (now() >= deadline) {
+      if (options.hasDrainExemptPipelines()) {
+        if (!exemptWaited) {
+          exemptWaited = true
+          options.onExemptTimeoutNotice?.(Math.max(0, now() - startedAt))
+        }
+        if (!nonExemptCancelledAtTimeout && options.hasNonExemptWork()) {
+          nonExemptCancelledAtTimeout = true
+          await options.cancelNonExemptWork?.()
+        }
+      } else {
+        options.onTimeoutEscalation()
+        return { forced: true, exemptWaited }
+      }
+    }
+    await wait(pollMs)
+  }
+
+  return { forced: options.isForced(), exemptWaited }
+}
 
 /** Delay before the first workspace memory consolidation pass after attach (60 seconds). */
 const MEMORY_CONSOLIDATION_INITIAL_DELAY_MS = 60_000

@@ -5,8 +5,11 @@ import { isPortablePathSegment } from '@wrenyard/paths'
 import { isNonLocalBranch } from '@wrenyard/protocol/common'
 import {
   isValidLocalBranchName,
+  isValidPipelineCheckoutBranch,
+  isValidPipelineCheckoutRef,
   PIPELINE_NOTIFY_POLICIES,
   PIPELINE_REVIEW_KINDS,
+  type PipelineCheckoutConfig,
   type PipelineConfig,
   type PipelineNotifyPolicy,
   type PipelineReviewKind,
@@ -326,7 +329,11 @@ function loadProjectFromFile(filePath: string, source: string, scope: ProjectSco
   }
   const worktree = git ? parseWorktree(raw.worktree, projectFile) : undefined
   const delivery = parseDelivery(raw, projectFile)
-  const automation = parseAutomation(raw.automation)
+  const automation = parseAutomation(raw.automation, {
+    hasGit: Boolean(git),
+    worktreePoolInvalid: Boolean(worktree?.poolInvalid),
+    projectFile,
+  })
   const env = parseEnv(raw.env, projectFile)
   const parentScope = scope?.id ?? ROOT_SCOPE
   const siblings = siblingNames.get(parentScope) ?? new Set<string>()
@@ -418,14 +425,81 @@ function parseDelivery(project: UnknownRecord, file: string): FmprojConfig['deli
   }) }
 }
 
-function parseAutomation(raw: unknown): FmprojConfig['automation'] {
+interface ParseAutomationContext {
+  hasGit: boolean
+  worktreePoolInvalid: boolean
+  projectFile: string
+}
+
+type ParsedPipelineCheckoutResult =
+  | { ok: true; value: PipelineCheckoutConfig | undefined }
+  | { ok: false; reason: string }
+
+function parsePipelineCheckout(
+  raw: unknown,
+  path: string,
+  detached: boolean,
+  context: ParseAutomationContext,
+): ParsedPipelineCheckoutResult {
+  if (raw === undefined) {
+    return { ok: true, value: undefined }
+  }
+  if (detached) {
+    return { ok: false, reason: `${path}.checkout cannot be combined with detached: true` }
+  }
+  if (!context.hasGit) {
+    return { ok: false, reason: `${path}.checkout requires a Git project with a git block` }
+  }
+  if (context.worktreePoolInvalid) {
+    return { ok: false, reason: `${path}.checkout is rejected because worktree.pool is invalid (no silent downgrade)` }
+  }
+  if (raw === true) {
+    return { ok: true, value: true }
+  }
+  if (!isRecord(raw)) {
+    return { ok: false, reason: `${path}.checkout must be true, {}, { ref }, or { branch }` }
+  }
+
+  const keys = Object.keys(raw)
+  for (const key of keys) {
+    if (key !== 'ref' && key !== 'branch') {
+      return { ok: false, reason: `${path}.checkout.${key} is not supported` }
+    }
+  }
+  if (keys.length === 0) {
+    // Normalize empty object `{}` to `true`.
+    return { ok: true, value: true }
+  }
+  if ('ref' in raw && 'branch' in raw) {
+    return { ok: false, reason: `${path}.checkout cannot specify both ref and branch` }
+  }
+  if ('ref' in raw) {
+    const ref = raw.ref
+    if (typeof ref !== 'string' || !ref || ref !== ref.trim() || !isValidPipelineCheckoutRef(ref)) {
+      return { ok: false, reason: `${path}.checkout.ref must be a valid local Git branch name` }
+    }
+    return { ok: true, value: { ref } }
+  }
+  const branch = raw.branch
+  if (typeof branch !== 'string' || !branch || branch !== branch.trim() || !isValidPipelineCheckoutBranch(branch)) {
+    if (typeof branch === 'string' && branch.startsWith('wrenyard/')) {
+      return { ok: false, reason: `${path}.checkout.branch must not use the reserved 'wrenyard/' namespace` }
+    }
+    return { ok: false, reason: `${path}.checkout.branch must be a valid external local Git branch name` }
+  }
+  return { ok: true, value: { branch } }
+}
+
+function parseAutomation(raw: unknown, context: ParseAutomationContext): FmprojConfig['automation'] {
   if (raw === undefined) return undefined
   if (!isRecord(raw)) throw new Error('automation must be an object')
   if (raw.pipelines === undefined) return undefined
   if (!Array.isArray(raw.pipelines)) throw new Error('automation.pipelines must be an array')
 
   const seenIds = new Set<string>()
-  const pipelines: PipelineConfig[] = raw.pipelines.map((item: unknown, index) => {
+  const pipelines: PipelineConfig[] = []
+  for (let index = 0; index < raw.pipelines.length; index++) {
+    const item: unknown = raw.pipelines[index]
     const path = `automation.pipelines[${index}]`
     if (!isRecord(item)) throw new Error(`${path} must be an object`)
 
@@ -478,7 +552,14 @@ function parseAutomation(raw: unknown): FmprojConfig['automation'] {
     }
     const escalateOnFailure = item.escalate_on_failure
 
-    return {
+    const parsedCheckout = parsePipelineCheckout(item.checkout, path, detached, context)
+    if (!parsedCheckout.ok) {
+      // Drop only the invalid pipeline entry so sibling valid pipelines and Router keep loading.
+      console.error(`Skipping invalid pipeline '${id}' in ${context.projectFile}: ${parsedCheckout.reason}`)
+      continue
+    }
+
+    pipelines.push({
       id,
       name,
       env,
@@ -486,11 +567,12 @@ function parseAutomation(raw: unknown): FmprojConfig['automation'] {
       trigger,
       review,
       command,
+      ...(parsedCheckout.value !== undefined ? { checkout: parsedCheckout.value } : {}),
       detached,
       notify,
       ...(escalateOnFailure !== undefined ? { escalate_on_failure: escalateOnFailure } : {}),
-    }
-  })
+    })
+  }
 
   return { pipelines }
 }
@@ -598,6 +680,7 @@ function parseWorktree(raw: unknown, projectFile: string): FmprojConfig['worktre
       worktree.pool = raw.pool
     } else {
       console.error(`Ignoring worktree.pool in ${projectFile}: must be an integer from 1 to 16`)
+      worktree.poolInvalid = true
     }
   }
   if (raw.estimatedSizeMb !== undefined) {
@@ -629,8 +712,8 @@ function parseWorktree(raw: unknown, projectFile: string): FmprojConfig['worktre
     if (!Array.isArray(paths)) throw new Error(`worktree.bootstrap.${hook} must be an array`)
     bootstrap[hook] = paths.map((value: unknown) => {
       const path = normalizeWorktreePath(value)
-      if (!path) {
-        throw new Error(`worktree.bootstrap.${hook} requires non-empty relative paths without traversal`)
+      if (!path || path.toLowerCase().split('/').includes('.git')) {
+        throw new Error(`worktree.bootstrap.${hook} requires non-empty relative paths without traversal or .git`)
       }
       return path
     })

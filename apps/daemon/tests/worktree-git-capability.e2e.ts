@@ -78,7 +78,7 @@ it('loads the hierarchy and valid pools while reporting ignored worktree setting
   for (let index = 0; index < 5; index++) {
     const child = projects.get(`group/bad${index}`)!
     expect(child.parent).toBe(group)
-    expect(child.config.worktree).toEqual({ bootstrap: { copy: ['settings'] } })
+    expect(child.config.worktree).toEqual({ bootstrap: { copy: ['settings'] }, poolInvalid: true })
   }
   expect(projects.get('group/app')?.parent).toBe(group)
   expect(manager.getProject('group/app').worktreePool).toBe(4)

@@ -8,13 +8,15 @@ import { resolveEnvName } from '../../config/env-name.mts'
 import { orderSyncWork } from './sync-plan.mts'
 import { DEFAULT_PI_SESSION_TIMEOUT_MS, type WrenyardServiceConfig } from '../../config/types.mts'
 import type { SyncIssue, SyncThread, SyncWorkInput } from './types.mts'
-import { existsSync, readdirSync, realpathSync, watch, type FSWatcher } from 'node:fs'
+import { existsSync, readdirSync, readFileSync, realpathSync, watch, type FSWatcher } from 'node:fs'
 import { readdir, realpath } from 'node:fs/promises'
 import { setImmediate as yieldToEventLoop, setTimeout as delay } from 'node:timers/promises'
 import { fileIdentity, fileIdentityAsync } from '../file-identity.mts'
 import { dirname, join } from 'node:path'
 import { publishWrenyardEvent } from '../../events/event-bus.mts'
 import type { WrenyardEvent } from '../../events/event-types.mts'
+import { parseWorktreeMetadataRecord } from '../project/checkout-plan.mts'
+import { WORKTREE_METADATA_DIR } from '../storage/legacy-state.mts'
 import { discoverProjects, discoverProjectsAsync, hostDisplayName } from '../project/loader.mts'
 import { localBranchAsync, type MissingTargetBranch } from '../project/local-branch.mts'
 import { resolveProject } from '../project/worktree-driver.mts'
@@ -1364,6 +1366,24 @@ export class TicketBoard {
     }
   }
 
+  private assertWorktreeNotExternal(worktreeId: string): void {
+    const metadataPath = join(resolveWrenyardStateRoot(), 'worktrees', WORKTREE_METADATA_DIR, `${worktreeId}.json`)
+    if (!existsSync(metadataPath)) return
+    let content: string
+    try {
+      content = readFileSync(metadataPath, 'utf8')
+    } catch {
+      return
+    }
+    const metadata = parseWorktreeMetadataRecord(worktreeId, content)
+    if (metadata?.lease?.branch_ownership === 'external') {
+      throw new TicketError(
+        'external_branch_protected',
+        `Worktree ${worktreeId} checks out external branch '${metadata.lease.branch}' and cannot be bound to a ticket.`,
+      )
+    }
+  }
+
   private bindWorktree(ticket: Ticket, to: string | null, actor: string): void {
     const from = ticket.meta?.worktree_id ?? null
     if (to === from) return
@@ -1375,6 +1395,7 @@ export class TicketBoard {
       if (!WORKTREE_ID.test(to)) throw new TicketError('invalid_worktree', 'Supply a worktree ID of up to 64 letters, digits, dots, dashes or underscores.')
       if (ticket.project === null) throw new TicketError('worktree_requires_project', `Bind ${ticket.key} to a project before giving it a worktree.`)
       this.assertWorktreeFree(ticket, to)
+      this.assertWorktreeNotExternal(to)
     }
     ticket.meta = { ...(ticket.meta ?? emptyMeta()), worktree_id: to }
     this.record(ticket, actor, { action: 'updated', field: 'worktree_id', from, to, summary: to ? `Bound worktree ${to}` : 'Released worktree' })
@@ -2134,6 +2155,7 @@ export class TicketBoard {
       throw new TicketError('worktree_conflict', `${ticket.key} is bound to worktree ${previous.worktree_id} outside the router. Release it before dispatch.`)
     }
     const worktreeId = previous?.worktree_id ?? input.worktree_id
+    this.assertWorktreeNotExternal(worktreeId)
     this.assertWorktreeFree(ticket, worktreeId)
     ticket.meta = {
       ...emptyMeta(), acceptance_evidence: retainBoundEvidence(ticket, []), todo_id: previous?.todo_id ?? input.todo_id, worktree_id: worktreeId,

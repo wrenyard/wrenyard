@@ -11,7 +11,8 @@ import { matchesTicketEnv } from '../ticket/visibility.mts'
 import { TicketError } from '../ticket/types.mts'
 import { setImmediate as yieldToEventLoop } from 'node:timers/promises'
 import { resolveWrenyardStateRoot } from '@wrenyard/paths'
-import { WORKTREE_ID_RE, type PoolSlot, type ProjectManager } from '../project/manager.mts'
+import { isPoolParkingBranch, isPoolSlotOccupied, isPoolSlotQuarantined, WORKTREE_ID_RE, type PoolSlot, type ProjectManager } from '../project/manager.mts'
+import type { WorktreeLeaseCoordinator } from '../project/lease-coordinator.mts'
 import { cleanupWorktree } from '../project/worktree-driver.mts'
 import { groupExists } from '../resources/budget-manager.mts'
 import { TicketBoard } from '../ticket/store.mts'
@@ -54,7 +55,8 @@ export class WorktreeRecovery {
     private readonly envName = () => resolveEnvName({}),
     private readonly busyWorktree: (id: string) => boolean = () => false,
     private readonly delivering: (project: string) => boolean = () => false,
-    private readonly stopped: () => boolean = () => false) {}
+    private readonly stopped: () => boolean = () => false,
+    private readonly leaseCoordinator?: WorktreeLeaseCoordinator) {}
 
   /** A storage cleanup round asks for one sweep. Repeated requests merge. */
   requestSweep(): void { this.sweepDue = true }
@@ -107,7 +109,7 @@ export class WorktreeRecovery {
           const owners = registrations.get(id) ?? new Map()
           owners.set(project.name, entry)
           registrations.set(id, owners)
-          if (entry.branch?.startsWith('wrenyard/')) ids.add(id)
+          if (entry.branch?.startsWith('wrenyard/') && !isPoolParkingBranch(entry.branch)) ids.add(id)
         }
       } catch (error) {
         inspected = false
@@ -128,9 +130,11 @@ export class WorktreeRecovery {
     for (const slot of slots) {
       if (this.stopped()) return
       if (this.busyWorktree(slot.id) || !projects.some(project => project.name === slot.project)) continue
+      // Never reclaim or retire quarantined, pipeline-owned, or CLI-owned slots from Ticket recovery.
+      if (isPoolSlotQuarantined(slot) || slot.owner?.kind === 'pipeline' || slot.lease?.owner.kind === 'pipeline' || slot.owner?.kind === 'cli') continue
       await yieldToEventLoop()
       try {
-        if (retire && !slot.occupied_by && !bindings.has(slot.id)) {
+        if (retire && !isPoolSlotOccupied(slot) && !bindings.has(slot.id)) {
           if (await this.projects.poolSlotShouldRetire(slot)) retire(slot)
           continue
         }
@@ -145,6 +149,15 @@ export class WorktreeRecovery {
     for (const id of ids) {
       if (this.stopped()) return
       if (pooledIds.has(id) || this.busyWorktree(id)) continue
+      const metaPath = this.projects.worktreeMetadataPath(id)
+      const hasMetaFile = Boolean(await optionalEntry(metaPath))
+      if (hasMetaFile) {
+        const meta = await this.projects.readWorktreeMetadataAsync(id)
+        // Never touch corrupt metadata, quarantined entries, CLI worktrees, or Pipeline worktrees.
+        if (!meta || isPoolSlotQuarantined(meta) || meta.owner?.kind === 'cli' || meta.owner?.kind === 'pipeline' || meta.lease?.owner.kind === 'pipeline') {
+          continue
+        }
+      }
       await yieldToEventLoop()
       try {
         const binding = bindings.get(id)
@@ -159,7 +172,7 @@ export class WorktreeRecovery {
         let candidatePath = registration?.path
         if (owners) {
           // A Git registration alone cannot prove local ownership.
-          if (!branch?.startsWith('wrenyard/')) continue
+          if (!branch?.startsWith('wrenyard/') || isPoolParkingBranch(branch)) continue
         } else {
           // Without a complete inventory, absence of a Git registration is unproven.
           if (!inspected) continue
@@ -200,6 +213,8 @@ export class WorktreeRecovery {
 
   private async recoverPoolSlot(slot: PoolSlot, binding: TicketSummary | undefined,
     tickets: Map<string, TicketSummary>): Promise<{ removed: boolean; retained?: string | null } | undefined> {
+    if (isPoolSlotQuarantined(slot)) return
+    if (!slot.occupied_by && isPoolSlotOccupied(slot)) return
     const occupant = slot.occupied_by
     const todo = occupant && await this.recordedTodo(occupant.todo_id, slot.id)
     if (occupant && (slot.created_at !== null || todo)) {
@@ -219,7 +234,7 @@ export class WorktreeRecovery {
       if (owner) {
         if (current.created_at !== null || await this.recordedTodo(owner.todo_id, current.id) ||
             (await this.state.listSlotsAsync()).some(lease => lease.todo_id === owner.todo_id)) return
-      } else if (!await this.projects.poolSlotShouldRetire(current)) return
+      } else if (isPoolSlotOccupied(current) || !await this.projects.poolSlotShouldRetire(current)) return
       await using reservation = await reserveWorktree(this.projects.workspaceRoot, slot.id)
       const removable = await TicketBoard.mutateAsync(this.projects.workspaceRoot, board => {
         if (owner) return !this.active(owner.ticket) && !board.findView(owner.ticket)?.sessions?.some(session => session.status === 'running')
@@ -294,6 +309,7 @@ export class WorktreeRecovery {
         }, undefined, undefined, undefined, true, reservation.token)
       }
       await this.state.clearWorktreePath(todo?.id ?? ticket?.meta?.todo_id, id)
+      await this.leaseCoordinator?.notifyPoolSlotReleased(project, id)
       return { retained }
     } finally {
       this.removing.delete(id)
@@ -331,7 +347,7 @@ export class WorktreeRecovery {
       const todo = meta.todo_id ? await this.recordedTodo(meta.todo_id, id) : undefined
       const record = todo?.ticket_key === key && todo.project === project ? todo : undefined
       const expectedBranch = meta.branch ?? record?.branch
-      const registration = registrations.find(entry => entry.branch?.startsWith('wrenyard/') && (!expectedBranch || entry.branch === expectedBranch))
+      const registration = registrations.find(entry => entry.branch?.startsWith('wrenyard/') && !isPoolParkingBranch(entry.branch) && (!expectedBranch || entry.branch === expectedBranch))
       const branch = expectedBranch ?? registration?.branch ?? slot?.occupied_by?.branch
       const recordedPath = this.projects.recordedWorktreePath(project, id)
       const todoPath = record?.worktree_path
@@ -341,7 +357,7 @@ export class WorktreeRecovery {
         await Promise.all([registration?.path, recordedPath, localTodoPath].map(candidate => candidate && fileIdentityAsync(candidate)))])
       if (!synchronous && inBackoff(condition)) return
       const ownsSlot = slot && slot.project === project && recordedPath &&
-        (!slot.occupied_by || slot.occupied_by.ticket === key && slot.occupied_by.branch === branch)
+        (!isPoolSlotOccupied(slot) || slot.occupied_by?.ticket === key && slot.occupied_by.branch === branch)
       const ownsTree = registrations.length === 1 ? registration : registrations.length === 0 && (recordedPath || localTodoPath)
       if (slot ? !ownsSlot : !ownsTree) {
         throw new TicketError('worktree_mismatch', `No matching local worktree binding for '${project}'.`)

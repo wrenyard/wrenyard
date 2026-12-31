@@ -1,14 +1,21 @@
 import { randomUUID } from 'node:crypto'
 import type { SpawnOptions } from 'node:child_process'
 import { once } from 'node:events'
-import { cp, lstat, mkdir, readFile, readdir, readlink, rename, rm, rmdir, stat, symlink } from 'node:fs/promises'
+import { cp, lstat, mkdir, readFile, readdir, readlink, rename, rm, rmdir, stat, symlink, unlink, writeFile } from 'node:fs/promises'
 import { nativeRealpathAsync, sameResolvedPath } from '../../config/worktree-roots.mts'
 import type { LastRebaseConflict, RuntimeTodoRecord } from '../router/types.mts'
+import type { WorktreeDiskPreflight } from '../router/worktree-disk-preflight.mts'
 import { hostname } from 'node:os'
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
+import { resolveWrenyardStateRoot } from '@wrenyard/paths'
 import { ProjectManager, type PoolOccupant } from './manager.mts'
+import { BranchBusyError, branchOccupancyRegistry, type BranchOccupancyRegistry } from './branch-occupancy.mts'
+import { isPoolParkingBranch, parseWorktreeMetadataRecord, poolParkingBranch } from './checkout-plan.mts'
+import { WORKTREE_METADATA_DIR } from '../storage/legacy-state.mts'
 import { discoverProjects, discoverProjectsAsync, resolveHostPath, type FmprojConfig, type ProjectNode } from './loader.mts'
-import { checkoutPoolSlot, prewarmCaches, probeCow } from './worktree-cow.mts'
+import { prewarmCaches, probeCow } from './worktree-cow.mts'
+import { classifyWorktreeError, verifySlotUnrecoverableCorruption } from './worktree-errors.mts'
+import { abortControlledSequencer, lazyResetPoolSlot, unlinkLinkWithoutFollowing } from './worktree-lazy-reset.mts'
 import { TicketError } from '../ticket/types.mts'
 import { runGit } from '../vcs/git.mts'
 import { withCheckoutWorkersLimit } from '../vcs/git-args.mts'
@@ -56,6 +63,83 @@ function assertInside(root: string, path: string): void {
   }
 }
 
+function assertSafeBootstrapEntry(name: string): string {
+  const trimmed = name.trim()
+  if (!trimmed || trimmed.includes('\0')) {
+    throw new TicketError('invalid_bootstrap_path', 'Worktree bootstrap path must be non-empty.')
+  }
+  const normalized = trimmed.replace(/\\/gu, '/')
+  if (isAbsolute(trimmed) || /^[A-Za-z]:/u.test(normalized) || normalized.startsWith('/')) {
+    throw new TicketError('invalid_bootstrap_path', 'Worktree bootstrap path must be relative.')
+  }
+  const segments = normalized.split('/').filter(segment => segment && segment !== '.')
+  if (!segments.length || segments.includes('..') || segments.some(segment => segment.toLowerCase() === '.git')) {
+    throw new TicketError('invalid_bootstrap_path', 'Worktree bootstrap path escapes its root or targets .git.')
+  }
+  return segments.join('/')
+}
+
+interface BootstrapManifest {
+  version: 1
+  copy: string[]
+  symlink: string[]
+}
+
+async function readBootstrapManifest(manifestPath: string | undefined): Promise<BootstrapManifest | undefined> {
+  if (!manifestPath) return undefined
+  try {
+    const parsed = JSON.parse(await readFile(manifestPath, 'utf8')) as Partial<BootstrapManifest>
+    if (parsed && parsed.version === 1 && Array.isArray(parsed.copy) && Array.isArray(parsed.symlink)) {
+      return {
+        version: 1,
+        copy: parsed.copy.filter((item): item is string => typeof item === 'string'),
+        symlink: parsed.symlink.filter((item): item is string => typeof item === 'string'),
+      }
+    }
+  } catch {
+    // Missing or unreadable manifest: rebuild from current config.
+  }
+  return undefined
+}
+
+async function writeBootstrapManifest(manifestPath: string | undefined, manifest: BootstrapManifest): Promise<void> {
+  if (!manifestPath) return
+  await mkdir(dirname(manifestPath), { recursive: true })
+  const tempPath = `${manifestPath}.${randomUUID()}.tmp`
+  try {
+    await writeFile(tempPath, `${JSON.stringify(manifest, null, 2)}\n`, 'utf8')
+    await rename(tempPath, manifestPath)
+  } finally {
+    await rm(tempPath, { force: true }).catch(() => {})
+  }
+}
+
+async function copiedEntryMatchesSource(source: string, destination: string): Promise<boolean> {
+  const [srcInfo, dstInfo] = await Promise.all([diskEntry(source), diskEntry(destination)])
+  if (!srcInfo || !dstInfo) return false
+  if (dstInfo.isSymbolicLink()) return false
+  if (srcInfo.isFile()) {
+    if (!dstInfo.isFile()) return false
+    if (srcInfo.size !== dstInfo.size) return false
+    const [srcBuf, dstBuf] = await Promise.all([readFile(source), readFile(destination)])
+    return srcBuf.equals(dstBuf)
+  }
+  if (srcInfo.isDirectory()) {
+    if (!dstInfo.isDirectory()) return false
+    const [srcEntries, dstEntries] = await Promise.all([
+      readdir(source, { withFileTypes: true }),
+      readdir(destination, { withFileTypes: true }),
+    ])
+    const dstNames = new Set(dstEntries.map(entry => entry.name))
+    for (const entry of srcEntries) {
+      if (!dstNames.has(entry.name)) return false
+      if (!await copiedEntryMatchesSource(join(source, entry.name), join(destination, entry.name))) return false
+    }
+    return true
+  }
+  return false
+}
+
 // Check existing ancestors even when the requested leaf does not exist yet.
 async function checkedPath(root: string, path: string): Promise<string> {
   assertInside(root, path)
@@ -84,36 +168,128 @@ async function bootstrapSymlink(source: string, destination: string, directory: 
   }
 }
 
-export async function bootstrapWorktree(checkout: string, path: string, bootstrap: NonNullable<FmprojConfig['worktree']>['bootstrap']): Promise<void> {
-  if (!bootstrap) return
+/**
+ * Safely unlink a previously managed bootstrap symlink inside `destinationRoot`.
+ * Validates every ancestor component via `lstat` so missing ancestors are skipped
+ * and symlink or non-directory ancestors are never traversed outside the worktree.
+ */
+async function unlinkOldBootstrapSymlink(destinationRoot: string, rawRel: string): Promise<void> {
+  const safeRel = assertSafeBootstrapEntry(rawRel)
+  const target = resolve(destinationRoot, safeRel)
+  assertInside(destinationRoot, target)
+
+  const segments = safeRel.split('/')
+  let current = destinationRoot
+  for (let i = 0; i < segments.length - 1; i += 1) {
+    current = join(current, segments[i]!)
+    const ancestor = await diskEntry(current)
+    if (!ancestor) return
+    if (ancestor.isSymbolicLink() || !ancestor.isDirectory()) return
+  }
+
+  const leafPath = join(current, segments[segments.length - 1]!)
+  assertInside(destinationRoot, leafPath)
+  const existing = await diskEntry(leafPath)
+  if (existing?.isSymbolicLink()) {
+    // Never follow link or delete main checkout source directory.
+    await unlinkLinkWithoutFollowing(leafPath)
+  }
+}
+
+export async function bootstrapWorktree(
+  checkout: string,
+  path: string,
+  bootstrap: NonNullable<FmprojConfig['worktree']>['bootstrap'],
+  options?: { manifestPath?: string },
+): Promise<void> {
+  const previousManifest = await readBootstrapManifest(options?.manifestPath)
+  if (!bootstrap) {
+    if (previousManifest?.symlink.length) {
+      const destinationRoot = await nativeRealpathAsync(path)
+      for (const oldLink of previousManifest.symlink) {
+        await unlinkOldBootstrapSymlink(destinationRoot, oldLink)
+      }
+      await writeBootstrapManifest(options?.manifestPath, { version: 1, copy: [], symlink: [] })
+    }
+    return
+  }
   try {
     const sourceRoot = await nativeRealpathAsync(checkout)
     const destinationRoot = await nativeRealpathAsync(path)
+    const nextManifest: BootstrapManifest = { version: 1, copy: [], symlink: [] }
+
+    // Unbind any previously managed symlink removed from the current bootstrap config
+    // without touching the main checkout source directory.
+    const nextSymlinks = new Set((bootstrap.symlink ?? []).map(assertSafeBootstrapEntry))
+    if (previousManifest) {
+      for (const oldLink of previousManifest.symlink) {
+        const safeRel = assertSafeBootstrapEntry(oldLink)
+        if (nextSymlinks.has(safeRel)) continue
+        await unlinkOldBootstrapSymlink(destinationRoot, safeRel)
+      }
+    }
+
     for (const hook of ['copy', 'symlink'] as const) {
-      for (const name of bootstrap[hook] ?? []) {
-        const source = await checkedPath(sourceRoot, resolve(sourceRoot, name))
-        const destination = resolve(destinationRoot, name)
+      for (const rawName of bootstrap[hook] ?? []) {
+        const safeRel = assertSafeBootstrapEntry(rawName)
+        const source = await checkedPath(sourceRoot, resolve(sourceRoot, safeRel))
+        const destination = resolve(destinationRoot, safeRel)
         if (destination === destinationRoot) continue
+        assertInside(destinationRoot, destination)
         await checkedPath(destinationRoot, dirname(destination))
         const entry = await diskEntry(source)
-        if (!entry || await diskEntry(destination)) continue
-        await mkdir(dirname(destination), { recursive: true })
+        if (!entry) continue
+
+        const existing = await diskEntry(destination)
         if (hook === 'symlink') {
+          if (existing) {
+            if (existing.isSymbolicLink()) {
+              const linkTarget = await readlink(destination)
+              const resolvedLink = resolve(dirname(destination), linkTarget)
+              const resolvedReal = await nativeRealpathAsync(resolvedLink).catch(() => undefined)
+              const sourceReal = await nativeRealpathAsync(source).catch(() => source)
+              if (resolvedReal && sameResolvedPath(resolvedReal, sourceReal)) {
+                nextManifest.symlink.push(safeRel)
+                continue
+              }
+              // Stale or dangling symlink/junction: unlink ONLY the link itself, never the target!
+              await unlinkLinkWithoutFollowing(destination)
+            } else {
+              throw new TicketError('bootstrap_failed', `Bootstrap symlink destination '${safeRel}' already exists and is not a symlink.`)
+            }
+          }
+          await mkdir(dirname(destination), { recursive: true })
           await bootstrapSymlink(source, destination, entry.isDirectory())
+          nextManifest.symlink.push(safeRel)
         } else {
+          if (existing) {
+            if (existing.isSymbolicLink()) {
+              await unlinkLinkWithoutFollowing(destination)
+            } else if (await copiedEntryMatchesSource(source, destination)) {
+              nextManifest.copy.push(safeRel)
+              continue
+            } else {
+              // Refresh stale copy from current main checkout.
+              if (existing.isDirectory()) await rm(destination, { recursive: true, force: true })
+              else await unlink(destination)
+            }
+          }
+          await mkdir(dirname(destination), { recursive: true })
           await cp(source, destination, {
             recursive: true,
             force: false,
-            async filter(entry) {
-              if ((await lstat(entry)).isSymbolicLink()) {
-                await checkedPath(sourceRoot, resolve(dirname(entry), await readlink(entry)))
+            async filter(item) {
+              if ((await lstat(item)).isSymbolicLink()) {
+                await checkedPath(sourceRoot, resolve(dirname(item), await readlink(item)))
               }
               return true
             },
           })
+          nextManifest.copy.push(safeRel)
         }
       }
     }
+    await writeBootstrapManifest(options?.manifestPath, nextManifest)
   } catch (error) {
     if (error instanceof TicketError) throw error
     throw new TicketError('bootstrap_failed', 'Could not bootstrap the new worktree.')
@@ -123,39 +299,33 @@ export async function bootstrapWorktree(checkout: string, path: string, bootstra
 /** Independent per-project gate serializing worktree preparation without blocking the project delivery lock. */
 const projectPrepareQueue = new FileMutationQueue()
 
-async function resetPoolCheckout(path: string): Promise<void> {
-  const gitDir = await git(path, 'rev-parse', '--absolute-git-dir')
-  await checkGitLocks(gitDir, true)
-  const has = (name: string) => diskEntry(join(gitDir, name))
-  if (await has('rebase-merge') || await has('rebase-apply')) await git(path, 'rebase', '--abort')
-  else if (await has('MERGE_HEAD')) await git(path, 'merge', '--abort')
-  else if (await has('CHERRY_PICK_HEAD') || await has('sequencer')) await git(path, 'cherry-pick', '--abort')
-  await rm(join(gitDir, 'wrenyard'), { recursive: true, force: true })
-}
-
-async function synchronizePoolCheckout(manager: ProjectManager, path: string, branch: string, base: string) {
-  // The ref was advanced under the project lock. Checkout and all file expansion stay outside it.
-  const probe = await checkoutPoolSlot(manager.cow, path, branch, base)
-  await manager.updateWorktreeSubmodules(path, true)
-  await git(path, 'clean', '-ffd')
-  const submodules = await git(path, 'submodule', 'status', '--recursive')
-  if (await git(path, 'branch', '--show-current') !== branch || await git(path, 'rev-parse', 'HEAD') !== base ||
-      await dirty(path) ||
-      submodules.split('\n').some(line => /^[-+U]/u.test(line))) {
-    throw new TicketError('worktree_mismatch', 'The synchronized pool slot does not match its target.')
-  }
-  return { base_sha: base, probe }
-}
-
-export async function prepareWorktree(manager: ProjectManager, project: string, id: string, branch: string, reuse: boolean, recover = false,
-  occupant?: PoolOccupant, targetBranch?: string) {
+export async function prepareWorktree(
+  manager: ProjectManager,
+  project: string,
+  id: string,
+  branch: string,
+  reuse: boolean,
+  recover = false,
+  occupant?: PoolOccupant,
+  targetBranch?: string,
+  options?: { diskPreflight?: WorktreeDiskPreflight; minFreeDiskMb?: number },
+) {
   manager.assertWorktreeSupported(project)
   return projectPrepareQueue.run(`${manager.workspaceRoot}\0${project}`, () =>
-    prepareWorktreeSerial(manager, project, id, branch, reuse, recover, occupant, targetBranch))
+    prepareWorktreeSerial(manager, project, id, branch, reuse, recover, occupant, targetBranch, options))
 }
 
-async function prepareWorktreeSerial(manager: ProjectManager, project: string, id: string, branch: string, reuse: boolean, recover = false,
-  occupant?: PoolOccupant, targetBranch?: string) {
+async function prepareWorktreeSerial(
+  manager: ProjectManager,
+  project: string,
+  id: string,
+  branch: string,
+  reuse: boolean,
+  recover = false,
+  occupant?: PoolOccupant,
+  targetBranch?: string,
+  options?: { diskPreflight?: WorktreeDiskPreflight; minFreeDiskMb?: number },
+) {
   const { checkout, defaultBranch, bootstrap, prewarm } = await resolveProjectAsync(manager.workspaceRoot, project)
   const startRef = async () => targetBranch ? (await requireLocalBranchAsync(checkout, targetBranch)).head : `refs/heads/${defaultBranch}`
   // A retained checkout can stay in a different managed root after a configuration change.
@@ -166,29 +336,70 @@ async function prepareWorktreeSerial(manager: ProjectManager, project: string, i
     throw new TicketError('worktree_mismatch', 'The pool slot belongs to a different dispatch.')
   }
   let syncFailure: unknown
+  let rebuildDiskRelease: (() => void) | undefined
   if (slot?.created_at && occupant && !existing) {
     let prepared: { path: string; branch: string; base_sha: string; created: false } | undefined
     try {
       await manager.assertWorktreeGitRoot(project)
       const initialPath = (await manager.resolvePoolCheckout(slot)).path
-      await resetPoolCheckout(initialPath)
+      await abortControlledSequencer(initialPath, { preserveTicketSnapshot: false })
       const registration = await manager.withWorktreeLock(project, undefined, async () => {
         const { path } = await manager.resolvePoolCheckout(slot)
+        const baseRef = targetBranch ?? defaultBranch
         const base_sha = await git(path, 'rev-parse', '--verify', await startRef())
         await git(path, 'update-ref', `refs/heads/${branch}`, base_sha)
-        return { path, base_sha }
+        return { path, baseRef, base_sha }
       })
-      const { base_sha, probe } = await synchronizePoolCheckout(manager, registration.path, branch, registration.base_sha)
-      await prewarmCaches(manager.cow, probe, {
-        checkout, worktreePath: registration.path, prewarm, reused: true,
-        fingerprintPath: manager.worktreePrewarmFingerprintPath(id),
+      await lazyResetPoolSlot(manager, {
+        project,
+        worktreeId: id,
+        worktreePath: registration.path,
+        plan: { kind: 'generated', branch, baseRef: registration.baseRef, baseSha: registration.base_sha },
+        consumer: 'ticket',
+        preserveTicketSnapshot: false,
       })
-      // The Git status check precedes bootstrap, which may legitimately create untracked files or links.
-      await bootstrapWorktree(checkout, registration.path, bootstrap)
-      prepared = { path: registration.path, branch, base_sha, created: false }
+      prepared = { path: registration.path, branch, base_sha: registration.base_sha, created: false }
     } catch (error) {
-      if (error instanceof GitCommandError && error.transient && !error.message.includes('The Git index is corrupt.') ||
-          error instanceof TicketError && error.code === 'worktree_busy') throw error
+      const classified = classifyWorktreeError(error)
+      if (!classified.shouldDestroySlot) {
+        if (classified.shouldQuarantine) {
+          const latestSlot = await manager.readPoolSlotAsync(id)
+          if (latestSlot && latestSlot.occupied_by?.todo_id === occupant.todo_id) {
+            await manager.writeWorktreeMetadata({
+              ...latestSlot,
+              quarantined: {
+                reason: classified.code,
+                since: new Date().toISOString(),
+                detail: error instanceof Error ? error.message : String(error),
+              },
+              ...(latestSlot.lease ? { lease: { ...latestSlot.lease, phase: 'quarantined' } } : {}),
+            }).catch(() => {})
+          }
+        }
+        throw error
+      }
+      // Last-resort rebuild: only after explicitly verifying unrecoverable Git corruption
+      // AND passing shared WorktreeDiskPreflight.
+      const corruption = await verifySlotUnrecoverableCorruption(checkout, slot.path)
+      if (!corruption.corrupt) {
+        throw error
+      }
+      if (options?.diskPreflight) {
+        const projectEntry = manager.findProject(project)
+        const preflight = await options.diskPreflight.checkAndReserve({
+          project,
+          worktreeRoot: manager.worktreesRoot(project),
+          configuredSizeMb: projectEntry?.worktreeEstimatedSizeMb,
+          configuredMinFreeDiskMb: options.minFreeDiskMb,
+        })
+        if (!preflight.allowed) {
+          throw new TicketError(
+            'disk_space',
+            `Insufficient disk space to rebuild corrupted pool slot '${id}' (${preflight.availableBytes} < ${preflight.requiredBytes}).`,
+          )
+        }
+        rebuildDiskRelease = preflight.release
+      }
       syncFailure = error
       await manager.withWorktreeLock(project, undefined, () => manager.destroyPoolSlot(slot, occupant))
     }
@@ -207,11 +418,17 @@ async function prepareWorktreeSerial(manager: ProjectManager, project: string, i
     if (!branch.startsWith('wrenyard/') || (rebasing?.branch ?? current) !== branch) {
       throw new TicketError('worktree_mismatch', 'The worktree is on a different branch.')
     }
-    if (created) await bootstrapWorktree(checkout, path, bootstrap)
+    if (created) await bootstrapWorktree(checkout, path, bootstrap, { manifestPath: manager.worktreeBootstrapManifestPath(id) })
     else if (prewarm?.length) {
       const commonDir = await git(path, 'rev-parse', '--path-format=absolute', '--git-common-dir')
       const probe = await probeCow(commonDir, dirname(path), manager.cow.platform)
-      await prewarmCaches(manager.cow, probe, { checkout, worktreePath: path, prewarm, reused: true })
+      await prewarmCaches(manager.cow, probe, {
+        checkout,
+        worktreePath: path,
+        prewarm,
+        reused: true,
+        fingerprintPath: manager.worktreePrewarmFingerprintPath(id),
+      })
     }
     // Uncommitted work in a retained worktree belongs to the Worker that continues there.
     return { path, branch, base_sha: rebasing?.head ?? await worktreeHead(path), created }
@@ -220,6 +437,8 @@ async function prepareWorktreeSerial(manager: ProjectManager, project: string, i
       () => cleanupWorktree(manager, project, id, { branch, mergedBranch: targetBranch ?? defaultBranch, discard: true }))
     if (occupant) manager.cancelPoolReservation(id, occupant)
     throw syncFailure ?? error
+  } finally {
+    rebuildDiskRelease?.()
   }
 }
 
@@ -400,7 +619,7 @@ async function rebaseInProgress(worktree: string): Promise<boolean> {
 async function rebaseStart(gitDir: string): Promise<{ branch: string; head: string } | undefined> {
   for (const state of ['rebase-merge', 'rebase-apply']) {
     const ref = (await readOptionalText(join(gitDir, state, 'head-name')))?.trim()
-    if (!ref?.startsWith('refs/heads/wrenyard/')) continue
+    if (!ref?.startsWith('refs/heads/wrenyard/') || isPoolParkingBranch(ref.slice('refs/heads/'.length))) continue
     const head = (await readOptionalText(join(gitDir, state, 'orig-head')))?.trim()
     if (!head) throw new TicketError('worktree_damaged', 'The interrupted rebase has no original commit.')
     return { branch: ref.slice('refs/heads/'.length), head }
@@ -409,7 +628,7 @@ async function rebaseStart(gitDir: string): Promise<{ branch: string; head: stri
 
 export async function managedBranch(worktree: string): Promise<string> {
   const branch = await git(worktree, 'branch', '--show-current')
-  if (!branch.startsWith('wrenyard/')) throw new TicketError('worktree_mismatch', 'Expected a managed worktree branch.')
+  if (!branch.startsWith('wrenyard/') || isPoolParkingBranch(branch)) throw new TicketError('worktree_mismatch', 'Expected a managed worktree branch.')
   return branch
 }
 
@@ -419,7 +638,52 @@ export class RebaseConflict extends TicketError {
   }
 }
 
-export type CheckoutNotReadyReason = 'dirty_overlap' | 'wrong_branch' | 'git_operation_in_progress'
+export type CheckoutNotReadyReason = 'dirty_overlap' | 'wrong_branch' | 'git_operation_in_progress' | 'branch_busy'
+
+export interface BranchOccupancyCheckOptions {
+  occupancy?: BranchOccupancyRegistry
+  stateRoot?: string
+}
+
+async function isBranchWriteOccupied(
+  commonDir: string,
+  targetBranch: string,
+  attachedWorktree?: string,
+  options: BranchOccupancyCheckOptions = {},
+): Promise<boolean> {
+  const registry = options.occupancy ?? branchOccupancyRegistry
+  if (registry.isOccupied(commonDir, targetBranch)) return true
+  const stateRoot = options.stateRoot ?? resolveWrenyardStateRoot()
+  const canonicalRoot = await nativeRealpathAsync(stateRoot).catch(() => undefined)
+  if (!canonicalRoot) return false
+  const metadataDir = join(canonicalRoot, 'worktrees', WORKTREE_METADATA_DIR)
+  const entries = await readdir(metadataDir, { withFileTypes: true }).catch(error => {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return []
+    throw error
+  })
+  for (const entry of entries) {
+    if (!entry.isFile() || !entry.name.endsWith('.json')) continue
+    const id = entry.name.slice(0, -'.json'.length)
+    const content = await readFile(join(metadataDir, entry.name), 'utf8').catch(() => undefined)
+    if (!content) continue
+    const metadata = parseWorktreeMetadataRecord(id, content)
+    if (!metadata) continue
+    const attachedHere = Boolean(attachedWorktree && sameResolvedPath(metadata.path, attachedWorktree))
+    const externalLease = metadata.lease?.branch_ownership === 'external' && metadata.lease.branch === targetBranch
+    const pipelineLease = (metadata.lease?.owner.kind === 'pipeline' || metadata.owner?.kind === 'pipeline')
+      && (metadata.lease?.branch === targetBranch || attachedHere)
+    const pooledAttached = metadata.pooled === true && attachedHere
+    if (!externalLease && !pipelineLease && !pooledAttached) continue
+    if (attachedHere) return true
+    if (await diskEntry(metadata.path)) {
+      const candidateCommon = await git(metadata.path, 'rev-parse', '--path-format=absolute', '--git-common-dir')
+        .then(nativeRealpathAsync)
+        .catch(() => undefined)
+      if (candidateCommon && sameResolvedPath(candidateCommon, commonDir)) return true
+    }
+  }
+  return false
+}
 
 export class CheckoutNotReadyError extends TicketError {
   readonly reason: CheckoutNotReadyReason
@@ -490,6 +754,9 @@ async function listIncomingPaths(cwd: string, before: string, sha: string): Prom
 }
 
 function formatCheckoutNotReady(reason: CheckoutNotReadyReason, targetBranch: string, paths: readonly string[] = [], currentBranch?: string): string {
+  if (reason === 'branch_busy') {
+    return `分支占用 · ${targetBranch} 正被隔离工作区占用，等待释放后自动重试`
+  }
   if (reason === 'git_operation_in_progress') {
     return `主目录冲突 · ${targetBranch} 存在未完成的 Git 操作（merge/rebase）`
   }
@@ -508,10 +775,15 @@ export async function probeCheckoutReady(
   targetBranch: string,
   paths: readonly string[],
   range?: { before: string; head: string },
+  options?: BranchOccupancyCheckOptions,
 ): Promise<CheckoutReadyProbeResult> {
   const { checkout, defaultBranch } = await resolveProjectAsync(ws, project)
   const local = await localBranchAsync(checkout, targetBranch)
   if (!local) return { ready: false }
+  const commonDir = await git(checkout, 'rev-parse', '--path-format=absolute', '--git-common-dir').then(nativeRealpathAsync)
+  if (await isBranchWriteOccupied(commonDir, targetBranch, local.worktree, options)) {
+    return { ready: false, reason: 'branch_busy' }
+  }
   const onDefault = targetBranch === defaultBranch
   const occupied = local.worktree
   const path = onDefault ? checkout : occupied && await diskEntry(occupied) ? occupied : null
@@ -1150,7 +1422,7 @@ export async function runLockedGit(cwd: string, args: string[], holdProcess: (pi
 }
 
 export async function openIntegration(ws: string, project: string, worktree: string, holdProcess: (pid: number) => void | Promise<void>,
-  signal?: AbortSignal, branch?: string) {
+  signal?: AbortSignal, branch?: string, occupancyOptions?: BranchOccupancyCheckOptions) {
   const { checkout, defaultBranch } = await resolveProjectAsync(ws, project)
   const targetBranch = branch ?? defaultBranch
   const target = `refs/heads/${targetBranch}`
@@ -1271,12 +1543,20 @@ export async function openIntegration(ws: string, project: string, worktree: str
     },
     async apply(sha: string, before: string, branch: string) {
       await checkRepository()
-      if (await targetHead() !== before) throw new TicketError('delivery_deferred', `Branch '${targetBranch}' changed during verification.`)
+      const initialLocal = await requireLocalBranchAsync(checkout, targetBranch, signal)
+      if (await isBranchWriteOccupied(repository, targetBranch, initialLocal.worktree, occupancyOptions)) {
+        throw new BranchBusyError(targetBranch)
+      }
+      if (initialLocal.head !== before) throw new TicketError('delivery_deferred', `Branch '${targetBranch}' changed during verification.`)
       if (!await contains(sha, before)) throw new TicketError('delivery_deferred', `Branch '${targetBranch}' cannot fast-forward to the tested commit.`)
       await assertCandidate(worktree, sha, branch)
       const incomingPaths = await listIncomingPaths(worktree, before, sha)
       const path = await integrationCheckout(incomingPaths)
-      if (await targetHead() !== before) throw new TicketError('delivery_deferred', `Branch '${targetBranch}' changed during verification.`)
+      const latestLocal = await requireLocalBranchAsync(checkout, targetBranch, signal)
+      if (await isBranchWriteOccupied(repository, targetBranch, latestLocal.worktree, occupancyOptions)) {
+        throw new BranchBusyError(targetBranch)
+      }
+      if (latestLocal.head !== before) throw new TicketError('delivery_deferred', `Branch '${targetBranch}' changed during verification.`)
       try {
         if (path) await runIntegrationGit(path, ['merge', '--ff-only', '--no-overwrite-ignore', sha])
         else await runIntegrationGit(checkout, ['update-ref', target, sha, before])
@@ -1336,14 +1616,15 @@ export async function cleanupWorktree(manager: ProjectManager, project: string, 
     return retainWorktreeBranch(checkout, branch, mergedBranch, head)
   }
   const { path, branch: registeredBranch } = await manager.resolvePoolCheckout(slot)
-  // A retry can find the slot already detached after an interrupted cleanup.
-  if (registeredBranch && (registeredBranch !== branch || !slot.occupied_by)) {
+  const parked = registeredBranch === poolParkingBranch(slot.id)
+  // A retry can find the slot already detached or parked after an interrupted cleanup.
+  if (registeredBranch && !parked && (registeredBranch !== branch || !slot.occupied_by)) {
     throw new TicketError('worktree_mismatch', 'The pool slot branch changed before cleanup.')
   }
-  if (head) await assertCandidate(path, head, registeredBranch)
+  if (head) await assertCandidate(path, head, parked ? undefined : registeredBranch)
   else if (!await safeToRemove(path)) throw new TicketError('dirty_worktree', 'Uncommitted work remains in the pool checkout.')
   if (slot.occupied_by) {
-    await resetPoolCheckout(path)
+    await abortControlledSequencer(path, { preserveTicketSnapshot: false })
     await git(path, 'checkout', '--force', '--detach')
   }
   const retained = await retainWorktreeBranch(checkout, branch, mergedBranch, head)
@@ -1352,7 +1633,7 @@ export async function cleanupWorktree(manager: ProjectManager, project: string, 
   return retained
 }
 
-async function retainWorktreeBranch(checkout: string, branch: string, mergedBranch?: string, head?: string): Promise<string | null> {
+export async function retainWorktreeBranch(checkout: string, branch: string, mergedBranch?: string, head?: string): Promise<string | null> {
   const local = await localBranchAsync(checkout, branch)
   if (!local) return null
   if (!mergedBranch || local.worktree || head && local.head !== head) return branch

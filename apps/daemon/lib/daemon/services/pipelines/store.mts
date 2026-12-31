@@ -971,22 +971,27 @@ export class PipelineStateStore {
   /**
    * Remove terminal run records older than `retentionMs` (default 7 days) along
    * with their `.log` / `.result.json` / `.review.json` files and any expired orphan files.
+   * Records whose `runId` is referenced by an unrecovered or active worktree lease
+   * (`protectedRunIds`) are strictly retained regardless of age.
    */
   async cleanupExpired(
     nowMs: number,
     retentionMs: number = this.retentionMs,
+    options?: { protectedRunIds?: ReadonlySet<string> },
   ): Promise<{ removedRunIds: string[]; removedFiles: string[] }> {
     const cutoffMs = nowMs - retentionMs
+    const protectedRunIds = options?.protectedRunIds
     const removedRunIds: string[] = []
     const removedFiles: string[] = []
-    const retainedRunIds = new Set<string>()
+    const retainedRunIds = new Set<string>(protectedRunIds ?? [])
 
     const nextOrder: string[] = []
     for (const runId of this.runOrder) {
       const run = this.runsById.get(runId)
       if (!run) continue
       const ts = parseRunTimestamp(run)
-      if (isTerminalRunStatus(run.status) && ts > 0 && ts < cutoffMs) {
+      const isProtected = protectedRunIds?.has(runId) === true
+      if (!isProtected && isTerminalRunStatus(run.status) && ts > 0 && ts < cutoffMs) {
         this.runsById.delete(runId)
         removedRunIds.push(runId)
       } else {

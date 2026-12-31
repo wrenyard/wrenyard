@@ -1,6 +1,7 @@
 import { isRequestedTicketReview } from '@wrenyard/protocol/channel'
 import { canPlanTicket, isAwaitingDecision } from '@wrenyard/protocol/common'
-import { ProjectManager, type PoolOccupant, type PoolSlot } from '../project/manager.mts'
+import { isPoolSlotOccupied, isPoolSlotQuarantined, ProjectManager, type PoolOccupant, type PoolSlot } from '../project/manager.mts'
+import { WorktreeLeaseCoordinator } from '../project/lease-coordinator.mts'
 import type { WorktreeRootConfig } from '../../config/worktree-roots.mts'
 import { AgentExecutorError, isSessionRefusedError, ownerAlive, processIdentity, savedUpstreamPause, type AgentExecutor, type AgentModelSpec, type RunRecord } from '../../daemon/execution/index.mts'
 import { isStageInterrupted, stageInterrupted } from '../../daemon/services/ticket-stage.mts'
@@ -220,6 +221,7 @@ export class TicketRouter {
   readonly projects: ProjectManager
   readonly delivery: TicketDelivery
   readonly diskPreflight: WorktreeDiskPreflight
+  readonly leaseCoordinator: WorktreeLeaseCoordinator
   private readonly worktrees: WorktreeRecovery
   private readonly slotResources = new Map<string, Lease>()
   private readonly activeDispatches = new Map<string, { todo: RuntimeTodoRecord; task: Promise<void> }>()
@@ -252,10 +254,24 @@ export class TicketRouter {
     private readonly log: (level: 'info' | 'warn', message: string, meta?: unknown) => void = (level, message, meta) => console[level](message, meta),
     private readonly readRouterConfig?: () => RouterDiskConfig | undefined,
     private readonly envName = () => resolveEnvName({}),
-    clock: { now?: () => number; transientRetryBackoffMs?: number; diskPreflight?: WorktreeDiskPreflightDeps } = {}) {
+    clock: { now?: () => number; transientRetryBackoffMs?: number; diskPreflight?: WorktreeDiskPreflightDeps; leaseCoordinator?: WorktreeLeaseCoordinator } = {}) {
     this.now = () => clock.now?.() ?? Date.now()
-    this.projects = new ProjectManager({ workspaceRoot: workspace, readWorktreeConfig: readRouterConfig, isRetiring: id => this.retiringSlots.has(id) })
-    this.diskPreflight = new WorktreeDiskPreflight({ now: this.now, log: this.log, ...clock.diskPreflight })
+    if (clock.leaseCoordinator) {
+      this.leaseCoordinator = clock.leaseCoordinator
+      this.projects = clock.leaseCoordinator.manager
+      this.diskPreflight = clock.leaseCoordinator.diskPreflight
+    } else {
+      this.projects = new ProjectManager({ workspaceRoot: workspace, readWorktreeConfig: readRouterConfig, isRetiring: id => this.retiringSlots.has(id) })
+      this.diskPreflight = new WorktreeDiskPreflight({ now: this.now, log: this.log, ...clock.diskPreflight })
+      this.leaseCoordinator = new WorktreeLeaseCoordinator({
+        manager: this.projects,
+        diskPreflight: this.diskPreflight,
+        readMinFreeDiskMb: () => readRouterConfig?.()?.minFreeDiskMb,
+        isDraining: () => this.draining,
+        now: this.now,
+        log: this.log,
+      })
+    }
     this.workspace = workspace
     this.state = new RouterStateStore(workspace)
     this.delivery = new TicketDelivery(workspace, this.projects, this.state, events, budget, async ticket => {
@@ -263,10 +279,18 @@ export class TicketRouter {
       const todo = id ? await this.state.readTodoIfPresent(id) : undefined
       if (todo) await this.settleGateFailure(todo, ticket)
       else await this.triggerGateFailure(ticket)
-    }, clock)
+    }, {
+      ...clock,
+      onPoolSlotReleased: (project, worktreeId) => this.leaseCoordinator.notifyPoolSlotReleased(project, worktreeId),
+    })
     this.worktrees = new WorktreeRecovery(this.projects, this.state,
       (key, todo) => !!(this.ticketBot?.isActive(key) || todo?.worker.run_id && this.runtime?.has(todo.worker.run_id)), log, envName,
-      id => this.busyWorktree(id), project => this.reviewChains.has(project) && [...this.exits.values()].includes(project), () => this.draining)
+      id => this.busyWorktree(id), project => this.reviewChains.has(project) && [...this.exits.values()].includes(project), () => this.draining,
+      this.leaseCoordinator)
+  }
+
+  isRetiringSlot(id: string): boolean {
+    return this.retiringSlots.has(id)
   }
 
   private busyWorktree(id: string): boolean {
@@ -522,6 +546,7 @@ export class TicketRouter {
       }
       if (todo.pooled && ticket.meta?.worktree_id !== todo.worktree_id) {
         await this.projects.rollbackUnclaimedPoolSlot(todo.worktree_id, this.poolOccupant(todo))
+        await this.leaseCoordinator.notifyPoolSlotReleased(todo.project, todo.worktree_id)
       }
       await this.state.removeTodo(todo.id)
       await this.releaseSlot(todo.id)
@@ -2213,7 +2238,10 @@ export class TicketRouter {
             const reuse = todo.retained_worktree ?? Boolean(todo.worktree_path && existsSync(todo.worktree_path))
             const occupant = todo.pooled ? this.poolOccupant(todo) : undefined
             if (reuse && this.projects.recordedWorktreePath(todo.project, todo.worktree_id)) await this.preflight(todo, todo.candidate_commit, true)
-            const worktree = await prepareWorktree(this.projects, todo.project, todo.worktree_id, todo.branch, reuse, !reuse, occupant, deliveryBranch(ticket))
+            const worktree = await prepareWorktree(this.projects, todo.project, todo.worktree_id, todo.branch, reuse, !reuse, occupant, deliveryBranch(ticket), {
+              diskPreflight: this.diskPreflight,
+              minFreeDiskMb: this.readRouterConfig?.()?.minFreeDiskMb,
+            })
             todo.base_sha = worktree.base_sha
             todo.worktree_path = worktree.path
             todo.branch = worktree.branch
@@ -2275,17 +2303,35 @@ export class TicketRouter {
     const entry = this.projects.findProject(project, await discoverProjectsAsync(this.workspace))
     const boundId = item.meta?.worktree_id
     if (this.activeDispatches.has(id) || boundId && this.busyWorktree(boundId)) return true
-    const boundSlot = boundId ? await this.projects.readPoolSlotAsync(boundId) : undefined
+    const boundMeta = boundId ? await this.projects.readWorktreeMetadataAsync(boundId) : null
+    if (boundMeta?.lease?.branch_ownership === 'external') {
+      await this.mutateBoard(board => {
+        const current = board.view(item.key)
+        if (current.status === 'todo' && current.meta?.worktree_id === boundId) {
+          board.block(item.key, new TicketError('external_branch_protected', `Worktree ${boundId} checks out external branch '${boundMeta.lease!.branch}' and cannot be bound to ticket dispatch.`))
+          result.blocked?.push(item.key)
+        }
+      }, this.events)
+      return true
+    }
+    const boundSlot = boundMeta?.pooled ? boundMeta : undefined
     const priorTodo = boundId && item.meta?.todo_id ? await this.state.readTodoIfPresent(id) : undefined
     const missingPoolBinding = boundId && item.meta?.todo_id && boundId !== id && item.meta.branch === `wrenyard/${id}`
     const pooled = Boolean(boundSlot || priorTodo?.pooled || entry?.worktreePool && (!boundId || missingPoolBinding))
     const limit = pooled && !boundSlot ? entry?.worktreePool : undefined
+    // Atomic priority: existing bound lease > waiting Pipeline > new todo.
+    // A new todo (without an already-bound worktree) never steals a pool slot or pool capacity from a waiting Pipeline.
+    if (pooled && !boundId && this.leaseCoordinator.hasWaitingPipeline(project)) {
+      return true
+    }
     const slots = limit ? await this.projects.listPoolSlotsAsync(project) : []
-    const registrations = entry && slots.some(slot => !slot.occupied_by) ? await this.projects.registeredWorktrees(entry.path) : []
-    const occupied = slots.filter(slot => slot.occupied_by)
-    const available = slots.filter(slot => !slot.occupied_by && this.projects.poolSlotAvailable(slot, registrations))
+    const registrations = entry && slots.some(slot => !isPoolSlotOccupied(slot)) ? await this.projects.registeredWorktrees(entry.path) : []
+    const occupied = slots.filter(slot => isPoolSlotOccupied(slot) || isPoolSlotQuarantined(slot))
+    const available = slots.filter(slot => !isPoolSlotOccupied(slot) && !isPoolSlotQuarantined(slot) && this.projects.poolSlotAvailable(slot, registrations))
     const inCurrentRoot = available.filter(slot => this.projects.poolSlotInCurrentRoot(slot))
-    const boundSlots = available.length ? await TicketBoard.readLatest(this.workspace, board => new Set(board.list().map(ticket => ticket.meta?.worktree_id))) : new Set()
+    const boundSlots: Set<string> = available.length
+      ? await TicketBoard.readLatest(this.workspace, board => new Set(board.list().flatMap(ticket => (ticket.meta?.worktree_id ? [ticket.meta.worktree_id] : []))))
+      : new Set<string>()
     const selected = inCurrentRoot.filter(slot => !boundSlots.has(slot.id))
       .sort((a, b) => (b.released_at ?? '').localeCompare(a.released_at ?? ''))[0]
     const retire = !selected && available.filter(slot => !boundSlots.has(slot.id) && !inCurrentRoot.includes(slot))
@@ -2381,13 +2427,31 @@ export class TicketRouter {
             todo.branch = boundBranch ?? item.meta?.branch ?? `wrenyard/${worktreeId}`
           }
           const slot = pooled ? await this.projects.readPoolSlotAsync(worktreeId) : undefined
-          if (selected && (!slot || slot.occupied_by || !this.projects.poolSlotAvailable(slot, registrations)) ||
-              slot && (slot.project !== project || slot.occupied_by && slot.occupied_by.ticket !== item.key)) return null
+          if (pooled && !boundId && this.leaseCoordinator.hasWaitingPipeline(project)) return null
+          if (slot && isPoolSlotQuarantined(slot)) return null
+          if (selected && (!slot || isPoolSlotOccupied(slot) || !this.projects.poolSlotAvailable(slot, registrations)) ||
+              slot && (slot.project !== project || isPoolSlotOccupied(slot) && slot.occupied_by?.ticket !== item.key)) return null
           // Write the queued record first so reconciliation can undo a reservation whose claim never committed.
           await this.save(todo, 'queued')
           await this.occupySlot(todo, now, lease)
           if (pooled && (!slot?.occupied_by || slot.occupied_by.todo_id !== id)) {
-            rollback = await this.projects.reservePoolSlot(project, worktreeId, this.poolOccupant(todo), slot)
+            const acquired = await this.leaseCoordinator.acquireTicketPoolSlot({
+              project,
+              ticketKey: item.key,
+              todoId: id,
+              branch: todo.branch,
+              ...(boundId ? { boundWorktreeId: boundId } : { targetWorktreeId: worktreeId }),
+              poolLimit: limit,
+              registrations,
+              boundWorktreeIds: boundSlots,
+              allocateWorktreeId: async () => worktreeId,
+            })
+            if (acquired.status !== 'acquired') return null
+            const acquiredLease = acquired.lease
+            const restoreSlot = slot ?? undefined
+            rollback = async () => {
+              await this.leaseCoordinator.rollbackLease(project, acquired.worktreeId, acquiredLease, { restoreSlot })
+            }
           }
           const ticket = board.claim(item.key, { todo_id: id, worktree_id: worktreeId, branch: todo.branch })
           claimed = Boolean(ticket)
@@ -2667,6 +2731,7 @@ export class TicketRouter {
   }
 
   async tick(options: TickOptions): Promise<TickResult> {
+    if (!this.leaseCoordinator.isRecoveryComplete()) return { picked_up: [], skipped: 'recovery_pending' }
     // A rebase or a merge rewrites the ticket files commit by commit. One that reads them then would
     // stop live workers whose tickets only look like they left in progress, so the tick waits for Git.
     if (await gitOperationInProgressAsync(this.workspace)) return { picked_up: [], skipped: 'git_operation' }

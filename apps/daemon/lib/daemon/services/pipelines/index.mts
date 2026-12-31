@@ -29,24 +29,38 @@ export {
 } from './review-gate.mts'
 
 export {
+  buildPipelineCommandEnv,
+  createDefaultWindowsProcessTreeController,
   createDetachedMonitor,
   DETACHED_RESULT_GRACE_MS,
   DETACHED_RUNNER_SCRIPT,
   isProcessAlive,
   launchAttachedCommand,
   launchDetachedCommand,
+  launchManagedCommand,
   resolvePipelineShellAsync,
   stopDetachedProcess,
+  WINDOWS_MANAGED_LAUNCHER_SCRIPT,
   type AttachedCommandHandle,
   type AttachedCommandOptions,
   type AttachedCommandResult,
+  type BuildPipelineCommandEnvInput,
+  type DefaultWindowsProcessTreeControllerOptions,
   type DetachedCommandLaunch,
   type DetachedCommandOptions,
   type DetachedMonitorHandle,
   type DetachedMonitorOptions,
+  type ManagedCommandHandle,
+  type ManagedCommandOptions,
+  type ManagedProcessRegistration,
+  type ManagedTreeExitConfirmation,
+  type PipelineCheckoutEnvInfo,
   type PipelineLogChunkCallbackPayload,
   type PipelineShellCommand,
   type PipelineSpawnFn,
+  type WindowsJobObjectHandle,
+  type WindowsProcessTreeContainer,
+  type WindowsProcessTreeController,
 } from './runner.mts'
 
 export {
@@ -56,12 +70,15 @@ export {
   PIPELINE_FAILURE_LOG_TAIL_MAX_CHARS,
   PipelineService,
   resolveCommandRunStatus,
+  resolvePipelineCheckoutPlan,
   type CommandRunStatusInput,
   type CommandTerminalRunStatus,
   type PipelineFailureEscalation,
   type PipelineFailureEscalationHandler,
   type PipelineServiceLog,
   type PipelineServiceOptions,
+  type ResolvedPipelineCheckoutPlan,
+  type ResolvePipelineCheckoutPlanInput,
 } from './service.mts'
 
 export {

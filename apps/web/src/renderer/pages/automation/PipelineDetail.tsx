@@ -32,10 +32,13 @@ import { DEVICE_OFFLINE_NOTICE, requestFailure } from '@/renderer/lib/offline-ow
 import { PipelineLogViewer } from './PipelineLogViewer';
 import { PipelineStatusIcon, PipelineStatusLabel } from './PipelineStatusIcon';
 import {
+  formatCheckoutConfig,
+  formatCommandStatus,
   formatNotifyPolicy,
   formatProjectLabel,
   formatReviewKinds,
   formatReviewStatus,
+  formatRunPhase,
   formatRunStatus,
   formatShaRange,
   formatTriggerDetail,
@@ -376,6 +379,10 @@ export function PipelineDetail({
                   {pipeline.config.detached ? '独立后台进程 (detached)' : '跟随 Daemon'} · {formatNotifyPolicy(pipeline.config.notify)}
                 </dd>
               </div>
+              <div data-pipeline-checkout-config="">
+                <dt className="text-muted-foreground">工作区签出</dt>
+                <dd className="mt-1 text-foreground">{formatCheckoutConfig(pipeline.config.checkout)}</dd>
+              </div>
               {pipeline.lastSha && (
                 <div>
                   <dt className="text-muted-foreground">最近监听提交</dt>
@@ -426,6 +433,8 @@ export function PipelineDetail({
                   const status = formatRunStatus(run.status);
                   const shaRange = formatShaRange(run);
                   const reviewStatus = run.review ? formatReviewStatus(run.review.status) : undefined;
+                  const phaseLabel = formatRunPhase(run.phase);
+                  const commandStatusLabel = formatCommandStatus(run.commandStatus);
                   return (
                     <li key={run.runId} data-run-item={run.runId} data-run-status={run.status}>
                       <button
@@ -449,14 +458,75 @@ export function PipelineDetail({
                             <Badge variant="secondary" className="px-1.5 py-0 text-[10px] font-normal">
                               {formatTriggerSource(run.triggerSource)}
                             </Badge>
+                            {phaseLabel && (
+                              <Badge
+                                variant="outline"
+                                data-run-phase={run.phase}
+                                className="px-1.5 py-0 text-[10px] font-normal text-muted-foreground"
+                              >
+                                {phaseLabel}
+                              </Badge>
+                            )}
                             {shaRange && (
                               <code className="font-mono text-[11px] text-muted-foreground">{shaRange}</code>
+                            )}
+                            {run.worktreeId && (
+                              <Badge
+                                variant="outline"
+                                data-run-worktree-id={run.worktreeId}
+                                className="px-1.5 py-0 font-mono text-[10px] font-normal text-muted-foreground"
+                              >
+                                wt:{run.worktreeId}
+                              </Badge>
+                            )}
+                            {run.checkoutBranch && (
+                              <code
+                                data-run-checkout-branch={run.checkoutBranch}
+                                className="font-mono text-[11px] text-muted-foreground"
+                              >
+                                {run.checkoutBranch}
+                              </code>
+                            )}
+                            {run.checkoutRef && (
+                              <code
+                                data-run-checkout-ref={run.checkoutRef}
+                                className="font-mono text-[11px] text-muted-foreground"
+                              >
+                                ref:{run.checkoutRef}
+                              </code>
+                            )}
+                            {run.checkoutSha && (
+                              <code
+                                data-run-checkout-sha={run.checkoutSha}
+                                className="font-mono text-[11px] text-muted-foreground"
+                              >
+                                @{run.checkoutSha.slice(0, 7)}
+                              </code>
                             )}
                             {reviewStatus && (
                               <span className="inline-flex items-center gap-1 text-[11px] text-muted-foreground">
                                 <ShieldCheck className="size-3" aria-hidden="true" />
                                 {reviewStatus.label}
                               </span>
+                            )}
+                            {commandStatusLabel && (
+                              <Badge
+                                variant="outline"
+                                data-run-command-status={run.commandStatus}
+                                className="px-1.5 py-0 text-[10px] font-normal text-muted-foreground"
+                              >
+                                {commandStatusLabel}
+                              </Badge>
+                            )}
+                            {run.cleanupError && (
+                              <Badge
+                                variant="outline"
+                                data-run-cleanup-error=""
+                                title={run.cleanupError}
+                                className="border-amber-500/40 bg-amber-500/10 px-1.5 py-0 text-[10px] font-normal text-amber-600 dark:text-amber-400"
+                              >
+                                清理异常
+                              </Badge>
                             )}
                             {run.status !== 'skipped' && run.exitCode !== undefined && run.exitCode !== null && run.exitCode !== 0 && (
                               <Badge variant="outline" className="border-destructive/30 px-1.5 py-0 font-mono text-[10px] text-destructive">

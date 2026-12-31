@@ -1,5 +1,6 @@
 import { once } from 'node:events'
 import { text } from 'node:stream/consumers'
+import { releaseProcessGate, spawnWindowsBatch } from '@wrenyard/execution'
 import { expect, it } from 'vitest'
 import { signalChildFallback, spawnWindowsGated } from '../lib/adapters/shell/process.mts'
 
@@ -9,6 +10,17 @@ it.skipIf(process.platform === 'win32')('forwards the workload output and exit c
   const result = Promise.all([text(child.stdout!), text(child.stderr!), once(child, 'close')])
   release()
   await expect(result).resolves.toEqual(['out\n', 'err\n', [3, null]])
+})
+
+it('forwards piped stdin, stdout, stderr and exit code through the Windows batch launcher', async () => {
+  const child = spawnWindowsBatch(process.execPath, [
+    '-e',
+    'let s=""; process.stdin.setEncoding("utf8"); process.stdin.on("data", c => s += c); process.stdin.on("end", () => { process.stdout.write("out:" + s); process.stderr.write("err:" + s); process.exitCode = 4; })',
+  ], { stdio: ['pipe', 'pipe', 'pipe'] }, 'git')
+  const result = Promise.all([text(child.stdout!), text(child.stderr!), once(child, 'close')])
+  releaseProcessGate(child)
+  child.stdin!.end('hello\n')
+  await expect(result).resolves.toEqual(['out:hello\n', 'err:hello\n', [4, null]])
 })
 
 it('acknowledges IPC termination and reaps the workload through the Windows launcher', async () => {

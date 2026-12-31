@@ -16,7 +16,7 @@ export interface FmprojConfig {
   automation?: { pipelines: PipelineConfig[] }
   /** Variables for gate and Worker commands, before inheritance and placeholder expansion. */
   env?: Record<string, string>
-  worktree?: { pool?: number; estimatedSizeMb?: number; prewarm?: string[]; bootstrap?: { copy?: string[]; symlink?: string[] } }
+  worktree?: { pool?: number; poolInvalid?: boolean; estimatedSizeMb?: number; prewarm?: string[]; bootstrap?: { copy?: string[]; symlink?: string[] } }
 }
 
 export interface ProjectNode {
@@ -39,6 +39,7 @@ export interface ProjectEntry {
   displayName?: string
   noWorktree?: boolean
   worktreePool?: number
+  worktreePoolInvalid?: boolean
   worktreeEstimatedSizeMb?: number
   prewarm?: string[]
   gitRemote?: string
@@ -76,6 +77,8 @@ export interface WorktreeCreateResult {
   worktree_id: string
   path: string
   branch: string
+  ref?: string
+  branch_ownership?: 'cli_managed' | 'external'
   cow: boolean
   lfs_cow: boolean
   prewarmed: string[]

@@ -15,6 +15,23 @@ export function mergeEnv(base: NodeJS.ProcessEnv, layer: NodeJS.ProcessEnv = {},
   return env
 }
 
+/** Expand a pre-merged project/ancestor env mapping against one workspace, checkout, and execution worktree path. */
+export function expandProjectEnv(
+  declared: NodeJS.ProcessEnv,
+  workspace: string,
+  worktree: string,
+  checkout?: string | null,
+): Record<string, string> {
+  const paths = new Map([
+    ['worktree', resolve(worktree)],
+    ['WRENYARD_WORKTREE_DIR', resolve(worktree)],
+    ['workspace', resolve(workspace)],
+  ])
+  if (checkout) paths.set('checkout', resolve(checkout))
+  return Object.fromEntries(Object.entries(declared).map(([key, value]) =>
+    [key, value!.replace(/\$\{(\w+)\}/g, (text, name: string) => paths.get(name) ?? text)]))
+}
+
 /**
  * The `env` a project and its ancestors declare, expanded for one checkout. An inherited value also
  * resolves its placeholders against the executing project. Any other `${...}` stays literal.
@@ -25,10 +42,7 @@ export async function projectEnv(workspace: string, projectId: string | null | u
   if (!project) return {}
   const declared = getAncestorChain(project).reduce<NodeJS.ProcessEnv>((env, node) => mergeEnv(env, node.config.env, platform), {})
   const checkout = resolveHostPath(project.config.hosts, hostname())
-  const paths = new Map([['worktree', resolve(worktree)], ['WRENYARD_WORKTREE_DIR', resolve(worktree)], ['workspace', resolve(workspace)]])
-  if (checkout) paths.set('checkout', resolve(checkout))
-  return Object.fromEntries(Object.entries(declared).map(([key, value]) =>
-    [key, value!.replace(/\$\{(\w+)\}/g, (text, name: string) => paths.get(name) ?? text)]))
+  return expandProjectEnv(declared, workspace, worktree, checkout)
 }
 
 /** The environment of a gate command: the daemon's own with the temporary directory of the ticket worktree, overridden by the project. */

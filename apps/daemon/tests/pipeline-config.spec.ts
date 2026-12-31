@@ -5,8 +5,10 @@ import { dirname, join } from 'node:path'
 import { stringify } from 'yaml'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import {
+  pipelineCheckoutSchema,
   pipelineConfigSchema,
   pipelineLogChunkEventSchema,
+  pipelineRunSummarySchema,
   pipelineRunUpdatedEventSchema,
   pipelineSseEventSchema,
   pipelineTriggerSchema,
@@ -14,6 +16,7 @@ import {
   type PipelineRunSummary,
   type PipelineSummary,
 } from '@wrenyard/protocol/pipeline'
+import { daemonStatusResultSchema } from '@wrenyard/protocol/daemon'
 import {
   discoverProjects,
   discoverProjectsAsync,
@@ -520,6 +523,118 @@ describe('ST-1: .wyproj automation.pipelines parsing and validation', () => {
   })
 })
 
+describe('ST-2: loader checkout validation, detached exclusion, and single-pipeline fault isolation', () => {
+  it.each([
+    ['synchronous', discoverProjects],
+    ['asynchronous', discoverProjectsAsync],
+  ] as const)(
+    'accepts omitted checkout, true, {} normalized to true, { ref }, { branch }, and keeps detached: true without checkout (%s)',
+    async (_mode, discover) => {
+      writeWyproj('checkout-ok', {
+        git: { remote: '', default_branch: 'main' },
+        worktree: { pool: 2 },
+        automation: {
+          pipelines: [
+            basePipeline({ id: 'inplace-detached', detached: true }),
+            basePipeline({ id: 'co-true', checkout: true }),
+            basePipeline({ id: 'co-empty-obj', checkout: {} }),
+            basePipeline({ id: 'co-ref', checkout: { ref: 'release/v1.0' } }),
+            basePipeline({ id: 'co-branch', checkout: { branch: 'staging' } }),
+          ],
+        },
+      })
+
+      const projects = await discover(workspace)
+      const pipelines = projects.get('checkout-ok')?.config.automation?.pipelines
+      expect(pipelines).toHaveLength(5)
+      expect(pipelines?.[0]?.checkout).toBeUndefined()
+      expect(pipelines?.[0]?.detached).toBe(true)
+      expect(pipelines?.[1]?.checkout).toBe(true)
+      expect(pipelines?.[2]?.checkout).toBe(true)
+      expect(pipelines?.[3]?.checkout).toEqual({ ref: 'release/v1.0' })
+      expect(pipelines?.[4]?.checkout).toEqual({ branch: 'staging' })
+    },
+  )
+
+  it.each([
+    ['checkout: false', { checkout: false }],
+    ['checkout: null', { checkout: null }],
+    ['checkout: empty string', { checkout: '' }],
+    ['checkout: non-object string', { checkout: 'main' }],
+    ['checkout: empty ref', { checkout: { ref: '' } }],
+    ['checkout: empty branch', { checkout: { branch: '   ' } }],
+    ['checkout: both ref and branch', { checkout: { ref: 'main', branch: 'dev' } }],
+    ['checkout: undeclared pool', { checkout: { pool: 2 } }],
+    ['checkout: undeclared detached_head', { checkout: { detached_head: true } }],
+    ['checkout: ref with undeclared extra', { checkout: { ref: 'main', pool: 1 } }],
+    ['checkout: ref origin/main', { checkout: { ref: 'origin/main' } }],
+    ['checkout: ref refs/heads/main', { checkout: { ref: 'refs/heads/main' } }],
+    ['checkout: ref HEAD', { checkout: { ref: 'HEAD' } }],
+    ['checkout: ref bare 40-hex SHA', { checkout: { ref: 'a'.repeat(40) } }],
+    ['checkout: ref bare 64-hex SHA', { checkout: { ref: 'b'.repeat(64) } }],
+    ['checkout: branch origin/main', { checkout: { branch: 'origin/main' } }],
+    ['checkout: branch refs/heads/main', { checkout: { branch: 'refs/heads/main' } }],
+    ['checkout: branch HEAD', { checkout: { branch: 'HEAD' } }],
+    ['checkout: branch bare SHA', { checkout: { branch: 'c'.repeat(40) } }],
+    ['checkout: branch reserved wrenyard/ namespace', { checkout: { branch: 'wrenyard/ci-1' } }],
+    ['checkout: branch reserved wrenyard/pool/ namespace', { checkout: { branch: 'wrenyard/pool/slot1' } }],
+    ['checkout combined with detached: true', { checkout: true, detached: true }],
+    ['checkout.ref combined with detached: true', { checkout: { ref: 'main' }, detached: true }],
+    ['checkout.branch combined with detached: true', { checkout: { branch: 'dev' }, detached: true }],
+  ] as const)(
+    'rejects invalid checkout (%s) without breaking sibling valid pipelines or Router project discovery',
+    (_label, badOverrides) => {
+      const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {})
+      writeWyproj('mixed-proj', {
+        git: { remote: '', default_branch: 'main' },
+        automation: {
+          pipelines: [
+            basePipeline({ id: 'bad-one', ...badOverrides }),
+            basePipeline({ id: 'good-sibling', checkout: true }),
+          ],
+        },
+      })
+
+      const projects = discoverProjects(workspace)
+      expect(projects.has('mixed-proj')).toBe(true)
+      const pipelines = projects.get('mixed-proj')?.config.automation?.pipelines ?? []
+      expect(pipelines.map(p => p.id)).toEqual(['good-sibling'])
+      expect(errorSpy).toHaveBeenCalled()
+    },
+  )
+
+  it('rejects checkout on non-Git projects and invalid worktree.pool without silent downgrade or dropping valid siblings', () => {
+    const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {})
+    writeWyproj('group-only', {
+      automation: {
+        pipelines: [
+          basePipeline({ id: 'bad-checkout', checkout: true }),
+          basePipeline({ id: 'ok-inplace' }),
+        ],
+      },
+    })
+    writeWyproj('bad-pool', {
+      git: { remote: '', default_branch: 'main' },
+      worktree: { pool: 0 },
+      automation: {
+        pipelines: [
+          basePipeline({ id: 'bad-pool-checkout', checkout: { ref: 'main' } }),
+          basePipeline({ id: 'ok-inplace-2' }),
+        ],
+      },
+    })
+
+    const projects = discoverProjects(workspace)
+    expect(projects.has('group-only')).toBe(true)
+    expect(projects.get('group-only')?.config.automation?.pipelines.map(p => p.id)).toEqual(['ok-inplace'])
+
+    expect(projects.has('bad-pool')).toBe(true)
+    expect(projects.get('bad-pool')?.config.worktree?.poolInvalid).toBe(true)
+    expect(projects.get('bad-pool')?.config.automation?.pipelines.map(p => p.id)).toEqual(['ok-inplace-2'])
+    expect(errorSpy).toHaveBeenCalled()
+  })
+})
+
 describe('Pipeline RPC & SSE JSON Schemas', () => {
   const sampleConfig: PipelineConfig = {
     id: 'deploy-main',
@@ -707,5 +822,87 @@ describe('Pipeline RPC & SSE JSON Schemas', () => {
     expect(validateSse(runUpdatedEvent)).toBe(true)
     expect(validateSse(logChunkEvent)).toBe(true)
     expect(validateSse({ kind: 'pipeline.unknown', data: {}, occurredAt: '2026-12-25T12:00:00.000Z' })).toBe(false)
+  })
+
+  it('ST-1: validates checkout shapes, detached mutual exclusion, new run summary fields, and daemon.status blockers with Ajv', () => {
+    const ajv = new Ajv({ allErrors: true, strict: false })
+    const validateCheckout = ajv.compile(pipelineCheckoutSchema)
+    const validateConfig = ajv.compile(pipelineConfigSchema)
+    const validateRun = ajv.compile(pipelineRunSummarySchema)
+    const validateDaemonStatus = ajv.compile(daemonStatusResultSchema)
+
+    for (const valid of [true, { ref: 'main' }, { ref: 'release/v1.2' }, { branch: 'develop' }]) {
+      expect(validateCheckout(valid)).toBe(true)
+    }
+
+    for (const invalid of [
+      false,
+      null,
+      '',
+      {},
+      { ref: '' },
+      { branch: '' },
+      { ref: 'main', branch: 'dev' },
+      { pool: 2 },
+      { detached_head: true },
+      { ref: 'main', pool: 2 },
+      { ref: 'origin/main' },
+      { ref: 'refs/heads/main' },
+      { ref: 'HEAD' },
+      { ref: 'a'.repeat(40) },
+      { ref: 'b'.repeat(64) },
+      { branch: 'origin/main' },
+      { branch: 'refs/heads/main' },
+      { branch: 'HEAD' },
+      { branch: 'a'.repeat(40) },
+      { branch: 'wrenyard/foo' },
+      { branch: 'wrenyard/pool/slot1' },
+    ]) {
+      expect(validateCheckout(invalid), `expected checkout ${JSON.stringify(invalid)} to fail`).toBe(false)
+    }
+
+    expect(validateConfig({ ...sampleConfig, detached: true })).toBe(true)
+    expect(validateConfig({ ...sampleConfig, checkout: true })).toBe(true)
+    expect(validateConfig({ ...sampleConfig, checkout: { ref: 'main' } })).toBe(true)
+    expect(validateConfig({ ...sampleConfig, checkout: { branch: 'release' } })).toBe(true)
+    expect(validateConfig({ ...sampleConfig, checkout: true, detached: true })).toBe(false)
+    expect(validateConfig({ ...sampleConfig, checkout: { ref: 'main' }, detached: true })).toBe(false)
+    expect(validateConfig({ ...sampleConfig, checkout: { branch: 'release' }, detached: true })).toBe(false)
+
+    const extendedRun: PipelineRunSummary = {
+      ...sampleRun,
+      phase: 'preparing',
+      worktreeId: 'wt123456',
+      checkoutBranch: 'wrenyard/pipeline/run-01',
+      checkoutRef: 'main',
+      checkoutSha: '2'.repeat(40),
+      commandStatus: 'succeeded',
+      cleanupError: 'temp cleanup warning',
+    }
+    expect(validateRun(extendedRun)).toBe(true)
+    for (const validPhase of ['project_queue', 'waiting_worktree', 'preparing', 'releasing'] as const) {
+      expect(validateRun({ ...extendedRun, phase: validPhase })).toBe(true)
+    }
+    for (const invalidPhase of ['reviewing', 'running', 'preparing_worktree', 'releasing_worktree', 'invalid_phase']) {
+      expect(validateRun({ ...extendedRun, phase: invalidPhase })).toBe(false)
+    }
+    expect(validateRun({ ...extendedRun, commandStatus: 'blocked' })).toBe(false)
+
+    expect(validateDaemonStatus({
+      ok: true,
+      shutting_down: true,
+      idle: false,
+      activeExecutionCount: 0,
+      blockingPipelines: [{
+        runId: 'run-01',
+        project: 'demo',
+        pipelineId: 'deploy-main',
+        phase: 'running',
+        durationMs: 25_000,
+        checkout: true,
+        drainExempt: true,
+      }],
+      lowDisk: { status: 'ok', availableBytes: 10_000_000_000, minimumBytes: 3_000_000_000, error: null },
+    })).toBe(true)
   })
 })

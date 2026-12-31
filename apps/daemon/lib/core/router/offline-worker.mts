@@ -23,7 +23,13 @@ export function launchOfflineWorker(
   const args = runningFromBundle
     ? [...(isSea() ? [] : [process.argv[1]]), '--internal-router-worker']
     : ['--import', createRequire(import.meta.url).resolve('tsx'), fileURLToPath(new URL('./offline-worker.mts', import.meta.url)), '--internal-router-worker']
-  const child = spawn(process.execPath, args, { detached: true, windowsHide: true, stdio: ['ignore', 'ignore', 'ignore', 'ipc'] })
+  // Keep detached: false on Windows so libuv passes CREATE_NO_WINDOW instead of DETACHED_PROCESS;
+  // child.unref() still lets the offline CLI exit without waiting for the worker host.
+  const child = spawn(process.execPath, args, {
+    detached: process.platform !== 'win32',
+    windowsHide: true,
+    stdio: ['ignore', 'ignore', 'ignore', 'ipc'],
+  })
   const payload: OfflineWorkerPayload = { spec, ...(workerEvidence ? { workerEvidence } : {}) }
   return new Promise((resolve, reject) => {
     child.once('error', reject)

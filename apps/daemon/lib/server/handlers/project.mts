@@ -1,6 +1,7 @@
 import { relative, sep } from 'node:path'
 import { addGitProject, probeGitProject, suggestProjectName } from '../../core/project/add.mts'
 import { discoverProjectsAsync } from '../../core/project/loader.mts'
+import { WorktreeLeaseCoordinator } from '../../core/project/lease-coordinator.mts'
 import { ProjectManager } from '../../core/project/manager.mts'
 import {
   INVALID_PARAMS,
@@ -29,9 +30,11 @@ export interface ProjectRpcHandlerOptions {
   workspaceRoot: string
   workspaceConfigured?: boolean
   onProjectsChanged?: () => Promise<void>
+  leaseCoordinator?: WorktreeLeaseCoordinator
 }
 
 export function registerProjectHandlers(router: RpcRouter, options: ProjectRpcHandlerOptions, manager = new ProjectManager({ workspaceRoot: options.workspaceRoot })): void {
+  const leaseCoordinator = options.leaseCoordinator ?? new WorktreeLeaseCoordinator({ manager })
 
   const projects = () => discoverProjectsAsync(manager.workspaceRoot)
   router.register('project.list', async () => {
@@ -99,8 +102,13 @@ export function registerProjectHandlers(router: RpcRouter, options: ProjectRpcHa
     })
   })
   router.register('project.worktree.create', async (params, _message, context) => {
-    return projectJsonResult<ProjectWorktreeCreateResult>(() => manager.createWorktree(params.project, params.branch, {
-      id: params.worktree_id, signal: requestSignal(context),
+    const signal = requestSignal(context)
+    return projectJsonResult<ProjectWorktreeCreateResult>(() => leaseCoordinator.createCliWorktree({
+      project: params.project,
+      ref: params.ref,
+      branch: params.branch,
+      worktreeId: params.worktree_id,
+      signal,
     }))
   })
   router.register('project.worktree.remove', async (params, _message, context) => {
@@ -110,7 +118,10 @@ export function registerProjectHandlers(router: RpcRouter, options: ProjectRpcHa
         manager.assertWorktreeSupported(params.project, nodes)
         manager.getProject(params.project, nodes)
       }
-      return manager.removeWorktree(params.worktree_id, requestSignal(context))
+      return manager.removeWorktree(params.worktree_id, requestSignal(context), {
+        project: params.project,
+        occupancy: leaseCoordinator.occupancy,
+      })
     })
   })
   router.register('project.worktree.merge', async (params, _message, context) => {

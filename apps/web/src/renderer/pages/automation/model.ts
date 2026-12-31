@@ -1,7 +1,10 @@
 import type {
+  PipelineCheckoutConfig,
+  PipelineCommandStatus,
   PipelineNotifyPolicy,
   PipelineReviewKind,
   PipelineReviewStatus,
+  PipelineRunPhase,
   PipelineRunStatus,
   PipelineRunSummary,
   PipelineSummary,
@@ -225,6 +228,33 @@ export function formatNotifyPolicy(policy: PipelineNotifyPolicy): string {
     case 'failure': return '仅失败/阻断通知';
     case 'always': return '每次执行均通知';
     case 'none': return '关闭通知';
+  }
+}
+
+export function formatCheckoutConfig(checkout: PipelineCheckoutConfig | undefined): string {
+  if (checkout === undefined) return '主工作区原地执行';
+  if (checkout === true) return '隔离 Worktree（默认分支）';
+  if ('ref' in checkout) return `隔离 Worktree · ref ${checkout.ref}`;
+  return `隔离 Worktree · 分支 ${checkout.branch}`;
+}
+
+export function formatRunPhase(phase: PipelineRunPhase | undefined): string | undefined {
+  switch (phase) {
+    case 'project_queue': return '项目队列等待';
+    case 'waiting_worktree': return '等待工作区';
+    case 'preparing': return '准备工作区';
+    case 'releasing': return '释放工作区';
+    default: return undefined;
+  }
+}
+
+export function formatCommandStatus(status: PipelineCommandStatus | undefined): string | undefined {
+  switch (status) {
+    case 'succeeded': return '命令成功';
+    case 'failed': return '命令失败';
+    case 'cancelled': return '命令已停止';
+    case 'skipped': return '命令已跳过';
+    default: return undefined;
   }
 }
 

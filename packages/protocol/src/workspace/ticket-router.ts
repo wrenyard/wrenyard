@@ -184,8 +184,8 @@ export interface RouterOptions {
 
 export interface TickResult {
   picked_up: string[]
-  /** Why the tick did nothing: another tick holds the Router, or Git is rebasing or merging the workspace. */
-  skipped?: 'locked' | 'git_operation'
+  /** Why the tick did nothing: another tick holds the Router, Git is rebasing or merging the workspace, or the startup recovery barrier has not finished yet. */
+  skipped?: 'locked' | 'git_operation' | 'recovery_pending'
   blocked?: string[]
   delivered?: string[]
 }

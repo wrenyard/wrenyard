@@ -24,6 +24,7 @@ import type {
 } from '../../protocol/registry.mts'
 import type { RpcRouter } from '../rpc-router.mts'
 import type { ProjectManager } from '../../core/project/manager.mts'
+import type { WorktreeLeaseCoordinator } from '../../core/project/lease-coordinator.mts'
 import { registerProjectHandlers } from './project.mts'
 import { registerStorageHandlers } from './storage.mts'
 import { registerWorkspaceVcsHandlers } from './workspace-vcs.mts'
@@ -36,6 +37,7 @@ export interface DaemonActiveWorkCounts {
 
 export interface CoreRpcHandlerOptions {
   projectManager?: ProjectManager
+  leaseCoordinator?: WorktreeLeaseCoordinator
   onProjectsChanged?: () => Promise<void>
   lowDiskState?: () => { status: 'ok' | 'low' | 'unavailable'; availableBytes: number | null; minimumBytes: number; error: string | null }
   startedAt: number
@@ -81,6 +83,8 @@ export interface CoreRpcHandlerOptions {
    * without a live daemon reports zeros rather than fabricating counts.
    */
   daemonActiveWork?: () => DaemonActiveWorkCounts | Promise<DaemonActiveWorkCounts>
+  /** Active non-detached pipeline runs currently blocking shutdown/restart drain. */
+  blockingPipelines?: () => NonNullable<DaemonStatusResult['blockingPipelines']>
   /** Workspace doc service for workspace.doc.* RPC methods. */
   workspaceDocService?: WorkspaceDocHandlerService
   /** IPC-only local Pi model directory. */
@@ -353,6 +357,7 @@ export function registerCoreHandlers(router: RpcRouter, options: CoreRpcHandlerO
       idle: options.isIdle?.() ?? false,
       ...(options.selfUpdateStatus ? { selfUpdate: options.selfUpdateStatus() } : {}),
       ...(options.resourceSnapshot && { admission: admissionStatus(options.resourceSnapshot()) }),
+      ...(options.blockingPipelines ? { blockingPipelines: options.blockingPipelines() } : {}),
       ...counts,
       lowDisk: options.lowDiskState?.() ?? { status: 'unavailable' as const, availableBytes: null, minimumBytes: 3 * 1024 ** 3, error: 'Low-disk monitor unavailable' },
     } satisfies DaemonStatusResult
