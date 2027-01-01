@@ -449,6 +449,7 @@ describe('ST-2: PipelineService failure escalation trigger, filtering, and redac
       stateDir: env.pipelineStateDir,
       currentEnvName: () => 'dev-mac',
       hostname: () => hostName,
+      now: () => new Date('2026-12-26T03:10:00.000Z'),
       spawnFn,
       gitRunner: createFakeGitRunner().gitRunner,
       detachedPollMs: 10,
@@ -915,6 +916,7 @@ describe('ST-2: PipelineService failure escalation trigger, filtering, and redac
       stateDir: env.pipelineStateDir,
       currentEnvName: () => 'dev-mac',
       hostname: () => hostName,
+      now: () => new Date('2026-12-26T05:10:00.000Z'),
       readConfig: () => ({ botAlerts: { bark: { enabled: true, url: 'https://api.day.app/skip-esc-key' } } }),
       sendBark: (async (input: unknown) => {
         barkCalls.push(input)
@@ -1099,6 +1101,7 @@ describe('ST-2: PipelineService failure escalation trigger, filtering, and redac
       stateDir: env.pipelineStateDir,
       currentEnvName: () => 'dev-mac',
       hostname: () => hostName,
+      now: () => new Date('2026-12-26T04:05:00.000Z'),
       spawnFn,
       gitRunner: createFakeGitRunner({ branch: 'main', headSha }).gitRunner,
       eventBus: new WrenyardEventBus(),

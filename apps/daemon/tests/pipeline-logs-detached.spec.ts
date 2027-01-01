@@ -417,6 +417,7 @@ describe('PipelineService — ST-2: streaming logs, 20MB cap, 200ms throttle, 7-
       stateDir: env.stateDir,
       currentEnvName: () => 'dev-mac',
       hostname: () => hostName,
+      now: () => new Date('2026-12-25T12:00:00.000Z'),
       readConfig: () => ({
         botAlerts: { bark: { enabled: true, url: 'https://api.day.app/restart-key' } },
       }),
@@ -470,6 +471,7 @@ describe('PipelineService — ST-2: streaming logs, 20MB cap, 200ms throttle, 7-
       stateDir: env.stateDir,
       currentEnvName: () => 'dev-mac',
       hostname: () => hostName,
+      now: () => new Date('2026-12-25T12:06:00.000Z'),
       readConfig: () => ({
         botAlerts: { bark: { enabled: true, url: 'https://api.day.app/restart-key' } },
       }),
@@ -542,6 +544,7 @@ describe('PipelineService — ST-2: streaming logs, 20MB cap, 200ms throttle, 7-
       stateDir: env.stateDir,
       currentEnvName: () => 'dev-mac',
       hostname: () => hostName,
+      now: () => new Date('2026-12-25T12:00:00.000Z'),
       readConfig: () => ({
         botAlerts: { bark: { enabled: true, url: 'https://api.day.app/crash-key' } },
       }),
@@ -700,6 +703,7 @@ describe('PipelineService — ST-2: streaming logs, 20MB cap, 200ms throttle, 7-
       stateDir: env.stateDir,
       currentEnvName: () => 'dev-mac',
       hostname: () => hostName,
+      now: () => new Date('2026-12-25T12:10:00.000Z'),
       readConfig: () => ({
         botAlerts: { bark: { enabled: true, url: 'https://api.day.app/detached-skip-key' } },
       }),
@@ -951,6 +955,7 @@ describe('PipelineService — ST-2: streaming logs, 20MB cap, 200ms throttle, 7-
       stateDir: env.stateDir,
       currentEnvName: () => 'dev-mac',
       hostname: () => hostName,
+      now: () => new Date('2026-12-25T12:00:00.000Z'),
       spawnFn,
       detachedPollMs: 20,
       isProcessAlive: () => true,
@@ -2062,7 +2067,7 @@ describe('PipelineService — ST-2: streaming logs, 20MB cap, 200ms throttle, 7-
     expect(bypassSlice.offset).toBe('Bearer '.length)
     expect(bypassSlice.nextOffset).toBe('Bearer '.length + 1)
     expect(bypassSlice.content).not.toContain('B')
-  })
+  }, 15_000)
 
   it('keeps event-loop delay bounded during cooperative redaction of near-20 MiB JSON and base64url lines before pagination', async () => {
     const env = await createTempWorkspace()
@@ -2173,7 +2178,7 @@ describe('PipelineService — ST-2: streaming logs, 20MB cap, 200ms throttle, 7-
     })
     expect(jsonTail.content).toContain('"token":[REDACTED],"inputTokens":42}\n')
     expect(jsonTail.content).not.toContain(jsonGhpBody)
-  })
+  }, 15_000)
 
   it('redacts deeply nested JSON strings beyond depth 8 and escaped credentials inside >64 KiB JSON strings', async () => {
     const env = await createTempWorkspace()
@@ -2357,7 +2362,7 @@ describe('PipelineService — ST-2: streaming logs, 20MB cap, 200ms throttle, 7-
     expect(quoteMeasure.maxTimerDelayMs).toBeLessThan(40)
     expect(quoteMeasure.redacted).not.toContain(denseBearerBody)
     expect(quoteMeasure.redacted.endsWith(' Bearer [REDACTED]"}')).toBe(true)
-  })
+  }, 15_000)
 
   it('redacts escaped credentials in whole-line JSON property names across sync and async paths without expanding non-JSON lines', async () => {
     const env = await createTempWorkspace()

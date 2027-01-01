@@ -7,7 +7,8 @@
  * registration, run-registry tracking, canonical `AgentEvent` broadcast, and
  * transparent cross-driver fallback/resume.
  */
-import { isAbsolute } from 'node:path'
+import { readFile } from 'node:fs/promises'
+import { isAbsolute, join } from 'node:path'
 import type { ReasoningEffort } from '@wrenyard/models'
 import { parseModelId } from '@wrenyard/protocol'
 import type { WrenyardServiceConfig } from '../../config/types.mts'
@@ -51,6 +52,7 @@ import {
   type AcpDiscoveredModel,
   type AcpDiscoveryOptions,
   type AcpDiscoveryResult,
+  type AcpResolvedSession,
   type AcpTransportFactory,
   type ProbeHandshakeResult,
 } from './drivers/acp/index.mts'
@@ -74,7 +76,9 @@ import {
   type ResolvedPiExecutable,
   type ResolvePiOptions,
 } from './drivers/pi/index.mts'
+import { readCanonicalEvents } from './canonical-log.mts'
 import { closeWindowsProcessProbe, RunRegistry, type ProcessIdentity, type RunRecord } from './run-registry.mts'
+import { ifSessionFile } from './session-io.mts'
 import { ToolEffects } from './tool-effects.mts'
 
 export * from './contract.mts'
@@ -331,6 +335,108 @@ function chainedHandle(
   }
 }
 
+interface PersistedRunResult {
+  readonly runId?: string
+  readonly driver?: 'pi' | 'acp'
+  readonly model?: string
+  readonly sessionHandle?: string
+  readonly eventsLog?: string
+  readonly exitCode?: number
+  readonly cancelled?: boolean
+  readonly timedOut?: boolean
+  readonly error?: string
+  readonly finishedAt?: number
+}
+
+interface ResolvedSessionContext extends AcpResolvedSession {
+  readonly driver: 'pi' | 'acp'
+  readonly record?: RunRecord
+  readonly eventsLog?: string
+}
+
+function asNonEmptyString(value: unknown): string | undefined {
+  return typeof value === 'string' && value.trim() ? value : undefined
+}
+
+async function readPersistedRunResult(
+  resultFile: string,
+  expectedRunId?: string,
+  expectedSessionHandle?: string,
+): Promise<PersistedRunResult | undefined> {
+  const raw = await ifSessionFile(() => readFile(resultFile, 'utf8'))
+  if (!raw) return undefined
+  let parsed: unknown
+  try { parsed = JSON.parse(raw) } catch { return undefined }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return undefined
+  const obj = parsed as Record<string, unknown>
+  const attempts = Array.isArray(obj.attempts)
+    ? obj.attempts.filter((item): item is Record<string, unknown> => Boolean(item && typeof item === 'object' && !Array.isArray(item)))
+    : []
+  const lastAttempt = attempts.at(-1)
+
+  const fileRunId = asNonEmptyString(obj.run_id)
+  const sessionHandle = asNonEmptyString(obj.session_handle)
+    ?? asNonEmptyString(obj.acp_session_id)
+    ?? asNonEmptyString(obj.pi_session_id)
+    ?? asNonEmptyString(lastAttempt?.session_handle)
+    ?? asNonEmptyString(lastAttempt?.acp_session_id)
+
+  if (expectedRunId && fileRunId && fileRunId !== expectedRunId) {
+    if (!expectedSessionHandle || sessionHandle !== expectedSessionHandle) return undefined
+  }
+
+  const rawDriver = obj.driver === 'acp' || obj.driver === 'pi' ? obj.driver : undefined
+  const hasAcpId = Boolean(asNonEmptyString(obj.acp_session_id) || asNonEmptyString(lastAttempt?.acp_session_id))
+  const driver: 'pi' | 'acp' | undefined = rawDriver ?? (hasAcpId ? 'acp' : undefined)
+  const model = asNonEmptyString(obj.model) ?? asNonEmptyString(lastAttempt?.model)
+  const eventsLog = asNonEmptyString(obj.events_log) ?? asNonEmptyString(lastAttempt?.events_log)
+  const finishedAtRaw = asNonEmptyString(obj.finished_at)
+  const finishedAt = finishedAtRaw && Number.isFinite(Date.parse(finishedAtRaw)) ? Date.parse(finishedAtRaw) : undefined
+
+  return {
+    ...(fileRunId ? { runId: fileRunId } : {}),
+    ...(driver ? { driver } : {}),
+    ...(model ? { model } : {}),
+    ...(sessionHandle ? { sessionHandle } : {}),
+    ...(eventsLog ? { eventsLog } : {}),
+    ...(typeof obj.exit_code === 'number' && Number.isFinite(obj.exit_code) ? { exitCode: obj.exit_code } : {}),
+    ...(typeof obj.cancelled === 'boolean' ? { cancelled: obj.cancelled } : {}),
+    ...(typeof obj.timed_out === 'boolean' ? { timedOut: obj.timed_out } : {}),
+    ...(asNonEmptyString(obj.error) ? { error: asNonEmptyString(obj.error) } : {}),
+    ...(finishedAt !== undefined ? { finishedAt } : {}),
+  }
+}
+
+function extractCanonicalRunMeta(events: readonly AgentEvent[], runId?: string): {
+  readonly driver?: 'pi' | 'acp'
+  readonly model?: string
+  readonly sessionHandle?: string
+} {
+  const matched = runId && events.some(event => event.runId === runId)
+    ? events.filter(event => event.runId === runId)
+    : events
+  let driver: 'pi' | 'acp' | undefined
+  let model: string | undefined
+  let sessionHandle: string | undefined
+  for (let i = matched.length - 1; i >= 0; i--) {
+    const event = matched[i]!
+    if (event.type === 'run.started') {
+      if (!driver && (event.driver === 'acp' || event.driver === 'pi')) driver = event.driver
+      if (!model && event.model) model = event.model
+      if (!sessionHandle && event.sessionHandle) sessionHandle = event.sessionHandle
+    } else if (event.type === 'run.ended') {
+      if (!model && event.model) model = event.model
+      if (!sessionHandle && event.sessionHandle) sessionHandle = event.sessionHandle
+    }
+    if (driver && model && sessionHandle) break
+  }
+  return {
+    ...(driver ? { driver } : {}),
+    ...(model ? { model } : {}),
+    ...(sessionHandle ? { sessionHandle } : {}),
+  }
+}
+
 /**
  * Daemon-owned domain-agnostic agent executor.
  * Routes every `AgentRunSpec` internally across `AcpDriver` and `PiDriver`
@@ -420,29 +526,87 @@ export class AgentExecutor {
     return new ToolEffects(workspace, runId, this.env)
   }
 
-  /**
-   * Prepare an interrupted session for resumption.
-   * For ACP runs this is a transparent no-op (ACP resumes natively via `session/load`);
-   * for Pi runs this delegates privately to `PiDriver`'s session repair.
-   */
-  async prepareResume(options: PrepareResumeOptions): Promise<SessionResumePreparation | undefined> {
-    const record = await this.registry.read(options.workspace, options.runId)
-    if (record?.driver === 'acp') {
-      return {
-        sessionHandle: record.session.id ?? options.sessionHandle,
-        canTruncate: false,
-        notes: [],
+  private async resolveSessionContext(
+    options: {
+      readonly workspace?: string
+      readonly runId?: string
+      readonly sessionHandle?: string
+      readonly storageDir?: string
+      readonly resultFile?: string
+      readonly eventsLog?: string
+      readonly model?: string
+    },
+    needEvents: boolean,
+  ): Promise<ResolvedSessionContext> {
+    const record = options.workspace && options.runId
+      ? await this.registry.read(options.workspace, options.runId)
+      : undefined
+    const candidateResultFile = options.resultFile
+      ?? (record?.result_file || undefined)
+      ?? (options.storageDir ? join(options.storageDir, 'result.json') : undefined)
+    const result = candidateResultFile
+      ? await readPersistedRunResult(candidateResultFile, options.runId, options.sessionHandle ?? record?.session.id)
+      : undefined
+    const eventsLog = options.eventsLog
+      ?? record?.events_log
+      ?? result?.eventsLog
+      ?? (options.storageDir ? join(options.storageDir, 'events.jsonl') : undefined)
+
+    let events: readonly AgentEvent[] | undefined
+    let eventMeta: ReturnType<typeof extractCanonicalRunMeta> | undefined
+    const driverKnown = Boolean(record?.driver ?? result?.driver)
+    if (eventsLog && (needEvents || !driverKnown || !(record?.session.id ?? result?.sessionHandle ?? options.sessionHandle))) {
+      const page = await readCanonicalEvents({ path: eventsLog, limit: 100_000 })
+      if (page.events.length > 0) {
+        events = page.events
+        eventMeta = extractCanonicalRunMeta(page.events, options.runId)
       }
     }
-    return this.piDriver.prepareResume(options, this.toolEffects(options.workspace, options.runId), record)
+
+    const explicitDriver = record?.driver ?? result?.driver ?? eventMeta?.driver
+    const inferredModel = result?.model ?? eventMeta?.model ?? options.model
+    const driver: 'pi' | 'acp' = explicitDriver
+      ?? (inferredModel && this.acpDriver.canHandle(inferredModel) ? 'acp' : 'pi')
+    const sessionHandle = record?.session.id ?? result?.sessionHandle ?? eventMeta?.sessionHandle ?? options.sessionHandle
+
+    return {
+      driver,
+      ...(record ? { record } : {}),
+      ...(result ? { result } : {}),
+      ...(eventsLog ? { eventsLog } : {}),
+      ...(events ? { events } : {}),
+      ...(sessionHandle ? { sessionHandle } : {}),
+      ...(inferredModel ? { model: inferredModel } : {}),
+    }
+  }
+
+  /**
+   * Prepare an interrupted or archived session for resumption.
+   * For ACP runs (including archived runs removed from RunRegistry) this preserves
+   * the ACP session handle for native `session/load`; for Pi runs it delegates
+   * privately to `PiDriver`'s session repair.
+   */
+  async prepareResume(options: PrepareResumeOptions): Promise<SessionResumePreparation | undefined> {
+    const resolved = await this.resolveSessionContext(options, false)
+    if (resolved.driver === 'acp') {
+      return this.acpDriver.prepareResume(options, resolved)
+    }
+    return this.piDriver.prepareResume(options, this.toolEffects(options.workspace, options.runId), resolved.record)
   }
 
   /**
    * Inspect the latest turn state of a persisted session without exposing
    * driver-private storage or session-file formats to upper layers.
    */
-  inspectSessionTurn(options: InspectSessionTurnOptions): Promise<SessionTurnInspection> {
-    return this.piDriver.inspectSessionTurn(options)
+  async inspectSessionTurn(options: InspectSessionTurnOptions): Promise<SessionTurnInspection> {
+    const resolved = await this.resolveSessionContext(options, true)
+    if (resolved.driver === 'acp') {
+      return this.acpDriver.inspectSessionTurn(options, resolved)
+    }
+    const piOptions = resolved.eventsLog && !options.eventsLog
+      ? { ...options, eventsLog: resolved.eventsLog }
+      : options
+    return this.piDriver.inspectSessionTurn(piOptions)
   }
 
   isSessionRefusedError(error: unknown): boolean {

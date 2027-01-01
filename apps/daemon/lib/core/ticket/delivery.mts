@@ -36,6 +36,8 @@ interface DeliveryOptions {
   allowActiveDelivery?: boolean
   verified?: { candidate: string; reviewHash: string }
   recoverOnly?: boolean
+  /** Wait in the resource budget queue when capacity is temporarily full (active deliveries, not Router ticks). */
+  waitForBudget?: boolean
   signal?: AbortSignal
   validate?: (ticket: TicketView) => void
   /** The artifacts a completed review verified; a delivery must find them unchanged. */
@@ -126,6 +128,7 @@ export class TicketDelivery {
 
   private async performDelivery(inputKey: string, input: DeliveryInput, options: DeliveryOptions): Promise<TicketView> {
     const operation = options.operation ?? { stage: 'preflight' }
+    const waitForBudget = options.waitForBudget ?? (!options.recoverOnly && !!input.actor)
     const { key, project, type } = await TicketBoard.readLatest(this.workspace, board => board.view(inputKey))
     if (canPlanTicket(type)) throw new TicketError('invalid_transition', 'Delivery requires a Task, Bug or Subtask.')
     using activity = this.state.enterStage(key, 'waiting_lock', '等待交付通道', project ?? undefined, 'merging')
@@ -284,13 +287,32 @@ export class TicketDelivery {
         }
         if (!intent) await assertCandidate(worktree, options.verified ? options.verified.candidate : head, branch)
       }
-      const withCiLease = async <T,>(run: (acquire: () => Lease | undefined) => Promise<T>): Promise<T> => {
+      const withCiLease = async <T,>(run: (acquire: () => Promise<Lease | undefined>) => Promise<T>): Promise<T> => {
         let lease: Lease | undefined
+        const owner = { class: 'router' as const, flow: 'exit' as const, priority: ticket.priority, ticketKey: key, todoId: todoId ?? undefined }
         try {
-          return await run(() => {
+          return await run(async () => {
             options.signal?.throwIfAborted()
-            lease ??= this.budget?.tryAcquire('bash', { class: 'router', flow: 'exit', priority: ticket.priority, ticketKey: key, todoId: todoId ?? undefined })
-            if (this.budget && !lease) throw acceptanceBusy()
+            if (!lease && this.budget) {
+              if (waitForBudget) {
+                let queued = false
+                lease = await this.budget.acquire('bash', owner, {
+                  signal: options.signal,
+                  onQueued: () => {
+                    queued = true
+                    activity.move('waiting_lock', '等待交付并发配额', intent?.target_branch ?? target.branch, 'merging')
+                  },
+                })
+                options.signal?.throwIfAborted()
+                if (queued) {
+                  activity.move(operation.stage === 'spec_tests' ? 'spec_tests' : 'project_ci', '正在运行交付校验', intent?.target_branch ?? target.branch, 'merging')
+                  checkSnapshot(await TicketBoard.readLatest(this.workspace, board => board.view(key)))
+                }
+              } else {
+                lease = this.budget.tryAcquire('bash', owner)
+                if (!lease) throw acceptanceBusy()
+              }
+            }
             return lease
           })
         } finally { lease?.release() }
@@ -309,16 +331,19 @@ export class TicketDelivery {
       }
       const projectCommands = new Set(commands.map(({ command }) => ciCommandKey(command)))
       const matchesCandidate = (sha: string) => integration && branch ? integration.matches(sha, branch) : Promise.resolve(false)
-      const runSpecs = async (path: string, sha: string, ci: CiExecution, acquire: () => Lease | undefined) => {
+      const runSpecs = async (path: string, sha: string, ci: CiExecution, acquire: () => Promise<Lease | undefined>) => {
         const run = { workspace: this.workspace, ref: `${todoId ?? key}:${sha}`, signal: options.signal }
-        const execute = (command: string, timeout: number) => ci.execute({ source: 'ticket', command }, timeout, acquire(),
-          projectCommands.has(ciCommandKey(command)) ? matchesCandidate : undefined)
         const results: SpecResult[] = []
         for (const test of tests) {
           const reusable = !input.actor && sha === candidate && test.status === 'passed'
           const log = reusable && ci.reuseSpec(test.command!)
           if (log) results.push({ id: test.id, status: 'passed', evidence: test.evidence ?? log })
-          else results.push(...await runSpecTests(path, [test], undefined, run, execute))
+          else {
+            const lease = await acquire()
+            const execute = (command: string, timeout: number) => ci.execute({ source: 'ticket', command }, timeout, lease,
+              projectCommands.has(ciCommandKey(command)) ? matchesCandidate : undefined)
+            results.push(...await runSpecTests(path, [test], lease, run, execute))
+          }
         }
         return results
       }
@@ -406,7 +431,7 @@ export class TicketDelivery {
                   await ci.skip(item)
                   continue
                 }
-                await ci.execute(item, CI_COMMAND_TIMEOUT_MS, acquire(), matchesCandidate)
+                await ci.execute(item, CI_COMMAND_TIMEOUT_MS, await acquire(), matchesCandidate)
               }
               return specs
             })

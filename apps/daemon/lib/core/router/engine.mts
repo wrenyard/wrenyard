@@ -24,15 +24,15 @@ import { captureAcceptance, type AcceptanceRun, type SpecResult } from './accept
 import { currentRouterRetry, hasExhaustedRouterRetry, isUnrecoverableRouterError, knownRouterError, nextRouterRetry, routerFailure } from './router-failure.mts'
 import { infrastructureFault, isAllAgentsUnavailableError, isDiskSpaceError, isWorktreeDamagedError, nextInfrastructureRetry } from './infrastructure-retry.mts'
 import { planUnblockedIntegrationReverify } from './gate-retry.mts'
-import { RouterStateStore, pidIsAlive, todoFileName, workerFiles } from './state-store.mts'
+import { RouterStateStore, pidIsAlive, todoFileName, workerEventsCopy, workerFiles } from './state-store.mts'
 import type { DeliveryIntent, RouterOptions, RuntimeTodoRecord, RuntimeTodoStatus, SlotLease, TickResult } from './types.mts'
 import { collectFactPack, storeFactPack } from './ticket-fact-sources.mts'
 import { FileMutationQueue } from '../workspace/file-io.mts'
 import type { AcceptanceFact } from './ticket-fact-pack.mts'
 import { clearWorkerMedia } from './worker-context.mts'
 import { publishTicketBoardChanged } from '../../events/event-bus.mts'
-import { interruptedRunMs, isPauseResult, resultRunMs, runResult, startWorker, stopWorker, workerFinished, workerRunId, workerRunResult, type WorkerResume } from './worker-runner.mts'
-import { assertCandidate, assertCleanWorktree, autoRebaseWorktree, CheckoutNotReadyError, commitIsMerged, isPatchEquivalentRebase, prepareWorktree, preflightWorktree, probeCheckoutReady, probeRebaseConflictCache, inspectHandoff, RebaseConflict, resolveProjectAsync, worktreeHead, worktreeRebaseAbortEvent, worktreeRebaseEvent,
+import { dirtyWorktreeBouncePrompt, interruptedRunMs, isPauseResult, resultRunMs, runResult, startWorker, stopWorker, workerFinished, workerRunId, workerRunResult, type WorkerResume } from './worker-runner.mts'
+import { assertCandidate, assertCleanWorktree, autoRebaseWorktree, CheckoutNotReadyError, commitIsMerged, isPatchEquivalentRebase, prepareWorktree, preflightWorktree, probeCheckoutReady, probeRebaseConflictCache, inspectHandoff, RebaseConflict, repairWorktreeStatus, resolveProjectAsync, worktreeHead, worktreeRebaseAbortEvent, worktreeRebaseEvent,
   type WorktreeRebaseOutcome } from '../project/worktree-driver.mts'
 import { isAdvancing, nextStep, ownsAttempt, sameExecution, type Step } from './progression.mts'
 import { WorktreeDiskPreflight, type WorktreeDiskPreflightDeps } from './worktree-disk-preflight.mts'
@@ -54,6 +54,7 @@ const LEDGER_GRACE_MS = 120_000
 /** The Router's reason for returning a ticket to todo for a stopped record; a later round reads the same text back from the history. */
 const STALLED_RECORD_REASON = '本机执行记录已停止但单据仍在进行中，已自动退回待办续做，保留工作树。'
 const UNMOVED_RECORD_REASON = '本机执行记录已停止，退回待办后仍未产出新候选，单据转为受阻。'
+const DIRTY_WORKTREE_BOUNCE_COMMENT = '检测到工作区仍有未提交改动，系统已自动打回执行员要求清理并准确提交。'
 
 function eligible(board: TicketBoard, envName: string, project?: string): TicketSummary[] {
   const done = new Set(board.list({ status: ['done', 'cancelled'] }).map(ticket => ticket.key))
@@ -397,6 +398,7 @@ export class TicketRouter {
     delete todo.router_retry
     delete todo.transient_gate_retry
     delete todo.unblocked_reverify
+    delete todo.dirty_worktree_bounced
     await this.save(todo, 'blocked')
     await this.releaseSlot(id)
     this.endExit(ticket.key)
@@ -930,6 +932,23 @@ export class TicketRouter {
     return true
   }
 
+  private workerArtifactPaths(todo: RuntimeTodoRecord, runId?: string, record?: RunRecord): {
+    readonly resultFile?: string
+    readonly eventsLog?: string
+  } {
+    const { worker } = todo
+    const resumeIndex = runId && runId !== worker.run_id
+      ? Number(/-r(\d+)$/.exec(runId)?.[1] ?? 0)
+      : (worker.resume_count ?? 0)
+    const resultFile = (record?.result_file || undefined)
+      ?? (runId && runId !== worker.run_id
+        ? workerFiles(todo.ticket_key, todo.id, todo.attempt, resumeIndex).result_file
+        : worker.result_file)
+    const eventsLog = record?.events_log
+      ?? workerEventsCopy(todo.ticket_key, todo.id, todo.attempt, resumeIndex)
+    return { resultFile, eventsLog }
+  }
+
   private async resumePausedWorker(todo: RuntimeTodoRecord, ticket: TicketView, options: RouterOptions): Promise<boolean> {
     const { worker } = todo
     if (worker.run_id && this.runtime?.has(worker.run_id)) return true
@@ -938,16 +957,21 @@ export class TicketRouter {
       if (todo.paused?.reason === 'upstream_paused' && Date.now() < Date.parse(todo.paused.resume_after)) return true
       const session = worker.run_id ? await this.runtime?.runRecord(this.workspace, worker.run_id) : undefined
       const started = session && session.started_at || worker.started_at
+      const artifacts = this.workerArtifactPaths(todo, worker.run_id, session)
       if (worker.run_id && started && todo.worktree_path && todo.paused?.pi_session_id &&
           (await this.runtime?.inspectSessionTurn({
+            workspace: this.workspace,
+            runId: worker.run_id,
             cwd: todo.worktree_path,
             sessionHandle: todo.paused.pi_session_id,
             storageDir: session?.session.dir,
             storageMode: session?.session.dir ? 'direct' : undefined,
             since: started,
-            eventsLog: session?.events_log,
+            resultFile: artifacts.resultFile,
+            eventsLog: artifacts.eventsLog,
+            model: worker.model,
           }))?.completed) {
-        // A cutover after Pi flushed its answer only owes the formal handoff.
+        // A cutover after the agent flushed its answer only owes the formal handoff.
         worker.completed_run_id = worker.run_id
         delete todo.paused
         await this.save(todo, 'verifying')
@@ -982,12 +1006,21 @@ export class TicketRouter {
     return false
   }
 
-  private async resumeWorker(todo: RuntimeTodoRecord, ticket: TicketView, options: RouterOptions, sessionId?: string, truncate = false, nextRound = false): Promise<void> {
+  private async resumeWorker(
+    todo: RuntimeTodoRecord,
+    ticket: TicketView,
+    options: RouterOptions,
+    sessionId?: string,
+    truncate = false,
+    nextRound = false,
+    dirtyBounceMessage?: string,
+  ): Promise<void> {
+    const dirtyBounce = Boolean(dirtyBounceMessage)
     if (!this.reserveWorker(todo, ticket.priority)) return
     if (todo.candidate_commit) await this.preflight(todo, todo.candidate_commit, true)
     if (nextRound) await this.targetBranch(ticket, todo)
     const previousTodo = structuredClone(todo)
-    const elapsed = nextRound ? 0 : todo.paused!.elapsed_ms
+    const elapsed = nextRound || dirtyBounce ? 0 : todo.paused!.elapsed_ms
     const { worker, worktree_path: worktree } = todo
     if (!worktree || !await access(worktree).then(() => true, () => false)) {
       delete todo.paused
@@ -1001,6 +1034,9 @@ export class TicketRouter {
     const previous = worker.run_id
     const from = truncate ? worker.resume_from ?? previous : previous
     const record = previous ? await this.runtime?.runRecord(this.workspace, previous) : undefined
+    const fromRecord = from && from !== previous ? await this.runtime?.runRecord(this.workspace, from) : record
+    const previousArtifacts = this.workerArtifactPaths(todo, previous, record)
+    const fromArtifacts = from === previous ? previousArtifacts : this.workerArtifactPaths(todo, from, fromRecord)
     let repaired: Awaited<ReturnType<AgentExecutor['prepareResume']>>
     if (sessionId && from) {
       try {
@@ -1009,9 +1045,12 @@ export class TicketRouter {
           runId: from,
           cwd: worktree,
           sessionHandle: sessionId,
-          storageDir: record?.session.dir,
-          storageMode: record?.session.dir ? 'direct' : undefined,
+          storageDir: fromRecord?.session.dir,
+          storageMode: fromRecord?.session.dir ? 'direct' : undefined,
           truncate,
+          resultFile: fromArtifacts.resultFile,
+          eventsLog: fromArtifacts.eventsLog,
+          model: worker.model,
         })
       } catch (error) {
         const unavailable = error instanceof Error && ((error as NodeJS.ErrnoException).code === 'ENOENT' || isSessionRefusedError(error.message) ||
@@ -1019,29 +1058,39 @@ export class TicketRouter {
         if (!(error instanceof SyntaxError) && !unavailable) throw error
       }
     }
-    const session = repaired ? (repaired.sessionHandle ?? sessionId) : (!this.runtime && nextRound ? sessionId : undefined)
+    const session = repaired ? (repaired.sessionHandle ?? sessionId) : (!this.runtime && (nextRound || dirtyBounce) ? sessionId : undefined)
     const request = ticket.meta?.worker_request
     const marker = request ? `[worker-round ${request.id}]` : ''
-    const hasPrompt = session && request && !nextRound && this.runtime
+    const hasPrompt = !dirtyBounce && session && request && !nextRound && this.runtime
       ? (await this.runtime.inspectSessionTurn({
+          workspace: this.workspace,
+          runId: previous,
           cwd: worktree,
           sessionHandle: session,
           storageDir: record?.session.dir,
           storageMode: record?.session.dir ? 'direct' : undefined,
           promptMarker: marker,
-          eventsLog: record?.events_log,
+          resultFile: previousArtifacts.resultFile,
+          eventsLog: previousArtifacts.eventsLog,
+          model: worker.model,
         })).promptInjected
       : false
-    const message = request && (!session || nextRound || !hasPrompt)
-      ? `${marker}\n${request.text}` : undefined
+    const message = dirtyBounceMessage ?? (request && (!session || nextRound || !hasPrompt)
+      ? `${marker}\n${request.text}` : undefined)
     const resume: WorkerResume = {
       sessionHandle: session,
       sessionDir: record?.session.dir,
       message,
+      ...(dirtyBounce ? { routerBounce: true } : {}),
       ...(truncate && repaired?.notes.length ? { notes: [...repaired.notes] } : {}),
     }
     const rebase = await this.trackStage(this.syncWorktree(ticket, todo))
     if (rebase === false) return
+    if (dirtyBounce && this.draining) {
+      this.releaseWorker(todo.id)
+      await this.markSlot(todo, true)
+      return
+    }
     if (nextRound) {
       await clearWorkerMedia(ticket.key, todo.id)
       await this.occupySlot(todo, todo.created_at)
@@ -1054,6 +1103,11 @@ export class TicketRouter {
       delete todo.delivery_intent
       delete todo.transient_gate_retry
       delete todo.unblocked_reverify
+      delete todo.dirty_worktree_bounced
+    }
+    if (dirtyBounce) {
+      delete worker.upstream_pauses
+      todo.dirty_worktree_bounced = true
     }
     const count = (worker.resume_count ?? 0) + 1
     const older = worker.resume_from
@@ -1062,6 +1116,7 @@ export class TicketRouter {
       resume_from: session && !truncate ? from : undefined, resume_can_truncate: !truncate && repaired?.canTruncate,
       pi_session_id: session, finished_at: null, exit_code: null, interrupted: false, pid: null,
     })
+    delete worker.completed_run_id
     delete worker.host_pid
     delete todo.paused
     await this.markSlot(todo, false)
@@ -1076,9 +1131,16 @@ export class TicketRouter {
         await this.state.writeTodoAsync(previousTodo)
         if (nextRound) await this.releaseSlot(todo.id)
         else await this.markSlot(todo, !!previousTodo.paused)
-      } else if (!session && (!nextRound || sessionId)) {
-        await this.mutateBoard(board => board.comment(ticket.key,
-          '无法续跑原 pi 会话，已在原工作树新开会话续跑，保留已有改动。', 'router'))
+      } else {
+        const degradedComment = !session && (!(nextRound || dirtyBounce) || sessionId)
+          ? '无法续跑原会话，已在原工作树新开会话续跑，保留已有改动。'
+          : undefined
+        if (dirtyBounce || degradedComment) {
+          await this.mutateBoard(board => {
+            if (dirtyBounce) board.comment(ticket.key, DIRTY_WORKTREE_BOUNCE_COMMENT, 'router')
+            if (degradedComment) board.comment(ticket.key, degradedComment, 'router')
+          }, this.events)
+        }
       }
     } catch (error) {
       if (worker.pid === null && infrastructureFault(error)) {
@@ -1088,6 +1150,7 @@ export class TicketRouter {
         else delete previousTodo.last_rebase_conflict
         await this.state.writeTodoAsync(previousTodo)
         Object.assign(todo, previousTodo, { worker_round_id: previousTodo.worker_round_id })
+        if (!previousTodo.dirty_worktree_bounced) delete todo.dirty_worktree_bounced
       }
       throw error
     } finally {
@@ -1636,6 +1699,7 @@ export class TicketRouter {
         if (ticket.status === 'done' || ticket.status === 'cancelled') {
           delete todo.transient_gate_retry
           delete todo.unblocked_reverify
+          delete todo.dirty_worktree_bounced
         }
         todo.blocked_reason = ticket.blocked_reason
         await this.save(todo, ticket.status === 'done' ? 'done' : 'blocked')
@@ -1716,7 +1780,19 @@ export class TicketRouter {
       if (!todo.worktree_path) throw new TicketError('missing_worktree', 'Handoff requires the worker’s worktree.')
       await this.preflight(todo)
       const handoff = await inspectHandoff(todo.worktree_path, todo.base_sha, targetBranch, rules, allowUnchanged)
-      if (!handoff.ok) throw new TicketError(handoff.code, handoff.detail)
+      if (!handoff.ok) {
+        if (handoff.code === 'dirty_worktree' && !todo.dirty_worktree_bounced) {
+          if (this.draining) {
+            await this.markSlot(todo, true)
+            return
+          }
+          stage = 'worker_resume'
+          const dirtyStatus = await repairWorktreeStatus(todo.worktree_path)
+          await this.resumeWorker(todo, ticket, options, todo.worker.pi_session_id, false, false, dirtyWorktreeBouncePrompt(dirtyStatus))
+          return
+        }
+        throw new TicketError(handoff.code, handoff.detail)
+      }
       // The item stays in progress through its acceptance gates, the ticket Bot review and delivery.
       todo.candidate_commit = handoff.head
       if (todo.last_rebase_conflict && todo.last_rebase_conflict.head !== handoff.head) {
@@ -2026,6 +2102,7 @@ export class TicketRouter {
       : input
     const ticket = await this.delivery.deliver(key, deliveryInput, {
       signal,
+      waitForBudget: true,
       ...(expectedEvidence && { expectedEvidence }),
     }).catch(async error => {
       if (input.actor === 'ticket-bot' && (error instanceof SpecGateError || (error instanceof TicketError && error.code === 'invalid_acceptance_evidence'))) {
@@ -2069,6 +2146,7 @@ export class TicketRouter {
     delete todo.infra_retry
     delete todo.transient_gate_retry
     delete todo.unblocked_reverify
+    delete todo.dirty_worktree_bounced
     delete todo.last_rebase_conflict
     await this.save(todo, 'done')
     await this.releaseSlot(todo.id)
@@ -2146,7 +2224,7 @@ export class TicketRouter {
   private async launchWorker(ticket: TicketView, todo: RuntimeTodoRecord, options: RouterOptions, rebase?: WorktreeRebaseOutcome, resume?: WorkerResume): Promise<boolean> {
     todo.worker.started_at = new Date().toISOString()
     todo.worker.run_id = workerRunId(todo)
-    if (this.runtime) {
+    if (this.runtime || resume?.routerBounce) {
       todo.worker.launch_pending = true
       await this.save(todo, 'in_progress')
     }
@@ -2187,7 +2265,7 @@ export class TicketRouter {
     const model = this.runtime?.get(runId)?.model ?? todo.worker.model
     const request = ticket.meta?.worker_request
     const turnId = request?.id === todo.worker_round_id ? request?.turnId : undefined
-    const continuation = runId !== sessionId && turnId ? {
+    const continuation = runId !== sessionId && turnId && !resume?.routerBounce ? {
       runId, createdAt: todo.worker.started_at, origin: { by: 'ticket-bot' as const, turns: [turnId] },
     } : undefined
     await this.mutateBoard(async board => {

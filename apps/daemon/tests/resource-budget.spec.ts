@@ -410,6 +410,110 @@ describe('resource sampling and budget leases', () => {
         expect(budget.tryAcquire('bash', exit)?.active).toBe(true)
       } finally { await budget.close() }
     })
+
+    // Cross-project delivery budget reuse: allow exit and router bash concurrency up to 2*limit.
+    it('allows concurrent exit and router bash leases up to 2*limit, preserves first-exit guarantee, and falls back to single channel under computeBrake', async () => {
+      const { budget, press } = await fixture(4)
+      const leases: Lease[] = []
+      try {
+        // limit = 4 => 2 * limit = 8 units => up to 4 concurrent bash leases (2 units each).
+        const exitA = budget.tryAcquire('bash', { ...exit, ticketKey: 'ALPHA-1' })!
+        const exitB = budget.tryAcquire('bash', { ...exit, ticketKey: 'BETA-1' })!
+        const reviewA = budget.tryAcquire('bash', { ...router, ticketKey: 'ALPHA-2' })!
+        const reviewB = budget.tryAcquire('bash', { ...router, ticketKey: 'BETA-2' })!
+        leases.push(exitA, exitB, reviewA, reviewB)
+        expect(leases.every(lease => lease?.active)).toBe(true)
+        expect(budget.snapshot().pools.bash.active).toBe(4)
+
+        // Exceeding 2 * limit is rejected for both exit and non-exit router bash.
+        expect(budget.tryAcquire('bash', { ...exit, ticketKey: 'GAMMA-1' })).toBeUndefined()
+        expect(budget.tryAcquire('bash', { ...router, ticketKey: 'GAMMA-2' })).toBeUndefined()
+
+        // Active Pi sessions share the same 2 * limit budget pool.
+        reviewB.release()
+        const pi1 = budget.tryAcquire('pi-worker', worker)!
+        const pi2 = budget.tryAcquire('pi-worker', worker)!
+        expect(pi1.active && pi2.active).toBe(true)
+        // activePi(2) + 2 * bash(3) = 8 == 2 * limit => another exit is rejected.
+        expect(budget.tryAcquire('bash', { ...exit, ticketKey: 'GAMMA-1' })).toBeUndefined()
+        pi1.release()
+        pi2.release()
+        const exitC = budget.tryAcquire('bash', { ...exit, ticketKey: 'GAMMA-1' })!
+        expect(exitC.active).toBe(true)
+        exitC.release()
+
+        // Release all leases and verify first-exit guarantee still works even when 2*limit is already full.
+        exitA.release()
+        exitB.release()
+        reviewA.release()
+        const fullWorkers = Array.from({ length: 4 }, () => budget.tryAcquire('pi-worker', worker)!)
+        const fullBash = Array.from({ length: 2 }, () => budget.tryAcquire('bash', worker)!)
+        // activePi(4) + 2 * bash(2) = 8 == 2 * limit, yet first exit still succeeds to avoid starvation.
+        const firstExit = budget.tryAcquire('bash', { ...exit, ticketKey: 'FIRST-1' })!
+        expect(firstExit.active).toBe(true)
+        // Second exit cannot bypass 2 * limit.
+        expect(budget.tryAcquire('bash', { ...exit, ticketKey: 'SECOND-1' })).toBeUndefined()
+        firstExit.release()
+        fullBash.forEach(lease => lease.release())
+        fullWorkers.forEach(lease => lease.release())
+
+        // Under computeBrake (CPU or memory), bash falls back to a single channel even with high limit.
+        await press({ cpu: 95 })
+        expect(budget.admission()).toMatchObject({ zone: 'brake', reason: 'cpu' })
+        const brakeExit = budget.tryAcquire('bash', { ...exit, ticketKey: 'BRAKE-1' })!
+        expect(brakeExit.active).toBe(true)
+        expect(brakeExit.startCi()).toBe(true)
+        expect(budget.tryAcquire('bash', { ...exit, ticketKey: 'BRAKE-2' })).toBeUndefined()
+        expect(budget.tryAcquire('bash', { ...router, ticketKey: 'BRAKE-3' })).toBeUndefined()
+        brakeExit.release()
+
+        await press({ cpu: 50, memory: 95 })
+        expect(budget.admission()).toMatchObject({ zone: 'brake', reason: 'memory' })
+        const memExit = budget.tryAcquire('bash', { ...exit, ticketKey: 'MEM-1' })!
+        expect(memExit.active).toBe(true)
+        expect(budget.tryAcquire('bash', { ...exit, ticketKey: 'MEM-2' })).toBeUndefined()
+        memExit.release()
+      } finally {
+        leases.forEach(lease => lease?.release())
+        await budget.close()
+      }
+    })
+
+    // Active exit deliveries queue on the unified priority queue and support abort without leaking routerWaiting.
+    it('queues exit bash requests ahead of equal-priority worker bash and removes aborted waiters cleanly', async () => {
+      const { budget } = await fixture(2)
+      try {
+        // Fill 2 * limit = 4 with one exit and one worker bash.
+        const activeExit = budget.tryAcquire('bash', { ...exit, ticketKey: 'ACTIVE-1' })!
+        const activeWorkerBash = budget.tryAcquire('bash', worker)!
+
+        // Non-exit router bash remains strictly nonblocking.
+        await expect(budget.acquire('bash', router)).rejects.toThrow('Router resource requests must be nonblocking')
+
+        // Queue a regular worker bash first, then an active exit delivery with the same priority.
+        const queuedWorker = budget.acquire('bash', { ...worker, priority: 'medium', runId: 'worker-waiter' })
+        const queuedExit = budget.acquire('bash', { ...exit, priority: 'medium', ticketKey: 'EXIT-WAITER' })
+        const abortController = new AbortController()
+        const abortedExit = budget.acquire('bash', { ...exit, priority: 'medium', ticketKey: 'ABORT-WAITER' }, { signal: abortController.signal })
+        expect(budget.snapshot().pools.bash).toMatchObject({ active: 2, queued: 3 })
+
+        abortController.abort()
+        await expect(abortedExit).rejects.toMatchObject({ name: 'AbortError' })
+        expect(budget.snapshot().pools.bash).toMatchObject({ active: 2, queued: 2 })
+
+        // Releasing one slot wakes the exit delivery before the earlier equal-priority worker bash.
+        activeWorkerBash.release()
+        const grantedExit = await queuedExit
+        expect(grantedExit.owner.ticketKey).toBe('EXIT-WAITER')
+        expect(budget.snapshot().pools.bash).toMatchObject({ active: 2, queued: 1 })
+
+        activeExit.release()
+        const grantedWorker = await queuedWorker
+        expect(grantedWorker.owner.runId).toBe('worker-waiter')
+        grantedExit.release()
+        grantedWorker.release()
+      } finally { await budget.close() }
+    })
   })
 
   it.each([

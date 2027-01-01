@@ -21,7 +21,7 @@ export type LegacyBotSlot = (typeof LEGACY_BOT_SLOTS)[number]
 /** Canonical client identifier for the local Pi runtime. */
 export const PI_CLIENT_ID = 'pi' as const
 
-/** Valid lowercase client identifier format (`pi`, `agy`, `claude`, `codex`, `opencode`, custom). */
+/** Valid lowercase client identifier format (`pi`, `agy`, `opencode`, custom). */
 export const MODEL_CLIENT_ID_PATTERN = /^[a-z0-9][a-z0-9_-]{0,63}$/
 
 /** Role capability matrix: Worker and Reviewer accept any client; default, planner and bots accept Pi only. */

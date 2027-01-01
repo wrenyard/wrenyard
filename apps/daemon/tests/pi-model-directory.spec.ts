@@ -131,8 +131,8 @@ describe('unified Pi + ACP model catalog', () => {
   it('merges installed ACP clients with explicit <client>:<model> ids, thought levels, and zero default items', async () => {
     const probe = vi.fn(async () => ready)
     const discoverAcp = vi.fn(discovery(
-      { '/usr/local/bin/agy': true, '/usr/local/bin/claude-code-acp': true },
-      { agy: { models: ['gemini-3-pro'], thoughtLevels: ['low', 'high'] }, claude: [] },
+      { '/usr/local/bin/agy': true, '/usr/local/bin/opencode': true },
+      { agy: { models: ['gemini-3-pro'], thoughtLevels: ['low', 'high'] }, opencode: [] },
     ))
     const directory = createPiModelDirectory(probe, { discoverAcp })
     const snapshot = await directory.read()
@@ -142,9 +142,7 @@ describe('unified Pi + ACP model catalog', () => {
     expect(snapshot.models.some(model => model.publicId.includes(':default') || model.publicId.startsWith('acp:'))).toBe(false)
     expect(snapshot.acpClients).toEqual([
       { id: 'agy', displayName: 'Antigravity', available: true, modelsCount: 1 },
-      { id: 'claude', displayName: 'Claude Code', available: true, modelsCount: 0 },
-      { id: 'codex', displayName: 'Codex', available: false, modelsCount: 0 },
-      { id: 'opencode', displayName: 'OpenCode', available: false, modelsCount: 0 },
+      { id: 'opencode', displayName: 'OpenCode', available: true, modelsCount: 0 },
     ])
     expect(await directory.lookup('agy:gemini-3-pro')).toMatchObject({
       provider: 'agy',
@@ -171,17 +169,17 @@ describe('unified Pi + ACP model catalog', () => {
     // The normalized `acp.clients` block of config.json feeds the registry in its map shape.
     const acp = normalizeAcpConfig({ clients: { custom: { command: '/opt/my-agent', args: ['acp'], displayName: 'My Agent' }, agy: { command: 'agy-missing' } } })
     const extended = createPiModelDirectory(async () => ready, { discoverAcp: discovery(
-      { '/usr/local/bin/codex-acp': true, '/opt/my-agent': true },
-      { codex: ['gpt-5'], custom: ['mine'] },
+      { '/usr/local/bin/opencode': true, '/opt/my-agent': true },
+      { opencode: ['anthropic/claude-sonnet-5-6'], custom: ['mine'] },
       acp.clients,
     ) })
     const { models, acpClients } = await extended.read()
     expect(models.map(model => model.publicId)).toEqual([
-      'pi:openai-codex/gpt-6.2-sol', 'pi:magpie/group/worker', 'codex:gpt-5', 'custom:mine',
+      'pi:openai-codex/gpt-6.2-sol', 'pi:magpie/group/worker', 'opencode:anthropic/claude-sonnet-5-6', 'custom:mine',
     ])
     // The `agy` builtin is replaced by the custom command that is not installed; custom entries follow the builtins.
     expect(acpClients.map(client => [client.id, client.available, client.modelsCount])).toEqual([
-      ['claude', false, 0], ['codex', true, 1], ['opencode', false, 0], ['custom', true, 1], ['agy', false, 0],
+      ['opencode', true, 1], ['custom', true, 1], ['agy', false, 0],
     ])
 
     const failing = createPiModelDirectory(async () => ready, { discoverAcp: async () => { throw new Error('spawn failed') } })
@@ -463,8 +461,8 @@ describe('async SWR cache, persistence, singleflight and anti-negative-cache', (
   it('preserves previous successful Pi and per-client ACP models on probe timeout/error without writing error/empty state to disk', async () => {
     const cachePath = tempCachePath()
     let piMode: 'ready' | 'probe_failed' | 'throw' = 'ready'
-    let acpFiles: Record<string, boolean> = { '/usr/local/bin/agy': true, '/usr/local/bin/claude-code-acp': true }
-    let acpDeclared: Record<string, ProbeHandshakeResult> = { agy: ['gemini-3-pro'], claude: ['sonnet-4'] }
+    let acpFiles: Record<string, boolean> = { '/usr/local/bin/agy': true, '/usr/local/bin/opencode': true }
+    let acpDeclared: Record<string, ProbeHandshakeResult> = { agy: ['gemini-3-pro'], opencode: ['sonnet-4'] }
     let acpThrow = false
 
     const directory = createPiModelDirectory(
@@ -486,21 +484,21 @@ describe('async SWR cache, persistence, singleflight and anti-negative-cache', (
     const seeded = await directory.read()
     expect(seeded.models.map(m => m.publicId)).toEqual([
       'pi:openai-codex/gpt-6.2-sol', 'pi:magpie/group/worker',
-      'agy:gemini-3-pro', 'claude:sonnet-4',
+      'agy:gemini-3-pro', 'opencode:sonnet-4',
     ])
 
-    // Simulate high-load timeout: Pi returns probe_failed, agy handshake times out (still on PATH!), claude succeeds with new model.
+    // Simulate high-load timeout: Pi returns probe_failed, agy handshake times out (still on PATH!), opencode succeeds with new model.
     piMode = 'probe_failed'
-    acpDeclared = { claude: ['sonnet-4', 'opus-4'] } // agy is still in acpFiles -> handshake throws timeout!
+    acpDeclared = { opencode: ['sonnet-4', 'opus-4'] } // agy is still in acpFiles -> handshake throws timeout!
     await directory.refresh()
     const afterPartialFail = await directory.read()
     expect(afterPartialFail.status).toBe('ready')
     expect(afterPartialFail.models.map(m => m.publicId)).toEqual([
       'pi:openai-codex/gpt-6.2-sol', 'pi:magpie/group/worker',
-      'agy:gemini-3-pro', 'claude:sonnet-4', 'claude:opus-4',
+      'agy:gemini-3-pro', 'opencode:sonnet-4', 'opencode:opus-4',
     ])
     expect(afterPartialFail.acpClients.find(c => c.id === 'agy')).toMatchObject({ available: true, modelsCount: 1 })
-    expect(afterPartialFail.acpClients.find(c => c.id === 'claude')).toMatchObject({ available: true, modelsCount: 2 })
+    expect(afterPartialFail.acpClients.find(c => c.id === 'opencode')).toMatchObject({ available: true, modelsCount: 2 })
 
     // Simulate total failure: Pi throws AND whole ACP discovery throws -> both memory and disk keep previous models intact.
     piMode = 'throw'
@@ -510,7 +508,7 @@ describe('async SWR cache, persistence, singleflight and anti-negative-cache', (
     expect(afterTotalFail.status).toBe('ready')
     expect(afterTotalFail.models.map(m => m.publicId)).toEqual([
       'pi:openai-codex/gpt-6.2-sol', 'pi:magpie/group/worker',
-      'agy:gemini-3-pro', 'claude:sonnet-4', 'claude:opus-4',
+      'agy:gemini-3-pro', 'opencode:sonnet-4', 'opencode:opus-4',
     ])
     const diskText = readFileSync(cachePath, 'utf8')
     expect(diskText).not.toContain('probe_failed')
@@ -519,7 +517,7 @@ describe('async SWR cache, persistence, singleflight and anti-negative-cache', (
     const persisted = JSON.parse(diskText)
     expect(persisted.pi.models).toHaveLength(2)
     expect(persisted.acp.models.map((m: { id: string }) => m.id)).toEqual([
-      'agy:gemini-3-pro', 'claude:sonnet-4', 'claude:opus-4',
+      'agy:gemini-3-pro', 'opencode:sonnet-4', 'opencode:opus-4',
     ])
   })
 

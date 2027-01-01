@@ -7,6 +7,7 @@ export interface WorkerEvidenceConfig {
   readonly evidenceDir: string
   readonly acIds: readonly string[]
   readonly worktree?: string
+  readonly tempDir?: string
 }
 
 export interface WorkerEvidenceResult {
@@ -44,12 +45,14 @@ function inside(root: string, path: string): boolean {
   return Boolean(name) && name !== '..' && !name.startsWith(`..${sep}`) && !isAbsolute(name)
 }
 
-async function allowedSourcePath(file: string, worktree: string, evidenceDir: string): Promise<{ source: string; normalized: string }> {
+async function allowedSourcePath(file: string, worktree: string, evidenceDir: string, tempDir?: string): Promise<{ source: string; normalized: string }> {
   const source = isAbsolute(file) ? file : resolve(worktree, file)
   const normalized = await realpath(source).catch(() => fail('Evidence source must be an existing regular file.'))
-  const roots = await Promise.all([worktree, evidenceDir].map(root => realpath(root)))
+  const roots = await Promise.all([worktree, evidenceDir, ...(tempDir ? [tempDir] : [])].map(root => realpath(root)))
   if (!roots.some(root => inside(root, normalized))) {
-    fail('Evidence 文件必须位于 Worker 工作树或单据 evidence 目录内。')
+    fail(tempDir
+      ? 'Evidence 文件必须位于单据 evidence 目录、Worker 临时目录或工作树内。'
+      : 'Evidence 文件必须位于 Worker 工作树或单据 evidence 目录内。')
   }
   return { source, normalized }
 }
@@ -155,7 +158,7 @@ export async function submitWorkerEvidence(
     fail(`This ticket declares no AC item. ${availableAC()}`)
   }
 
-  const sourcePath = await allowedSourcePath(record.file, workerWorktree, evidenceDir)
+  const sourcePath = await allowedSourcePath(record.file, workerWorktree, evidenceDir, config.tempDir)
   const sourceInfo = await lstat(sourcePath.source).catch(() => undefined)
   if (!sourceInfo || !sourceInfo.isFile() || sourceInfo.isSymbolicLink()) {
     fail('Evidence source must be an existing regular file and must not be a symbolic link.')

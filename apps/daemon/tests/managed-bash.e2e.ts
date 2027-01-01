@@ -406,7 +406,7 @@ describe.skipIf(process.platform === 'win32')('Router managed bash', () => {
     expect(JSON.parse(readFileSync(journal, 'utf8'))).toEqual([unverified, keep])
   })
 
-  it('DRC_2f defers integration while the delivery command lease is busy and runs its checks on the next tick', async () => {
+  it('DRC_2f defers integration while the delivery command budget is full and runs its checks on the next tick', async () => {
     const delivery = { ...router, flow: 'exit' } as const
     const key = ticket('Review lease', [{ feature: 'Review', rule: 'Executes under a lease', kind: 'example', example: 'Spec test', status: 'pending',
       command: 'touch spec-started; until [ -e spec-finish ]; do sleep 0.05; done; rm spec-started spec-finish; printf verified' }])
@@ -416,23 +416,31 @@ describe.skipIf(process.platform === 'win32')('Router managed bash', () => {
     const run = worker(key)
     expect(await run.done).toMatchObject({ exitCode: 0 })
     const cwd = run.todo.worktree_path!
-    const held = budget.tryAcquire('bash', delivery)!
-    await service.operations['router.tick']({})
-    await service.operations['router.tick']({})
-    expect(view(key)).toMatchObject({ status: 'in_progress', spec_tests: [{ status: 'pending' }] })
-    expect(existsSync(join(cwd, 'spec-started'))).toBe(false)
-    held.release()
-    const tick = service.operations['router.tick']({})
+    // Default initialLimit is 2 (2 * limit = 4 units = 2 concurrent bash leases).
+    const firstHeld = budget.tryAcquire('bash', delivery)!
+    const secondHeld = budget.tryAcquire('bash', delivery)!
     try {
-      await expect.poll(() => existsSync(join(cwd, 'spec-started')), poll).toBe(true)
-      expect(pool()).toMatchObject({ active: 1, queued: 0 })
-      expect(budget.tryAcquire('bash', delivery)).toBeUndefined()
-    } finally { writeFileSync(join(cwd, 'spec-finish'), '') }
-    await tick
-    const checked = view(key)
-    expect(checked.spec_tests).toMatchObject([{ status: 'passed', evidence: 'exit 0' }])
-    const uri = checked.meta!.ci_runs!.at(-1)!.items[0].log_uri
-    expect(await service.operations['ticket.ci.log']({ key, uri })).toMatchObject({ expired: false, chunks: [{ s: 'out', d: 'verified' }] })
+      await service.operations['router.tick']({})
+      await service.operations['router.tick']({})
+      expect(view(key)).toMatchObject({ status: 'in_progress', spec_tests: [{ status: 'pending' }] })
+      expect(existsSync(join(cwd, 'spec-started'))).toBe(false)
+      secondHeld.release()
+      const tick = service.operations['router.tick']({})
+      try {
+        await expect.poll(() => existsSync(join(cwd, 'spec-started')), poll).toBe(true)
+        expect(pool()).toMatchObject({ active: 2, queued: 0 })
+        expect(budget.tryAcquire('bash', delivery)).toBeUndefined()
+      } finally { writeFileSync(join(cwd, 'spec-finish'), '') }
+      await tick
+      const checked = view(key)
+      expect(checked.spec_tests).toMatchObject([{ status: 'passed', evidence: 'exit 0' }])
+      const uri = checked.meta!.ci_runs!.at(-1)!.items[0].log_uri
+      expect(await service.operations['ticket.ci.log']({ key, uri })).toMatchObject({ expired: false, chunks: [{ s: 'out', d: 'verified' }] })
+      expect(pool().active).toBe(1)
+    } finally {
+      firstHeld.release()
+      secondHeld.release()
+    }
     expect(pool().active).toBe(0)
   }, 10_000)
 })

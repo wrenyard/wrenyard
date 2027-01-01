@@ -29,7 +29,7 @@ export { discoverAcpClients, resolveOnPath, normalizeCustomClients, mergeClientD
   declaredModels, declaredThoughtLevels, BUILTIN_ACP_CLIENTS, WINDOWS_EXECUTABLE_SUFFIXES,
   type AcpClientDefinition, type AcpClientProbe, type AcpDeclaredModelInput, type AcpModel, type ExecutableLookup, type ProbeHandshake, type ProbeHandshakeResult, type ProbeOptions } from './discovery.ts'
 export { launchCommand, quoteWindowsArg, spawnAcpProcess, StderrTail, type LaunchSpec, type LaunchedProcess } from './launch.ts'
-export { RequestError } from '@agentclientprotocol/sdk'
+export { RequestError, type McpServer, type McpServerStdio } from '@agentclientprotocol/sdk'
 
 export type AcpTransport = {
   readonly readable: ReadableStream<Uint8Array>

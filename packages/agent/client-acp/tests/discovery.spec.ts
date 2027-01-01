@@ -12,13 +12,13 @@ describe('resolveOnPath', () => {
   })
 
   it('returns undefined when the executable is not installed', () => {
-    expect(resolveOnPath('codex-acp', posix('/usr/local/bin:/usr/bin', { '/usr/local/bin/agy': true }))).toBeUndefined()
+    expect(resolveOnPath('opencode', posix('/usr/local/bin:/usr/bin', { '/usr/local/bin/agy': true }))).toBeUndefined()
   })
 
   it('matches Windows executable suffixes in .exe / .cmd / .bat order', () => {
-    const files = { 'C:\\tools\\claude-code-acp.cmd': true, 'C:\\other\\codex-acp.exe': true }
-    expect(resolveOnPath('claude-code-acp', windows('C:\\tools;C:\\other', files))).toBe('C:\\tools\\claude-code-acp.cmd')
-    expect(resolveOnPath('codex-acp', windows('C:\\tools;C:\\other', files))).toBe('C:\\other\\codex-acp.exe')
+    const files = { 'C:\\tools\\agy.cmd': true, 'C:\\other\\my-agent.exe': true }
+    expect(resolveOnPath('agy', windows('C:\\tools;C:\\other', files))).toBe('C:\\tools\\agy.cmd')
+    expect(resolveOnPath('my-agent', windows('C:\\tools;C:\\other', files))).toBe('C:\\other\\my-agent.exe')
     expect(resolveOnPath('opencode', windows('C:\\tools;C:\\other', files))).toBeUndefined()
   })
 
@@ -42,18 +42,18 @@ describe('custom acp.clients registry', () => {
 
   it('merges custom entries after builtins and lets a custom entry override a builtin id', () => {
     const merged = mergeClientDefinitions({ agy: { command: '/opt/agy', args: ['acp'] }, extra: { command: 'extra' } })
-    expect(merged.map(client => client.id)).toEqual(['claude', 'codex', 'opencode', 'agy', 'extra'])
+    expect(merged.map(client => client.id)).toEqual(['opencode', 'agy', 'extra'])
     expect(merged.find(client => client.id === 'agy')).toMatchObject({ command: '/opt/agy', source: 'custom' })
     expect(merged.find(client => client.id === 'extra')).toMatchObject({ displayName: 'extra', args: [] })
   })
 
-  it('ships the four builtin clients with their ACP launch commands', () => {
+  it('ships only the two native ACP builtin clients (agy and opencode)', () => {
     expect(BUILTIN_ACP_CLIENTS).toEqual([
       { id: 'agy', command: 'agy', args: ['acp', '--dangerously-skip-permissions'], displayName: 'Antigravity', source: 'builtin' },
-      { id: 'claude', command: 'claude-code-acp', args: [], displayName: 'Claude Code', source: 'builtin' },
-      { id: 'codex', command: 'codex-acp', args: [], displayName: 'Codex', source: 'builtin' },
       { id: 'opencode', command: 'opencode', args: ['acp'], displayName: 'OpenCode', source: 'builtin' },
     ])
+    expect(BUILTIN_ACP_CLIENTS.map(client => client.id)).not.toContain('claude')
+    expect(BUILTIN_ACP_CLIENTS.map(client => client.id)).not.toContain('codex')
   })
 })
 
@@ -84,24 +84,50 @@ describe('declared models and thought levels', () => {
 
 describe('discoverAcpClients', () => {
   it('returns only explicitly declared <client>:<model> ids for installed clients with zero default items', async () => {
-    const files = { '/usr/local/bin/agy': true, '/usr/local/bin/claude-code-acp': true, '/usr/local/bin/opencode': true }
+    const files = { '/usr/local/bin/agy': true, '/usr/local/bin/opencode': true, '/usr/local/bin/my-agent': true }
     const handshakes: string[] = []
-    const probes = await discoverAcpClients({ custom: { command: 'my-agent', args: ['acp'] } }, {
+    const probes = await discoverAcpClients({
+      custom: { command: 'my-agent', args: ['acp'], displayName: 'My Agent' },
+      missing: { command: 'missing-agent', args: ['acp'] },
+    }, {
       lookup: posix('/usr/local/bin', files),
       handshake: async (client, executable) => {
         handshakes.push(`${client.id}@${executable}`)
-        if (client.id === 'claude') throw new Error('initialize timed out')
+        if (client.id === 'custom') throw new Error('initialize timed out')
         return client.id === 'agy' ? { models: ['sonnet', 'opus'], thoughtLevels: ['low', 'high'] } : []
       },
     })
     expect(probes.map(probe => [probe.id, probe.available, probe.error])).toEqual([
-      ['agy', true, undefined], ['claude', false, 'initialize timed out'], ['codex', false, 'not installed'], ['opencode', true, undefined], ['custom', false, 'not installed'],
+      ['agy', true, undefined], ['opencode', true, undefined], ['custom', false, 'initialize timed out'], ['missing', false, 'not installed'],
     ])
     // Only installed clients reach the handshake, with the resolved executable.
-    expect(handshakes).toEqual(['agy@/usr/local/bin/agy', 'claude@/usr/local/bin/claude-code-acp', 'opencode@/usr/local/bin/opencode'])
+    expect(handshakes).toEqual(['agy@/usr/local/bin/agy', 'opencode@/usr/local/bin/opencode', 'custom@/usr/local/bin/my-agent'])
     // Zero default items: opencode declared no explicit models, so it emits no catalog entries.
     expect(availableModelIds(probes)).toEqual(['agy:sonnet', 'agy:opus'])
     expect(probes[0]).toMatchObject({ command: '/usr/local/bin/agy', args: ['acp', '--dangerously-skip-permissions'], source: 'builtin', thoughtLevels: ['low', 'high'] })
     expect(probes.find(probe => probe.id === 'opencode')?.models).toEqual([])
+  })
+
+  it('does not probe non-native adapters unless explicitly registered via acp.clients', async () => {
+    const files = {
+      '/usr/local/bin/claude': true,
+      '/usr/local/bin/claude-code-acp': true,
+      '/usr/local/bin/codex': true,
+      '/usr/local/bin/codex-acp': true,
+    }
+    const handshakes: string[] = []
+    const probes = await discoverAcpClients(undefined, {
+      lookup: posix('/usr/local/bin', files),
+      handshake: async (client, executable) => {
+        handshakes.push(`${client.id}@${executable}`)
+        return ['model-a']
+      },
+    })
+    expect(probes.map(probe => [probe.id, probe.available, probe.error])).toEqual([
+      ['agy', false, 'not installed'],
+      ['opencode', false, 'not installed'],
+    ])
+    expect(handshakes).toEqual([])
+    expect(availableModelIds(probes)).toEqual([])
   })
 })

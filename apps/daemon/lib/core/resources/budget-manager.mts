@@ -58,9 +58,9 @@ const units = (pool: PoolName) => pool === 'bash' ? 2 : 1
 function rank(request: Request, now: number, computeBrake: boolean): number {
   const { owner, requestedAt } = request
   const priority = TICKET_PRIORITIES.indexOf(owner.priority ?? 'medium') - Math.floor((now - requestedAt) / AGE_STEP_MS)
-  // Break ties in favor of interactive Bots and finishing work without overriding urgency or aging.
-  const preferred = owner.flow === 'exit' || owner.class === 'bot' && owner.flow !== 'intake'
-  return computeBrake && preferred ? priority - 0.5 : priority
+  // Break ties in favor of finishing deliveries and, under a compute brake, interactive Bots without overriding urgency or aging.
+  const preferred = owner.flow === 'exit' || computeBrake && owner.class === 'bot' && owner.flow !== 'intake'
+  return preferred ? priority - 0.5 : priority
 }
 const CONTROLLER_FILE = 'controller.json'
 const POOLS: readonly PoolName[] = ['pi-worker', 'reviewer', 'bash']
@@ -425,11 +425,12 @@ export class ResourceBudgetManager {
   }
 
   private canGrant(pool: PoolName, owner: LeaseOwner, bashClass: BashRequestClass = 'regular'): boolean {
+    if (this.closed) return false
     const shell = pool === 'bash'
     const router = owner.class === 'router'
     const { open, limit } = this.admission()
     if (this.computeBrake) return this.canUseBrakeSlot(pool, owner)
-    if (shell && owner.flow === 'exit') return this.canExit()
+    if (shell && owner.flow === 'exit' && this.canGuaranteedExit()) return true
     const admissionOpen = open || this.diskBrakeAllows(owner)
     // One child can always drain its parent, even after a multiplicative decrease.
     if (shell && !this.leases.bash.size) return !router || admissionOpen
@@ -449,11 +450,11 @@ export class ResourceBudgetManager {
     const cost = units(pool)
     if (!admissionOpen || this.activePi + 2 * this.leases.bash.size + cost > 2 * limit) return false
     if (!shell) return this.activePi + (owner.flow === 'intake' ? this.exitReserve() : 0) < limit && !this.congested()
-    return !router || ![...this.leases.bash.values()].some(entry => entry.lease.owner.class === 'router')
+    return true
   }
 
-  /** Outside a compute brake, a delivery can run alongside other commands to release its worktree. */
-  private canExit(): boolean {
+  /** Outside a compute brake, the first delivery can always run alongside other commands to release its worktree. */
+  private canGuaranteedExit(): boolean {
     const { zone, reason } = this.controller
     if (this.closed || [...this.leases.bash.values()].some(entry => entry.lease.owner.flow === 'exit')) return false
     return zone !== 'brake' || reason === 'disk' || !this.leases.bash.size
@@ -471,9 +472,11 @@ export class ResourceBudgetManager {
     const bashClass = pool === 'bash' ? opts?.bashClass ?? 'regular' : 'regular'
     if (signal?.aborted) return Promise.reject(abortError())
     if (this.closed) return Promise.reject(new Error('Resource budget is closed'))
-    const immediate = this.tryAcquire(pool, owner, bashClass)
-    if (immediate) return Promise.resolve(immediate)
-    if (pool === 'bash' && owner.class === 'router') return Promise.reject(new Error('Router resource requests must be nonblocking'))
+    if (pool === 'bash' && owner.class === 'router' && owner.flow !== 'exit') {
+      const immediate = this.tryAcquire(pool, owner, bashClass)
+      return immediate ? Promise.resolve(immediate) : Promise.reject(new Error('Router resource requests must be nonblocking'))
+    }
+    if (this.canGrant(pool, owner, bashClass)) return Promise.resolve(this.grant(pool, owner, Date.now(), bashClass))
     return new Promise((resolve, reject) => {
       const queue = this.queues[pool]
       const abort = () => {

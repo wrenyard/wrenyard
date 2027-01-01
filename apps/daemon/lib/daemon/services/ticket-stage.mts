@@ -46,13 +46,17 @@ export async function runTicketStage(
   const { workspace, runId } = spec.meta
   const { cwd } = spec
   const marker = `[ticket-trigger-batch ${runId}]`
-  const inspect = (storageDir: string, sessionHandle?: string) =>
+  const inspect = (storageDir: string, sessionHandle?: string, resultFile?: string, eventsLog?: string) =>
     executor.inspectSessionTurn({
+      workspace,
+      runId,
       cwd,
       sessionHandle,
       storageDir,
       storageMode: 'direct',
       promptMarker: marker,
+      ...(resultFile ? { resultFile } : {}),
+      ...(eventsLog ? { eventsLog } : {}),
     })
 
   signal.throwIfAborted()
@@ -80,7 +84,7 @@ export async function runTicketStage(
     } else if (!result.cancelled) {
       const id = savedHandle ?? session.id
       const error = result.error || (result.timed_out ? 'The ticket bot timed out.' : result.exit_code !== 0 ? 'The ticket bot failed.' : undefined)
-      const inspected = await inspect(session.dir, id)
+      const inspected = await inspect(session.dir, id, previous.result_file, previous.events_log)
       return { answer: inspected.finalText, id, error, injected: !error || inspected.promptInjected }
     }
   }
@@ -91,7 +95,7 @@ export async function runTicketStage(
       signal.throwIfAborted()
       const interrupted = previous?.session.dir === session.dir
       const id = session.id ?? (interrupted ? previous?.session.id : undefined)
-      const inspectedBefore = await inspect(session.dir, id)
+      const inspectedBefore = await inspect(session.dir, id, previous?.result_file, previous?.events_log)
       const hasExistingSession = Boolean(inspectedBefore.sessionHandle || (session.seeded && id))
       let tail: Awaited<ReturnType<AgentExecutor['prepareResume']>>
       if (hasExistingSession) {
@@ -104,6 +108,8 @@ export async function runTicketStage(
             storageDir: session.dir,
             storageMode: 'direct',
             truncate,
+            ...(previous?.result_file ? { resultFile: previous.result_file } : {}),
+            ...(previous?.events_log ? { eventsLog: previous.events_log } : {}),
           })
         } catch (error) {
           console.warn('Could not repair the ticket bot session tail', error)
@@ -114,7 +120,12 @@ export async function runTicketStage(
           continue
         }
       }
-      const { sessionHandle: storedId, promptInjected: injected, completed, finalText } = await inspect(session.dir, tail?.sessionHandle ?? id)
+      const { sessionHandle: storedId, promptInjected: injected, completed, finalText } = await inspect(
+        session.dir,
+        tail?.sessionHandle ?? id,
+        previous?.result_file,
+        previous?.events_log,
+      )
       signal.throwIfAborted()
       if (injected && completed) {
         return { answer: finalText, id: storedId ?? id, injected: true }

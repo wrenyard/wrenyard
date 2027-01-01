@@ -638,3 +638,218 @@ describe('ACP observability: LiveTurns, RunRegistry and events.jsonl', () => {
     expect(workerEventsCopy('WY-1', 'todo').endsWith('worker-events.jsonl')).toBe(true)
   })
 })
+
+describe('ST-1: archived ACP resume and cutover turn inspection after RunRegistry cleanup', () => {
+  it('recognizes completed ACP runs in prepareResume and inspectSessionTurn after RunRegistry removal without falling back to Pi', async () => {
+    const config = models('acp:fake/default')
+    const acp = new Agents([{
+      sessionId: 'acp-archived-1',
+      prompt: [{ update: messageChunk('First round complete.') }],
+    }])
+    const runtime = service(config, acp)
+    const resultFile = join(dir, 'run', 'worker-result-1.json')
+    const eventsLog = join(dir, 'run', 'worker-events-1.jsonl')
+    const startedAt = new Date().toISOString()
+
+    // Plant an unrelated stale Pi session file in the same cwd to prove ACP inspection never reads Pi files.
+    const piSessionDir = join(dir, 'pi-agent', 'sessions', `--${dir.replace(/^[/\\]+/, '').replace(/[/\\:]/g, '-')}--`)
+    mkdirSync(piSessionDir, { recursive: true })
+    writeFileSync(
+      join(piSessionDir, '2026-01-01T00-00-00-000Z_stale-pi.jsonl'),
+      [
+        JSON.stringify({ type: 'session', version: 3, id: 'stale-pi', cwd: dir }),
+        JSON.stringify({
+          type: 'message',
+          id: 'm1',
+          parentId: null,
+          message: { role: 'assistant', content: [{ type: 'text', text: 'WRONG PI TEXT' }], stopReason: 'stop', timestamp: Date.now() + 60_000 },
+        }),
+      ].join('\n') + '\n',
+    )
+
+    const handle = await runtime.run(specFor(config, 'worker', {
+      prompt: '[worker-round r1]\nImplement feature',
+      meta: {
+        runId: 'run-archived-1',
+        workspace: dir,
+        owner: { kind: 'worker', ref: 'todo-1' },
+        resultFilePath: resultFile,
+        eventsLog,
+      },
+    }))
+    await settle()
+    acp.agent.finishPrompt()
+    expect(await handle.result).toMatchObject({ status: 'completed', sessionHandle: 'acp-archived-1' })
+
+    // Simulate handoff cleanup removing the RunRegistry entry.
+    await runtime.acknowledge(dir, 'run-archived-1')
+    expect(await runtime.runRecord(dir, 'run-archived-1')).toBeUndefined()
+
+    // prepareResume recognizes archived ACP via resultFile, via eventsLog alone, and rejects truncate.
+    expect(await runtime.prepareResume({
+      workspace: dir,
+      runId: 'run-archived-1',
+      cwd: dir,
+      sessionHandle: 'acp-archived-1',
+      resultFile,
+      eventsLog,
+    })).toEqual({
+      sessionHandle: 'acp-archived-1',
+      canTruncate: false,
+      notes: [],
+    })
+    expect(await runtime.prepareResume({
+      workspace: dir,
+      runId: 'run-archived-1',
+      cwd: dir,
+      sessionHandle: 'acp-archived-1',
+      eventsLog,
+    })).toEqual({
+      sessionHandle: 'acp-archived-1',
+      canTruncate: false,
+      notes: [],
+    })
+    expect(await runtime.prepareResume({
+      workspace: dir,
+      runId: 'run-archived-1',
+      cwd: dir,
+      sessionHandle: 'acp-archived-1',
+      resultFile,
+      truncate: true,
+    })).toBeUndefined()
+
+    // inspectSessionTurn recognizes archived ACP from canonical events and never reads the stale Pi file.
+    const turn = await runtime.inspectSessionTurn({
+      workspace: dir,
+      runId: 'run-archived-1',
+      cwd: dir,
+      sessionHandle: 'acp-archived-1',
+      since: startedAt,
+      resultFile,
+      eventsLog,
+    })
+    expect(turn).toMatchObject({
+      sessionHandle: 'acp-archived-1',
+      completed: true,
+      finalText: 'First round complete.',
+      model: 'acp:fake/default',
+    })
+
+    const withMarker = await runtime.inspectSessionTurn({
+      workspace: dir,
+      runId: 'run-archived-1',
+      cwd: dir,
+      sessionHandle: 'acp-archived-1',
+      promptMarker: '[worker-round r1]',
+      resultFile,
+      eventsLog,
+    })
+    expect(withMarker).toMatchObject({
+      sessionHandle: 'acp-archived-1',
+      promptInjected: true,
+      completed: true,
+      finalText: 'First round complete.',
+    })
+
+    const missingMarker = await runtime.inspectSessionTurn({
+      workspace: dir,
+      runId: 'run-archived-1',
+      cwd: dir,
+      sessionHandle: 'acp-archived-1',
+      promptMarker: '[worker-round r2]',
+      resultFile,
+      eventsLog,
+    })
+    expect(missingMarker.promptInjected).toBe(false)
+    expect(missingMarker.finalText).toBe('')
+  })
+
+  it('distinguishes interrupted ACP cutovers from completed turns after RunRegistry removal', async () => {
+    const config = models('acp:fake/default')
+    const acp = new Agents([{
+      sessionId: 'acp-paused-1',
+      prompt: [{ update: messageChunk('Partial progress before pause...') }],
+    }])
+    const runtime = service(config, acp)
+    const resultFile = join(dir, 'run', 'worker-result-pause.json')
+    const eventsLog = join(dir, 'run', 'worker-events-pause.jsonl')
+    const startedAt = new Date().toISOString()
+
+    const handle = await runtime.run(specFor(config, 'worker', {
+      meta: {
+        runId: 'run-paused-1',
+        workspace: dir,
+        owner: { kind: 'worker', ref: 'todo-1' },
+        resultFilePath: resultFile,
+        eventsLog,
+      },
+    }))
+    await settle()
+    expect(runtime.pause('run-paused-1', 60_000)).toBe(true)
+    await settle()
+    expect(await handle.result).toMatchObject({ status: 'interrupted', cancelled: true, cancelReason: 'pause', sessionHandle: 'acp-paused-1' })
+
+    await runtime.acknowledge(dir, 'run-paused-1')
+    expect(await runtime.runRecord(dir, 'run-paused-1')).toBeUndefined()
+
+    const inspected = await runtime.inspectSessionTurn({
+      workspace: dir,
+      runId: 'run-paused-1',
+      cwd: dir,
+      sessionHandle: 'acp-paused-1',
+      since: startedAt,
+      resultFile,
+      eventsLog,
+    })
+    expect(inspected).toMatchObject({
+      sessionHandle: 'acp-paused-1',
+      completed: false,
+      model: 'acp:fake/default',
+    })
+
+    expect(await runtime.prepareResume({
+      workspace: dir,
+      runId: 'run-paused-1',
+      cwd: dir,
+      sessionHandle: 'acp-paused-1',
+      resultFile,
+      eventsLog,
+    })).toEqual({
+      sessionHandle: 'acp-paused-1',
+      canTruncate: false,
+      notes: [],
+    })
+  })
+
+  it('keeps ACP-to-Pi fallback runs classified as Pi when persisted result records driver pi', async () => {
+    const config = models('acp:fake/default')
+    const acp = new Agents([{ initializeAuthError: 'login' }])
+    const runtime = service(config, acp)
+    const resultFile = join(dir, 'run', 'worker-result-fb.json')
+    const eventsLog = join(dir, 'run', 'worker-events-fb.jsonl')
+
+    const handle = await runtime.run(specFor(config, 'worker', {
+      meta: {
+        runId: 'run-fb-1',
+        workspace: dir,
+        owner: { kind: 'worker', ref: 'todo-1' },
+        resultFilePath: resultFile,
+        eventsLog,
+      },
+    }))
+    const outcome = await handle.result
+    expect(outcome.fallbackUsed).toBe(true)
+    await runtime.acknowledge(dir, 'run-fb-1')
+
+    // No Pi session file was created by fake-pi for this handle, so PiDriver.prepareResume returns undefined (not ACP no-op).
+    expect(await runtime.prepareResume({
+      workspace: dir,
+      runId: 'run-fb-1',
+      cwd: dir,
+      sessionHandle: 'nonexistent-pi-handle',
+      resultFile,
+      eventsLog,
+      model: 'acp:fake/default',
+    })).toBeUndefined()
+  })
+})

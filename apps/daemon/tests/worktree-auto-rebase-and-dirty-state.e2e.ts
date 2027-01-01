@@ -337,6 +337,7 @@ it('aborts a rebase that conflicts, restores the worktree exactly and hands the 
 it('aborts an interrupted rebase before resuming the same Worker session', async () => {
   const { key } = await create('Resume the interrupted Worker', 'Leave debris behind.')
   const failed = await settled(key)
+  expect(workers()).toHaveLength(2) // Initial run and the one automatic dirty-worktree bounce.
   const record = todo(key)
   const path = record.worktree_path!
   // Reproduce the state left by the Worker after it committed its work and started its own rebase.
@@ -362,13 +363,14 @@ it('aborts an interrupted rebase before resuming the same Worker session', async
   await expect.poll(async () => (await advance(key)).status, poll).toBe('in_progress')
   const failureId = failed.history.findLast(entry => entry.field === 'last_failure')!.id
   await service.engine.requestWorkerRound(key, 'resume-rebase', 'Continue.', 3, undefined, failureId)
-  await expect.poll(async () => { await advance(key); return workers().length }, poll).toBe(2)
-  const [first, resumed] = workers()
+  await expect.poll(async () => { await advance(key); return workers().length }, poll).toBe(3)
+  const [first, , resumed] = workers()
   // The same pi session continues in a clean worktree, back at the commit the rebase started from.
   expect(resumed).toMatchObject({ session: first.id, head, branch: record.branch, status: [], snapshot: false })
   expect(resumed.prompt).toContain(`automatic rebase stopped: target main@${target.slice(0, 7)} advanced by 1 commit with conflicts in a.txt`)
   expect(existsSync(rebaseDir)).toBe(false)
   expect((await view(key)).comments.filter(comment => comment.author === 'router').map(comment => comment.body)).toEqual([
+    '检测到工作区仍有未提交改动，系统已自动打回执行员要求清理并准确提交。',
     `工作树停在变基中途，已中止该变基，分支回到变基前提交 ${head.slice(0, 7)}`,
     `目标分支 main@${target.slice(0, 7)} 已前进 1 个提交，检测到 a.txt 冲突，工作区改动已原样保留，已交由本轮执行员合并处理`,
   ])

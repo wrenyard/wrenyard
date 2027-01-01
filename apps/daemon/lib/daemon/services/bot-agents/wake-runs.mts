@@ -77,12 +77,16 @@ export async function runChannelTurn(
   if (prior && result && result.cancel_reason !== 'shutdown' && !rejected) {
     const inspected = result.exit_code === 0 && !result.cancelled && !result.error
       ? await runtime.inspectSessionTurn({
+          workspace,
+          runId: prior.run_id,
           cwd,
           sessionHandle: prior.session.id,
           storageDir: prior.session.dir ?? spec.session.storageDir,
           storageMode: 'direct',
           since: prior.started_at,
+          resultFile: prior.result_file,
           eventsLog: prior.events_log,
+          model: result.model,
         })
       : undefined
     return {
@@ -98,12 +102,16 @@ export async function runChannelTurn(
   if (prior && !rejected) {
     // The agent may have finished before Wrenyard wrote the result file or sent the reply.
     const inspected = await runtime.inspectSessionTurn({
+      workspace,
+      runId: prior.run_id,
       cwd,
       sessionHandle: prior.session.id,
       storageDir: prior.session.dir ?? spec.session.storageDir,
       storageMode: 'direct',
       since: prior.started_at,
+      resultFile: prior.result_file,
       eventsLog: prior.events_log,
+      model: result?.model,
     })
     if (inspected.completed) {
       return { exitCode: 0, timedOut: false, cancelled: false, answer: inspected.finalText, model: inspected.model }
@@ -124,6 +132,9 @@ export async function runChannelTurn(
           storageDir: prior.session.dir ?? spec.session.storageDir,
           storageMode: 'direct',
           truncate: rejected,
+          resultFile: prior.result_file,
+          eventsLog: prior.events_log,
+          model: result?.model,
         })
         if (repair) {
           mode = rejected ? 'session-truncated' : 'session'

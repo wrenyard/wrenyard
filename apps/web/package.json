@@ -1,6 +1,6 @@
 {
   "name": "@wrenyard/web",
-  "version": "2.0.582",
+  "version": "2.0.589",
   "private": true,
   "description": "Wrenyard Web App and installable PWA.",
   "license": "MIT",

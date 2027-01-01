@@ -42,7 +42,7 @@ interface TestPiModel {
 
 type ModelList = () => TestPiModel[];
 
-/** A fake ACP discovery pass: two clients, one installed with explicit models and one not installed. */
+/** A fake ACP discovery pass: the two built-in native ACP clients installed with explicit models. */
 const fakeAcp = async (): Promise<AcpDiscoveryResult> => ({
   models: [
     {
@@ -53,16 +53,16 @@ const fakeAcp = async (): Promise<AcpDiscoveryResult> => ({
       reasoningEfforts: ['low', 'high'],
     },
     {
-      id: 'codex:gpt-5-mini',
+      id: 'opencode:gpt-5-mini',
       displayName: 'gpt-5-mini',
-      client: 'codex',
-      clientDisplayName: 'Codex',
+      client: 'opencode',
+      clientDisplayName: 'OpenCode',
       reasoningEfforts: ['high', 'max'],
     },
   ],
   clients: [
     { id: 'agy', displayName: 'Antigravity', available: true, modelsCount: 1 },
-    { id: 'codex', displayName: 'Codex', available: true, modelsCount: 1 },
+    { id: 'opencode', displayName: 'OpenCode', available: true, modelsCount: 1 },
   ],
 });
 
@@ -328,11 +328,11 @@ describe('Model settings', () => {
         'Pi · Sonnet 4.6 (OpenRouter)',
         'Pi · Worker',
         'Antigravity · Gemini 3 Pro',
-        'Codex · GPT 5 Mini',
+        'OpenCode · GPT 5 Mini',
       ];
 
       // Every role renders the exact same full list with (Provider) disambiguation, client icons, and zero default/Magpie entries.
-      const expectedIcons = ['pi', 'pi', 'pi', 'agy', 'codex'];
+      const expectedIcons = ['pi', 'pi', 'pi', 'agy', 'opencode'];
       for (const role of ['默认', '执行员', '评审员', '规划员', 'Bot']) {
         const options = await openModelOptions(role);
         expect(options.map(option => option.textContent?.trim())).toEqual(expectedLabels);
@@ -363,12 +363,12 @@ describe('Model settings', () => {
           const options = await openModelOptions(role);
           const piOption = options.find(opt => opt.dataset.modelOption === 'pi:anthropic/claude-sonnet-4-6')!;
           const agyOption = options.find(opt => opt.dataset.modelOption === 'agy:gemini-3-pro')!;
-          const codexOption = options.find(opt => opt.dataset.modelOption === 'codex:gpt-5-mini')!;
+          const opencodeOption = options.find(opt => opt.dataset.modelOption === 'opencode:gpt-5-mini')!;
 
           expect(piOption.getAttribute('aria-disabled')).toBeNull();
           expect(agyOption.getAttribute('aria-disabled')).toBe('true');
           expect(agyOption.dataset.disabled).toBe('true');
-          expect(codexOption.getAttribute('aria-disabled')).toBe('true');
+          expect(opencodeOption.getAttribute('aria-disabled')).toBe('true');
 
           // Clicking a disabled non-Pi option does nothing and leaves the trigger unchanged.
           const beforeValue = modelTrigger(role).dataset.selectedModel;
@@ -427,14 +427,14 @@ describe('Model settings', () => {
       expect(thinkingTrigger('执行员').dataset.thinkingLevel).toBe('xhigh');
       expect(thinkingTrigger('执行员').textContent).toContain(THINKING_LEVEL_LABELS.xhigh);
 
-      // 1. Switch Worker from xhigh to Codex GPT 5 Mini (supports ['high', 'max'] -> medium unsupported, nearest is 'high').
-      await selectModel('执行员', 'codex:gpt-5-mini');
-      expect(modelTrigger('执行员').dataset.selectedModel).toBe('codex:gpt-5-mini');
-      expect(modelTrigger('执行员').querySelector('[data-client-icon]')?.getAttribute('data-client-icon')).toBe('codex');
+      // 1. Switch Worker from xhigh to OpenCode GPT 5 Mini (supports ['high', 'max'] -> medium unsupported, nearest is 'high').
+      await selectModel('执行员', 'opencode:gpt-5-mini');
+      expect(modelTrigger('执行员').dataset.selectedModel).toBe('opencode:gpt-5-mini');
+      expect(modelTrigger('执行员').querySelector('[data-client-icon]')?.getAttribute('data-client-icon')).toBe('opencode');
       expect(thinkingTrigger('执行员').dataset.thinkingLevel).toBe('high');
-      const codexThinkingOptions = await openThinkingOptions('执行员');
-      expect(codexThinkingOptions.map(el => el.dataset.thinkingOption)).toEqual(['high', 'max']);
-      expect(codexThinkingOptions.map(el => el.textContent?.trim())).toEqual(['高', '最高']);
+      const opencodeThinkingOptions = await openThinkingOptions('执行员');
+      expect(opencodeThinkingOptions.map(el => el.dataset.thinkingOption)).toEqual(['high', 'max']);
+      expect(opencodeThinkingOptions.map(el => el.textContent?.trim())).toEqual(['高', '最高']);
       await closePopups();
 
       // 2. Switch Worker to Antigravity Gemini 3 Pro (supports ['low', 'high'] -> 'high' IS supported, so keeps 'high').
@@ -475,7 +475,7 @@ describe('Model settings', () => {
       writeFileSync(path, JSON.stringify({
         models: {
           default: { model: 'pi:openai-codex/gpt-5.4', reasoningEffort: 'low' },
-          worker: { model: 'codex:gpt-5-mini', reasoningEffort: 'max' },
+          worker: { model: 'opencode:gpt-5-mini', reasoningEffort: 'max' },
           bots: { model: 'pi:openai-codex/gpt-5.4', reasoningEffort: 'high' },
         },
       }));
@@ -483,7 +483,7 @@ describe('Model settings', () => {
       await act(async () => { await requests.get('config.models.get'); });
 
       await vi.waitFor(() => {
-        expect(modelTrigger('执行员').dataset.selectedModel).toBe('codex:gpt-5-mini');
+        expect(modelTrigger('执行员').dataset.selectedModel).toBe('opencode:gpt-5-mini');
         expect(thinkingTrigger('执行员').dataset.thinkingLevel).toBe('max');
         expect(thinkingTrigger('默认').dataset.thinkingLevel).toBe('low');
         expect(modelTrigger('Bot').dataset.selectedModel).toBe('pi:openai-codex/gpt-5.4');
@@ -512,7 +512,7 @@ describe('Model settings', () => {
       const before = readFileSync(path, 'utf8');
       for (const payload of [
         { default: { model: 'agy:gemini-3-pro' } },
-        { bots: { model: 'codex:gpt-5-mini' } },
+        { bots: { model: 'opencode:gpt-5-mini' } },
         { planner: { model: 'agy:gemini-3-pro' } },
         { worker: { model: 'agy:default' } },
       ]) {
@@ -668,8 +668,8 @@ describe('Model settings', () => {
   });
 
   it('preserves configured model ids missing from Pi options while saving another slot and keeps fallback chains intact', async () => {
-    const chain = ['example/backup', 'acp:codex/gpt-5'];
-    const canonicalChain = ['pi:example/backup', 'codex:gpt-5'];
+    const chain = ['example/backup', 'acp:opencode/gpt-5'];
+    const canonicalChain = ['pi:example/backup', 'opencode:gpt-5'];
     const config = {
       models: {
         default: { model: 'example/legacy-default', reasoningEffort: 'medium' },
@@ -732,10 +732,10 @@ describe('Model settings', () => {
       expect(modelTrigger('规划员').dataset.selectedModel).toBe('pi:example/general');
 
       const workerOptions = await openModelOptions('执行员');
-      expect(workerOptions.map(el => el.dataset.modelOption)).toEqual(['pi:example/general', 'agy:gemini-3-pro', 'codex:gpt-5-mini']);
+      expect(workerOptions.map(el => el.dataset.modelOption)).toEqual(['pi:example/general', 'agy:gemini-3-pro', 'opencode:gpt-5-mini']);
       await closePopups();
       const botOptions = await openModelOptions('Bot');
-      expect(botOptions.map(el => el.dataset.modelOption)).toEqual(['pi:example/general', 'agy:gemini-3-pro', 'codex:gpt-5-mini']);
+      expect(botOptions.map(el => el.dataset.modelOption)).toEqual(['pi:example/general', 'agy:gemini-3-pro', 'opencode:gpt-5-mini']);
       expect(botOptions[1]?.getAttribute('aria-disabled')).toBe('true');
       await closePopups();
     }, { local: acp });

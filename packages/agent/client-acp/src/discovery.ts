@@ -1,11 +1,12 @@
 /**
  * Discovery of ACP agents installed on this machine.
  *
- * Wrenyard ships a registry of the common official ACP clients and lets the
- * user add more through `acp.clients` in `config.json`. An entry is
- * "available" when its command resolves on `PATH` (with the platform's
- * executable suffix on Windows) and the agent completes an ACP `initialize`
- * handshake. Only available entries reach the model catalog.
+ * Wrenyard ships a registry of built-in clients that provide native ACP
+ * protocol support (`agy`, `opencode`) and lets the user add custom ACP
+ * clients through `acp.clients` in `config.json`. An entry is "available"
+ * when its command resolves on `PATH` (with the platform's executable suffix
+ * on Windows) and the agent completes an ACP `initialize` handshake. Only
+ * available entries reach the model catalog.
  */
 import { accessSync, constants as fsConstants } from 'node:fs'
 import { delimiter, isAbsolute, join, posix, win32 } from 'node:path'
@@ -32,8 +33,6 @@ const CLIENT_ID = /^[a-z0-9][a-z0-9_-]{0,63}$/
 
 export const BUILTIN_ACP_CLIENTS: readonly AcpClientDefinition[] = [
   { id: 'agy', command: 'agy', args: ['acp', '--dangerously-skip-permissions'], displayName: 'Antigravity', source: 'builtin' },
-  { id: 'claude', command: 'claude-code-acp', args: [], displayName: 'Claude Code', source: 'builtin' },
-  { id: 'codex', command: 'codex-acp', args: [], displayName: 'Codex', source: 'builtin' },
   { id: 'opencode', command: 'opencode', args: ['acp'], displayName: 'OpenCode', source: 'builtin' },
 ]
 

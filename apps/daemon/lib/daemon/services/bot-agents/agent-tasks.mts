@@ -259,11 +259,15 @@ export function createAgentTasks(options: {
         let turn: Awaited<ReturnType<WakeRuntime['inspectSessionTurn']>> | undefined
         try {
           turn = await piRuntime.inspectSessionTurn({
+            workspace: workspaceRoot,
+            runId,
             cwd,
             sessionHandle,
             storageDir: dir,
             since: record.started_at,
+            resultFile: record.result_file,
             eventsLog: record.events_log ?? eventsPath(count),
+            model: saved?.model,
           })
         } catch (error) {
           options.log(`Could not read Bot task session ${runId}: ${String(error)}`)
@@ -288,6 +292,8 @@ export function createAgentTasks(options: {
             cwd,
             sessionHandle,
             storageDir: dir,
+            resultFile: record?.result_file ?? resultPath(count - 1),
+            eventsLog: record?.events_log ?? eventsPath(count - 1),
           })
           sessionHandle = repaired ? sessionHandle ?? repaired.sessionHandle : undefined
         } catch (error) {

@@ -13,14 +13,20 @@ import {
 import type { ReasoningEffort } from '@wrenyard/models'
 import { isSelectableThinkingLevel, PI_CLIENT_ID, parseModelId, type AcpClientStatus } from '@wrenyard/protocol'
 import { mergeEnv } from '../../../../core/project/env.mts'
+import { extractFinalTextFromEvents } from '../../canonical-log.mts'
 import {
   AgentExecutorError,
+  type AgentEvent,
   type AgentEventListener,
   type AgentModelCandidate,
   type AgentRunHandle,
   type AgentRunSpec,
   type ExecutionDriver,
   type ExecutionDriverRunOptions,
+  type InspectSessionTurnOptions,
+  type PrepareResumeOptions,
+  type SessionResumePreparation,
+  type SessionTurnInspection,
 } from '../../contract.mts'
 import type { RunRecord, RunRegistry } from '../../run-registry.mts'
 import {
@@ -175,6 +181,19 @@ export interface AcpDriverExecuteContext {
   readonly signal?: AbortSignal
 }
 
+export interface AcpResolvedSession {
+  readonly sessionHandle?: string
+  readonly model?: string
+  readonly events?: readonly AgentEvent[]
+  readonly result?: {
+    readonly exitCode?: number
+    readonly cancelled?: boolean
+    readonly timedOut?: boolean
+    readonly error?: string
+    readonly finishedAt?: number
+  }
+}
+
 /**
  * Private ACP execution driver.
  * Owns ACP client resolution, JSON-RPC session lifecycle, failure classification,
@@ -273,5 +292,90 @@ export class AcpDriver implements ExecutionDriver {
     ctx.onRunCreated?.(run)
     await run.start(ctx.signal)
     return run
+  }
+
+  prepareResume(options: PrepareResumeOptions, resolved?: AcpResolvedSession): SessionResumePreparation | undefined {
+    if (options.truncate) return undefined
+    const sessionHandle = resolved?.sessionHandle ?? options.sessionHandle
+    if (!sessionHandle) return undefined
+    return {
+      sessionHandle,
+      canTruncate: false,
+      notes: [],
+    }
+  }
+
+  inspectSessionTurn(options: InspectSessionTurnOptions, resolved?: AcpResolvedSession): SessionTurnInspection {
+    const allEvents = resolved?.events ?? []
+    const matchedEvents = options.runId && allEvents.some(event => event.runId === options.runId)
+      ? allEvents.filter(event => event.runId === options.runId)
+      : allEvents
+    const sinceMs = options.since ? Date.parse(options.since) : NaN
+    const relevant = Number.isFinite(sinceMs)
+      ? matchedEvents.filter(event => event.ts >= sinceMs)
+      : matchedEvents
+
+    let promptInjected = false
+    let turnEvents = relevant
+    if (options.promptMarker) {
+      let markerIdx = -1
+      for (let i = relevant.length - 1; i >= 0; i--) {
+        const event = relevant[i]!
+        if (event.type === 'turn.started' && event.prompt?.includes(options.promptMarker)) {
+          markerIdx = i
+          break
+        }
+      }
+      promptInjected = markerIdx >= 0
+      if (promptInjected) turnEvents = relevant.slice(markerIdx)
+    }
+
+    const ended = turnEvents.findLast(event => event.type === 'turn.finished' || event.type === 'run.ended')
+    let completed = false
+    if (ended) {
+      if (ended.type === 'run.ended') {
+        completed = ended.status === 'completed'
+      } else {
+        const stopReason = ended.stopReason?.toLowerCase()
+        completed = !ended.error && stopReason !== 'error' && stopReason !== 'aborted' && stopReason !== 'cancelled'
+      }
+    } else if (resolved?.result && !options.promptMarker) {
+      const withinSince = !Number.isFinite(sinceMs)
+        || (resolved.result.finishedAt !== undefined && resolved.result.finishedAt >= sinceMs)
+      completed = withinSince
+        && resolved.result.exitCode === 0
+        && !resolved.result.cancelled
+        && !resolved.result.timedOut
+        && !resolved.result.error
+    }
+
+    const finalText = options.promptMarker
+      ? (promptInjected ? extractFinalTextFromEvents(turnEvents) : '')
+      : extractFinalTextFromEvents(turnEvents)
+
+    let eventModel: string | undefined
+    let eventSessionHandle: string | undefined
+    for (let i = matchedEvents.length - 1; i >= 0; i--) {
+      const event = matchedEvents[i]!
+      if (event.type === 'run.ended' || event.type === 'run.started') {
+        if (!eventModel && event.model) eventModel = event.model
+        if (!eventSessionHandle && event.sessionHandle) eventSessionHandle = event.sessionHandle
+        if (eventModel && eventSessionHandle) break
+      }
+    }
+
+    const sessionHandle = resolved?.sessionHandle ?? eventSessionHandle ?? options.sessionHandle
+    const model = eventModel ?? resolved?.model ?? options.model
+    const lastEventTs = turnEvents.at(-1)?.ts ?? relevant.at(-1)?.ts
+    const lastActivityAt = lastEventTs ?? resolved?.result?.finishedAt
+
+    return {
+      ...(sessionHandle ? { sessionHandle } : {}),
+      promptInjected,
+      completed,
+      finalText,
+      ...(model ? { model } : {}),
+      ...(lastActivityAt !== undefined ? { lastActivityAt } : {}),
+    }
   }
 }

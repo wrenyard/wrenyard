@@ -42,15 +42,35 @@ export function workerEvidenceDir(todo: RuntimeTodoRecord): string {
 
 const WORKER_BUILTIN_TOOLS = ['read', 'bash', 'edit', 'write', 'grep', 'find', 'ls'] as const
 
-const workerProtocol = [
+export const workerProtocol = [
   workerDeliveryPolicy, '',
   '## Verification before committing',
   'Check the actual results of targeted verification. Do not use stubs, placeholders or hard-coded success output to satisfy a check.',
   'Address every item under Latest instructions. In your final report, state how each item was addressed or why it could not be.', '',
+  '## Clean commit & handoff checklist',
+  '1. Before finishing, run `git status --porcelain` to inspect the worktree state.',
+  '2. Stage (`git add`) and accurately commit every intended change for this ticket to the current worktree branch, leaving no unstaged edits or uncommitted staged changes behind.',
+  '3. Never leave untracked temporary files, build outputs, screenshots, logs, or scratch scripts inside the worktree — place temporary files in `$TMPDIR` or delete them before finishing.',
+  '4. If `git status --porcelain` is non-empty when you exit, the Router will reject handoff and bounce the run back.', '',
   '## Boundaries', 'Work only in this worktree and your temporary directory. Channel communication belongs to the channel Owner Bot.',
   'Do not merge or push. Do not change the daemon or installed app.',
   'Commit all work and leave the worktree clean.',
 ].join('\n')
+
+export function dirtyWorktreeBouncePrompt(status?: string): string {
+  const files = (status ?? '')
+    .split('\n')
+    .filter(line => line.trim() && !line.startsWith('##'))
+    .join('\n')
+  return [
+    '[System: Router rejected handoff because the worktree still has uncommitted changes or untracked files. This is an automatic single bounce before escalating.]',
+    files ? `Dirty paths reported by git status:\n${files}` : 'Run `git status --porcelain` to inspect the dirty paths in this worktree.',
+    'Review every item above before exiting:',
+    '1. Stage (`git add`) and accurately commit all changes that belong to this ticket on the current worktree branch.',
+    '2. Delete or move out any temporary files, build artifacts, screenshots, logs, or scratch scripts (save files for the `evidence` tool in `$WRENYARD_EVIDENCE_DIR` or `$TMPDIR`).',
+    '3. Run `git status --porcelain` and confirm the output is completely empty before finishing.',
+  ].join('\n')
+}
 
 async function workerPrompt(workspace: string, ticket: Ticket, taskContext: string, followUp?: string): Promise<string> {
   const specs = await Promise.all(ticket.spec_paths.map(path => resolveWorkspaceSpecPath(workspace, path)))
@@ -77,6 +97,8 @@ export interface WorkerResume {
   readonly notes?: string[]
   readonly message?: string
   readonly sessionDir?: string
+  /** True when the Router itself auto-bounces a dirty worktree without a ticket-bot round request. */
+  readonly routerBounce?: boolean
 }
 
 const PAUSED_NOTE = 'Your run was paused.'
@@ -219,6 +241,7 @@ export async function startWorker(
     evidenceDir: evidence,
     acIds: (ticket.ac ?? []).map(item => item.id),
     worktree,
+    tempDir,
   }
 
   const resolvedModelChain: readonly AgentModelSpec[] = modelChain && modelChain.length > 0

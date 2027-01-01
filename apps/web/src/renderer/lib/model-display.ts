@@ -14,7 +14,7 @@ import { modelSettingsQuery } from './queries';
 export { formatBareModelName, formatModelDisplayName, formatModelDisplayParts, type ModelDisplayCatalog } from '@wrenyard/protocol';
 
 export interface FormattedModelDisplay extends ParsedModelDisplay {
-  /** Normalized client id (`pi`, `agy`, `claude`, `codex`, `opencode`, or custom client id). */
+  /** Normalized client id (`pi`, `agy`, `opencode`, or custom client id). */
   readonly clientId: string;
   /** Resolved monochrome icon key for `<ClientIcon />`. */
   readonly clientIcon: ClientIconId;

@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import {
+  BUILTIN_ACP_CLIENT_LABELS,
   formatBareModelName,
   formatModelDisplayName,
   formatModelDisplayParts,
@@ -79,18 +80,23 @@ describe('formatProviderLabel', () => {
 })
 
 describe('formatModelDisplayName', () => {
+  it('only declares built-in labels for native ACP clients (agy and opencode)', () => {
+    expect(BUILTIN_ACP_CLIENT_LABELS).toEqual({
+      agy: 'Antigravity',
+      opencode: 'OpenCode',
+    })
+  })
+
   it('formats canonical and legacy client models as "客户端 · 简化代号" without exposing acp: or Magpie', () => {
     expect(formatModelDisplayName('agy:gemini-helium')).toBe('Antigravity · Helium')
     expect(formatModelDisplayName('agy:gemini-helium:high')).toBe('Antigravity · Helium')
     expect(formatModelDisplayName('agy:gemini-4-neon')).toBe('Antigravity · Neon')
-    expect(formatModelDisplayName('claude:claude-opus-5-6')).toBe('Claude Code · Opus 5.6')
-    expect(formatModelDisplayName('codex:gpt-6.3-astra:xhigh')).toBe('Codex · Astra 6.3')
     expect(formatModelDisplayName('opencode:anthropic/claude-sonnet-5-6')).toBe('OpenCode · Sonnet 5.6')
+    expect(formatModelDisplayName('my-agent:claude-opus-5-6')).toBe('My Agent · Opus 5.6')
     // Legacy acp:<client>/<model> compatibility
     expect(formatModelDisplayName('acp:agy/gemini-helium')).toBe('Antigravity · Helium')
-    expect(formatModelDisplayName('acp:claude/claude-opus-5-5')).toBe('Claude Code · Opus 5.5')
-    expect(formatModelDisplayName('acp:codex/gpt-6.2-astra')).toBe('Codex · Astra 6.2')
     expect(formatModelDisplayName('acp:opencode/anthropic/claude-sonnet-5-5')).toBe('OpenCode · Sonnet 5.5')
+    expect(formatModelDisplayName('acp:my-agent/gpt-6.2-astra')).toBe('My Agent · Astra 6.2')
     expect(formatModelDisplayName('acp:agy/gemini-helium')).not.toContain('acp:')
   })
 
@@ -119,7 +125,7 @@ describe('formatModelDisplayName', () => {
     const catalog: ModelDisplayCatalog = {
       acpClients: [
         { id: 'agy', displayName: 'Antigravity', available: true, modelsCount: 2 },
-        { id: 'claude', displayName: 'Claude Code', available: true, modelsCount: 1 },
+        { id: 'custom', displayName: 'Custom Agent', available: true, modelsCount: 1 },
         { id: 'opencode', displayName: 'OpenCode', available: true, modelsCount: 2 },
       ],
       availableModels: [
@@ -138,8 +144,8 @@ describe('formatModelDisplayName', () => {
         { id: 'pi:magpie/cursor/grok-4.7@500k', displayName: 'magpie/cursor/grok-4.7@500k', client: 'pi', source: 'pi' },
         // Unique Pi model -> NO parentheses.
         { id: 'pi:openai-codex/gpt-6.2-sol', displayName: 'openai-codex/gpt-6.2-sol', client: 'pi', source: 'pi' },
-        // Same simplified codename on a different client (Claude Code / Antigravity) -> NO parentheses.
-        { id: 'claude:claude-sonnet-4-6', displayName: 'claude-sonnet-4-6', client: 'claude', source: 'acp' },
+        // Same simplified codename on a different client (custom ACP client / Antigravity) -> NO parentheses.
+        { id: 'custom:claude-sonnet-4-6', displayName: 'claude-sonnet-4-6', client: 'custom', source: 'acp' },
         { id: 'agy:gemini-4-neon', displayName: 'Gemini 4 Neon', client: 'agy', source: 'acp' },
         { id: 'agy:gemini-4-hydrogen', displayName: 'Gemini 4 Hydrogen', client: 'agy', source: 'acp' },
         // Duplicate model names inside OpenCode -> disambiguate with provider.
@@ -162,7 +168,7 @@ describe('formatModelDisplayName', () => {
     expect(formatModelDisplayName('pi:magpie/cursor/gemini-helium@300k', catalog)).toBe('Pi · Helium')
     expect(formatModelDisplayName('pi:magpie/cursor/grok-4.7@500k', catalog)).toBe('Pi · Grok 4.7')
     expect(formatModelDisplayName('pi:openai-codex/gpt-6.2-sol', catalog)).toBe('Pi · Sol 6.2')
-    expect(formatModelDisplayName('claude:claude-sonnet-4-6', catalog)).toBe('Claude Code · Sonnet 4.6')
+    expect(formatModelDisplayName('custom:claude-sonnet-4-6', catalog)).toBe('Custom Agent · Sonnet 4.6')
     expect(formatModelDisplayName('agy:gemini-4-neon', catalog)).toBe('Antigravity · Neon')
     expect(formatModelDisplayName('agy:gemini-4-hydrogen', catalog)).toBe('Antigravity · Hydrogen')
     expect(formatModelDisplayName('opencode:anthropic/claude-sonnet-4-6', catalog)).toBe('OpenCode · Sonnet 4.6 (Anthropic)')

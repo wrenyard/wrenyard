@@ -10,8 +10,6 @@ import {
 /** Human-readable names of the built-in ACP clients, matching `@wrenyard/client-acp`. */
 export const BUILTIN_ACP_CLIENT_LABELS: Readonly<Record<string, string>> = {
   agy: 'Antigravity',
-  claude: 'Claude Code',
-  codex: 'Codex',
   opencode: 'OpenCode',
 }
 

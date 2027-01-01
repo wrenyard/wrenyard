@@ -423,16 +423,28 @@ export interface PrepareResumeOptions {
   readonly storageDir?: string
   readonly storageMode?: 'nested' | 'direct'
   readonly truncate?: boolean
+  /** Optional persisted result JSON path from the prior run (used when RunRegistry was cleaned up). */
+  readonly resultFile?: string
+  /** Optional canonical events log path from the prior run (used when RunRegistry was cleaned up). */
+  readonly eventsLog?: string
+  /** Optional model identifier from the prior run used as a fallback driver hint. */
+  readonly model?: string
 }
 
 export interface InspectSessionTurnOptions {
   readonly cwd: string
+  readonly workspace?: string
+  readonly runId?: string
   readonly sessionHandle?: string
   readonly storageDir?: string
   readonly storageMode?: 'nested' | 'direct'
   readonly since?: string
   readonly promptMarker?: string
   readonly eventsLog?: string
+  /** Optional persisted result JSON path from the run (used when RunRegistry was cleaned up). */
+  readonly resultFile?: string
+  /** Optional model identifier from the run used as a fallback driver hint. */
+  readonly model?: string
 }
 
 /** Internal driver contract implemented by concrete execution backends. */

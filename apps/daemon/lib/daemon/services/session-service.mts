@@ -115,7 +115,12 @@ export class SessionService {
     if (turn === 1 && input.text.trim()) await ctx.append({ type: 'session.titled', turn, text: input.text.trim().split('\n')[0].slice(0, 80) })
     const dir = join(this.options.stateRoot, 'sessions', sessionId)
     const inspected = turn > 1
-      ? await this.options.runtime.inspectSessionTurn({ cwd: this.options.workspaceRoot, storageDir: dir }).catch(() => undefined)
+      ? await this.options.runtime.inspectSessionTurn({
+          cwd: this.options.workspaceRoot,
+          runId: `${sessionId}-${turn - 1}`,
+          storageDir: dir,
+          resultFile: join(dir, `turn-${turn - 1}.json`),
+        }).catch(() => undefined)
       : undefined
     const events = ctx.read()
     const snapshot = events.find(event => event.type === 'session.created')?.snapshot

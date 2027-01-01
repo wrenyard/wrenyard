@@ -89,6 +89,8 @@ export interface RuntimeTodoRecord {
   router_retry?: { candidate_commit: string; review_hash: string; attempts: number; retry_at: string }
   /** Completion signature of resolved `blocked_by` blockers already processed for integration re-verification. */
   unblocked_reverify?: string
+  /** Whether the Router already auto-bounced a dirty worktree once in the current worker round. */
+  dirty_worktree_bounced?: boolean
   /** Persisted conflict summary for `(head, target)` to avoid repeating doomed auto-rebases. */
   last_rebase_conflict?: LastRebaseConflict
   failed_fact_pack?: number

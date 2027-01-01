@@ -31,6 +31,7 @@ import {
   type AgentRunStatus,
 } from '../../contract.mts'
 import type { RunOwner, RunRecord, RunRegistry } from '../../run-registry.mts'
+import { openAcpMcpToolBridge, type AcpMcpToolBridge } from './mcp-tool-bridge.mts'
 
 /** The client registry of one launch: builtins plus `acp.clients`, each resolved against `PATH` when asked for. */
 export function defaultResolveAcpClient(customClients: unknown, env: NodeJS.ProcessEnv, platform = process.platform) {
@@ -129,6 +130,8 @@ export class AcpRun implements AgentRunHandle {
   private readonly startedAt = new Date()
   private readonly observation: AcpObservation = { outputStarted: false }
   private agent?: AcpAgent
+  private toolBridge?: AcpMcpToolBridge
+  private sessionResumed = false
   private currentPid = 0
   private cancelReason?: AgentCancelReason
   private pauseRequested = false
@@ -179,20 +182,36 @@ export class AcpRun implements AgentRunHandle {
     const resumeHandle = spec.session?.handle ?? spec.sessionHandle
     const opening = (async () => {
       if (signal?.aborted) throw new Error('the acp launch was interrupted before spawn')
-      const agent = this.agent = await AcpAgent.connect({ command: client.command, args: client.args }, {
-        cwd: spec.cwd,
-        env,
-        transport: this.options.transport,
-        initializeTimeoutMs: this.options.initializeTimeoutMs,
-        log: message => this.options.log('info', message),
-      })
+      const customTools = spec.tools?.customTools ?? []
+      if (customTools.length > 0) {
+        this.toolBridge = await openAcpMcpToolBridge(customTools, env)
+      }
+      if (signal?.aborted) {
+        await this.closeToolBridge()
+        throw new Error('the acp launch was interrupted before spawn')
+      }
+      let agent: AcpAgent
+      try {
+        agent = this.agent = await AcpAgent.connect({ command: client.command, args: client.args }, {
+          cwd: spec.cwd,
+          env,
+          transport: this.options.transport,
+          initializeTimeoutMs: this.options.initializeTimeoutMs,
+          log: message => this.options.log('info', message),
+        })
+      } catch (error) {
+        await this.closeToolBridge()
+        throw error
+      }
       try {
         const session = await agent.openSession({
           sessionId: resumeHandle,
           cwd: spec.cwd,
           model: this.options.model,
           thinkingLevel: this.options.reasoningEffort,
+          ...(this.toolBridge ? { mcpServers: [this.toolBridge.server] } : {}),
         })
+        this.sessionResumed = session.resumed
         record.driver = 'acp'
         record.session.id = session.sessionId
         const child = agent.child
@@ -201,6 +220,7 @@ export class AcpRun implements AgentRunHandle {
         else await registry.markRunning(spec.meta.workspace ?? spec.cwd, record)
       } catch (error) {
         agent.close()
+        await this.closeToolBridge()
         throw error
       }
     })()
@@ -257,9 +277,15 @@ export class AcpRun implements AgentRunHandle {
 
   private promptText(): string {
     const { spec } = this.options
-    if (spec.promptFallbackFile) return `Use the read tool to load the complete ticket from this file, then carry out the task.\n${spec.promptFallbackFile}\n\n${spec.prompt}`
-    if (spec.promptFile) return `Read ${spec.promptFile} first, then: ${spec.prompt}`
-    return spec.prompt
+    const taskPrompt = spec.promptFallbackFile
+      ? `Use the read tool to load the complete ticket from this file, then carry out the task.\n${spec.promptFallbackFile}\n\n${spec.prompt}`
+      : spec.promptFile
+        ? `Read ${spec.promptFile} first, then: ${spec.prompt}`
+        : spec.prompt
+    if (this.sessionResumed) return taskPrompt
+    const systemPrompt = spec.systemPrompt?.trim()
+    if (!systemPrompt) return taskPrompt
+    return `<system-instructions>\n${systemPrompt}\n</system-instructions>\n\n${taskPrompt}`
   }
 
   private recordSink(): RecordSink {
@@ -308,6 +334,7 @@ export class AcpRun implements AgentRunHandle {
       clearTimeout(this.deadlineTimer)
       await this.cancelSession()
       await this.terminate()
+      await this.closeToolBridge()
       await this.canonicalLog.flush()
     }
     if (failed !== undefined && !this.observation.outputStarted) await this.fail(failed)
@@ -318,6 +345,7 @@ export class AcpRun implements AgentRunHandle {
 
   private async fail(caught: unknown): Promise<never> {
     await this.terminate()
+    await this.closeToolBridge()
     await this.releaseBash()
     const { spec, registry, record } = this.options
     await registry.remove(spec.meta.workspace ?? spec.cwd, this.runId, record).catch(() => undefined)
@@ -422,6 +450,12 @@ export class AcpRun implements AgentRunHandle {
     }
     await this.releaseBash()
     return outcome
+  }
+
+  private async closeToolBridge(): Promise<void> {
+    const bridge = this.toolBridge
+    this.toolBridge = undefined
+    await bridge?.close().catch(error => this.options.log('warn', 'acp custom tool bridge close failed', { runId: this.runId, error: String(error) }))
   }
 
   private async releaseBash(): Promise<void> {

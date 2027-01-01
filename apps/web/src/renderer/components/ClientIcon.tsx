@@ -1,6 +1,7 @@
 /**
- * Monochrome `currentColor` client icons for all supported agent runtimes
- * (`agy`, `pi`, `claude`, `codex`, `opencode`) plus a generic fallback icon.
+ * Monochrome `currentColor` client icons for built-in agent runtimes
+ * (`agy`, `pi`, `opencode`) and optional custom ACP clients (`claude`, `codex`)
+ * plus a generic fallback icon.
  *
  * Brand marks for Antigravity, Claude, OpenAI (Codex), and OpenCode derive from
  * `@lobehub/icons-static-svg` (MIT); brand marks remain owned by their respective owners.
@@ -42,7 +43,7 @@ export function resolveClientIconId(client?: string | null): ClientIconId {
 }
 
 export interface ClientIconProps extends Omit<SVGProps<SVGSVGElement>, 'children'> {
-  /** Client identifier or display label (`agy`, `pi`, `claude`, `codex`, `opencode`, `'Antigravity'`, etc.). */
+  /** Client identifier or display label (`agy`, `pi`, `opencode`, `'Antigravity'`, or custom client ids). */
   client?: string | null;
   /** Rendered square size in pixels (default 14). */
   size?: number;

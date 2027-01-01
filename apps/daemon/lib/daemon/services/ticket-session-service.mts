@@ -1001,6 +1001,8 @@ export class TicketSessionService {
           cwd: this.workspace,
           sessionHandle: input.recovery.session,
           storageDir: files.dir,
+          resultFile: files.result,
+          eventsLog: files.events,
         })
         if (!repaired || repaired.sessionHandle !== input.recovery.session) {
           throw new TicketError('session_not_resumable', 'The interrupted conversation could not be verified.')
@@ -1225,6 +1227,8 @@ export class TicketSessionService {
             cwd: spec.cwd,
             sessionHandle: resumeId,
             storageDir: files.dir,
+            resultFile: files.result,
+            eventsLog: files.events,
           })
         } catch (error) { console.warn('Could not repair the ticket session tail', error) }
       }

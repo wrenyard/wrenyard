@@ -247,6 +247,8 @@ export class PlannerSessions {
             cwd: this.workspace,
             sessionHandle,
             storageDir: files.dir,
+            resultFile: files.result,
+            ...(files.events ? { eventsLog: files.events } : {}),
           })
         }
         const bridge = await openPlannerTools(this.rpc, this.workspace, input.target.project!, key, id)

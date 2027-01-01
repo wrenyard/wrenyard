@@ -22,7 +22,7 @@ function workerTempPrompt(dir: string): string[] {
   return [
     `Temporary directory: ${dir}`,
     'TMPDIR, TEMP and TMP point to it. Put every temporary file there, including test state, browser profiles, copied state directories and temporary exports. Do not write directly to the system-wide /tmp.',
-    'The system deletes this directory after the ticket is delivered or its worktree is released. Save media for the `evidence` tool in the worktree or in $WRENYARD_EVIDENCE_DIR.',
+    'The system deletes this directory after the ticket is delivered or its worktree is released. Save media for the `evidence` tool in $WRENYARD_EVIDENCE_DIR or $TMPDIR — never leave media files inside the Git worktree.',
     '',
   ]
 }
@@ -142,6 +142,7 @@ export function formatWorkerContext(workspace: string, ticket: WorkerTicket, evi
     'Use state://evidence/ references or relative descriptions in ticket reports. Keep absolute paths for local tool calls.',
     ...workerVisualEvidencePrompt(ticket),
     ...(files.length ? ['Read images and text directly when needed. PDF and video files must not be decoded as images. Keep every attachment out of the code repository.'] : []),
+    'Before finishing, run `git status --porcelain` to verify that every intended change for this ticket is accurately committed to the current worktree branch and that no uncommitted changes or untracked files remain in the worktree.',
     commitMessagePrompt(ticket.key, ticket.meta?.todo_id),
   ].join('\n')
   const taskContext = [ticket.labels.length && `## Labels\n${env.WRENYARD_LABELS}`, files.join('\n')].filter(Boolean).join('\n\n')
